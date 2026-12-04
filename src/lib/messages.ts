@@ -8,6 +8,7 @@ import path from 'node:path';
 import { HttpError } from './write.ts';
 import { ACTOR_RE } from './schema.ts';
 import { redact } from './redact.ts';
+import { hasKeyShape } from './secret-shapes.ts';
 
 export const KINDS = ['question', 'answer', 'fyi', 'blocked-on', 'heads-up'] as const;
 export const ROLES = ['spec', 'owner', 'impl', 'review', 'human'] as const;
@@ -22,14 +23,11 @@ const JOB_ID_RE = /^[A-Za-z0-9._:#-]{1,80}$/;
 /** Common credential shapes. A message that matches is refused, not redacted: the sender should send a path or a label
  *  instead. */
 const SECRET_RES = [
-  /gh[pousr]_[A-Za-z0-9_]{20,}/, /github_pat_[A-Za-z0-9_]{20,}/, /(?<![A-Za-z0-9.-])sk-[A-Za-z0-9_-]{20,}/, /xox[abpr]-[A-Za-z0-9-]{10,}/,
-  /AKIA[0-9A-Z]{16}/, /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/, /AIza[0-9A-Za-z_-]{30,}/,
-  /(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*\S+/i, /-----BEGIN [A-Z ]*PRIVATE[ ]KEY-----/, /\bBearer\s+[A-Za-z0-9._~+/-]{16,}/,
-  /dsk_[0-9a-f]{8}_[A-Za-z0-9_-]{20,}/i, // Dasks agent identity token, anywhere in the text (also inside _..._ or glued to a word)
+  /(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*\S+/i, /\bBearer\s+[A-Za-z0-9._~+/-]{16,}/,
 ];
 /** True when text looks like it carries a secret: one of the shapes above, or anything the redactor (lib/redact.ts)
  *  would mask. Still a refusal, never a mask. */
-export const looksSecret = (v: string) => SECRET_RES.some((r) => r.test(v)) || redact(v) !== v;
+export const looksSecret = (v: string) => hasKeyShape(v) || SECRET_RES.some((r) => r.test(v)) || redact(v) !== v;
 
 export interface Message {
   seq: number; card: string; from: string; to: string; kind: string; reply_to: number | null;

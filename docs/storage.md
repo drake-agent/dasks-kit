@@ -4,6 +4,16 @@ The board keeps its cards, specs, goals, activity and the rest as files under `d
 (`~/.dasks/data` by default). `data/decisions/` (the signed decision ledger) is not part of this: it stays a plain file
 on disk.
 
+## Outside edits (git store)
+
+The server watches `data/` and reloads what changed, so a hand edit or another process's commit shows within a second
+or two. macOS can drop file events on a busy machine, so every 2 seconds the server also stats the files under `data/`
+(no reads; not `decisions/`, temp or dot files) and reloads each file that changed or went away since it last looked.
+An event for a file whose stamp (mtime, size, inode) did not change, such as a mode change, reloads nothing; an event
+that names a folder sweeps that folder's files instead of reloading the whole board. Past 50,000 files the sweep turns
+itself off and says so in the log; the watcher and the 10-minute full reload still run. The SQLite store has neither:
+its cards are not files under `data/`.
+
 ## The SQLite store (optional)
 
 Every write in git mode takes a lock folder, writes a journal, runs `git add` and `git commit`. On a large board that
@@ -49,18 +59,35 @@ The server:
 - writes every `commitFiles` into the store (`sqlite:<seq>`); `withRepoLock` just runs its function (one server
   process, synchronous writes);
 - builds the spec index from the store (its head is `sqlite:<seq>`, so the index rebuilds after every write);
-- skips the `data/` file watcher, the start-up git recovery and the write journal (nothing edits the store by hand;
-  the 10-minute full reload stays);
+- skips the `data/` file watcher and its 2-second sweep, the start-up git recovery and the write journal (nothing edits
+  the store by hand; the 10-minute full reload stays);
 - reads git history (the digest, the decisions witness history) from the store's export repo; the witness check also
   counts the store's current witness, which may not be exported yet;
-- before a schema migration, keeps a copy of the db (`.git/dasks-backups/<time>-schema-<n>.db`) instead of a git
-  bundle;
+- before a schema migration, keeps a checked copy of the db (`.git/dasks-backups/<time>-schema-<n>.db`, below)
+  instead of a git bundle;
 - backs up by exporting first and pushing the export branch (below).
 
 `dasks check`, `dasks-digest` and `bin/verify-decisions.ts` open the configured store the same way (a store that
 cannot be used is exit 2, never a pass).
 
 The data repo itself is never written in sqlite mode: its `data/` stays as it was at the import.
+
+### Copies before a risky step
+
+Two steps take a checked copy of the db first:
+
+- a schema migration at server start: `.git/dasks-backups/<time>-schema-<n>.db` in the data repo;
+- a runner update of the kit (docs/runner.md "Staying current") on a Mac whose `config.json` sets `store.mode` to
+  `sqlite` and has the db on its disk: `<folder of the db>/backups/<time>-pre-update.db`, taken right before the kit
+  moves.
+
+The copy is SQLite's own consistent snapshot of the live db (`VACUUM INTO`, an online copy: the server keeps writing,
+the copy holds one transaction's state), switched to `journal_mode = DELETE` so it is one file with no `-wal` or `-shm`
+beside it. Then `PRAGMA integrity_check` runs on the copy, and only an answer of exactly `ok` keeps it. Any other answer,
+or any error, removes the copy and stops the step with nothing changed: the migration does not run (`/api/health` is
+not ready and names the reason), the update holds and the runner says why. Each kind keeps its 5 newest copies; older
+ones, and any `-wal`, `-shm` or temp file left beside a copy, are removed after a new copy is kept. `restore --from`
+(below) takes either kind.
 
 ### Commands
 

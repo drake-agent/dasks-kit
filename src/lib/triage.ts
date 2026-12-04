@@ -6,7 +6,7 @@
 //   stale    none of the above moved for review.stale_days (card, PR and reviews all quiet)
 // PR status comes from the board's own cache (src/lib/pr-status.ts); reviews from the review-run records the runner and
 // `dask review-record` store. Pure: the caller passes both.
-import type { PrStatus } from './pr-status.ts';
+import { cardPr, type PrStatus } from './pr-status.ts';
 
 export const BUCKETS = ['ready', 'fix', 'ci', 'review', 'stale'] as const;
 export type Bucket = typeof BUCKETS[number];
@@ -49,7 +49,8 @@ const PRIO = (p: string) => { const m = /^p(\d)$/.exec(p); return m ? Number(m[1
 
 /** Every bucket in clearing order; inside one, priority first, then the card that waited longest. */
 export function buildTriage(cards: TriageCard[], status: (pr: string) => PrStatus | undefined, reviews: (id: string) => TriageReview[], now: Date, staleDays: number) {
-  const items = cards.filter((c) => /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/.test(c.pr)).map((c) => ({ c, i: triageItem(c, status(c.pr), reviews(c.id), now, staleDays) }));
+  // cardPr: a PR sub page (`/files`) counts as the card's PR; its status is read under the plain URL.
+  const items = cards.filter((c) => cardPr(c.pr)).map((c) => ({ c, i: triageItem(c, status(cardPr(c.pr)!), reviews(c.id), now, staleDays) }));
   items.sort((a, b) => PRIO(a.c.priority) - PRIO(b.c.priority) || ms(a.c.updated) - ms(b.c.updated) || a.c.id.localeCompare(b.c.id));
   const buckets = Object.fromEntries(BUCKETS.map((k) => [k, items.filter((x) => x.i.bucket === k).map((x) => x.i)])) as Record<Bucket, TriageItem[]>;
   return { now: now.toISOString(), stale_days: staleDays, order: BUCKETS, total: items.length, buckets };

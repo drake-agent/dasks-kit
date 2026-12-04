@@ -311,3 +311,22 @@ test('saveWork with the real gitleaks: a token added only in a merge commit is c
     assert.equal(w.onOrigin(), '', 'nothing left this Mac');
   } finally { w.done(); }
 });
+
+test('settle: a run that lost the card keeps its uncommitted files on this Mac (set aside, never pushed); a clean worktree is just removed', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    fs.writeFileSync(path.join(w.dir, 'half.txt'), 'half done');
+    const r: RunRecord = { tool: 'claude', run_id: 'run-1', attempt: 1, job: 'j', machine: 'box', since: '', deadline: '', log: 'l', touches: [], repo: w.repo, dir: w.dir, branch: BRANCH, base: BASE, start_sha: '', pid: 0, phase: 'building' };
+    const state = emptyState();
+    const env = { update: (fn: (x: typeof state) => void) => { fn(state); return state; }, log: () => {}, which: () => path.join(w.tmp, 'gitleaks'),
+      api: async (method: string) => (method === 'GET' ? { run_id: 'run-2' } : {}) } as unknown as FlowEnv;
+    assert.equal(await settle(env, CARD, r, 'fenced: another run claimed the card', false), true);
+    assert.equal(w.onOrigin(), '', 'nothing pushed: the later run owns the branch');
+    assert.ok(!fs.existsSync(w.dir), 'the card worktree is gone');
+    const aside = fs.readdirSync(w.tmp).filter((n) => n.startsWith('wt.kept-'));
+    assert.equal(aside.length, 1, `set aside: ${fs.readdirSync(w.tmp).join(', ')}`);
+    assert.equal(fs.readFileSync(path.join(w.tmp, aside[0], 'half.txt'), 'utf8'), 'half done', 'the uncommitted file survives');
+    assert.match(r.saved ?? '', /stay on box at /);
+  } finally { w.done(); }
+});

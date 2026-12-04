@@ -112,9 +112,17 @@ def board_token():
         die("the Dasks token is malformed (letters, digits, _ and - only, at most 200); nothing was sent")
     return value
 
-def headers(who, data):
+def run_header(method, path):
+    """X-Dasks-Run for a write to the card this run was started on (DASKS_RUN_ID, DASKS_RUN_CARD from the runner), else {}.
+    Same rule as runHeader in src/lib/connection.mjs (docs/api.md "Run fencing")."""
+    run, card = os.environ.get("DASKS_RUN_ID", "").strip(), os.environ.get("DASKS_RUN_CARD", "").strip()
+    if not run or not card or method == "GET": return {}
+    m = re.match(r"^/api/tasks/([^/?#]+)(?:[/?#]|$)", path)
+    return {"X-Dasks-Run": run} if m and urllib.parse.unquote(m.group(1)) == card else {}
+
+def headers(who, data, method="GET", path=""):
     t = board_token()
-    return {"X-Dasks-Actor": who, **({"Authorization": "Bearer " + t} if t else {}), **({"Content-Type": "application/json"} if data else {})}
+    return {"X-Dasks-Actor": who, **({"Authorization": "Bearer " + t} if t else {}), **run_header(method, path), **({"Content-Type": "application/json"} if data else {})}
 
 def hide_token(raw):
     t = board_token()
@@ -123,7 +131,7 @@ def hide_token(raw):
 def call(method, path, body=None, who="dask", timeout=20, missing_ok=True):
     """Board call: None for a GET 404, exit 1 on a refusal (with the board's reason), 69 when the board is unreachable."""
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-    req = urllib.request.Request(BOARD + path, data=data, method=method, headers=headers(who, data))
+    req = urllib.request.Request(BOARD + path, data=data, method=method, headers=headers(who, data, method, path))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(hide_token(r.read()) or b"null")
     except urllib.error.HTTPError as e:
@@ -575,7 +583,8 @@ def cmd_wait(a, tool, since, to_me, kind, reply_to, timeout, as_json):
 # ---------- cross-model review records and the captain's merge (docs/captain.md) ----------
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 LEASE_MIN_LEFT = 120
-PR_RE = re.compile(r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/(\d+)$")
+# a sub page (/files, /commits), query or fragment after the number is the same PR (cardPr in src/lib/pr-status.ts)
+PR_RE = re.compile(r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([1-9]\d*)(?:[/?#]\S*)?$")
 FAMILIES = ("claude", "codex")
 def captain_actor(): return ("captain@%s" % MACHINE)[:40]
 
@@ -706,7 +715,7 @@ def pr_files(owner, repo, n, expected):
 def board_post(me, path, body):
     """A board POST that hands back (status, json) instead of exiting; status 0 when the board is unreachable."""
     data = json.dumps(body).encode()
-    req = urllib.request.Request(BOARD + path, data=data, method="POST", headers=headers(me, data))
+    req = urllib.request.Request(BOARD + path, data=data, method="POST", headers=headers(me, data, "POST", path))
     try:
         with urllib.request.urlopen(req, timeout=20) as r: return r.status, json.loads(hide_token(r.read()) or b"{}")
     except urllib.error.HTTPError as e:
@@ -750,6 +759,7 @@ def merge_checks(cid, t, cap):
     m = PR_RE.match(pr)
     if not m: raise Refused("the card has no GitHub PR URL")
     owner, repo, pr_n = m.groups()
+    pr = "https://github.com/%s/%s/pull/%s" % (owner, repo, pr_n)
     info = json.loads(gh_ok("pr", "view", pr, "--json", "url,state,isDraft,headRefOid,baseRefName,statusCheckRollup,changedFiles"))
     sha = info.get("headRefOid") or ""
     if info.get("state") != "OPEN": raise Refused("the PR is %s" % str(info.get("state")).lower())

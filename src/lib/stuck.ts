@@ -1,6 +1,6 @@
-import { type Board, isClosedStatus } from './schema.ts';
+import { type Board, isClosedStatus, localeOrder } from './schema.ts';
 import { DEFAULT_STUCK, type StuckConfig } from './config.ts';
-import { depsOf, doingAgeHours, taskAgeHours } from './ready.ts';
+import { depsOf as splitDeps, doingAgeHours, taskAgeHours } from './ready.ts';
 
 export const STUCK_REASONS = ['dep-open', 'doing-stale', 'review-stale', 'ready-idle', 'dep-missing', 'cycle', 'blocked-user'] as const;
 export type StuckReason = typeof STUCK_REASONS[number];
@@ -27,6 +27,9 @@ interface Dependencies { depth: number; root: string; missing: string[]; cycle: 
  * (src/lib/rethink.ts replacedByRethink); such a card is not review-stale, the rethink card carries its work. */
 export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts: Partial<StuckConfig> = {}, replaced: (t: Board['tasks'][number]) => boolean = () => false): StuckReport {
   const thresholds = { ...DEFAULT_STUCK, ...opts };
+  // Each card's depends_on is split once per report (it is read for the chain, the missing list and the reverse edges).
+  const depsMemo = new Map<Board['tasks'][number], string[]>();
+  const depsOf = (t: Board['tasks'][number]) => { let d = depsMemo.get(t); if (!d) depsMemo.set(t, d = splitDeps(t)); return d; };
   const open = board.tasks.filter((t) => !isClosedStatus(t.status));
   const byId = new Map(board.tasks.map((t) => [t.id, t]));
   const memo = new Map<string, Dependencies>();
@@ -57,7 +60,7 @@ export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts:
     return result;
   };
   const items: StuckItem[] = [];
-  for (const t of [...open].sort((a, b) => a.id.localeCompare(b.id))) {
+  for (const t of [...open].sort((a, b) => localeOrder(a.id, b.id))) {
     let age_hours = taskAgeHours(t, now);
     const deps = inspect(t.id);
     let cause: Cause | undefined;
@@ -78,7 +81,7 @@ export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts:
   const counts: Record<StuckReason, number> = { 'dep-open': 0, 'doing-stale': 0, 'review-stale': 0, 'ready-idle': 0, 'dep-missing': 0, cycle: 0, 'blocked-user': 0 };
   const top: Record<StuckReason, StuckItem[]> = { 'dep-open': [], 'doing-stale': [], 'review-stale': [], 'ready-idle': [], 'dep-missing': [], cycle: [], 'blocked-user': [] };
   for (const item of items) { counts[item.reason]++; top[item.reason].push(item); }
-  for (const reason of STUCK_REASONS) top[reason] = top[reason].sort((a, b) => b.age_hours - a.age_hours || a.id.localeCompare(b.id)).slice(0, thresholds.top_n);
+  for (const reason of STUCK_REASONS) top[reason] = top[reason].sort((a, b) => b.age_hours - a.age_hours || localeOrder(a.id, b.id)).slice(0, thresholds.top_n);
 
   const reverse = new Map<string, Set<string>>();
   for (const t of open) for (const d of depsOf(t)) {
@@ -95,6 +98,6 @@ export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts:
     const seen = new Set([t.id]); const stack = [...(reverse.get(t.id) ?? [])];
     while (stack.length) { const id = stack.pop()!; if (seen.has(id)) continue; seen.add(id); stack.push(...(reverse.get(id) ?? [])); }
     return { id: t.id, title: t.title, unblocks: seen.size - 1 };
-  }).filter((t) => t.unblocks > 0).sort((a, b) => b.unblocks - a.unblocks || a.id.localeCompare(b.id)).slice(0, 3);
+  }).filter((t) => t.unblocks > 0).sort((a, b) => b.unblocks - a.unblocks || localeOrder(a.id, b.id)).slice(0, 3);
   return { now: now.toISOString(), thresholds, total: items.length, items, counts, top, unblockers };
 }

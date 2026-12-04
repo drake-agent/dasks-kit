@@ -19,6 +19,88 @@
   `dask alive` (`POST /api/tasks/<card>/alive`: the holder's beat, no activity row, the stage time does not move).
 - `stage_stall_min`: a claimed doing or review card in one stage longer than `stage.stall_min` (default 60) shows it in
   the list, the card and the board, amber in the card panel with the holder's last sign of life.
+**Stability**
+
+- Run fencing: card writes take an optional `X-Dasks-Run` header. A write naming a run that no longer owns the card gets
+  409 `stale-run`, writes nothing and renews no lease; no header works as before. The runner sends it, hands the agent
+  `DASKS_RUN_ID`, and stops a run the board fenced off; `dask`, the MCP client and `dasks-outcome` send it on the run's
+  own card. See docs/api.md.
+- A released `doing` card whose GitHub PR is open and not a draft goes to `review` with its PR instead of `todo` (the
+  release route and the quiet-runner release). Drafts, closed PRs and unreadable ones go to `todo` as before.
+- A PR sub page link (`/pull/12/files`) counts as the card's PR in the review triage, the PR status sweep, the rethink
+  close, the PR file list and `dask captain-merge`. PR number 0 is not a PR.
+- `append_block` archives older notes before it drops any of its own lines; a block-only write with no room for one
+  line answers 413 with the reason.
+- One shared list of credential shapes for lessons, card messages, outcome lines and the redactor. Lessons and outcome
+  lines now also refuse xAI keys, GitLab, npm, Hugging Face, Groq and Stripe tokens.
+- A note on a card with CRLF line endings goes into its one Notes section instead of a second one.
+- Note archiving keeps the newest claim lock line (`claim: #<job> open|closed`), so the card still says who holds it.
+- A `rethink:` link is read with markdown around it (`**rethink:**`, a bullet, a code span).
+- The SQLite store refuses a file under a file and a file where a folder is (409), as git does.
+
+**Data safety**
+
+- SQLite store: before a schema migration, and before the runner moves the kit to a new version on a Mac whose board
+  uses the store, the board takes a checked copy of the db: an online `VACUUM INTO` copy in one file (journal mode
+  delete), kept only when `PRAGMA integrity_check` on it says `ok`. Otherwise the copy is removed and the step stops
+  with nothing changed. The 5 newest copies of each kind are kept; older ones and leftover `-wal`/`-shm` files are
+  removed. See docs/storage.md "Copies before a risky step".
+- Git store: every 2 seconds the server stats the files under `data/` and reloads any that changed, so an outside edit
+  shows even when macOS drops the file event. An event for a file that did not change reloads nothing, and an event
+  that names a folder no longer reloads the whole board. See docs/storage.md "Outside edits".
+- Backup: the sqlite export child that a backup tick starts now ends when the board stops, instead of running on and
+  holding the export lock.
+
+**Speed** (a board of 2,000 cards, median ms, git store; `node scripts/board-read-bench.ts`)
+
+- `GET /api/board` and the whole-list `GET /api/tasks` share one reply cache and one build of the served cards, keyed
+  by the board version, the hands-off switch, the spec index state and the store mode. `/api/tasks`: 78 → 2 ms on an
+  unchanged board, 66 → 21 ms right after a write; `/api/board` right after a write: 94 → 31 ms. In the sqlite store:
+  `/api/tasks` 35 → 1.4 ms, and 35 → 18 ms after a write.
+- A hands-off flip moves the board version, so a cached reply or an old `ETag` is never served across it.
+- JSON replies of 64 KB or more are gzipped off the main thread.
+- API requests slower than 3 s are logged on stderr with method, path, status and ms (no query, no body). See
+  docs/api.md.
+- `/api/status`, `/api/stuck`, `/api/ready`, the board check and the roll-up read the board once instead of once per
+  project, milestone or card, and sort with one collator: `/api/status` 12 → 3 ms, `/api/ready` 2.8 → 1.6 ms.
+- Task files written by the board skip the full YAML parser (any other form still uses it): a full load of 2,000
+  cards 413 → 179 ms. The board does that load at start and every 10 minutes.
+- The runner edits a PR body only when its follow-ups changed.
+
+**Milestones and API**
+
+- Milestone done criteria are checked: an empty, placeholder, link-only, too-short or wish-only line ("is better") is
+  flagged. Warn only by default: a red flag on Home and in the milestone panel, and `criteria_warnings` in
+  `GET /api/milestones` and milestone write replies. Config `"milestones": {"criteria": "enforce"}` refuses such writes
+  instead. Existing boards and the demo work as before. See docs/cards.md.
+- Build cards name the criterion they serve with a `criterion: N` body line; the milestones view links them and lists
+  open build cards that name none.
+- Milestone progress: `GET /api/milestones` (also in `/api/board` as `milestones`), a Milestones section on Home, MCP
+  `list_milestones`, `dasks milestones`; the daily summary starts with the active milestones. The numbers are the
+  roll-up's.
+- Add milestones and projects over the API: `POST /api/nodes/<goal>/milestones` and `POST /api/nodes` (a goal with its
+  first milestone), on the git and the sqlite store. A goal file is written only when it reads back with the old
+  milestones plus the new one; one changed meanwhile is refused (409). MCP `add_milestone`, `dasks milestone add`,
+  `dasks project add`.
+- Cards take an optional `project` (one line, 1-60 characters) on create and update; `GET /api/tasks?project=` filters
+  it, slim reads list it, the card panel shows it.
+- Agent reads: a 404 on `GET /api/tasks/<id>` lists close ids and a hint; an unknown `?goal=` is a 400 that lists the
+  goals; `GET /api/` lists the routes; `DASKS_MCP_READONLY=1` makes the MCP server list and run only read tools.
+
+**Runner**
+
+- A red main's fix card starts first: a card of kind `bug` whose title starts with `main is red:` goes before every
+  other ready card, past the PR-first limit, and the spec pass writes its spec first. See docs/runner.md.
+- Skipped runs park the card: a build that ends `RESULT: skipped <why>` with no commits gives the card back with no
+  attempt counted, and the runner leaves it alone until the card changes (a write by anyone but a runner, or a new
+  spec version). Parks live in the runner state file; nothing new is stored on the board.
+- Rethink cards carry a `## Prior findings` section: every finding of the old card's stored review passes with its
+  file and line, claim and how it ended, the pass verdicts and the spec review. At most 12 findings and 900 bytes,
+  open findings first, secrets redacted and quoted spans left out.
+- The goal's todo limit no longer turns a rethink card into an idea when its first body line names a card of the goal.
+- A capped card sent back to its spec stage (lane `spec-rework`) starts a new reset epoch when its rewritten spec turns
+  ready, so it can be claimed again; before, it sat in the ready queue and every claim was refused (`409 retry-cap`).
+- A closed or merged PR of an earlier attempt is never used for the hand-back: the runner opens a new draft PR.
 
 ## 1.2.0 — 2026-11-25
 

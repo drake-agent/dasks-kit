@@ -43,7 +43,7 @@ test('parseTaskQuery: fields, limit and cursor rules', () => {
   assert.ok(!SLIM_FIELDS.includes('body'));
   for (const k of ['id', 'title', 'title_ko', 'title_en', 'goal', 'milestone', 'status', 'priority', 'owner', 'lane', 'kind', 'claimed_by', 'version', 'updated', 'pr', 'depends_on', 'spec_state'])
     assert.ok(SLIM_FIELDS.includes(k), k);
-  assert.equal(SLIM_FIELDS.length, 17);
+  assert.equal(SLIM_FIELDS.length, 18);
 
   assert.deepEqual(parseTaskQuery(q('limit=1')), { fields: null, limit: 1, cursor: null });
   assert.deepEqual(parseTaskQuery(q('limit=1000&cursor=beta.t-a')), { fields: null, limit: 1000, cursor: 'beta.t-a' });

@@ -27,7 +27,8 @@ import { Backup, backupView, remoteShown } from './lib/backup.ts';
 import { buildSummary, readSummary, saveSummary, summaryDue } from './lib/summary.ts';
 import { buildTriage } from './lib/triage.ts';
 import { openRethinkTargets, replacedByRethink } from './lib/rethink.ts';
-import { PrStatusCache } from './lib/pr-status.ts';
+import { cardPr, PrStatusCache, prReady } from './lib/pr-status.ts';
+import { runFence, runOf } from './lib/run-fence.ts';
 import { machineName } from './lib/connection.mjs';
 import { execFileSync } from 'node:child_process';
 import { CaptainChat, CaptainLease } from './lib/captain.ts';
@@ -38,7 +39,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { sameBytes } from './lib/same-bytes.ts';
 import { gzip, gzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
-import { acceptsGzip, etagMatches, filterTaskList, pageTasks, parseTaskQuery, projectTask } from './lib/task-reads.ts';
+import { acceptsGzip, closeIds, etagMatches, filterTaskList, pageTasks, parseTaskQuery, projectTask, unknownGoals } from './lib/task-reads.ts';
+import { cardCriterionWarning, milestoneCriteriaCheck, milestonesView } from './lib/milestones.ts';
+import { addGoal, addMilestone } from './lib/node-add.ts';
+import { apiIndex } from './lib/api-index.ts';
 import { corruptJournalHelp, corruptJournals, createTaskOrIdea, type CreateOpts, git, HttpError, isOwnEcho, lastCommitted, committedSinceReload, readTask, recoverRepo, sanitizeActor, updateNode, updateTask, type UpdateOpts, commitFiles, withRepoLock } from './lib/write.ts';
 import { localDate } from './lib/rollup.ts';
 import { pickContext, readActivity } from './lib/collab.ts';
@@ -74,6 +78,7 @@ import { nodeProblem } from './lib/node-floor.ts';
 import { buildStage, handsOffMove, handsOffNote, handsOffOn, handsOffWrite, personOnly } from './lib/hands-off.ts';
 import { type Body, parseAnswer, parseCardAction, parseChat, parseLease, parseLeaseCheck, parseNodePatch, parseOutcomeOrFail, parseResetAttempts, parseTaskPatch, versionOf } from './lib/bodies.ts';
 import * as boardFiles from './lib/board-files.ts';
+import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from './lib/data-sweep.ts';
 import { openBoardStore } from './lib/board-store-open.ts';
 
 const ROOT = boardRoot();
@@ -122,7 +127,42 @@ const gzipAsync = promisify(gzip);
 const BOARD_GZIP_DELAY_MS = Number(process.env.DASKS_TEST_BOARD_GZIP_DELAY_MS ?? 0) || 0;
 const boardGzip = (json: string): Promise<Buffer> => BOARD_GZIP_DELAY_MS > 0
   ? new Promise((r) => setTimeout(r, BOARD_GZIP_DELAY_MS)).then(() => gzipAsync(json)) : gzipAsync(json);
-let boardReply: { key: string; at: number; json: string; gz: Promise<Buffer> | null } | null = null;
+/** One built JSON reply and its gzip (made on first use, off the main thread). */
+interface Reply { key: string; at: number; json: string; gz: Promise<Buffer> | null }
+/** The one reply cache of the whole-board reads: GET /api/board and the whole-list GET /api/tasks (one slot per query).
+ *  A slot's reply is served again while its key is the same (and, with a max age, no older than that). The key names
+ *  every input of the reply (readKey: the board version, the hands-off switch, the spec index state, the store mode). */
+const replies = new Map<string, Reply>();
+/** Slots kept (a query string is the client's choice): past this the least recently built goes. */
+const REPLY_SLOTS = 16;
+function cachedReply(slot: string, key: () => string, maxAgeMs: number, build: () => string): Reply {
+  const k = key(), t0 = Date.now(), had = replies.get(slot);
+  if (had && had.key === k && t0 - had.at < maxAgeMs) return had;
+  const reply: Reply = { key: k, at: t0, json: build(), gz: null };
+  // Kept only when the key read again after the build is the same: key and reply are one moment.
+  if (key() === k) {
+    replies.delete(slot); replies.set(slot, reply);
+    while (replies.size > REPLY_SLOTS) replies.delete(replies.keys().next().value!);
+  }
+  return reply;
+}
+/** Send a cached reply. Gzip once per reply, off the main thread, for clients that accept it (the same accept rule as
+ *  send()). A write that finished while the gzip ran changed the key: the reply built after it is sent instead (its own
+ *  gzip, or plain after two tries), never one older than that write. Headers set before (ETag) are kept. */
+async function sendReply(req: http.IncomingMessage, res: http.ServerResponse, get: () => Reply) {
+  let reply = get();
+  if (!acceptsGzip(req.headers['accept-encoding'])) return send(res, 200, reply.json);
+  const head = { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Cache-Control': 'no-store', ...SECURITY_HEADERS };
+  if (req.method === 'HEAD') { res.writeHead(200, head); return res.end(); }
+  for (let tries = 0; ; tries++) {
+    const r0 = reply;
+    const body = await (r0.gz ??= boardGzip(r0.json).catch((e) => { r0.gz = null; throw e; }));
+    reply = get();
+    if (reply === r0 || reply.json === r0.json) { res.writeHead(200, head); return res.end(body); }
+    // the reply built just now, sent plain: another gzip could again be overtaken by a write
+    if (tries >= 2) { const { 'Content-Encoding': _gz, ...plain } = head; res.writeHead(200, plain); return res.end(reply.json); }
+  }
+}
 let digestCache: { key: string; text: string } | null = null;
 const headOf = () => { try { return git(ROOT, ['rev-parse', 'HEAD']).trim(); } catch { return ''; } };
 
@@ -159,6 +199,9 @@ try {
 } catch (e: any) {
   if (e instanceof SchemaTooNew) { console.error(`dasks: ${e.message}`); process.exit(1); }
   schemaProblem = String(e.message).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
+/** data/ as the stat sweep last saw it (lib/data-sweep.ts; git store only), taken before the first load so an edit
+ *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
+let dataSeen: Map<string, string> | null = STORE_MODE === 'git' ? dataStamps(ROOT) : null;
 let board: Board = loadBoard(ROOT);
 /** Spec state per task for the read routes, from one pinned commit (lib/spec-state.ts committedSpecIndex). */
 let specIndex: SpecIndex = { head: '', facts: new Map() };
@@ -265,11 +308,59 @@ function armReload(delay: number) {
 }
 // A full reload every 10 minutes too: a lost file event must not leave a card stale until the next restart.
 setInterval(reload, 10 * 60_000).unref();
-if (STORE_MODE === 'git') try { // sqlite: nothing edits the store by hand; writes reload themselves
+/** Every 2 s (git store) a stat sweep of data/ reports each file that changed since the last sweep or watcher event,
+ *  through the same reload path: macOS drops file events on a busy machine. A file is never skipped for holding what
+ *  this server last wrote (a hand rm then `git restore` brings back exactly those bytes and the card must show again);
+ *  armReload already drops the echo of a write made within 2 s. Stops when the server stops. */
+const SWEEP_MS = 2000;
+let sweepCapSaid = false;
+/** false: the sweep did not run (over the file cap, or it failed); the caller falls back to a reload. */
+function sweepData(): boolean {
+  try {
+    const now = dataStamps(ROOT);
+    if (!now) {
+      if (!sweepCapSaid) console.error(`data sweep: more than ${SWEEP_MAX_FILES} files under data/; the sweep is off (the file watcher and the 10-minute reload still run)`);
+      sweepCapSaid = true; dataSeen = null; return false;
+    }
+    if (dataSeen) {
+      for (const [f, stamp] of now) if (dataSeen.get(f) !== stamp) scheduleReload(f);
+      for (const f of dataSeen.keys()) if (!now.has(f)) scheduleReload(f);
+    } else if (sweepCapSaid) reload(); // back under the cap after it was off: one full reload, then compare from here
+    dataSeen = now;
+    return true;
+  } catch (e: any) { console.error(`data sweep: ${e?.message ?? e}`); return false; }
+}
+/** A file the watcher named: note its stamp so the next sweep does not report it again. false = it is there with the
+ *  stamp already seen, so its content did not change: macOS also reports a mode or extended-attribute change and can
+ *  deliver a late event for a write made before this server started. The first load, a sweep or an earlier event has
+ *  that version already; for a goal file it would cost a full reload. */
+function noteSeen(f: string): boolean {
+  if (!dataSeen) return true;
+  const stamp = stampOf(path.join(ROOT, 'data', f));
+  if (stamp === null) { dataSeen.delete(f); return true; }
+  if (dataSeen.get(f) === stamp) return false;
+  dataSeen.set(f, stamp);
+  return true;
+}
+/** Does the watcher's name stand for a folder (now, or one that held files the sweep saw and is gone)? */
+function namesDirectory(f: string): boolean {
+  try { return boardFiles.statSync(path.join(ROOT, 'data', f)).isDirectory(); } catch {
+    const prefix = f + path.sep;
+    for (const file of dataSeen?.keys() ?? []) if (file.startsWith(prefix)) return true;
+    return false;
+  }
+}
+if (STORE_MODE === 'git') try { // sqlite: cards are not under data/; nothing edits the store by hand; writes reload themselves
   fs.watch(path.join(ROOT, 'data'), { recursive: true }, (_e, f) => {
-    if (f && (String(f).endsWith('.tmp') || String(f).includes('/.') || String(f).startsWith(`decisions${path.sep}`))) return;
-    scheduleReload(f ? String(f) : null);
+    const name = f ? String(f) : null;
+    if (name && unwatched(name)) return;
+    // No name, or a folder's name (macOS can fold the changes under a folder into one event): sweep now, which names
+    // each changed file, instead of reloading the whole board.
+    if (name === null || namesDirectory(name)) { if (!sweepData()) scheduleReload(name); return; }
+    if (noteSeen(name)) scheduleReload(name);
   });
+  const sweep = setInterval(() => { if (stopping) clearInterval(sweep); else sweepData(); }, SWEEP_MS);
+  sweep.unref();
 } catch (e) { console.error('file watcher unavailable; falling back to polling', e); setInterval(reload, 5000); }
 setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000).unref();
 
@@ -277,24 +368,42 @@ setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000).u
 const fleet = new Fleet(ROOT);
 const lease = new CaptainLease(ROOT);
 const chat = new CaptainChat(ROOT);
+/** The PR to send a released doing card to review with: its plain URL when gh reads it open and not a draft, else
+ *  undefined (no PR link, a draft, closed, or unreadable: the card goes to todo as before). */
+async function releasePr(t: Task | undefined): Promise<string | undefined> {
+  const pr = t && t.status === 'doing' && t.claimed_by ? cardPr(t.pr) : null;
+  return pr && await prReady(pr, ghBin()) === 'ready' ? pr : undefined;
+}
+
 /** Cards a quiet runner holds go back to the pool, with a note, so another machine can take them. A runner that comes
  *  back finds its card on no run of its own and gives up on it (its release names the old run). */
-function releaseDeadRunners() {
+let releasingDead = false;
+async function releaseDeadRunners() {
   const quiet = new Set(fleet.list(cfg.fleet.dead_min).filter((m) => m.quiet).map((m) => m.machine));
-  if (!quiet.size) return;
+  if (!quiet.size || releasingDead) return;
+  releasingDead = true;
   let changed = false;
-  for (const { id, machine } of deadRunnerCards(board.tasks, quiet)) {
+  // Each card's run as picked here, before any await: a later card may change hands while an earlier one's PR is read.
+  const picked = deadRunnerCards(board.tasks, quiet).map((c) => ({ ...c, was: board.tasks.find((t) => t.id === c.id) }));
+  try { for (const { id, machine, was } of picked) {
     try {
+      const prReadyUrl = await releasePr(was);
+      // Still the same holder and run as picked (the board's view after the await); else another run has it now.
+      const now = board.tasks.find((t) => t.id === id);
+      if (!now || now.claimed_by !== was?.claimed_by || (now.run_id ?? '') !== (was?.run_id ?? '')) continue;
+      // The PR lookup awaited: the runner may have sent a heartbeat, or another run claimed the card. Release only the
+      // run seen above (runId: refused under the lock once the card is on another run), and only while still quiet.
+      if (!fleet.list(cfg.fleet.dead_min).some((m) => m.machine === machine && m.quiet)) continue;
       const seen = fleet.get(machine)?.last_seen ?? '';
-      withRepoLock(ROOT, () => updateTask(ROOT, id, {}, 'board', { claim: { op: 'release', who: 'board', force: true }, action: 'release',
+      withRepoLock(ROOT, () => updateTask(ROOT, id, {}, 'board', { claim: { op: 'release', who: 'board', force: true, prReady: prReadyUrl, ...(was?.run_id ? { runId: was.run_id } : {}) }, action: 'release',
         appendNote: `claim: released by the board: runner@${machine} sent no heartbeat for ${cfg.fleet.dead_min} min (last seen ${seen}); the card is free for another machine`, warnings: [], staleHours: cfg.stale_hours }));
       console.error(`fleet: ${machine} is quiet; released ${id}`);
       changed = true;
     } catch (e: any) { console.error(`fleet: could not release ${id} of quiet ${machine}: ${e.message}`); }
-  }
+  } } finally { releasingDead = false; }
   if (changed) reloadAfterWrite();
 }
-setInterval(releaseDeadRunners, Math.max(1000, Math.min(60_000, cfg.fleet.dead_min * 60_000 / 3))).unref();
+setInterval(() => { void releaseDeadRunners(); }, Math.max(1000, Math.min(60_000, cfg.fleet.dead_min * 60_000 / 3))).unref();
 // Card alarms' due tick (src/lib/alarms.ts): a due alarm becomes a card message to its holder.
 // The alarm messages are card messages from board-alarm (information only, like every message).
 function alarmIoPost(card: string, to: string, request_id: string, text: string, now: Date) { postMessage(ROOT, card, { request_id, to, kind: 'fyi', text }, ALARM_ACTOR, now); }
@@ -334,7 +443,7 @@ const ghBin = () => {
   return null;
 };
 const prStatus = new PrStatusCache(ROOT, ghBin);
-const reviewPrs = () => board.tasks.flatMap((t) => (t.status === 'review' && t.pr ? [t.pr] : []));
+const reviewPrs = () => board.tasks.flatMap((t) => { const pr = t.status === 'review' ? cardPr(t.pr) : null; return pr ? [pr] : []; });
 setInterval(() => { if (!stopping) void prStatus.refresh(reviewPrs()); }, 5 * 60_000).unref();
 setTimeout(() => { if (!stopping) void prStatus.refresh(reviewPrs()); }, 2000).unref();
 function reviewTriage() {
@@ -357,7 +466,8 @@ function summaryTick(now = new Date()) {
         done_at: t.status === 'done' && Date.parse(t.updated) >= since.getTime() ? (() => { const ms = lastDone(t.id); return ms === null ? null : new Date(ms).toISOString(); })() : null,
         live_ask: !!liveAsk(t), replaced: replaced(t), notes: canListSkips(t, since) ? readActivity(ROOT, t.id).filter((a) => a.note).map((a) => ({ at: a.at, note: a.note })) : [] })),
       machines: fleet.list(cfg.fleet.dead_min, now), stale: stuckReport(board, now, cfg.stuck, replaced).items.filter((i) => i.reason === 'doing-stale'),
-      outcomes: allOutcomes(ROOT), warnings: [backupNow().warning].filter((w): w is string => !!w) });
+      outcomes: allOutcomes(ROOT), warnings: [backupNow().warning].filter((w): w is string => !!w),
+      milestones: milestonesView(board, rollup(board, now), cfg.milestones.criteria, now) });
     saveSummary(ROOT, s);
     version++; announce();
   } catch (e: any) { console.error(`summary: not written (${e.message})`); }
@@ -400,26 +510,77 @@ function lessonsForTask(app: string, handoff: string) {
 
 
 const SPEC_FIELDS = ['spec_state', 'blocked_by', 'blocked_at', 'block_note', 'blocked_spec_version', 'spec_review'];
+/** Keys a served card leaves out: the file name and size, the loader's markers, the stored spec fields. */
+const PUBLIC_SKIP = new Set(['file', 'bytes', '__present', '__unknown', ...SPEC_FIELDS]);
 function publicTask(t: Task) {
-  const { file, bytes, ...rest } = t as any;
-  delete rest.__present; delete rest.__unknown;
-  // Spec fields as committed (specIndex), never a value another process wrote and may still roll back.
+  // The card's own fields in their order (one plain copy: a rest spread plus deletes made every served card a slow
+  // dictionary object), then the spec fields as committed (specIndex), never a value another process wrote and may still
+  // roll back.
+  const out: Record<string, any> = {};
+  for (const k of Object.keys(t)) if (!PUBLIC_SKIP.has(k)) out[k] = (t as any)[k];
   const facts = specIndex.facts.get(t.id);
-  for (const k of SPEC_FIELDS) delete rest[k];
-  Object.assign(rest, facts?.fields ?? {});
+  Object.assign(out, facts?.fields ?? {});
   // A card that asks the human carries its question (revision + exact scope text): the board UI signs this snapshot,
   // the one it displays, never a newer one fetched at tap time (the server then refuses a scope that moved on).
   // A card waiting on a user decision (an open ask) is answered only in the decision queue (/asks): no approve/reject.
   const live = liveAsk(t);
   const asks = live ? null : askOf(t);
-  // The card stage held too long (src/lib/stage.ts), computed at read, with the holder's last sign of life.
+  // Assigned in the order a spread would put them: a key the card already has keeps its place.
+  out.version = Number(t.version || 0); out.claimed_by = t.claimed_by || ''; out.claimed_at = t.claimed_at || '';
+  out.spec_state = facts?.spec_state ?? 'none'; out.file = t.file;
+  if (asks) out.decision_request = asks;
+  if (live) out.user_ask = { id: live.id, kind: live.kind };
+  // The card stage held too long (src/lib/stage.ts), computed at read, with the holder's last sign of life. Its minutes
+  // are part of readKey (stallTag), so the shared build and every reply keyed on it move with the clock.
   const stall = stageStall(t, new Date(), cfg.stage.stall_min);
-  const stalled = stall === null ? {} : { stage_stall_min: stall, holder_seen: new Date(holderSeenAt(t, readActivity(ROOT, t.id)) || Date.parse(t.claimed_at || '') || 0).toISOString() };
-  return { ...rest, version: Number(t.version || 0), claimed_by: t.claimed_by || '', claimed_at: t.claimed_at || '', spec_state: facts?.spec_state ?? 'none', file, ...(asks ? { decision_request: asks } : {}), ...(live ? { user_ask: { id: live.id, kind: live.kind } } : {}), ...stalled };
+  if (stall !== null) { out.stage_stall_min = stall; out.holder_seen = new Date(holderSeenAt(t, readActivity(ROOT, t.id)) || Date.parse(t.claimed_at || '') || 0).toISOString(); }
+  return out;
+}
+
+/** What a served card depends on beyond the board, its spec index and its asks (all of which move `version`): the
+ *  hands-off switch (a quiet review card asks nothing) and a failed spec index (a replaced card asks again). */
+const readInputs = () => `${handsOffOn(ROOT) ? 'h' : '-'}${specIndexFailed ? 'f' : '-'}`;
+let seenInputs = '';
+/** Top of every request: a read input that changed without a board write moves `version` too (and tells the pages), so
+ *  the list ETag and every cache keyed on the version see it. */
+function noteReadInputs() {
+  const k = readInputs();
+  if (k === seenInputs) return;
+  if (seenInputs) { version++; announce(); }
+  seenInputs = k;
+}
+/** The key of everything built from served cards: the version, the read inputs (checked again, not only through the
+ *  version), the store mode and which cards show stage_stall_min now (that moves with the clock, not the version). */
+const readKey = () => `${BOOT}-${version}|${readInputs()}|${STORE_MODE}|${stallKey()}`;
+let servedCache: { key: string; cards: Map<Task, ReturnType<typeof publicTask>> } | null = null;
+/** publicTask of every card, built once per readKey: /api/board and the whole-list /api/tasks share it. Callers only read
+ *  the cards; one that adds a field copies first. */
+function servedCards(): Map<Task, ReturnType<typeof publicTask>> {
+  const key = readKey();
+  if (servedCache?.key === key) return servedCache.cards;
+  const cards = new Map(board.tasks.map((t) => [t, publicTask(t)]));
+  if (readKey() === key) servedCache = { key, cards }; // kept only when no input moved while it was built
+  return cards;
+}
+/** publicTask(t) from the shared build when t is a card of the current board. */
+const servedCard = (t: Task, cards = servedCards()) => cards.get(t) ?? publicTask(t);
+let doneAtCache: { version: number; at: Map<string, number | null> } | null = null;
+/** lastDone, read once per board version (an activity row is only ever written with a board write). */
+function lastDoneCached(id: string): number | null {
+  if (doneAtCache?.version !== version) doneAtCache = { version, at: new Map() };
+  if (!doneAtCache.at.has(id)) doneAtCache.at.set(id, lastDone(id));
+  return doneAtCache.at.get(id)!;
 }
 /** Which cards show stage_stall_min now, and their minutes: part of the list and board cache keys, so a stall shows
  *  without a write. '' while no card is stalled. */
 const stallTag = () => board.tasks.map((t) => { const m = stageStall(t, new Date(), cfg.stage.stall_min); return m === null ? '' : `${t.id}:${m}`; }).filter(Boolean).join(',');
+/** stallTag as a short hash ('' while no card is stalled), worked out at most once per board version and second. */
+let stallMemo = { at: '', key: '' };
+function stallKey(): string {
+  const at = `${version}|${Math.floor(Date.now() / 1000)}|${board.tasks.length}`;
+  if (stallMemo.at !== at) { const tag = stallTag(); stallMemo = { at, key: tag ? createHash('sha1').update(tag).digest('hex').slice(0, 12) : '' }; }
+  return stallMemo.key;
+}
 /** Card alarms post through the card messages and refuse a prompt that looks like a secret, as a message would. */
 const alarmIo: AlarmIo = { post: (card, to, requestId, text, now) => alarmIoPost(card, to, requestId, text, now), secret: looksSecret };
 /** Card alarm routes (src/lib/alarm-routes.ts) read the live board. */
@@ -544,9 +705,11 @@ function setWarningHeader(warnings: string[], res: http.ServerResponse) {
 }
 
 /** Split the side-by-side options off a write body; what is left is the field patch. */
-function writeOpts(body: Body): { opts: UpdateOpts; rest: Body } {
+function writeOpts(body: Body, req?: http.IncomingMessage): { opts: UpdateOpts; rest: Body } {
   const { expected_version, what, why, do: doField, rec, after, ...rest } = body;
   const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(pr); return !!st?.ok && st.state === 'MERGED'; } };
+  const run = req ? runOf(req) : '';
+  if (run) opts.run = run; // checked again under the repo lock (updateTask)
   if (expected_version !== undefined && expected_version !== null && expected_version !== '') {
     const v = typeof expected_version === 'number' ? expected_version : /^\d+$/.test(String(expected_version)) ? Number(expected_version) : NaN;
     if (!Number.isInteger(v) || v < 0) throw new HttpError(400, 'expected_version must be a non-negative integer');
@@ -774,9 +937,26 @@ function send(res: http.ServerResponse, status: number, body: unknown, type = 'a
   const data = typeof body === 'string' ? body : JSON.stringify(body);
   const isJson = /^application\/json/i.test(type);
   const gz = isJson && wantsGzip.get(res) === true && Buffer.byteLength(data) >= GZIP_MIN;
-  res.writeHead(status, { 'Content-Type': type, ...(gz ? { 'Content-Encoding': 'gzip' } : {}), ...(isJson ? { Vary: 'Accept-Encoding' } : {}), 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+  const head: Record<string, string> = { 'Content-Type': type, ...(gz ? { 'Content-Encoding': 'gzip' } : {}), ...(isJson ? { Vary: 'Accept-Encoding' } : {}), 'Cache-Control': 'no-store', ...SECURITY_HEADERS };
+  if (gz && data.length >= GZIP_ASYNC_MIN) {
+    // A large reply is gzipped off the main thread. The response counts as answered meanwhile (onRequest leaves it
+    // alone); a gzip that fails sends the reply plain.
+    sentLater.add(res);
+    gzipAsync(data).then((b: Buffer) => b, () => null).then((b) => {
+      if (res.headersSent || res.destroyed) return;
+      if (b) { res.writeHead(status, head); res.end(b); return; }
+      delete head['Content-Encoding'];
+      res.writeHead(status, head); res.end(data);
+    });
+    return;
+  }
+  res.writeHead(status, head);
   res.end(gz ? gzipSync(data) : data);
 }
+/** JSON replies of at least this many characters are gzipped asynchronously; smaller ones are quicker in place. */
+const GZIP_ASYNC_MIN = 64 * 1024;
+/** Responses whose gzip is still running: answered, as far as the request handler is concerned. */
+const sentLater = new WeakSet<http.ServerResponse>();
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -832,20 +1012,30 @@ function originOk(req: http.IncomingMessage): boolean {
 function getTasks(req: http.IncomingMessage, res: http.ServerResponse, q: URLSearchParams) {
   const opts = parseTaskQuery(q);
   if ('error' in opts) return send(res, 400, { error: opts.error });
-  const stalls = stallTag();
-  const etag = `W/"${BOOT}-${version}${stalls ? `-${createHash('sha1').update(stalls).digest('hex').slice(0, 12)}` : ''}"`;
+  const goals = goalIdsOf(board);
+  const bad = unknownGoals(q, goals);
+  if (bad.length) return send(res, 400, { error: `unknown goal ${bad.join(', ')}`, goals });
+  const stalls = stallKey();
+  const etag = `W/"${BOOT}-${version}${stalls ? `-${stalls}` : ''}"`;
   if (etagMatches(req.headers['if-none-match'], etag)) {
     res.writeHead(304, { ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
     return res.end();
   }
   res.setHeader('ETag', etag);
-  let list = filterTaskList(board.tasks, q);
-  if (opts.limit !== null) {
-    const { page, next } = pageTasks(list, opts.limit, opts.cursor);
-    if (next) res.setHeader('X-Next-Cursor', next);
-    list = page;
+  // A whole list (no limit) is built and gzipped once per read key and query, in the reply cache /api/board uses. Only
+  // the unfiltered list builds every served card; a filtered one uses that build when it is current, else only its own.
+  if (opts.limit === null) {
+    const all = !['lane', 'goal', 'milestone', 'kind', 'owner'].some((k) => q.get(k)) && (!q.get('status') || q.get('status')!.split(',').map((x) => x.trim()).includes('all'));
+    return sendReply(req, res, () => cachedReply(`tasks?${q.toString()}`, () => `${readKey()}|${q.toString()}`, Infinity, () => {
+      const cards = all ? servedCards() : servedCache?.key === readKey() ? servedCache.cards : null;
+      return JSON.stringify(filterTaskList(board.tasks, q).map((t) => projectTask(cards?.get(t) ?? publicTask(t), opts.fields)));
+    }));
   }
-  return send(res, 200, list.map((t) => projectTask(publicTask(t), opts.fields)));
+  const { page, next } = pageTasks(filterTaskList(board.tasks, q), opts.limit, opts.cursor);
+  if (next) res.setHeader('X-Next-Cursor', next);
+  // A page reads the shared build only when it is current: a page alone never pays for every card.
+  const warm = servedCache?.key === readKey() ? servedCache.cards : null;
+  return send(res, 200, page.map((t) => projectTask(warm?.get(t) ?? publicTask(t), opts.fields)));
 }
 
 /** GET /api/claims/dead?hours=<h>: claimed doing/review cards whose holder shows no sign of life (holderSeenAt, the
@@ -980,6 +1170,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   const gate = remoteGate(req, p);
   if (gate) return send(res, gate.status, gate.body);
   if (refreshSpecIndex()) { version++; announce(); } // every route answers from the current HEAD's spec facts
+  noteReadInputs();
   let actor = sanitizeActor(req.headers['x-dasks-actor']);
   // Agent identity tokens (docs/auth.md), once, before any route: a valid token sets the actor; in
   // enforce a write without one is refused here. "user" is never a token identity: it keeps the login path below.
@@ -1066,50 +1257,39 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       return send(res, 200, readLedger(LEDGER).filter((e) => !card || e.card === card));
     }
     if (p === '/api/merge-ok') return mergeOkRead(res, url);
+    if (p === '/api' || p === '/api/') return send(res, 200, apiIndex());
+    if (p === '/api/milestones') {
+      const goals = goalIdsOf(board);
+      const bad = unknownGoals(url.searchParams, goals);
+      if (bad.length) return send(res, 400, { error: `unknown goal ${bad.join(', ')}`, goals });
+      const g = url.searchParams.get('goal');
+      const want = g ? g.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      return send(res, 200, milestonesView(board, rollup(board), cfg.milestones.criteria, new Date(), want?.length ? want : undefined));
+    }
     if (p === '/api/board') {
       // check() and the roll-up only change with the data (or the date, for "late"): computed once per version and day,
       // and with the config that decides which lanes are valid (and the hands-off switch, which hides review decisions).
       // Every open page refetches the board on each change event:
       // the whole reply (and its gzip) is built once per key and reused for BOARD_REPLY_MS, so a burst of reloads does not
       // stringify and compress it again per tab on the main thread. `now` and `stuck` may be that old.
-      const build = () => {
-        const handsOff = handsOffOn(ROOT);
-        const key = `${version}|${localDate(new Date())}|${lanesKey()}|${handsOff}|${stallTag()}`;
-        if (boardCache?.key !== key) {
-          const r = check(board);
-          boardCache = { key, body: {
+      const key = () => `${readKey()}|${localDate(new Date())}|${lanesKey()}`;
+      return sendReply(req, res, () => cachedReply('board', key, BOARD_REPLY_MS, () => {
+        const k = key(), handsOff = handsOffOn(ROOT);
+        if (boardCache?.key !== k) {
+          const r = check(board), cards = servedCards(), recent = Date.now() - 7 * 86_400_000, roll = rollup(board);
+          boardCache = { key: k, body: {
             version, northstar: board.northstar, goals: board.goals,
             // done_at: the move to done (activity), for "done in 24h"; `updated` moves with any note. Only recent cards are read.
-            tasks: board.tasks.map((t) => { const o = publicTask(t); if (t.status !== 'done' || !(Date.now() - Date.parse(t.updated) < 7 * 86_400_000)) return o; const ms = lastDone(t.id); return ms === null ? o : { ...o, done_at: new Date(ms).toISOString() }; }),
-            links: board.links, rollup: rollup(board),
+            tasks: board.tasks.map((t) => { const o = servedCard(t, cards); if (t.status !== 'done' || !(Date.parse(t.updated) > recent)) return o; const ms = lastDoneCached(t.id); return ms === null ? o : { ...o, done_at: new Date(ms).toISOString() }; }),
+            links: board.links, rollup: roll, milestones: milestonesView(board, roll, cfg.milestones.criteria).goals,
             check: { errors: r.errors.length, warnings: r.warnings.length, issues: [...r.errors, ...r.warnings].slice(0, 20) },
             lanes: laneList(),
           } };
         }
-        const t0 = Date.now();
-        if (boardReply?.key !== key || t0 - boardReply.at >= BOARD_REPLY_MS) {
-          const { version: v0, ...rest } = boardCache.body;
-          const now = new Date(t0);
-          boardReply = { key, at: t0, json: JSON.stringify({ version: v0, now: now.toISOString(), ...rest, projects: cfg.projects, hands_off: handsOff, stuck: stuckReport(board, now, cfg.stuck, replaced) }), gz: null };
-        }
-        return boardReply;
-      };
-      let reply = build();
-      // gzip once per reply, off the main thread, for clients that accept it (browsers, fetch); the same accept rule as send().
-      if (acceptsGzip(req.headers['accept-encoding'])) {
-        const head = { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Cache-Control': 'no-store', ...SECURITY_HEADERS };
-        if (req.method === 'HEAD') { res.writeHead(200, head); return res.end(); }
-        for (let tries = 0; ; tries++) {
-          const r0 = reply;
-          const body = await (r0.gz ??= boardGzip(r0.json).catch((e) => { r0.gz = null; throw e; }));
-          // A write that finished while the gzip ran moved the version: a reply is never older than it. Send the reply
-          // built now (its own gzip, or plain after two tries).
-          reply = build();
-          if (reply === r0) { res.writeHead(200, head); return res.end(body); }
-          if (tries >= 2) return send(res, 200, reply.json);
-        }
-      }
-      return send(res, 200, reply.json);
+        const { version: v0, ...rest } = boardCache.body;
+        const now = new Date();
+        return JSON.stringify({ version: v0, now: now.toISOString(), ...rest, projects: cfg.projects, hands_off: handsOff, stuck: stuckReport(board, now, cfg.stuck, replaced) });
+      }));
     }
     if (p === '/api/decisions/today') return send(res, 200, decisionsToday(ROOT));
     if (p === '/api/tasks') return getTasks(req, res, url.searchParams);
@@ -1119,7 +1299,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (p === '/api/status' || p.startsWith('/api/status/')) {
       const now = new Date();
       // Only cards updated in the window can have closed in it, so the activity log is read for few cards.
-      const r = statusRoute(p, url.searchParams, { board, stuck: stuckReport(board, now, cfg.stuck, replaced), now, doneAt: (t) => { const ms = lastDone(t.id); return ms === null ? null : new Date(ms).toISOString(); } });
+      const r = statusRoute(p, url.searchParams, { board, stuck: stuckReport(board, now, cfg.stuck, replaced), now, doneAt: (t) => { const ms = lastDoneCached(t.id); return ms === null ? null : new Date(ms).toISOString(); } });
       if (r.status === 200 && !r.type && r.body && typeof r.body === 'object') Object.assign(r.body, { hands_off: handsOffOn(ROOT) });
       return send(res, r.status, r.body, r.type);
     }
@@ -1225,9 +1405,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const m = /^\/api\/tasks\/([^/]+)$/.exec(p);
     if (m) {
       const id = safeDecode(m[1]);
-      if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
+      if (!isTaskId(id)) return send(res, 400, { error: 'bad task id', expected: '<goal>.t-<slug>, e.g. demo.t-hello', hint: 'list ids with GET /api/tasks?fields=id' });
       const t = board.tasks.find((t) => t.id === id);
-      if (!t) return send(res, 404, { error: 'not found' });
+      if (!t) return send(res, 404, { error: 'not found', close: closeIds(id, board.tasks.map((x) => x.id)), hint: 'list ids with GET /api/tasks?fields=id' });
       const handoff = handoffOf(t.body);
       // ?log=N: only the newest N activity entries (agents read the summary plus these; MCP get_task asks for 8).
       const logQ = url.searchParams.get('log');
@@ -1324,6 +1504,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const rr = req.method === 'POST' ? /^\/api\/tasks\/([^/]+)\/review-runs$/.exec(p) : null;
     const body = await readJson(req, sp ? SPEC_MAX_BODY : rr ? REVIEW_RUN_MAX_BODY : MAX_BODY, !!(sp || rr));
     if (actor === 'user') requireHuman(req, sessionsOrNull); // again: the session may have been logged out mid-body
+    // Run fencing (lib/run-fence.ts): a card write naming a run other than the card's is refused before any route runs.
+    const fenced = runFence(req, p, (id) => board.tasks.find((t) => t.id === id));
+    if (fenced) return send(res, 409, fenced);
     // PUT /api/tasks/:id/spec {text, expected_spec_version, note?}: shape 400 → task 404 → size 413 → version 409 →
     // contract 422 → a new version.
     if (sp) {
@@ -1468,6 +1651,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         return send(res, 202, made);
       }
       const t = made;
+      const cw = copts.replayed ? null : cardCriterionWarning(t, board.goals);
+      if (cw) opts.warnings!.push(cw);
       // A retry of a recent identical create: 200 with the first task.
       if (copts.replayed) res.setHeader('X-Dasks-Replayed', t.id);
       else reloadAfterWrite();
@@ -1508,7 +1693,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       reloadAfterWrite();
       return send(res, 201, { ask: out.ask, text: out.text, section: conflictsSection([out.ask]), task: publicTask(out.task) });
     }
-    const aw = alarmWrite(req.method, p, body, actor, alarmCtx);
+    const aw = alarmWrite(req.method, p, body, actor, alarmCtx, runOf(req));
     if (aw) return send(res, aw.status, aw.body);
     const mp = /^\/api\/tasks\/([^/]+)\/messages$/.exec(p);
     if (mp) {
@@ -1521,7 +1706,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     }
     const resetRoute = /^\/api\/tasks\/([^/]+)\/reset-attempts$/.exec(p);
     if (resetRoute) {
-      const { opts, rest } = writeOpts(body);
+      const { opts, rest } = writeOpts(body, req);
       const { reason } = parseResetAttempts(rest);
       const rid = safeDecode(resetRoute[1]);
       const t = withRepoLock(ROOT, () => resetAttempts(ROOT, rid, reason, actor, { ...opts, ...(actor === 'user' ? { statusGate: (cur: Task) => receiptFirst(cur) } : {}) }));
@@ -1539,7 +1724,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const id = safeDecode(outcomeRoute[1]);
       const missing = outcomeRoute[2] === 'outcome-or-fail';
       const input = missing ? parseOutcomeOrFail(body) : body;
-      const { opts } = writeOpts(body);
+      const { opts } = writeOpts(body, req);
       const t = recordOutcome(ROOT, id, input, actor, opts, missing);
       reloadAfterWrite();
       setWarningHeader(opts.warnings!, res);
@@ -1559,7 +1744,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const c = /^\/api\/tasks\/([^/]+)\/(claim|release|finish)$/.exec(p);
     if (c) {
       const id = safeDecode(c[1]); taskOrThrow(id);
-      const { opts, rest } = writeOpts(body);
+      const { opts, rest } = writeOpts(body, req);
       const op = c[2] as 'claim' | 'release' | 'finish';
       const { who, force, note, result, pr, pr_summary, status, summary, run_id, exclusive_touches } = parseCardAction(op, rest);
       let fields: Record<string, unknown> = {};
@@ -1575,6 +1760,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       } else {
         opts.claim = { op, who: whoOf(who, actor), force: bool(force), ...(run_id ? { runId: run_id.trim() } : {}) };
         opts.action = c[2];
+        // A doing card with a PR link: read whether the PR is open and ready (not a draft) before the lock; updateTask
+        // sends it to review only while the card still links that PR. Any doubt leaves it going to todo.
+        if (op === 'release') {
+          opts.claim.prReady = await releasePr(board.tasks.find((t) => t.id === id));
+          if (actor === 'user') requireHuman(req, sessionsOrNull); // again: the session may have ended during the PR read
+        }
       }
       // The handoff summary (≤5 lines) rides along with a finish or a release: the next agent reads it first.
       if (summary !== undefined) fields.summary = summary;
@@ -1600,7 +1791,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (m) {
       const id = safeDecode(m[1]);
       if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
-      const { opts, rest } = writeOpts(body);
+      const { opts, rest } = writeOpts(body, req);
       const { if_status, body: newBody, note, append_block, housekeeping, reopen, job_end, push, sweep, fields } = parseTaskPatch(rest);
       // status → doing takes the card like a claim: updateTask runs the same spec-index guard under the lock.
       opts.specGate = specIndexGuard(res);
@@ -1635,25 +1826,60 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       setWarningHeader(opts.warnings!, res);
       return send(res, 200, opts.warnings!.length ? { ...publicTask(t), warnings: opts.warnings } : publicTask(t));
     }
+    // A new project (goal) with its first milestone, and a new milestone of a goal (docs/api.md).
+    if (p === '/api/nodes') {
+      const r = addGoal(ROOT, body, actor, cfg.milestones.criteria);
+      reloadAfterWrite();
+      return send(res, 201, { ok: true, ...r });
+    }
+    const nm = /^\/api\/nodes\/([^/]+)\/milestones$/.exec(p);
+    if (nm) {
+      const r = addMilestone(ROOT, safeDecode(nm[1]), body, actor, cfg.milestones.criteria);
+      reloadAfterWrite();
+      return send(res, 201, { ok: true, ...r });
+    }
     const n = /^\/api\/nodes\/([^/]+)$/.exec(p);
     if (n) {
+      const id = safeDecode(n[1]);
       const { expected_title, if_missing, expected, patch } = parseNodePatch(body);
-      updateNode(ROOT, safeDecode(n[1]), patch, actor, { expectedTitle: expected_title, ifMissing: bool(if_missing), expected });
+      let criteria_warnings: string[] = [];
+      updateNode(ROOT, id, patch, actor, { expectedTitle: expected_title, ifMissing: bool(if_missing), expected,
+        onMilestone: (before, after, sent) => { criteria_warnings = milestoneCriteriaCheck(cfg.milestones.criteria, id, before, after, sent); } });
       reloadAfterWrite();
-      return send(res, 200, { ok: true });
+      return send(res, 200, criteria_warnings.length ? { ok: true, criteria_warnings } : { ok: true });
     }
     return send(res, 404, { error: 'not found' });
   }
   if (req.method === 'DELETE') {
     if (!originOk(req)) return send(res, 403, { error: 'cross-origin write refused' });
-    const r = alarmWrite('DELETE', p, {}, actor, alarmCtx);
+    const fenced = runFence(req, p, (id) => board.tasks.find((t) => t.id === id)); // run fencing, as for every card write
+    if (fenced) return send(res, 409, fenced);
+    const r = alarmWrite('DELETE', p, {}, actor, alarmCtx, runOf(req));
     if (r) return send(res, r.status, r.body);
   }
   return send(res, 405, { error: 'method not allowed' });
 }
 
+/** API requests slower than this (ms, arrival to the last byte sent) are logged. DASKS_SLOW_REQUEST_MS sets another line. */
+const SLOW_REQUEST_MS = (() => { const v = Number(process.env.DASKS_SLOW_REQUEST_MS); return process.env.DASKS_SLOW_REQUEST_MS && Number.isFinite(v) && v >= 0 ? v : 3000; })();
+/** Requests that wait on purpose (the live event stream, a message long poll) are never slow. */
+const LONG_POLL = /^\/api\/(?:events$|tasks\/[^/]+\/messages\/wait$)/;
+/** One stderr line per slow API request: arrival (UTC), method, path (no query: its values can be anything; masked as
+ *  the auth log masks it), status and duration. No body is read or logged. */
+function watchSlow(req: http.IncomingMessage, res: http.ServerResponse) {
+  const p = (req.url || '/').split('?')[0];
+  if (!p.startsWith('/api/') || LONG_POLL.test(p)) return;
+  const at = new Date(), t0 = performance.now();
+  res.once('close', () => {
+    const ms = Math.round(performance.now() - t0);
+    if (ms >= SLOW_REQUEST_MS) console.error(`slow request: ${at.toISOString()} ${String(req.method).slice(0, 10)} ${logPath(p, '')} ${res.statusCode} ${ms} ms`);
+  });
+}
+
 function onRequest(req: http.IncomingMessage, res: http.ServerResponse) {
+  watchSlow(req, res);
   handle(req, res).catch((e) => {
+    if (sentLater.has(res)) return; // its reply is on the way (send: a large reply's gzip)
     if (res.headersSent) { res.end(); return; }
     if (e instanceof HttpError) {
       // 503 = nothing was written (repo busy, git failing): tell clients when to try again.

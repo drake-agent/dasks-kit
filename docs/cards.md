@@ -6,11 +6,54 @@ A card is one Markdown file with YAML front matter in the board's data repo: `da
 Statuses: `todo` → `doing` → `review` or `blocked-on-user` → `done` (or `cancelled`). A claim moves a card to `doing` and
 names its holder; a release gives it back.
 
+## Release
+
+A release (the release route, or the board releasing a quiet runner's card: [fleet.md](fleet.md)) of a `doing` card
+sends it back to `todo`, the ready pool, where the next run resumes the saved work. One exception: when the card's `pr`
+is a GitHub PR that is open and not a draft, the card goes to `review` with its PR, where the PR is already waiting. A
+draft, a closed or merged PR, or a PR the board cannot read (no `gh`, an error, a timeout) sends the card to `todo` as
+before. A link to a PR sub page (`/pull/12/files`, `/commits`) counts as the card's PR everywhere the board reads it; PR
+number 0 does not.
+
+## Notes
+
+New notes go at the end of the card's `## Notes` section (one section, also on a card whose body has CRLF line endings).
+When a write would push the card past its size limit, the oldest notes move to the notes archive
+(`data/notes/<project>/t-<slug>.md`) and the card keeps a `(N older notes: …)` line. The newest 3 notes always stay, and
+so do a `launch_gate` note and the newest claim lock line (`claim: #<job> open|closed`): both are read from the card.
+
 ## Versions
 
 A project can build one milestone at a time: set `version_target` on its goal and the runner starts only that milestone's
 cards. `launch_gate: <milestone>` and `version_gate: <milestone>` lines mark cards that stay out of the version's count.
 See [versions.md](versions.md).
+
+## Milestones
+
+Each goal has milestones, and each milestone a list of `done_criteria`: one checkable sentence each, saying what is true
+when the milestone is done and how it is checked ("Login survives an app restart (e2e login-persist passes)"). A line
+that is empty, a placeholder (`TBD`), only a link or a path, a wish with nothing to check ("is better", "improve UX"), or
+too short (under 12 characters or 3 words) is weak.
+
+- By default (config `"milestones": {"criteria": "warn"}`) weak criteria are a warning, never a refusal: the Home
+  milestones list and the milestone panel show a red "Criteria not checkable" flag, and `GET /api/milestones` and the
+  reply of a milestone write carry `criteria_warnings`.
+- `"criteria": "enforce"` refuses (400, `rule: milestone-criteria`) a milestone that is added, turns `active`, or has its
+  criteria edited while not done, when its criteria are not checkable. Renaming an old milestone or marking it done
+  still works.
+- A build card (kind `impl`) names the criterion it serves with a body line `criterion: 2` (or `criteria: 1, 3`). The
+  milestones view links each criterion to its cards (`met` when they are all done) and lists open build cards that name
+  none (`unlinked`); creating such a card answers with a warning. A card whose body has a `fix:` line needs none.
+
+Add milestones and projects with `POST /api/nodes/<goal>/milestones` and `POST /api/nodes` ([api.md](api.md#writes)),
+MCP `add_milestone`, or `dasks milestone add` / `dasks project add`. `dasks milestones` and MCP `list_milestones` show the
+progress.
+
+## Project field
+
+A card may name the small project it belongs to inside its goal: `project`, one line of 1-60 characters (spaces are
+folded, `""` clears it). It is set on create and update, filtered with `GET /api/tasks?project=…` (MCP `list_tasks`,
+`dasks tasks --project`), listed in `fields=slim`, and shown in the card panel.
 
 ## Context block
 

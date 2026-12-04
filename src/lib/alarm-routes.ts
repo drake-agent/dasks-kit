@@ -32,7 +32,9 @@ export function alarmRead(p: string, q: URLSearchParams, ctx: AlarmRouteCtx): Re
   return { status: 200, body: { machine, alarms: firedFor(ctx.root, machine) } };
 }
 
-export function alarmWrite(method: string, p: string, body: Record<string, unknown>, actor: string, ctx: AlarmRouteCtx): Reply | null {
+/** `run`: the request's X-Dasks-Run (the server fences a stale one before this; the alive beat checks it again under the
+ *  repo lock, as every card write does). */
+export function alarmWrite(method: string, p: string, body: Record<string, unknown>, actor: string, ctx: AlarmRouteCtx, run = ''): Reply | null {
   if (method === 'DELETE') {
     const d = /^\/api\/tasks\/([^/]+)\/alarms\/([^/]+)$/.exec(p);
     if (!d) return null;
@@ -55,7 +57,7 @@ export function alarmWrite(method: string, p: string, body: Record<string, unkno
     if (Object.keys(body).length) return { status: 400, body: { error: 'alive takes no fields' } };
     const cur = ctx.task(id)!;
     if (!writesAsHolder(cur.claimed_by, actor)) return { status: 409, body: { error: `only the holder beats ${id} (held by ${cur.claimed_by || 'nobody'})`, claimed_by: cur.claimed_by || '' } };
-    const t = updateTask(ctx.root, id, {}, actor, { beat: true });
+    const t = updateTask(ctx.root, id, {}, actor, { beat: true, ...(run ? { run } : {}) });
     ctx.reload();
     return { status: 200, body: { card: id, claim_seen: t.claim_seen ?? '' } };
   }

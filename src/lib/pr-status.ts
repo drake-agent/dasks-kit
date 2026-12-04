@@ -13,7 +13,33 @@ export const PR_TTL_MS = 5 * 60_000;
 export const PR_TIMEOUT_MS = 20_000;
 export const PR_PARALLEL = 4;
 export const PR_SWEEP_MAX = 60;
-export const PR_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
+export const PR_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*$/;
+const CARD_PR_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#]\S*)?$/;
+
+/** A card's `pr` value read as its PR: the plain `https://github.com/<owner>/<repo>/pull/<n>`, or null. A sub page
+ *  (`/files`, `/commits`, `/checks`), a query or a fragment after the number counts as the same PR; PR #0, another host
+ *  or a space does not. The one rule every reader of a card's PR link shares (triage, the release, rethink, the file
+ *  list). */
+export function cardPr(v: unknown): string | null {
+  const m = CARD_PR_RE.exec(String(v ?? '').trim());
+  return m ? `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}` : null;
+}
+
+export const PR_READY_TIMEOUT_MS = 10_000;
+/** Is the PR open and ready for review (not a draft)? 'ready', 'not' (a draft, closed or merged) or 'unknown' (no gh,
+ *  gh failed or timed out, an answer without state): callers treat 'unknown' like 'not'. */
+export async function prReady(pr: string, gh: string | null, timeoutMs = PR_READY_TIMEOUT_MS): Promise<'ready' | 'not' | 'unknown'> {
+  const url = cardPr(pr);
+  if (!url || !gh) return 'unknown';
+  const r = await runBounded(gh, ['pr', 'view', url, '--json', 'state,isDraft'], { timeoutMs, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
+  if (r.code !== 0) return 'unknown';
+  try {
+    const j = JSON.parse(r.out);
+    const state = String(j?.state ?? '').toUpperCase();
+    if (!['OPEN', 'MERGED', 'CLOSED'].includes(state) || typeof j?.isDraft !== 'boolean') return 'unknown';
+    return state === 'OPEN' && j.isDraft === false ? 'ready' : 'not';
+  } catch { return 'unknown'; }
+}
 
 const RED = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'ERROR']);
 /** The only conclusions that count as passed; anything else (STALE: expired, run it again) keeps the PR waiting. */
