@@ -132,7 +132,7 @@ const PRIO = (p: string) => { const m = /^p(\d)$/.exec(p); return m ? Number(m[1
  *  `main is red:` (any case), e.g. `main is red: web 1a2b3c4d5e6f`. Whoever sees the red main files it. */
 export function isMainFix(t: { kind?: string; title?: string }): boolean {
   // A rethink of a fix card (title `Rethink: main is red: …`) still fixes the red main.
-  return t.kind === 'bug' && /^(?:rethink:\s*)?main is red:/i.test(String(t.title ?? '').trim());
+  return t.kind === 'bug' && /^(?:rethink:\s*)*main is red:/i.test(String(t.title ?? '').trim());
 }
 
 /** The cards to start now, and why the others wait. Order: a red main's fix card, the user's pushes, then bug fixes

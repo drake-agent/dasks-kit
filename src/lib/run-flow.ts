@@ -22,6 +22,7 @@ import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
 import { claimWarnings } from './codemap/overlap.ts';
 import { livePusher } from './live-push.ts';
+import { redact } from './redact.ts';
 import type { MapView } from './codemap/map.ts';
 
 export class BoardError extends Error {
@@ -443,7 +444,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   const result = resultLine(build.text);
   let humanSteps = humanStepsOf(build.text);
   const newCommits = commitsAfter(repo, r.start_sha, branch);
-  env.log(`${card}: ${tool} ended (exit ${build.code}${build.stopped ? `, stopped: ${build.stopped}` : ''}); ${newCommits} new commit(s); ${result || 'no RESULT line'}`);
+  env.log(`${card}: ${tool} ended (exit ${build.code}${build.stopped ? `, stopped: ${build.stopped}` : ''}); ${newCommits} new commit(s); ${redact(result) || 'no RESULT line'}`);
 
   if (env.stopping() && build.stopped) { await settle(env, card, r, 'the runner was stopped', false); return; }
   const verdict = attemptVerdict({ code: build.code, stopped: build.stopped, result, newCommits, raw: build.raw });

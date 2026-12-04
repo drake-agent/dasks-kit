@@ -104,8 +104,8 @@ flowchart LR
   title starts with `main is red:` (any case), for example `dasks new web "main is red: web 1a2b3c4" --kind bug`. That
   title prefix on a bug card is the only marker (its rethink card, `Rethink: main is red: …`, keeps it). The runner
   starts such a card before every other ready card, and the PR-first limit does not hold it, since landing it is what
-  lets the repo's other PRs go green. The spec pass writes its spec first, also in a look that started builds, and the
-  PR-first limit does not hold that either. Every other rule still holds: a ready spec, its lane, touches of a card being built, the slots.
+  lets the repo's other PRs go green. While such a card waits for its spec, no other build starts (the spec pass takes
+  the next free slot), and the PR-first limit does not hold its spec either. Every other rule still holds: a ready spec, its lane, touches of a card being built, the slots.
 - **Skipped runs park the card.** A build may end `RESULT: skipped <why>` with no commits when there is nothing to do
   for a reason outside the card (the change is already on the default branch, or it waits on something outside the
   repo). The card goes back with no attempt counted, and the runner parks it: later looks leave it alone, with the line

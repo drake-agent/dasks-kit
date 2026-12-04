@@ -174,6 +174,7 @@ async function cardText(env: FlowEnv, id: string): Promise<string> {
 const active = new Map<string, Supervised>();
 const working = new Map<string, Promise<void>>();
 const lastSkip = new Map<string, string>();
+let fixSpecSaid = false;
 let stopping = false;
 let disabledSaid = false;
 let holdSaid = '';
@@ -253,7 +254,10 @@ async function look(): Promise<void> {
   const now = new Date();
   for (const [tool, until] of Object.entries(state.backoff)) if (until && Date.parse(until) <= now.getTime()) delete state.backoff[tool as Tool];
   const running = Object.entries(state.running).map(([card, r]) => ({ card, tool: r.tool, repo: r.repo, touches: r.touches }));
-  const { picked, skipped } = pickCards({ ready: cands, running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine });
+  // A red main's fix card still waiting for its spec takes the next free slot: no other build starts this look.
+  const fixSpecWaits = cfg.spec && queue.some((r) => isMainFix(r) && (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal));
+  if (fixSpecWaits !== fixSpecSaid) { if (fixSpecWaits) log('a red main\'s fix card waits for its spec: only fix cards start until it has one'); fixSpecSaid = fixSpecWaits; }
+  const { picked, skipped } = pickCards({ ready: fixSpecWaits ? cands.filter((c) => c.main_fix) : cands, running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine });
   for (const s of skipped) if (lastSkip.get(s.card) !== s.why) { lastSkip.set(s.card, s.why); log(`${s.card}: skipped: ${s.why}`); }
   let started = 0;
   for (const p of picked) {
@@ -300,15 +304,16 @@ async function look(): Promise<void> {
 }
 
 /** Parked cards (a run that ended `RESULT: skipped`, src/lib/run-flow.ts parkSkipped) that are still unchanged, with
- *  why. A card that changed is unparked and logged; a park the board could not key yet is keyed now; a keyed park whose
- *  card left the open queue is dropped (it can only come back through a write, which is a change), and so is an unkeyed
- *  one after a week. */
+ *  why. A card that changed is unparked and logged; a park the board could not key yet is keyed now; a park whose card
+ *  is out of the open queue is kept, and dropped after a week. */
 async function checkParks(env: FlowEnv, open: Set<string>): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const parks = loadState().parked ?? {};
   for (const [card, p] of Object.entries(parks)) {
     // A park never keyed (the board was down) of a card that never came back (done elsewhere) goes after a week.
-    if (!open.has(card)) { if (p.key || !(Date.now() - Date.parse(p.at) < 7 * 86400_000)) update((s) => { delete s.parked?.[card]; }); else out.set(card, p.why); continue; }
+    // Out of the open queue (another runner holds it, or it closed): kept, so a claim and release by another runner
+    // that skips it too do not unpark it; dropped after a week.
+    if (!open.has(card)) { if (!(Date.now() - Date.parse(p.at) < 7 * 86400_000)) update((s) => { delete s.parked?.[card]; }); else out.set(card, p.why); continue; }
     const key = await readParkKey(env.api, card, p.at);
     const st = key === 'changed' ? 'changed' : parkStatus(p, key);
     if (st === 'changed') { update((s) => { delete s.parked?.[card]; }); lastSkip.delete(card); log(`${card}: unparked: the card changed`); continue; }

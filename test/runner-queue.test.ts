@@ -27,6 +27,7 @@ test('main fix: kind bug with a title that starts "main is red:" is the marker; 
   assert.equal(isMainFix({ kind: 'bug', title: 'main is red' }), false, 'the colon is part of the marker');
   assert.equal(isMainFix({}), false);
   assert.equal(isMainFix({ kind: 'bug', title: 'Rethink: main is red: web 1a2b3c4' }), true, 'its rethink card still fixes main');
+  assert.equal(isMainFix({ kind: 'bug', title: 'Rethink: Rethink: main is red: web 1a2b3c4' }), true, 'and the next rethink');
 });
 
 test('main fix: starts before pushed, bug and p0 cards, also past the PR-first hold of its repo', () => {
@@ -143,6 +144,10 @@ test('prior findings: bounded, open findings first past the cap, secrets redacte
   const quoted = priorFindings('web.t-a', [{ pass: 1, verdict: 'open', head: 'd'.repeat(40), answer: '- R1 [P1] [security] config/app.yml:4 the db password `Tr0ub4dor-and-3` is committed. Expected: none.\n- R2 [P1] [security] src/a.ts:1 logs "hunter2hunter2" on start.' }], null);
   assert.doesNotMatch(quoted, /Tr0ub4dor|hunter2/, 'quoted values are left out of claims');
   assert.match(quoted, /- R1 `config\/app\.yml:4` the db password \[…\] is committed — open/);
+  const doubled = priorFindings('web.t-a', [{ pass: 1, verdict: 'open', head: 'd'.repeat(40), answer: '- R1 [P1] [security] config/app.yml:4 the password ``Tr0ub4dor-and-3`` is committed.' }], null);
+  assert.doesNotMatch(doubled, /Tr0ub4dor/, 'a value in double backticks too');
+  const card = rethinkCard({ id: 'web.t-a', goal: 'web', title: 'A' }, 'text', '', ['R1 [P1] [security] src/a.ts:1 logs "hunter2hunter2" on start'], 1, 3);
+  assert.doesNotMatch(String(card.body), /hunter2/, 'the open findings section leaves quoted values out too');
 });
 
 test('rethink card: the section sits in the body and the whole body stays under its byte cap', () => {

@@ -95,7 +95,8 @@ function fitBytes(s: string, n: number): string {
 const clean = (s: string, n: number) => oneLine(redact(String(s ?? '')).replace(/[\u0000-\u001f\u007f`]+/g, ' '), n);
 /** A claim: quoted spans (`…`, "…") are left out first, since a reviewer quotes config values and output there and the
  *  redactor only knows secret shapes. */
-const claimText = (s: string) => clean(String(s ?? '').replace(/`[^`\n]*`?|"[^"\n]*"?/g, '[…]'), PRIOR_CLAIM);
+const unquote = (s: string) => String(s ?? '').replace(/(`+)[^\n]*?\1|`+[^\n]*$|"[^"\n]*"?/g, '[…]');
+const claimText = (s: string) => clean(unquote(s), PRIOR_CLAIM);
 
 interface Prior { id: string; loc: string; claim: string; verdict: 'open' | 'fixed' | 'follow-up' }
 
@@ -142,7 +143,7 @@ export function priorFindings(card: string, passes: readonly { pass?: unknown; v
  *  the whole old card is. */
 export function rethinkCard(old: any, text: string, pr: string, open: string[], gen: number, max: number, prior = ''): Record<string, unknown> {
   const id = rethinkId(old.id, gen);
-  const findings = fitBytes((open.length ? open.map((l) => `- ${oneLine(redact(l.replace(/^\s*[-*]\s*/, '')), 400)}`) : ['- (none listed)']).join('\n'), FINDINGS_BYTES);
+  const findings = fitBytes((open.length ? open.map((l) => `- ${oneLine(redact(unquote(l.replace(/^\s*[-*]\s*/, ''))), 400)}`) : ['- (none listed)']).join('\n'), FINDINGS_BYTES);
   const head = [
     `rethink: ${old.id}`, '',
     '## Why this card',
