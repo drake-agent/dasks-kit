@@ -32,6 +32,15 @@ export function rollGoal(g: Goal, tasks: Task[], today: string): GoalRoll {
 
 export function rollup(b: Board, now = new Date()): Rollup {
   const today = localDate(now);
-  const goals = b.goals.map((g) => rollGoal(g, b.tasks, today));
+  // Each goal and milestone reads only its own cards: grouped once, not filtered from the whole board per milestone.
+  const byGoal = new Map<string, Task[]>();
+  for (const t of b.tasks) { let l = byGoal.get(t.goal); if (!l) byGoal.set(t.goal, l = []); l.push(t); }
+  const byMilestone = new Map<string, Task[]>();
+  for (const t of b.tasks) { let l = byMilestone.get(t.milestone); if (!l) byMilestone.set(t.milestone, l = []); l.push(t); }
+  const goals = b.goals.map((g) => {
+    const milestones = g.milestones.map((m) => rollMilestone(m, byMilestone.get(m.id) ?? [], today));
+    const version = versionStatus(g, byGoal.get(g.id) ?? []);
+    return { id: g.id, pct: mean(milestones.map((m) => m.pct)), milestones, ...(version ? { version } : {}) };
+  });
   return { pct: mean(goals.map((g) => g.pct)), goals };
 }

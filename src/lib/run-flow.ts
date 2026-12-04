@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { MERGE_DIFFS, scannedClean } from './gitleaks-output.ts';
 import {
-  agentCommand, agentText, attemptVerdict, continuePrompt, countStart, fixPrompt, prBody, RATE_LIMITED, readCodeReview, recheckPrompt, resumeLine, resultLine, reviewPrompt, runnerRules, withFollowUps,
+  agentCommand, agentText, attemptVerdict, continuePrompt, countStart, fixPrompt, prBody, RATE_LIMITED, readCodeReview, recheckPrompt, resumeLine, resultLine, reviewPrompt, runnerRules, followUpsEdit,
   type HistoryRow, type Picked, type RunnerConfig, type RunnerState, type RunRecord, type Tool,
 } from './runner.ts';
 import { REVIEW_PASSES } from './review-runs.ts';
@@ -293,7 +293,9 @@ function updateOpenPr(env: FlowEnv, card: string, dir: string, pr: string, rv: R
   }
   if (!rv.followUps.length) return true;
   const body = gh('pr', 'view', pr, '--json', 'body', '-q', '.body');
-  const edit = body.status === 0 ? gh('pr', 'edit', pr, '--body', withFollowUps(body.stdout, rv.followUps)) : body;
+  const next = body.status === 0 ? followUpsEdit(body.stdout, rv.followUps) : null;
+  if (body.status === 0 && next === null) return true; // the PR already lists these follow-ups: no edit call
+  const edit = next !== null ? gh('pr', 'edit', pr, '--body', next) : body;
   if (edit.status !== 0) env.log(`${card}: follow-ups not added to ${pr}: ${oneLine(edit.stderr || edit.stdout || String(edit.error), 200)}`);
   return true;
 }

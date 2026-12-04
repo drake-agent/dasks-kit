@@ -9,7 +9,7 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | Route | What |
 |---|---|
 | `GET /api/health` | 200 `{ok: true, ready: true, …}` when every part works; 503 with `ok`/`ready` false and the failing part (`spec_index`, `journal`, `schema`, `files`) otherwise. `warnings` lists problems that do not stop the board (a failing backup) |
-| `GET /api/board` | goals, milestones, cards and links in one reply |
+| `GET /api/board` | goals, milestones, cards and links in one reply ([big replies](#big-replies-and-slow-requests)) |
 | `GET /api/tasks` | every card in full; `?status=open\|all`, `fields=a,b`, `limit=` and `cursor=` page and slim it; replies of 1 KB or more are gzipped for clients that accept it, with an `ETag` |
 | `GET /api/tasks/<id>` | one card with its activity, outcomes, handoff and lessons (`?log=0` leaves out the activity) |
 | `GET /api/tasks/<id>/spec` | the current spec (`?version=N` an older one) |
@@ -28,6 +28,20 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | `GET /api/backup` | the data backup: remote, branch, last good push, failures in a row, `state` (`off`, `never`, `ok`, `failing`) ([upgrade.md](upgrade.md#backup-and-restore)) |
 | `GET /api/review-triage` | cards in review with a PR, in buckets `ready`, `fix`, `ci`, `review`, `stale` (see below) |
 | `GET /api/summary` | the latest daily summary (`summary: null` before the first) and `at`, the time it is written |
+
+## Big replies and slow requests
+
+- `GET /api/board` and `GET /api/tasks` without `limit` share one reply cache. Each reply is built once per board state
+  and query, and gzipped once, off the main thread. The board state is the board version, the hands-off switch, whether
+  the spec index works, and the store mode: a write, a reload or a hands-off flip makes the next read build it again.
+  The board reply is also rebuilt after 3 s, for its `now` and `stuck`.
+- The `ETag` of `GET /api/tasks` moves with the board version. A hands-off flip moves the version too, so an old tag
+  never gets a 304 after it.
+- Other JSON replies of 64 KB or more are also gzipped off the main thread.
+- An API request slower than 3 s leaves one line on the server's stderr:
+  `slow request: <arrival, UTC> <method> <path> <status> <ms> ms`. The path has no query, and token-like text in it is
+  masked. No body is logged. The live event stream (`/api/events`) and message long polls are left out.
+  `DASKS_SLOW_REQUEST_MS` sets another limit, in ms.
 
 ## Writes
 

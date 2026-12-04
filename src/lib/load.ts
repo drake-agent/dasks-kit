@@ -10,11 +10,50 @@ export function readYaml(file: string): unknown {
 
 export interface ParsedMd { fm: Record<string, unknown>; body: string }
 
+// Fast path for the frontmatter serializeTask writes: one `key: value` per line with plain or simply quoted single-line
+// values. It answers only when the answer is certain to equal YAML.parse's; anything else (indentation, a list or
+// block scalar, flow syntax, an escape, a comment, a tag or anchor, a value YAML reads as null, a bool other than
+// true/false, a number other than a plain integer, a duplicate key, a control character) returns null and YAML.parse
+// reads the text as before. A board load parses every card, so this is most of a load's time.
+const FLAT_KEY = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+/** A plain value YAML would read as something other than the same string (or that needs the full parser to tell). */
+const NOT_PLAIN = /^[-?:,[\]{}#&*!|>'"%@`]|:\s|\s#|^(?:true|false|null|~|\.[a-z]+|[+-]?(?:0x|0o|\d[\d._]*(?:e[+-]?\d+)?))$/i;
+const PLAIN_INT = /^(?:0|[1-9]\d{0,14})$/;
+/** Every plain value YAML 1.2's core schema reads as null, a bool, an int or a float (the yaml package's own tests). */
+const CORE_SCALAR = /^(?:~|[Nn]ull|NULL|[Tt]rue|TRUE|[Ff]alse|FALSE|0o[0-7]+|[-+]?[0-9]+|0x[0-9a-fA-F]+|[-+]?\.(?:inf|Inf|INF)|\.nan|\.NaN|\.NAN|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)[eE][-+]?[0-9]+|[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*))$/;
+/** Characters the full parser treats specially or refuses (controls, other line breaks, a BOM). */
+const ODD_CHAR = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufeff]/;
+export function parseFlatYaml(raw: string): Record<string, unknown> | null {
+  const fm: Record<string, unknown> = {};
+  for (const line of raw.split('\n')) {
+    if (!line.length || ODD_CHAR.test(line)) return null;
+    const colon = line.indexOf(':');
+    if (colon <= 0) return null;
+    const key = line.slice(0, colon);
+    if (!FLAT_KEY.test(key) || CORE_SCALAR.test(key) || key === '__proto__' || Object.hasOwn(fm, key)) return null;
+    if (colon + 1 < line.length && line[colon + 1] !== ' ') return null;
+    const val = line.slice(colon + 1).trim();
+    if (!val) return null; // YAML reads it as null
+    if (val === "''" || val === '""') { fm[key] = ''; continue; }
+    const q = val[0];
+    if ((q === '"' || q === "'") && val.length >= 2 && val[val.length - 1] === q) {
+      const inner = val.slice(1, -1);
+      if (inner.includes(q) || (q === '"' && inner.includes('\\')) || inner !== inner.trim()) return null;
+      fm[key] = inner; continue;
+    }
+    if (PLAIN_INT.test(val)) { fm[key] = Number(val); continue; }
+    if (val === 'true' || val === 'false') { fm[key] = val === 'true'; continue; }
+    if (val.endsWith(':') || NOT_PLAIN.test(val) || CORE_SCALAR.test(val)) return null;
+    fm[key] = val;
+  }
+  return Object.keys(fm).length ? fm : null;
+}
+
 export function parseFrontmatter(text: string): ParsedMd {
   const t = text.replace(/^﻿/, '');
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/.exec(t);
   if (!m) throw new Error('missing YAML frontmatter (--- … ---)');
-  const fm = YAML.parse(m[1]);
+  const fm = parseFlatYaml(m[1]) ?? YAML.parse(m[1]);
   if (!fm || typeof fm !== 'object' || Array.isArray(fm)) throw new Error('frontmatter is not a mapping');
   return { fm: fm as Record<string, unknown>, body: m[2] };
 }
@@ -98,9 +137,10 @@ export function reloadTaskFiles(root: string, board: Board, rels: string[]): Boa
   for (const f of changed) {
     try { tasks.push(readTaskFile(root, f)); } catch (e: any) { if (e?.code !== 'ENOENT') return null; }
   }
-  // loadBoard's order: app directory, then file name
-  tasks.sort((a, b) => { const x = a.file.split('/'), y = b.file.split('/'); return cmp(x[2], y[2]) || cmp(x[3], y[3]); });
-  return { northstar: board.northstar, goals: board.goals, tasks, links: board.links, loadErrors: board.loadErrors.filter((e) => !changed.has(e.file)) };
+  // loadBoard's order: app directory, then file name (each path split once, not twice per comparison)
+  const keyed = tasks.map((t) => { const x = t.file.split('/'); return { t, app: x[2], name: x[3] }; });
+  keyed.sort((a, b) => cmp(a.app, b.app) || cmp(a.name, b.name));
+  return { northstar: board.northstar, goals: board.goals, tasks: keyed.map((k) => k.t), links: board.links, loadErrors: board.loadErrors.filter((e) => !changed.has(e.file)) };
 }
 
 export function loadBoard(root: string, withTasks = true): Board {
