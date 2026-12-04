@@ -435,6 +435,7 @@ esac
 case "\${FAKE_AGENT:-success}" in
   success) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt" && echo "RESULT: built src/a/built.txt" ;;
   nocommit) echo "thinking"; echo "RESULT: stopped the spec does not say which file" ;;
+  skip) echo "RESULT: skipped the change is already on main" ;;
   humanstep) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt"
     echo "HUMAN-STEP: Sign the release build -- needs your certificate"; echo "HUMAN-STEP: Buy the domain -- costs money"; echo "RESULT: built src/a/built.txt" ;;
   humanonly) echo "HUMAN-STEP: Sign the release build -- needs your certificate"; echo "RESULT: stopped needs the human: Sign the release build" ;;
@@ -452,7 +453,8 @@ esac
 const FAKE_GH = `#!/bin/bash
 printf '%s\\n' "$*" >> "$FAKE_DIR/gh.args"
 case "$1 $2" in
-  "pr view") case "$*" in *state,comments*) echo "{\\"state\\":\\"$(cat "$FAKE_DIR/prstate" 2>/dev/null || echo OPEN)\\",\\"comments\\":[]}"; exit 0 ;; esac
+  "pr view") case "$*" in *url,state*) [ -n "\${FAKE_PR_OPEN:-}" ] && [ "\${FAKE_PR_STATE:-OPEN}" = OPEN ] && echo "https://github.com/example/proj/pull/7"; exit 0 ;; esac
+    case "$*" in *state,comments*) echo "{\\"state\\":\\"$(cat "$FAKE_DIR/prstate" 2>/dev/null || echo OPEN)\\",\\"comments\\":[]}"; exit 0 ;; esac
     if [ -n "\${FAKE_PR_OPEN:-}" ]; then case "$*" in *body*) echo "From the last attempt" ;; *) echo "https://github.com/example/proj/pull/7" ;; esac; else exit 1; fi ;;
   "pr ready") [ -z "\${FAKE_UNDO_FAIL:-}" ] ;;
   "pr edit"|"pr comment") exit 0 ;;
@@ -507,7 +509,7 @@ async function world(env: Record<string, string> = {}) {
   const runnerProc = (...args: string[]) => spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(ROOT, 'src/cli/runner.ts'), ...args], { env: runEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   const state = () => { try { return JSON.parse(fs.readFileSync(path.join(home, '.dasks/runner/state.json'), 'utf8')); } catch { return null; } };
   return {
-    card, tmp, fake, home, proj, bare, mainBefore, runner, runnerProc, state, url, token, get, read, g,
+    card, tmp, fake, home, proj, bare, mainBefore, root: board.root, runner, runnerProc, state, url, token, get, read, g,
     config: (fn: (c: any) => void) => { const f = path.join(board.root, 'config.json'); const c = JSON.parse(fs.readFileSync(f, 'utf8')); fn(c); fs.writeFileSync(f, JSON.stringify(c)); },
     stop: async () => { const done = new Promise((r) => srv.once('exit', r)); srv.kill(); await done; board.cleanup(); fs.rmSync(tmp, { recursive: true, force: true }); },
   };
@@ -609,6 +611,9 @@ test('e2e rethink: a card blocked at the limit gets a rethink card; once it is d
     assert.match(re.body, /touches: src\/a/);
     assert.doesNotMatch(re.body, /## Notes/, "the old run's notes stay on the old card");
     assert.match(re.body, /R1 \[P2\] \[security\]/);
+    assert.match(re.body, /## Prior findings\n[\s\S]*- R1 `src\/a\/built\.txt:1` prints a token — open[\s\S]*review passes: 1 open \([0-9a-f]{7}\), 2 open/, 'the stored review rows, with their verdicts');
+    const size = fs.statSync(path.join(w.root, 'data/tasks/beta/t-build-rethink-1.md')).size;
+    assert.ok(size <= 4096, `the rethink card file is ${size} B, over MAX_TASK_BYTES`);
         assert.deepEqual([re.lane, re.priority], ['claude', 'p1']);
     const old = await w.get();
     assert.equal(old.spec_state, 'blocked');
@@ -740,6 +745,47 @@ test('e2e no commits: card released with a note naming the reason and the log, o
     assert.equal(t.outcomes[0].state, 'failed');
     assert.doesNotMatch(w.read('gh.args'), /^pr (create|view)/m, 'no PR');
     assert.equal(w.g(w.proj, 'branch', '--list', 'dasks/*').trim(), '', 'the empty branch is deleted');
+  } finally { await w.stop(); }
+});
+
+test('e2e skipped: a run that says RESULT: skipped counts no attempt and parks the card until the card changes', async () => {
+  const w = await world({ FAKE_AGENT: 'skip' });
+  const note = (text: string) => fetch(`${w.url}/api/tasks/${w.card}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'beta-lead', Authorization: `Bearer ${w.token}` }, body: JSON.stringify({ note: text }) });
+  try {
+    const r = await w.runner('--once');
+    assert.equal(r.status, 0, r.out);
+    let t = await w.get();
+    assert.equal(t.status, 'todo', r.out);
+    assert.equal(t.outcomes.length, 0, 'a skip is not a failed attempt');
+    assert.match(t.body, /The runner gave the card back: skipped: the change is already on main/);
+    assert.match(r.out, /beta\.t-build: parked until the card changes/);
+    assert.equal(w.state().parked?.[w.card]?.why, 'the change is already on main');
+    assert.equal(w.state().history.at(-1).outcome, 'skipped');
+    const builds = w.read('claude.args').split('\n').filter(Boolean).length;
+    // Unchanged: the next looks leave it, and say so once.
+    const r2 = await w.runner('--once');
+    assert.match(r2.out, /beta\.t-build: skipped: parked: its last run ended RESULT: skipped \(the change is already on main\)/);
+    assert.equal(w.read('claude.args').split('\n').filter(Boolean).length, builds, 'not built again');
+    // An outside note is a change: the card is unparked and built.
+    assert.equal((await note('main moved; please re-check')).status, 200);
+    fs.writeFileSync(path.join(w.fake, 'mode'), 'success');
+    const r3 = await w.runner('--once');
+    assert.match(r3.out, /beta\.t-build: unparked: the card changed/);
+    t = await w.get();
+    assert.equal(t.status, 'review', r3.out);
+    assert.equal(w.state().parked?.[w.card], undefined);
+  } finally { await w.stop(); }
+});
+
+test('e2e: a closed PR of an earlier attempt is not reused: a new draft PR is opened for the hand-back', async () => {
+  const w = await world({ FAKE_AGENT: 'success', FAKE_PR_OPEN: '1', FAKE_PR_STATE: 'CLOSED' });
+  try {
+    const r = await w.runner('--once');
+    assert.equal(r.status, 0, r.out);
+    const gh = w.read('gh.args');
+    assert.match(gh, /^pr view dasks\/beta\.t-build --json url,state -q select\(\.state == "OPEN"\) \| \.url$/m);
+    assert.match(gh, /^pr create --draft /m, 'a new PR, not the closed one');
+    assert.equal((await w.get()).status, 'review');
   } finally { await w.stop(); }
 });
 

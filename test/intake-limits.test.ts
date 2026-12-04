@@ -295,3 +295,21 @@ test('/api/intake counts todo by goal, owner, id_family and spec_state', async (
 });
 
 
+
+test('a rethink card at the limit is written as a task: it replaces a card of the goal; a rethink of an unknown card is still held', async () => {
+  // A rethink card (first body line `rethink: <card>`) takes over a card blocked at the review limit, so it adds no work.
+  // Turning it into an idea would leave the blocked card's PR waiting while PR-first holds the todo cards.
+  const b = await board([todo('beta.t-a'), todo('beta.t-b'), todo('beta.t-capped', { status: 'review' }), todo('gamma.t-x', { goal: 'gamma', milestone: 'gamma.m1' })], { todo_limit: 2 });
+  try {
+    const ok = await b.call('POST', '/api/tasks', post('Rethink the capped card', { body: 'rethink: beta.t-capped\n\n## Why this card\nreview limit' }));
+    assert.equal(ok.status, 201, JSON.stringify(ok.json));
+    assert.equal(ok.json.intake, undefined);
+    const held = await b.call('POST', '/api/tasks', post('Rethink of nothing', { body: 'rethink: beta.t-missing\n\n## Why this card\nno such card' }));
+    assert.equal(held.status, 202, JSON.stringify(held.json));
+    assert.equal(held.json.intake, 'idea');
+    const later = await b.call('POST', '/api/tasks', post('Rethink line not first', { body: '## Why\nsee below\nrethink: beta.t-capped\n' }));
+    assert.equal(later.status, 202, 'only a first line counts');
+    const other = await b.call('POST', '/api/tasks', post('Rethink of another goal', { body: 'rethink: gamma.t-x\n' }));
+    assert.equal(other.status, 202, 'only a card of the same goal');
+  } finally { await b.stop(); }
+});
