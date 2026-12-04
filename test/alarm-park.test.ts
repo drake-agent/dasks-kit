@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { alarmOf, alarmParker, MAX_RESUMES, pickSteps, readParked, resumePrompt, type Parked } from '../src/lib/alarm-park.ts';
+import { alarmOf, alarmParker, MAX_RESUMES, parkedCards, pickSteps, readParked, resumePrompt, type Parked } from '../src/lib/alarm-park.ts';
 import { runnerRules } from '../src/lib/runner.ts';
 
 const rec = (card = 'beta.t-one') => ({ tool: 'claude', run_id: 'run-1', attempt: 1, job: 'runner-x', machine: 'mini', since: '2026-11-20T10:00:00Z', deadline: '2026-11-20T22:00:00Z',
@@ -23,7 +23,8 @@ test('alarmOf reads only the RESULT alarm line', () => {
 test('pickSteps: resume on a fired alarm when a slot is free; check, wait or release otherwise', () => {
   const fired = [{ id: 'a-0000000a', card: 'beta.t-one', prompt: 'check CI', by: 'runner@mini', state: 'fired' }];
   assert.deepEqual(pickSteps([parked()], fired, new Set(), 1).map((s) => s.kind), ['resume']);
-  assert.deepEqual(pickSteps([parked()], fired, new Set(), 0).map((s) => s.kind), [], 'no free slot: it waits');
+  assert.deepEqual(pickSteps([parked()], fired, new Set(), 0).map((s) => s.kind), ['ack'], 'no free slot: ack now (the board would expire a fired alarm), start later');
+  assert.deepEqual(pickSteps([parked({ state: 'acked', prompt: 'p' })], [], new Set(), 0).map((s) => s.kind), ['wait'], 'acked, no slot: wait (with an alive beat)');
   assert.deepEqual(pickSteps([parked()], fired, new Set(['beta.t-one']), 1).map((s) => s.kind), [], 'a live run of the card: nothing');
   assert.deepEqual(pickSteps([parked()], [], new Set(), 1).map((s) => s.kind), ['check'], 'not fired: look whether it is still there');
   assert.deepEqual(pickSteps([parked({ resumes: MAX_RESUMES })], fired, new Set(), 1).map((s) => s.kind), ['release'], 'resume cap');
@@ -34,8 +35,11 @@ test('pickSteps: resume on a fired alarm when a slot is free; check, wait or rel
 
 function fakeBoard(alarms: any[], holder = 'runner@mini') {
   const calls: string[] = [];
+  let ackLost = false;
   const api = async (method: string, route: string) => {
     calls.push(`${method} ${route}`);
+    if (/\/alive$/.test(route)) return { ok: true };
+    if (ackLost && /\/ack$/.test(route)) { const id = route.split('/')[5]; alarms.splice(alarms.findIndex((a) => a.id === id), 1); throw new Error('fetch failed'); }
     const m = /^\/api\/tasks\/([^/]+)\/alarms$/.exec(route);
     if (m) return { card: m[1], alarms: alarms.filter((a) => a.card === m[1]) };
     if (route.startsWith('/api/alarms')) return { alarms: alarms.filter((a) => a.state === 'fired') };
@@ -43,7 +47,7 @@ function fakeBoard(alarms: any[], holder = 'runner@mini') {
     if (/^\/api\/tasks\/[^/]+\?log=0$/.test(route)) return { claimed_by: holder, run_id: 'run-1' };
     throw new Error(`unexpected ${method} ${route}`);
   };
-  return { api, calls };
+  return { api, calls, loseAck: () => { ackLost = true; } };
 }
 
 test('park, then resume on the fired alarm: ack first, then the same session starts again', async () => {
@@ -92,5 +96,39 @@ test('a parked run whose card has another holder now is dropped, never resumed',
     assert.equal(started.length, 0);
     assert.deepEqual(released, ['the card has another holder'], 'given back through the run (its release names the run and cannot touch the new holder)');
     assert.deepEqual(readParked(path.join(dir, 'parked.json')), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('review fixes: a fired alarm is acked even with no free slot, and a lost ack reply still resumes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-park-'));
+  try {
+    const alarms = [{ id: 'a-0000000a', card: 'beta.t-one', prompt: 'check CI', by: 'runner@mini', state: 'pending' }];
+    const b = fakeBoard(alarms);
+    let free = 0;
+    const started: string[] = [], released: string[] = [];
+    const file = path.join(dir, 'parked.json');
+    const k = alarmParker({ api: b.api, actor: 'runner@mini', machine: 'mini', file, log: () => {}, live: () => new Set<string>(), free: () => free,
+      start: (p: Parked, prompt: string) => { started.push(prompt); }, release: async (_p: Parked, note: string) => { released.push(note); }, exists: () => true });
+    assert.equal(await k.park({ card: 'beta.t-one', session: 's-1', record: rec(), title: 'One' }, 'RESULT: alarm a-0000000a'), true);
+    assert.deepEqual([...parkedCards(file)], ['beta.t-one'], 'the runner does not start a parked card as a new run');
+    alarms[0].state = 'fired';
+    await k.tick();
+    assert.equal(started.length, 0, 'no slot: not started');
+    assert.ok(b.calls.includes('POST /api/tasks/beta.t-one/alarms/a-0000000a/ack'), 'but acked, so the board never expires it');
+    assert.equal(readParked(file)[0].state, 'acked');
+    await k.tick();
+    assert.ok(b.calls.includes('POST /api/tasks/beta.t-one/alive'), 'waiting for a slot keeps the claim fresh');
+    free = 1;
+    await k.tick();
+    assert.equal(started.length, 1); assert.match(started[0], /check CI/);
+    assert.deepEqual(released, []);
+    // a lost ack reply: the board removed the alarm, the runner saw an error; it still resumes, never gives the card back
+    alarms.push({ id: 'a-0000000b', card: 'beta.t-one', prompt: 'again', by: 'runner@mini', state: 'pending' });
+    assert.equal(await k.park({ card: 'beta.t-one', session: 's-1', record: rec(), title: 'One' }, 'RESULT: alarm a-0000000b'), true);
+    alarms[0].state = 'fired';
+    b.loseAck();
+    await k.tick();
+    assert.equal(started.length, 2, 'resumed'); assert.match(started[1], /again/);
+    assert.deepEqual(released, []);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

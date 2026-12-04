@@ -16,7 +16,7 @@ import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.
 import { cardTouches, countAllOpenPrs, emptyState, pickCards, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, handBack, resumeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
-import { alarmParker, alarmPollMs, readParked } from '../lib/alarm-park.ts';
+import { alarmParker, alarmPollMs, parkedCards, readParked } from '../lib/alarm-park.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
 import { endGroup, type Supervised } from '../lib/supervise.ts';
@@ -158,7 +158,8 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     rethinks: cfg.rethinks,
     codemap: (repo) => codemap.view(repo),
     liveMs: Number(process.env.DASKS_RUNNER_LIVE_MS ?? 15_000),
-    park: (run, result) => parkerFor(cfg).park(run, result),
+    // A build parks on its card alarm only while this runner looks for fired alarms (DASKS_RUNNER_ALARM_MS 0 = never).
+    ...(alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS) ? { park: (run: Parameters<NonNullable<FlowEnv['park']>>[0], result: string) => parkerFor(cfg).park(run, result) } : {}),
   };
 }
 
@@ -274,7 +275,9 @@ async function look(): Promise<void> {
   const now = new Date();
   for (const [tool, until] of Object.entries(state.backoff)) if (until && Date.parse(until) <= now.getTime()) delete state.backoff[tool as Tool];
   const running = Object.entries(state.running).map(([card, r]) => ({ card, tool: r.tool, repo: r.repo, touches: r.touches }));
-  const { picked, skipped } = pickCards({ ready: cands, running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine });
+  // A card parked here on its alarm is never started again as a new run (it would take over its worktree).
+  const parked = parkedCards(PARKED_FILE);
+  const { picked, skipped } = pickCards({ ready: cands.filter((c) => !parked.has(c.id)), running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine });
   for (const s of skipped) if (lastSkip.get(s.card) !== s.why) { lastSkip.set(s.card, s.why); log(`${s.card}: skipped: ${s.why}`); }
   let started = 0;
   for (const p of picked) {

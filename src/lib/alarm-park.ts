@@ -31,6 +31,8 @@ export const resumePrompt = (alarm: string, prompt: string) => [
 
 export type Step =
   | { kind: 'resume'; p: Parked; prompt: string }   // ack (unless acked), then start
+  | { kind: 'ack'; p: Parked; prompt: string }      // fired, no free slot: ack now (the board would expire it), start later
+  | { kind: 'wait'; p: Parked }                     // acked, no free slot yet: the holder's alive beat keeps the claim fresh
   | { kind: 'release'; p: Parked; note: string }    // give the card back through the run
   | { kind: 'check'; p: Parked };                   // not fired: is the alarm still there?
 
@@ -40,11 +42,12 @@ export function pickSteps(parked: readonly Parked[], fired: readonly BoardAlarm[
   const out: Step[] = [];
   for (const p of parked) {
     if (live.has(p.card)) continue;
-    if (p.state === 'acked') { if (free > 0) { free--; out.push({ kind: 'resume', p, prompt: p.prompt ?? resumePrompt(p.alarm, '') }); } continue; }
+    if (p.state === 'acked') { if (free > 0) { free--; out.push({ kind: 'resume', p, prompt: p.prompt ?? resumePrompt(p.alarm, '') }); } else out.push({ kind: 'wait', p }); continue; }
     const a = fired.find((x) => x.card === p.card && x.id === p.alarm);
     if (!a) { out.push({ kind: 'check', p }); continue; }
     if (p.resumes >= MAX_RESUMES) { out.push({ kind: 'release', p, note: `alarm limit: ${MAX_RESUMES} resumes` }); continue; }
     if (free > 0) { free--; out.push({ kind: 'resume', p, prompt: resumePrompt(a.id, a.prompt) }); }
+    else out.push({ kind: 'ack', p, prompt: resumePrompt(a.id, a.prompt) });
   }
   return out;
 }
@@ -137,6 +140,7 @@ export function alarmParker(io: ParkIo) {
             continue;
           }
           const p = s.p;
+          if (s.kind === 'wait') { await io.api('POST', `/api/tasks/${enc(p.card)}/alive`, {}).catch(() => {}); continue; }
           if (!io.exists(p)) { await giveBack(p, 'its worktree is gone'); continue; }
           // Still this run's claim? A holder change since the park: never resume; the release names the run, so the
           // new holder is untouched.
@@ -147,11 +151,16 @@ export function alarmParker(io: ParkIo) {
             update((all) => all.map((x) => (same(x, p) ? { ...x, state: 'acked' as const, prompt: s.prompt } : x)));
             try { await io.api('POST', `/api/tasks/${enc(p.card)}/alarms/${enc(p.alarm)}/ack`, {}); }
             catch (e: any) {
-              update((all) => all.map((x) => (same(x, p) ? { ...x, state: 'parked' as const } : x)));
-              io.log(`${p.card}: alarm ${p.alarm} ack failed (${String(e?.message ?? e).slice(0, 120)}): not resumed`);
-              continue;
+              // The board may have taken the ack and lost the reply: an alarm no longer listed counts as acked.
+              const gone = await cardList(p.card).then((l) => !l.some((a) => a.id === p.alarm), () => false);
+              if (!gone) {
+                update((all) => all.map((x) => (same(x, p) ? { ...x, state: 'parked' as const } : x)));
+                io.log(`${p.card}: alarm ${p.alarm} ack failed (${String(e?.message ?? e).slice(0, 120)}): not resumed`);
+                continue;
+              }
             }
           }
+          if (s.kind === 'ack') { io.log(`${p.card}: alarm ${p.alarm} acked; the session resumes when a slot is free`); continue; }
           io.log(`${p.card}: alarm ${p.alarm}: resuming session ${p.session} (resume ${p.resumes + 1}/${MAX_RESUMES})`);
           io.start({ ...p, resumes: p.resumes + 1 }, s.prompt);
           forget(p);
@@ -160,6 +169,12 @@ export function alarmParker(io: ParkIo) {
     } finally { busy = false; }
   }
   return { park, tick };
+}
+
+/** The cards parked here (the runner never claims one of them for a new run: it would reuse the worktree); none when the
+ *  file cannot be read (the alarm steps then stop and say so). */
+export function parkedCards(file: string): Set<string> {
+  try { return new Set(readParked(file).map((p) => p.card)); } catch { return new Set(); }
 }
 
 /** DASKS_RUNNER_ALARM_MS: how often the runner looks for fired alarms; default 60000; 0 = off; a bad value = the default. */

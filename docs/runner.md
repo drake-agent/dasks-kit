@@ -107,10 +107,11 @@ A Claude build that has to wait longer than one tool call (CI, a review, your an
 the run is parked: the claim stays, the slot is freed for another card, the worktree stays, and
 `~/.dasks/runner/parked.json` keeps what resuming needs. When the alarm fires (or you decide on the card), the runner
 acks it and resumes the same Claude session in the same worktree with the alarm's prompt; the run then goes on as any
-build. A resume needs a free slot. An alarm that is cancelled or dropped, a card with another holder, or a missing
+build. A resume needs a free slot; a fired alarm is acked at once anyway, and the run waits for a slot with the
+holder's alive beat. A parked card is never started again as a new run. An alarm that is cancelled or dropped, a card with another holder, or a missing
 worktree gives the card back; after 10 resumes the next one gives it back too. A Codex build has no session to resume,
-so `RESULT: alarm` counts as not built. The runner looks for fired alarms every minute (`DASKS_RUNNER_ALARM_MS`, `0` =
-off); `dasks-runner --status` lists parked builds. The runner sets the card stage to `building` and `reviewing` as it
+so `RESULT: alarm` counts as not built. The runner looks for fired alarms every minute (`DASKS_RUNNER_ALARM_MS`; `0` =
+off, and then no build is parked); `dasks-runner --status` lists parked builds. The runner sets the card stage to `building` and `reviewing` as it
 goes.
 
 ## Stopped builds keep their work
