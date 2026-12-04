@@ -23,6 +23,7 @@ import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
 import { claimWarnings } from './codemap/overlap.ts';
 import { livePusher } from './live-push.ts';
 import type { MapView } from './codemap/map.ts';
+import { alarmOf } from './alarm-park.ts';
 
 export class BoardError extends Error {
   status: number; body: any;
@@ -57,7 +58,12 @@ export interface FlowEnv {
   codemap?: (repo: string) => MapView | null;
   /** How often a build, review or fix phase posts the card's live window (ms; unset or 0 = never). */
   liveMs?: number;
+  /** Card alarms (src/lib/alarm-park.ts): park a Claude build that ended with `RESULT: alarm <id>`; true = parked. */
+  park?: (run: { card: string; session: string; record: RunRecord; title: string; resumes?: number }, result: string) => Promise<boolean>;
 }
+
+/** A parked run woken by its card alarm (src/lib/alarm-park.ts): the same session, worktree and claim. */
+export interface Wake { card: string; record: RunRecord; session: string; prompt: string; resumes: number }
 
 const TOOL_NAME: Record<Tool, string> = { claude: 'Claude', codex: 'Codex' };
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
@@ -414,11 +420,32 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
     await settle(env, card, r, why, false); return;
   }
   const prompt = `${ds.stdout.trim()}\n\n${runnerRules(card, branch, r.base)}${resume ? `\n\n${resume}` : ''}`;
-  const session = randomUUID();
+  await buildCard(env, p, r, cfg, title, { prompt, session: randomUUID(), resume: false, resumes: 0 }, t0);
+}
+
+/** A parked run woken by its card alarm: back in the running records with a fresh time window, then the same session
+ *  resumes with the alarm's prompt and the run goes on as any build. */
+export async function resumeCard(env: FlowEnv, w: Wake, cfg: RunnerConfig, title: string): Promise<void> {
+  const t0 = new Date();
+  const r: RunRecord = { ...w.record, since: t0.toISOString(), deadline: new Date(t0.getTime() + cfg.max_min * 60000).toISOString(), pid: 0, phase: 'building' };
+  delete r.pending; delete r.handback; delete r.saved;
+  fs.appendFileSync(r.log, `\n# ${w.card}: resumed on its card alarm (session ${w.session})\n`);
+  env.log(`${w.card}: resumed in session ${w.session} (resume ${w.resumes})`);
+  await buildCard(env, { card: w.card, tool: r.tool, repo: r.repo, touches: r.touches }, r, cfg, title, { prompt: w.prompt, session: w.session, resume: true, resumes: w.resumes }, t0);
+}
+
+/** The build and everything after it (review, scan, push, draft PR, hand-back), or a park on a card alarm. */
+async function buildCard(env: FlowEnv, p: Picked, r: RunRecord, cfg: RunnerConfig, title: string, run: { prompt: string; session: string; resume: boolean; resumes: number }, t0: Date): Promise<void> {
+  const { card, tool, repo } = p;
+  const { session } = run;
+  const { dir, branch, log: logFile } = r;
+  const save = (patch: Partial<RunRecord>) => { Object.assign(r, patch); env.update((s) => { if (s.running[card]) Object.assign(s.running[card], patch); }); };
+  if (run.resume) env.update((s) => { s.running[card] = r; });
 
   // build
   save({ phase: 'building' });
-  const b = agentCommand(tool, 'build', { model: cfg.model, prompt, dir, session });
+  void env.api('POST', `/api/tasks/${card}`, { stage: 'building' }).catch(() => {});   // the card stage (best effort)
+  const b = agentCommand(tool, 'build', { model: cfg.model, prompt: run.prompt, dir, session, resume: run.resume });
   fs.appendFileSync(logFile, `# ${card} build by ${tool} (${b.cmd} ${b.args.slice(0, -1).join(' ')} <prompt>) in ${dir}\n`);
   let build = await phase(env, card, r, cfg, tool, b, logFile);
   // A Claude build that exited 0 without a RESULT line ended its turn mid-work (often on a background wait): one
@@ -434,6 +461,13 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   env.log(`${card}: ${tool} ended (exit ${build.code}${build.stopped ? `, stopped: ${build.stopped}` : ''}); ${newCommits} new commit(s); ${result || 'no RESULT line'}`);
 
   if (env.stopping() && build.stopped) { await settle(env, card, r, 'the runner was stopped', false); return; }
+  // A Claude build waiting on its card alarm: parked (claim kept, slot freed, worktree kept) until the alarm fires.
+  if (tool === 'claude' && alarmOf(result) && build.code === 0 && !build.stopped && !env.stopping() && env.park
+    && await env.park({ card, session, record: { ...r, pid: 0 }, title, resumes: run.resumes }, result)) {
+    env.update((s) => { delete s.running[card]; s.history.push({ card, tool, started: r.since, ended: new Date().toISOString(), outcome: 'parked', detail: oneLine(result, 300), log: r.log }); s.history = s.history.slice(-50); });
+    env.track(card, null);
+    return;
+  }
   const verdict = attemptVerdict({ code: build.code, stopped: build.stopped, result, newCommits, raw: build.raw });
   if (!verdict.ok) {
     if (verdict.kind === 'rate-limited') {
@@ -448,6 +482,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
     await settle(env, card, r, verdict.reason, true); return;
   }
 
+  void env.api('POST', `/api/tasks/${card}`, { stage: 'reviewing' }).catch(() => {});   // the card stage (best effort)
   const rv = await reviewStage(env, card, r, cfg, tool, session, logFile, save);
   if (!rv) return;
   humanSteps = mergeHumanSteps([...humanSteps, ...rv.fixTexts.flatMap(humanStepsOf)]);

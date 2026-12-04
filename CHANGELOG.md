@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+**Cards: alarms and stage**
+
+- Card alarms: the agent holding a card sets an alarm (`dask alarm <card> --in 10m "<prompt>"`, `--at <time>`, MCP
+  `card_alarm`, `POST /api/tasks/<card>/alarms`) and ends its turn. When it rings the board posts the prompt to the
+  holder as a card message and renews the claim; while it is pending the claim does not go stale. 1 minute to 24 hours
+  ahead, 3 pending per card, no secrets in the prompt. `GET`, `DELETE` and an ack route go with it, and the card panel
+  shows the next alarm. See docs/cards.md.
+- Your decision on a card (approve, reject, an answer) rings the holder's pending alarms at once, without writing the
+  card.
+- The runner parks a Claude build that ends with `RESULT: alarm <id>` (claim kept, slot freed) and resumes the same
+  session when the alarm fires. See docs/runner.md.
+- Card stage: a `stage` field (`claimed`, `building`, `pr-open`, `reviewing`, `waiting-ci`, `merging`, `merged`) with
+  `stage_at` and `stage_by` stamped by the board. A claim sets `claimed`, a move to review with a PR sets `pr-open`, a
+  move to done sets `merged` when the board saw the PR merged and clears the stage otherwise. `dask stage`,
+  `dask alive` (`POST /api/tasks/<card>/alive`: the holder's beat, no activity row, the stage time does not move).
+- `stage_stall_min`: a claimed doing or review card in one stage longer than `stage.stall_min` (default 60) shows it in
+  the list, the card and the board, amber in the card panel with the holder's last sign of life.
+
 ## 1.2.0 — 2026-11-25
 
 - Optional SQLite board store: with `store.mode` `sqlite` in `config.json` the board keeps its `data/` files as rows of

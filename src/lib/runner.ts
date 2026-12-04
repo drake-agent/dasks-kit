@@ -400,9 +400,15 @@ export function runnerRules(card: string, branch: string, base: string): string 
     BUILD_METHOD_RULE,
     HUMAN_STEP_RULE,
     HEADLESS_WAIT_RULE,
+    alarmRule(card),
     helperRule(card),
-    'End your final message with exactly one line: `RESULT: built <one-line summary>` or `RESULT: stopped <why>`.',
+    'End your final message with exactly one line: `RESULT: built <one-line summary>`, `RESULT: stopped <why>` or `RESULT: alarm <id>`.',
   ].join('\n');
+}
+
+/** How a build waits longer than one tool call: a card alarm, then a parked session (src/lib/alarm-park.ts). */
+export function alarmRule(card: string): string {
+  return `To wait longer than one tool call (CI, a review, the user's answer), set a card alarm: \`dask alarm ${card} --in 10m "<what to do when it rings>"\` (1m to 24h, or --at <ISO time>) prints its id. Then end your turn with \`RESULT: alarm <id>\`: the runner keeps the claim, parks this session and resumes it here with that prompt when the alarm fires (or sooner, when the user answers on the card). Only Claude builds are resumed; a Codex build that ends this way counts as not built.`;
 }
 
 /** How a code reviewer writes findings, for both passes. Examples stay inside sentences: the reader only takes whole lines. */
@@ -541,7 +547,7 @@ export interface RunRecord {
   handback?: { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[] };
 }
 
-export interface HistoryRow { card: string; tool: Tool; started: string; ended: string; outcome: 'review' | 'released' | 'rate-limited' | 'error' | 'spec-ready' | 'spec-draft'; detail: string; log: string; pr?: string }
+export interface HistoryRow { card: string; tool: Tool; started: string; ended: string; outcome: 'review' | 'released' | 'rate-limited' | 'error' | 'spec-ready' | 'spec-draft' | 'parked'; detail: string; log: string; pr?: string }
 export interface RunnerState {
   backoff: Partial<Record<Tool, string>>;
   running: Record<string, RunRecord>;

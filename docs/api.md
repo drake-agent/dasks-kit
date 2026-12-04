@@ -11,7 +11,7 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | `GET /api/health` | 200 `{ok: true, ready: true, …}` when every part works; 503 with `ok`/`ready` false and the failing part (`spec_index`, `journal`, `schema`, `files`) otherwise. `warnings` lists problems that do not stop the board (a failing backup) |
 | `GET /api/board` | goals, milestones, cards and links in one reply |
 | `GET /api/tasks` | every card in full; `?status=open\|all`, `fields=a,b`, `limit=` and `cursor=` page and slim it; replies of 1 KB or more are gzipped for clients that accept it, with an `ETag` |
-| `GET /api/tasks/<id>` | one card with its activity, outcomes, handoff and lessons (`?log=0` leaves out the activity) |
+| `GET /api/tasks/<id>` | one card with its activity, outcomes, handoff, lessons and alarms (`?log=0` leaves out the activity). A claimed doing or review card held in one stage too long carries `stage_stall_min` and `holder_seen` (also in the list and the board) ([cards.md](cards.md#stage)) |
 | `GET /api/tasks/<id>/spec` | the current spec (`?version=N` an older one) |
 | `GET /api/ready` | cards ready to build: open, unclaimed, deps done, spec ready (`?all=1`, `?goal=a,b`); your pushes first, then bug fixes (kind `bug`); a card whose goal has a version target also carries `version_target` |
 | `GET /api/start` | one-call agent start: rules, unread messages, your cards, ready cards, cards in review, as text lines. It marks the messages read once the reply is sent in full; never for `?peek=1` or `HEAD`, and under auth `enforce` only when the caller's token proves its name |
@@ -19,6 +19,8 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | `GET /api/status`, `/api/status/<app>` | where each project stands, or one project; `?format=text` for plain text ([below](#project-status)) |
 | `GET /api/versions` | each goal with a `version_target`: `milestone`, `total`, `done`, `open`, `ready`, `gate_card` ([versions.md](versions.md)) |
 | `GET /api/tasks/<id>/messages` | card messages (`/messages/wait` long-polls, `/participants` lists who is on the card) |
+| `GET /api/tasks/<id>/alarms` | the card's alarms, pending and fired, soonest first ([cards.md](cards.md#alarms)); `GET /api/tasks/<id>` carries them too |
+| `GET /api/alarms?state=fired&machine=<M>` | the fired alarms of `runner@<M>`: what that runner resumes |
 | `GET /api/merge-ok?card=&sha=` | `{ok: true}` only when you approved a merge of that card at exactly that head; 410 in hands-off mode ([captain.md](captain.md#hands-off-mode)) |
 | `GET /api/views`, `/api/ideas`, `/api/lessons` | project pages, ideas for later, lessons |
 | `GET /api/tasks/<id>/review-runs` | the recorded cross-model reviews of the card, one row per pass |
@@ -34,7 +36,7 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | Route | What |
 |---|---|
 | `POST /api/tasks` | create a card (`goal`, `title`, `milestone`, optional `id`, `body`, `lane`, `priority`, …) → 201 |
-| `POST /api/tasks/<id>` | update fields, add a `note`, set `now`; the context fields `what`/`why`/`do`/`rec`/`after`; `sweep: true` marks a board-tidying write (it never parks a card on the user); `job_end: <run_id>` is a job runner's close of that run (if the run's outcome already moved the card, the status is kept; a close for an older run never moves it); `touches_actual` / `touches_sha`, the PR's real files ([cards.md](cards.md#touches)) |
+| `POST /api/tasks/<id>` | update fields, add a `note`, set `now` or `stage`; the context fields `what`/`why`/`do`/`rec`/`after`; `sweep: true` marks a board-tidying write (it never parks a card on the user); `job_end: <run_id>` is a job runner's close of that run (if the run's outcome already moved the card, the status is kept; a close for an older run never moves it); `touches_actual` / `touches_sha`, the PR's real files ([cards.md](cards.md#touches)) |
 | `POST /api/tasks/<id>/claim` | take the card (`who`, `force`, `exclusive_touches`); the reply carries `run_id` and `attempt`, and with `exclusive_touches` also `beside`: the other claimed doing cards in the same repo with their touches |
 | `POST /api/tasks/<id>/release` | give it back (`run_id`: only while the card is still on that run, else 409) |
 | `POST /api/tasks/<id>/finish` | `result`, `status` (`done`, `review`, `blocked-on-user`), `pr`, `pr_summary` |
@@ -42,6 +44,10 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | `PUT /api/tasks/<id>/spec` | store the next spec version (`text`, `expected_spec_version`) |
 | `POST /api/tasks/<id>/spec/review\|block\|unblock` | review the spec text, block it for Spec, lift a block |
 | `POST /api/tasks/<id>/messages` | send a card message |
+| `POST /api/tasks/<id>/alarms` | the holder sets an alarm: `prompt` and `in` (`10m`, `2h`) or `at` (an ISO time); 1 minute to 24 hours ahead, at most 3 pending per card → 201 with its `id` |
+| `POST /api/tasks/<id>/alarms/<alarm>/ack` | the holder (for a runner: any agent on its machine) or you remove a fired alarm |
+| `DELETE /api/tasks/<id>/alarms/<alarm>` | the holder or you cancel a pending alarm |
+| `POST /api/tasks/<id>/alive` | `{}`: the holder's beat; the claim stays fresh, no activity row, the stage time does not move |
 | `POST /api/tasks/<id>/review-runs` | record one cross-model review pass, 1 or 2 (`pass`, `head`, `reviewer`, `impl`, `verdict`, `open`, `answer`, …); the board adds the sender's family and the card's builders |
 | `POST /api/tasks/<id>/live` | the runner's live window update (`run_id`, `seq`, `phase`, `steps`, `files`, `diff`, `ended`); redacted and capped, kept in memory only; an update whose `seq` is not newer than the stored one arrived late and is ignored (`stale: true`); SSE `event: live` tells open pages |
 | `POST /api/nodes/<id>` | edit a goal, milestone or the north star (`title`, `title_ko`, `title_en`, `why`, …); a goal also takes `profile` ([cards.md](cards.md#project-profile)) and `version_target`, a milestone of that goal or empty ([versions.md](versions.md)) |

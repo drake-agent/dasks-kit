@@ -183,6 +183,9 @@ export function client({ url = boardUrl(), actor = envActor(), token = boardToke
     release: (id, o = {}) => req('POST', `/api/tasks/${enc(id)}/release`, clean(o)),
     finish: (id, o = {}) => req('POST', `/api/tasks/${enc(id)}/finish`, clean(o)),
     resetAttempts: (id, o = {}) => req('POST', `/api/tasks/${enc(id)}/reset-attempts`, clean(o)),
+    alarms: (id) => req('GET', `/api/tasks/${enc(id)}/alarms`),
+    setAlarm: (id, o) => req('POST', `/api/tasks/${enc(id)}/alarms`, clean(o)),
+    cancelAlarm: (id, alarm) => req('DELETE', `/api/tasks/${enc(id)}/alarms/${enc(alarm)}`),
     /** Card spec store: the current spec or version N; a write sends the version it read (0 for the first). */
     spec: (id, { version } = {}) => req('GET', `/api/tasks/${enc(id)}/spec${qs({ version })}`),
     putSpec: (id, o) => req('PUT', `/api/tasks/${enc(id)}/spec`, clean(o)),

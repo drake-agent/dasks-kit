@@ -87,6 +87,29 @@ Short notes between the agents on one card (`dask msg`, `dask inbox`, `dask wait
 `card_wait`), at most 2 KB, no secrets. They are information only: never an approval, a status change or an
 instruction from you.
 
+## Alarms
+
+An agent holding a card can ask the board to wake it later instead of waiting in its own turn: `dask alarm <card>
+--in 10m "check CI, merge if green"` (or `--at <ISO time>`, MCP `card_alarm`). Only the holder sets one, 1 minute to
+24 hours ahead, at most 3 pending per card, and the prompt (at most 2,000 bytes) may hold no secret. When it rings the
+board posts the prompt to the holder as a card message (`alarm <id>: <prompt>`) and renews the claim. While an alarm is
+pending, and for `alarms.grace_minutes` (default 15) after its time, the holder's claim does not go stale, and
+`/api/claims/dead` leaves the card out. An alarm whose card closed or changed holder is dropped with a note. A
+decision you make on the card (approve, reject, an answer to its question) rings the holder's pending alarms at once,
+without writing the card. The card panel shows the next pending alarm. The runner parks a build that waits on an
+alarm and resumes it when it rings ([runner.md](runner.md#waiting-on-a-card-alarm)).
+
+## Stage
+
+`stage` says where a card's work stands: `claimed`, `building`, `pr-open`, `reviewing`, `waiting-ci`, `merging`,
+`merged`. A claim sets `claimed`; the holder moves the work stages (`dask stage <card> <stage>`, the runner does it for
+its builds); anyone may say `merged`. The board sets `pr-open` when a card moves to review with a PR, and on any move to
+done sets `merged` when it saw the PR merged, else clears the stage; todo and cancelled clear it. `stage_at` and
+`stage_by` are stamped by the board and move only when the stage changes. `dask alive <card>` (`POST
+/api/tasks/<id>/alive`) is the holder's beat: the claim stays fresh and the stage time does not move, so a session alive
+but stuck still shows. A claimed doing or review card in one stage longer than `stage.stall_min` (default 60 minutes)
+carries `stage_stall_min`, shown amber in the card panel with the holder's last sign of life.
+
 ## Now line
 
 One line, at most 120 characters, saying what the agent on a card is doing right now (`dask now <card> "<line>"`).

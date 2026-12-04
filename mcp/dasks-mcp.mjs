@@ -247,9 +247,19 @@ const TOOLS = [
         depends_on: { type: 'string', description: 'comma-separated task ids this task waits on ("" clears)' },
         secrets: { type: 'string', description: 'comma-separated names of secrets the work needs (names only, never values)' },
         ...summaryProp, ...nowProp, ...ctxProps, ...versionProp,
+        stage: { type: 'string', enum: ['building', 'reviewing', 'waiting-ci', 'merging', 'merged'], description: 'where the work stands (a claim sets claimed; pr-open is the board\'s)' },
       },
     },
     run: withId('update'),
+  },
+  {
+    name: 'card_alarm',
+    description: 'Wake yourself later on a card you hold: set (prompt + in "10m"/"2h" or at an ISO time, 1m-24h, ≤3 pending), list, or cancel (alarm). When it rings the board posts the prompt to you as a card message and keeps your claim meanwhile; a user decision on the card rings it early. No secrets in the prompt.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, required: ['id', 'action'],
+      properties: { id: { type: 'string' }, action: { type: 'string', enum: ['set', 'list', 'cancel'] }, prompt: { type: 'string' }, in: { type: 'string' }, at: { type: 'string' }, alarm: { type: 'string', description: 'alarm id (cancel)' } },
+    },
+    run: ({ id, action, alarm, ...o }) => (action === 'list' ? board.alarms(id) : action === 'cancel' ? board.cancelAlarm(id, alarm ?? '') : board.setAlarm(id, o)),
   },
   {
     name: 'claim_task',

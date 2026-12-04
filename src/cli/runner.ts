@@ -15,7 +15,8 @@ import { boardRoot, configFile } from '../lib/config.ts';
 import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.mjs';
 import { cardTouches, countAllOpenPrs, emptyState, pickCards, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
-import { BoardError, handBack, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
+import { BoardError, handBack, resumeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
+import { alarmParker, alarmPollMs, readParked } from '../lib/alarm-park.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
 import { endGroup, type Supervised } from '../lib/supervise.ts';
@@ -30,6 +31,8 @@ const HOME = dasksHome();
 const STATE_DIR = path.join(HOME, 'runner');
 const STATE_FILE = path.join(STATE_DIR, 'state.json');
 const LOCK_FILE = path.join(STATE_DIR, 'lock');
+/** Builds parked on a card alarm (src/lib/alarm-park.ts): claim kept, slot free, resumed when the alarm fires. */
+const PARKED_FILE = path.join(STATE_DIR, 'parked.json');
 const BOARD_TIMEOUT_MS = Number(process.env.DASKS_RUNNER_BOARD_TIMEOUT_MS) || 60_000;
 const ROOT = boardRoot();
 
@@ -130,6 +133,7 @@ function which(cmd: string): string | null {
 }
 
 // ---------- board ----------
+function flowEnvBase(cfg: RunnerConfig): FlowEnv { const { park: _p, ...env } = flowEnv(cfg); return env; }
 function flowEnv(cfg: RunnerConfig): FlowEnv {
   const machine = cfg.machine || machineName();
   const actor = `runner@${machine}`;
@@ -154,7 +158,26 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     rethinks: cfg.rethinks,
     codemap: (repo) => codemap.view(repo),
     liveMs: Number(process.env.DASKS_RUNNER_LIVE_MS ?? 15_000),
+    park: (run, result) => parkerFor(cfg).park(run, result),
   };
+}
+
+/** The card alarm steps of this runner (src/lib/alarm-park.ts): park a build that waits on its alarm, resume it when
+ *  the alarm fires (a free slot permitting), give the card back when the alarm is gone. */
+function parkerFor(cfg: RunnerConfig) {
+  const env = flowEnvBase(cfg);
+  return alarmParker({
+    api: (method, route, body) => env.api(method, route, body), actor: env.actor, machine: env.machine, file: PARKED_FILE, log,
+    live: () => new Set([...working.keys(), ...Object.keys(loadState().running)]),
+    free: () => (stopping || !cfg.enabled ? 0 : Math.max(0, cfg.max_parallel - Object.keys(loadState().running).length)),
+    start: (p, prompt) => {
+      const job = resumeCard(flowEnv(cfg), { card: p.card, record: p.record, session: p.session, prompt, resumes: p.resumes }, cfg, p.title)
+        .catch((e) => log(`${p.card}: resumed run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
+      working.set(p.card, job);
+    },
+    release: async (p, note) => { await settle(env, p.card, p.record, note, false); },
+    exists: (p) => fs.existsSync(p.record.dir),
+  });
 }
 
 /** A card's text (its spec, else the board body) and its answer key's authors (Acceptance tests, Oracle). */
@@ -368,6 +391,9 @@ function status(): void {
   console.log(`backoff: ${bo.length ? bo.map(([t, u]) => `${t} until ${u}`).join('; ') : 'none'}`);
   const held = Object.values(s.held ?? {});
   console.log(`held: ${held.length ? held.join('; ') : 'none'}`);
+  let parked: string;
+  try { parked = readParked(PARKED_FILE).map((p) => `${p.card} (alarm ${p.alarm}, ${p.state}, ${p.resumes} resume(s))`).join('; ') || 'none'; } catch (e: any) { parked = `unreadable: ${oneLine(e.message, 120)}`; }
+  console.log(`parked on a card alarm: ${parked}`);
   const hold = stateHold();
   if (hold) console.log(`STOPPED: ${hold}`);
   console.log(`kit: ${VERSION}${COMMIT ? ` (${COMMIT})` : ''}; self-update ${cfg ? (updateOn(cfg) ? 'on' : 'off') : '?'}${s.update?.note ? `; held: ${s.update.note} (${s.update.at})` : ''}`);
@@ -406,6 +432,17 @@ async function main(): Promise<void> {
     return;
   }
   log(`runner started; board ${boardUrl()}; settings ${runnerConfigFile()}`);
+  // Card alarms: look for fired alarms of parked builds between looks (DASKS_RUNNER_ALARM_MS, 0 = off).
+  const alarmMs = alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS);
+  let alarmBusy = false;   // one alarm pass at a time, however long the board takes
+  const alarms = alarmMs ? setInterval(() => {
+    if (stopping || alarmBusy) return;
+    let cfg: RunnerConfig;
+    try { cfg = runnerConfig(configDoc()); } catch (e: any) { log(`alarm step skipped (${oneLine(e.message, 200)})`); return; }
+    alarmBusy = true;
+    parkerFor(cfg).tick().catch((e) => log(`alarm step failed (${oneLine(e?.message ?? e, 200)})`)).finally(() => { alarmBusy = false; });
+  }, alarmMs) : null;
+  alarms?.unref();
   while (!stopping) {
     try { await look(); } catch (e: any) { log(`look failed: ${e.message}`); }
     const cfg = (() => { try { return runnerConfig(configDoc()); } catch { return null; } })();

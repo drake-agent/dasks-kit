@@ -10,6 +10,12 @@ board body while a card has no spec yet. Needs only python3 (and git + gh for be
   dask begin <card> [--tool T] [--worktree] [--force] [--no-copy]   claim + branch human/<card> from the default branch
                                           (a worktree under .dask/worktrees when --worktree or the checkout is dirty) + prompt
   dask now <card> "<line>"                what you are doing right now, one line ≤120 characters; "" clears it
+  dask stage <card> <stage>               where the work stands: building, reviewing, waiting-ci, merging, merged
+                                          (a claim sets claimed; the board sets pr-open and merged from its own moves)
+  dask alive <card>                       the holder's beat: the claim stays fresh, the stage time does not move
+  dask alarm <card> (--in 10m|2h | --at ISO) "<prompt>"   wake me later: the board posts the prompt to the card's
+                                          holder when it rings and keeps the claim meanwhile (1m to 24h, 3 per card)
+  dask alarms <card>                      the card's alarms;  dask alarm-cancel <card> <id>  cancels a pending one
   dask submit <card> --summary S [--tool T] [--dry-run] [--handoff TEXT]   secret scan (gitleaks, required), push
                                           human/<card>, open a DRAFT PR with gh, card -> review with the PR. Never merges.
   dask review <card> --pr URL [--note T] [--handoff TEXT]   card -> review with the PR (context filled in)
@@ -222,6 +228,37 @@ def cmd_now(a, tool):
     if len(a[1]) > 120 or "\n" in a[1]: die("now is one line of at most 120 characters", 2)
     api("POST", "/api/tasks/" + cid, {"now": a[1]}, tool)
     print("now set on %s: %s" % (cid, a[1]) if a[1].strip() else "now cleared on %s" % cid)
+
+STAGES = ("claimed", "building", "pr-open", "reviewing", "waiting-ci", "merging", "merged")
+
+def cmd_stage(a, tool):
+    if len(a) != 2 or a[1] not in STAGES: die("usage: dask stage <card> <%s>" % "|".join(STAGES), 2)
+    cid = check_id(a[0]); t = api("POST", "/api/tasks/" + cid, {"stage": a[1]}, tool)
+    print("stage of %s: %s" % (cid, t.get("stage") or "-"))
+
+def cmd_alive(a, tool):
+    cid = check_id(a[0]); r = api("POST", "/api/tasks/%s/alive" % cid, {}, tool)
+    print("alive on %s (claim seen %s)" % (cid, r.get("claim_seen") or "-"))
+
+def cmd_alarm(a, tool, when_in, when_at):
+    if len(a) < 2: die('usage: dask alarm <card> (--in 10m | --at <ISO time>) "<prompt>"', 2)
+    if bool(when_in) == bool(when_at): die("give exactly one of --in (10m, 2h) or --at (an ISO time with an offset)", 2)
+    cid = check_id(a[0]); prompt = " ".join(a[1:])
+    if prompt == "-": prompt = sys.stdin.read()
+    body = {"prompt": prompt, **({"in": when_in} if when_in else {"at": when_at})}
+    r = api("POST", "/api/tasks/%s/alarms" % cid, body, tool)
+    print("alarm %s set on %s for %s" % (r["id"], cid, r["at"]))
+    print("end your turn with: RESULT: alarm %s" % r["id"])
+
+def cmd_alarms(a, tool):
+    cid = check_id(a[0]); r = api("GET", "/api/tasks/%s/alarms" % cid, None, tool) or {}
+    for x in r.get("alarms", []): print("  %s  %-7s %s  %s" % (x["id"], x["state"], x["at"][:16], one_line(x["prompt"], 90)))
+    if not r.get("alarms"): print("no alarms on %s" % cid)
+
+def cmd_alarm_cancel(a, tool):
+    if len(a) != 2: die("usage: dask alarm-cancel <card> <alarm id>", 2)
+    cid = check_id(a[0]); api("DELETE", "/api/tasks/%s/alarms/%s" % (cid, urllib.parse.quote(a[1], safe="")), None, tool)
+    print("alarm %s cancelled on %s" % (a[1], cid))
 
 def review_context(t, tool, cid):
     title = t.get("title") or cid
@@ -774,7 +811,7 @@ def cmd_captain_merge(a, method, dry):
             call("POST", "/api/tasks/" + cid, {"note": "captain-merge refused: %s. The merge stays with the human." % reason}, me)
             call("POST", "/api/tasks/%s/messages" % cid, {"text": "Not merged by the captain: %s. This one is yours to decide." % reason, "to": "user", "kind": "heads-up", "request_id": "dask-%s" % uuid.uuid4()}, me)
         print("dask: not merged: %s" % reason, file=sys.stderr); sys.exit(3)
-    call("POST", "/api/tasks/" + cid, {"status": "done", "result": pr, "note": "merged by the captain at %s (%s)" % (sha[:12], why)}, me)
+    call("POST", "/api/tasks/" + cid, {"status": "done", "result": pr, "stage": "merged", "note": "merged by the captain at %s (%s)" % (sha[:12], why)}, me)
     print("merged %s at %s (%s); card done" % (pr, sha[:12], why))
 
 # ---------- main ----------
@@ -806,6 +843,11 @@ def main(argv):
     elif cmd == "claim": cmd_claim(need(1), tool, bool(opts.get("--force")))
     elif cmd == "begin": cmd_begin(need(1), tool, bool(opts.get("--worktree")), bool(opts.get("--force")), copy)
     elif cmd == "now": cmd_now(pos, tool)
+    elif cmd == "stage": cmd_stage(pos, tool)
+    elif cmd == "alive": cmd_alive(need(1), tool)
+    elif cmd == "alarm": cmd_alarm(pos, tool, opts.get("--in"), opts.get("--at"))
+    elif cmd == "alarms": cmd_alarms(need(1), tool)
+    elif cmd == "alarm-cancel": cmd_alarm_cancel(pos, tool)
     elif cmd == "submit": cmd_submit(need(1), tool, opts.get("--summary"), bool(opts.get("--dry-run")), opts.get("--handoff"))
     elif cmd == "review": cmd_finish(need(1), tool, "review", opts.get("--pr"), opts.get("--note"), handoff=opts.get("--handoff"))
     elif cmd == "done": cmd_finish(need(1), tool, "done", opts.get("--pr"), opts.get("--note"), opts.get("--result"), opts.get("--handoff"))

@@ -977,3 +977,6 @@ button.fold-btn[aria-expanded="true"] { background: var(--ds-color-bg-surface-su
 .lv-hunk { color: var(--faint); }
 .lv-diff { margin: 0; padding: var(--ds-space-2); max-height: 280px; overflow: auto; font-family: var(--mono); font-size: var(--ds-type-caption-size);
   background: var(--ds-color-bg-surface-raised); border: 1px solid var(--line-subtle); border-radius: var(--ds-radius-sm); white-space: pre; }
+/* Card stage held too long (stage_stall_min): amber, as a needs-a-look sign. The alarm row stays on one line. */
+.panel .kv .stage-stall { color: var(--ds-color-status-warning-text); font-weight: var(--ds-weight-semibold); }
+.panel .kv dd.alarm-row { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

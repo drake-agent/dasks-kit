@@ -1076,6 +1076,8 @@ function taskPanel(x) {
     ${x.pr_summary ? dt('kv.prsum', esc(x.pr_summary)) : ''}
     ${x.result ? `<dt>${esc(t('kv.result'))}</dt><dd style="white-space:pre-wrap">${foldedText(x.result, `${x.id}|result`)}</dd>` : ''}
     ${x.claimed_by ? dt('kv.claimed', `${esc(x.claimed_by)} · ${stamp(x.claimed_at)} (${esc(agoText(x.claimed_at))})`) : ''}
+    ${x.stage ? dt('kv.stage', `${esc(x.stage)}${x.stage_at ? ` · ${esc(agoText(x.stage_at))}` : ''}${x.stage_stall_min ? ` <span class="stage-stall">${esc(t('stage.stall', { m: x.stage_stall_min, t: x.holder_seen ? agoText(x.holder_seen) : '-' }))}</span>` : ''}`) : ''}
+    <dt data-alarm-dt="${esc(x.id)}" hidden>${esc(t('kv.alarm'))}</dt><dd class="alarm-row" data-alarm="${esc(x.id)}" hidden></dd>
     ${dt('kv.version', esc(x.version ?? 0))}
     ${dt('kv.startedby', `${esc(enumLabel('by', x.started_by))}${x.started_at ? ` · ${stamp(x.started_at)}` : ''}`)}
     ${dt('kv.updated', `${stamp(x.updated)} (${esc(agoText(x.updated))})`)}
@@ -1084,6 +1086,20 @@ function taskPanel(x) {
   <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}"><p class="empty">${esc(t('loading'))}</p></div></section>
   <section><h3>${esc(t('sec.body'))}</h3>${cardLead(x) ? `<p class="lead">${esc(cardLead(x))}</p>` : ''}<pre class="body">${esc(foldLog(x.body).plain)}</pre>${rawToggle(x.body, `${x.id}|body`)}</section>
   <section><h3>${esc(t('sec.addnote'))}</h3><form data-form="note" data-id="${esc(x.id)}"><textarea class="ds-input" name="note" rows="2" placeholder="${esc(t('note.ph'))}"></textarea><div class="actions" style="margin-top:8px"><button class="ds-button" data-variant="secondary" type="submit">${esc(t('note.add'))}</button></div></form></section>`;
+}
+
+/** The card panel's alarm row (GET /api/tasks/:id carries the card's alarms): the next pending one, on one line. */
+function fillAlarm(id, alarms) {
+  const dd = document.querySelector(`[data-alarm="${CSS.escape(id)}"]`), dtEl = document.querySelector(`[data-alarm-dt="${CSS.escape(id)}"]`);
+  if (!dd || !dtEl) return;
+  const pending = alarms.filter((a) => a.state === 'pending');
+  const next = pending[0];
+  dd.hidden = dtEl.hidden = !next;
+  if (!next) { dd.textContent = ''; return; }
+  const local = new Date(next.at);
+  const when = Number.isFinite(local.getTime()) ? `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, '0')}-${String(local.getDate()).padStart(2, '0')} ${String(local.getHours()).padStart(2, '0')}:${String(local.getMinutes()).padStart(2, '0')}` : next.at;
+  dd.textContent = t('alarm.next', { at: when, prompt: next.prompt.replace(/\s+/g, ' ') }) + (pending.length > 1 ? ` ${t('alarm.more', { n: pending.length - 1 })}` : '');
+  dd.title = next.prompt;
 }
 
 // ---------- activity log (GET /api/tasks/:id carries the last 50 entries) ----------
@@ -1095,6 +1111,7 @@ async function fillActivity(id, n = 0) {
     const x = await api(`/api/tasks/${encodeURIComponent(id)}`);
     const acts = (x.activity || []).slice().reverse();
     ACTS.set(id, acts);
+    fillAlarm(id, x.alarms || []);
     if (!el.isConnected) return;
     el.innerHTML = actsHtml(acts, n);
   } catch (e) { el.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
