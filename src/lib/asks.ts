@@ -4,8 +4,8 @@
 //   data/decisions/asks.jsonl      the signed answers (same format and key as the approve/reject ledger, its own file)
 import path from 'node:path';
 import { HttpError, readTask, updateTask, withRepoLock } from './write.ts';
-import { TASK_ID_RE, type SpecReview, type Task } from './schema.ts';
-import { readActivity, TERMINAL } from './collab.ts';
+import { isClosedStatus, TASK_ID_RE, type SpecReview, type Task } from './schema.ts';
+import { readActivity } from './collab.ts';
 import { currentSpec, fieldsAfterSpecWrite, isBlocked, stateOf } from './spec-state.ts';
 import { currentSpecVersion, isoNow, prepareSpecWrite } from './specs.ts';
 import { askScope, askText, choiceOf, choicesOf, EFFECT_LABEL, hasHeader, pickAsk, sameExceptAutoOk, setAutoOk, validateAsk } from '../../public/user-ask.js';
@@ -92,7 +92,7 @@ export function createAsk(root: string, id: string, input: unknown, actor: strin
  *  outcome that carries its ask: src/lib/outcome.ts). `note` must start the write's activity note (askLive finds it). */
 export function planAsk(root: string, t: Task, input: unknown, actor: string, now = new Date()) {
   const id = t.id;
-  if (TERMINAL.includes(t.status)) throw new HttpError(409, `${id} is ${t.status}: nothing to decide`);
+  if (isClosedStatus(t.status)) throw new HttpError(409, `${id} is ${t.status}: nothing to decide`);
   let file: AskFile = readAsks(root, id) ?? { v: 1, card: id, open: null, answered: [] };
   // An ask whose card was moved on by hand (no longer waiting on the user) was never answered: it is closed as superseded.
   if (file.open && !askLive(root, t, file.open))

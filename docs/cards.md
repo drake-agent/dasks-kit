@@ -6,11 +6,54 @@ A card is one Markdown file with YAML front matter in the board's data repo: `da
 Statuses: `todo` → `doing` → `review` or `blocked-on-user` → `done` (or `cancelled`). A claim moves a card to `doing` and
 names its holder; a release gives it back.
 
+## Release
+
+A release (the release route, or the board releasing a quiet runner's card: [fleet.md](fleet.md)) of a `doing` card
+sends it back to `todo`, the ready pool, where the next run resumes the saved work. One exception: when the card's `pr`
+is a GitHub PR that is open and not a draft, the card goes to `review` with its PR, where the PR is already waiting. A
+draft, a closed or merged PR, or a PR the board cannot read (no `gh`, an error, a timeout) sends the card to `todo` as
+before. A link to a PR sub page (`/pull/12/files`, `/commits`) counts as the card's PR everywhere the board reads it; PR
+number 0 does not.
+
+## Notes
+
+New notes go at the end of the card's `## Notes` section (one section, also on a card whose body has CRLF line endings).
+When a write would push the card past its size limit, the oldest notes move to the notes archive
+(`data/notes/<project>/t-<slug>.md`) and the card keeps a `(N older notes: …)` line. The newest 3 notes always stay, and
+so do a `launch_gate` note and the newest claim lock line (`claim: #<job> open|closed`): both are read from the card.
+
 ## Versions
 
 A project can build one milestone at a time: set `version_target` on its goal and the runner starts only that milestone's
 cards. `launch_gate: <milestone>` and `version_gate: <milestone>` lines mark cards that stay out of the version's count.
 See [versions.md](versions.md).
+
+## Milestones
+
+Each goal has milestones, and each milestone a list of `done_criteria`: one checkable sentence each, saying what is true
+when the milestone is done and how it is checked ("Login survives an app restart (e2e login-persist passes)"). A line
+that is empty, a placeholder (`TBD`), only a link or a path, a wish with nothing to check ("is better", "improve UX"), or
+too short (under 12 characters or 3 words) is weak.
+
+- By default (config `"milestones": {"criteria": "warn"}`) weak criteria are a warning, never a refusal: the Home
+  milestones list and the milestone panel show a red "Criteria not checkable" flag, and `GET /api/milestones` and the
+  reply of a milestone write carry `criteria_warnings`.
+- `"criteria": "enforce"` refuses (400, `rule: milestone-criteria`) a milestone that is added, turns `active`, or has its
+  criteria edited while not done, when its criteria are not checkable. Renaming an old milestone or marking it done
+  still works.
+- A build card (kind `impl`) names the criterion it serves with a body line `criterion: 2` (or `criteria: 1, 3`). The
+  milestones view links each criterion to its cards (`met` when they are all done) and lists open build cards that name
+  none (`unlinked`); creating such a card answers with a warning. A card whose body has a `fix:` line needs none.
+
+Add milestones and projects with `POST /api/nodes/<goal>/milestones` and `POST /api/nodes` ([api.md](api.md#writes)),
+MCP `add_milestone`, or `dasks milestone add` / `dasks project add`. `dasks milestones` and MCP `list_milestones` show the
+progress.
+
+## Project field
+
+A card may name the small project it belongs to inside its goal: `project`, one line of 1-60 characters (spaces are
+folded, `""` clears it). It is set on create and update, filtered with `GET /api/tasks?project=…` (MCP `list_tasks`,
+`dasks tasks --project`), listed in `fields=slim`, and shown in the card panel.
 
 ## Context block
 
@@ -86,6 +129,29 @@ A card's `## Done criteria` list (or its spec's `pass_checks:`) becomes check it
 Short notes between the agents on one card (`dask msg`, `dask inbox`, `dask wait`, MCP `card_msg` / `card_inbox` /
 `card_wait`), at most 2 KB, no secrets. They are information only: never an approval, a status change or an
 instruction from you.
+
+## Alarms
+
+An agent holding a card can ask the board to wake it later instead of waiting in its own turn: `dask alarm <card>
+--in 10m "check CI, merge if green"` (or `--at <ISO time>`, MCP `card_alarm`). Only the holder sets one, 1 minute to
+24 hours ahead, at most 3 pending per card, and the prompt (at most 2,000 bytes) may hold no secret. When it rings the
+board posts the prompt to the holder as a card message (`alarm <id>: <prompt>`) and renews the claim. While an alarm is
+pending, and for `alarms.grace_minutes` (default 15) after its time, the holder's claim does not go stale, and
+`/api/claims/dead` leaves the card out. An alarm whose card closed or changed holder is dropped with a note. A
+decision you make on the card (approve, reject, an answer to its question) rings the holder's pending alarms at once,
+without writing the card. The card panel shows the next pending alarm. The runner parks a build that waits on an
+alarm and resumes it when it rings ([runner.md](runner.md#waiting-on-a-card-alarm)).
+
+## Stage
+
+`stage` says where a card's work stands: `claimed`, `building`, `pr-open`, `reviewing`, `waiting-ci`, `merging`,
+`merged`. A claim sets `claimed`; the holder moves the work stages (`dask stage <card> <stage>`, the runner does it for
+its builds); anyone may say `merged`. The board sets `pr-open` when a card moves to review with a PR, and on any move to
+done sets `merged` when it saw the PR merged, else clears the stage; todo and cancelled clear it. `stage_at` and
+`stage_by` are stamped by the board and move only when the stage changes. `dask alive <card>` (`POST
+/api/tasks/<id>/alive`) is the holder's beat: the claim stays fresh and the stage time does not move, so a session alive
+but stuck still shows. A claimed doing or review card in one stage longer than `stage.stall_min` (default 60 minutes)
+carries `stage_stall_min`, shown amber in the card panel with the holder's last sign of life.
 
 ## Now line
 

@@ -73,6 +73,20 @@ export async function saveWork(o: SaveInput): Promise<string> {
   try { return await save(o); } catch (e: any) { return `Work not saved: ${said(e.message)}.`; }
 }
 
+/** A run that lost its card keeps its uncommitted files on this Mac and pushes nothing: the branch belongs to the run
+ *  that holds the card now. The worktree is set aside (setAside) when it has any change, or when git cannot say.
+ *  Committed work stays on the local branch as always. safe: the card worktree may now be removed (nothing to keep, or
+ *  it moved aside); otherwise it must stay where it is. Never throws. */
+export async function keepLocal(repo: string, dir: string, machine: string): Promise<{ note: string; safe: boolean }> {
+  try {
+    if (!fs.existsSync(dir)) return { note: '', safe: true };
+    const st = await git(dir, ['status', '--porcelain=v1', '--untracked-files=all']);
+    if (st.code === 0 && !st.out.trim()) return { note: '', safe: true };
+    const note = await setAside(repo, dir, machine);
+    return { note, safe: !fs.existsSync(dir) };
+  } catch (e: any) { return { note: `Work not kept: ${said(e.message)}.`, safe: !fs.existsSync(dir) }; }
+}
+
 /** Files the WIP commit did not take stay on this Mac: the worktree moves aside, off the branch, so removing the card's
  *  worktree cannot delete them and the next run can still check the branch out. Answers the sentence for the note. */
 async function setAside(repo: string, dir: string, machine: string): Promise<string> {

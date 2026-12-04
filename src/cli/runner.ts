@@ -13,15 +13,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardRoot, configFile } from '../lib/config.ts';
 import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.mjs';
-import { cardTouches, countAllOpenPrs, emptyState, pickCards, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
+import { cardTouches, countAllOpenPrs, emptyState, isMainFix, parkStatus, pickCards, readParkKey, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
-import { BoardError, handBack, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
+import { BoardError, FENCED, handBack, resumeCard, routeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
+import { alarmParker, alarmPollMs, parkedCards, parkedRunFor, readParked } from '../lib/alarm-park.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
 import { endGroup, type Supervised } from '../lib/supervise.ts';
 import { secretGate } from '../lib/secret-gate.ts';
 import { versionHolds } from '../lib/version-mode.ts';
-import { applyUpdate, mayUpdate, planUpdate } from '../lib/self-update.ts';
+import { applyUpdate, boardDbCopy, mayUpdate, planUpdate } from '../lib/self-update.ts';
 import { codemapCache } from '../lib/codemap/map.ts';
 import { execFileSync, spawn } from 'node:child_process';
 
@@ -30,6 +31,8 @@ const HOME = dasksHome();
 const STATE_DIR = path.join(HOME, 'runner');
 const STATE_FILE = path.join(STATE_DIR, 'state.json');
 const LOCK_FILE = path.join(STATE_DIR, 'lock');
+/** Builds parked on a card alarm (src/lib/alarm-park.ts): claim kept, slot free, resumed when the alarm fires. */
+const PARKED_FILE = path.join(STATE_DIR, 'parked.json');
 const BOARD_TIMEOUT_MS = Number(process.env.DASKS_RUNNER_BOARD_TIMEOUT_MS) || 60_000;
 const ROOT = boardRoot();
 
@@ -130,6 +133,7 @@ function which(cmd: string): string | null {
 }
 
 // ---------- board ----------
+function flowEnvBase(cfg: RunnerConfig): FlowEnv { const { park: _p, ...env } = flowEnv(cfg); return env; }
 function flowEnv(cfg: RunnerConfig): FlowEnv {
   const machine = cfg.machine || machineName();
   const actor = `runner@${machine}`;
@@ -138,10 +142,14 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     kit: KIT, runsDir: path.join(HOME, 'runs'), worktreesDir: path.join(HOME, 'worktrees'), machine, actor, boardUrl: url,
     agentEnv: { DASKS_URL: url, DASKS_MACHINE: machine },
     api: async (method, route, body, as) => {
+      // A write to a card this runner works names the card's run (X-Dasks-Run, docs/api.md "Run fencing").
+      const card = method !== 'GET' ? routeCard(route) : '';
+      const run = card ? String(loadState().running[card]?.run_id ?? '') || parkedRunFor(route, parkedRun(card)) : '';
       // A board that stops answering must not hold up the look or the heartbeat forever.
-      const r = await fetch(url + route, { method, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS), headers: { 'X-Dasks-Actor': as ?? actor, ...authHeader(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const r = await fetch(url + route, { method, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS), headers: { 'X-Dasks-Actor': as ?? actor, ...authHeader(), ...(run ? { 'X-Dasks-Run': run } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
       const text = await r.text();
       let j: any = text; try { j = JSON.parse(text); } catch { /* text */ }
+      if (run && r.status === 409 && j?.rule === 'stale-run') fenceRun(card, run);
       if (!r.ok) throw new BoardError(r.status, `${method} ${route} -> ${r.status} ${oneLine(j?.error ?? text, 300)}${j?.reasons ? ': ' + oneLine(j.reasons.join('; '), 500) : ''}`, j);
       return j;
     },
@@ -154,7 +162,45 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     rethinks: cfg.rethinks,
     codemap: (repo) => codemap.view(repo),
     liveMs: Number(process.env.DASKS_RUNNER_LIVE_MS ?? 15_000),
+    fenced: (_card, runId) => fencedRuns.has(runId),
+    // A build parks on its card alarm only while this runner looks for fired alarms (the loop mode; not --once, not
+    // DASKS_RUNNER_ALARM_MS=0).
+    ...(alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS) && !onceMode ? { park: (run: Parameters<NonNullable<FlowEnv['park']>>[0], result: string) => parkerFor(cfg).park(run, result) } : {}),
   };
+}
+
+/** Runs the board fenced off (a write of theirs answered 409 stale-run): their agent is stopped and the run ends
+ *  without pushing or handing back (run-flow.ts fencedStop). Keyed by run id, so a later claim of the card starts clean. */
+const fencedRuns = new Set<string>();
+function fenceRun(card: string, run: string): void {
+  if (fencedRuns.has(run)) return;
+  fencedRuns.add(run);
+  log(`${card}: run ${run} is fenced off (another run claimed the card); stopping it`);
+  active.get(card)?.stop(FENCED);
+}
+
+/** The run of a card parked here on its alarm ('' when none): its ack, alive beat and release name that run too. */
+function parkedRun(card: string): string {
+  try { return String(readParked(PARKED_FILE).find((p) => p.card === card)?.record.run_id ?? ''); } catch { return ''; }
+}
+
+/** The card alarm steps of this runner (src/lib/alarm-park.ts): park a build that waits on its alarm, resume it when
+ *  the alarm fires (a free slot permitting), give the card back when the alarm is gone. This park (parked.json) is apart
+ *  from the skipped-run park in the runner state: neither reads nor clears the other. */
+function parkerFor(cfg: RunnerConfig) {
+  const env = flowEnvBase(cfg);
+  return alarmParker({
+    api: (method, route, body) => env.api(method, route, body), actor: env.actor, machine: env.machine, file: PARKED_FILE, log,
+    live: () => new Set([...working.keys(), ...Object.keys(loadState().running)]),
+    free: () => (stopping || !cfg.enabled ? 0 : Math.max(0, cfg.max_parallel - Object.keys(loadState().running).length)),
+    start: (p, prompt) => {
+      const job = resumeCard(flowEnv(cfg), { card: p.card, record: p.record, session: p.session, prompt, resumes: p.resumes }, cfg, p.title)
+        .catch((e) => log(`${p.card}: resumed run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
+      working.set(p.card, job);
+    },
+    release: async (p, note) => { await settle(env, p.card, p.record, note, false); },
+    exists: (p) => fs.existsSync(p.record.dir),
+  });
 }
 
 /** A card's text (its spec, else the board body) and its answer key's authors (Acceptance tests, Oracle). */
@@ -174,7 +220,10 @@ async function cardText(env: FlowEnv, id: string): Promise<string> {
 const active = new Map<string, Supervised>();
 const working = new Map<string, Promise<void>>();
 const lastSkip = new Map<string, string>();
+let fixSpecSaid = false;
 let stopping = false;
+/** `--once`: no alarm poll runs, so no build is parked on its alarm. */
+let onceMode = false;
 let disabledSaid = false;
 let holdSaid = '';
 
@@ -234,6 +283,7 @@ async function look(): Promise<void> {
   // The whole queue (open, unclaimed, deps done): ready specs are built, the rest may get a spec (runner.spec).
   const queue: any[] = (await env.api('GET', '/api/ready?all=1')).ready ?? [];
   const ready = queue.filter((r) => r.spec_state === 'ready');
+  const parked = await checkParks(env, new Set(queue.map((r) => String(r.id))));
   const tools = new Set<Tool>((['claude', 'codex'] as Tool[]).filter((t) => which(t)));
   const cands: Candidate[] = [];
   const titles = new Map<string, string>();
@@ -241,7 +291,8 @@ async function look(): Promise<void> {
     titles.set(r.id, r.title ?? '');
     const eligible = (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal);
     const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [] };
-    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches: eligible ? cardTouches(info.text) : [] });
+    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches: eligible ? cardTouches(info.text) : [],
+      ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}) });
   }
   const specQueue = cfg.spec ? queue.filter((r) => (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal)) : [];
   const held = await prFirst(cfg, [...cands, ...specQueue.map((r) => ({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, touches: [] }))], repos);
@@ -251,7 +302,12 @@ async function look(): Promise<void> {
   const now = new Date();
   for (const [tool, until] of Object.entries(state.backoff)) if (until && Date.parse(until) <= now.getTime()) delete state.backoff[tool as Tool];
   const running = Object.entries(state.running).map(([card, r]) => ({ card, tool: r.tool, repo: r.repo, touches: r.touches }));
-  const { picked, skipped } = pickCards({ ready: cands, running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine });
+  // A red main's fix card still waiting for its spec takes the next free slot: no other build starts this look.
+  const fixSpecWaits = cfg.spec && queue.some((r) => isMainFix(r) && (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal));
+  if (fixSpecWaits !== fixSpecSaid) { if (fixSpecWaits) log('a red main\'s fix card waits for its spec: only fix cards start until it has one'); fixSpecSaid = fixSpecWaits; }
+  // A card parked here on its alarm is never started again as a new run (it would take over its worktree).
+  const alarmParked = parkedCards(PARKED_FILE);
+  const { picked, skipped } = pickCards({ ready: (fixSpecWaits ? cands.filter((c) => c.main_fix) : cands).filter((c) => !alarmParked.has(c.id)), running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine });
   for (const s of skipped) if (lastSkip.get(s.card) !== s.why) { lastSkip.set(s.card, s.why); log(`${s.card}: skipped: ${s.why}`); }
   let started = 0;
   for (const p of picked) {
@@ -264,10 +320,12 @@ async function look(): Promise<void> {
     working.set(p.card, job);
   }
   // The spec pass: only when no ready card started this look (docs/specs.md).
-  if (!cfg.spec || started > 0 || !specQueue.length) return;
+  // A red main's fix card gets its spec written even in a look that started builds, so a busy queue never holds it.
+  const specNow = started > 0 ? specQueue.filter((r) => isMainFix(r)) : specQueue;
+  if (!cfg.spec || !specNow.length) return;
   const families = familiesOf(doc);
   const specCands: SpecCandidate[] = [];
-  for (const r of specQueue) {
+  for (const r of specNow) {
     let reviewed = false, authorFamily: string | null = null, hash = '';
     try {
       const t = await env.api('GET', `/api/tasks/${r.id}?log=0`);
@@ -281,7 +339,7 @@ async function look(): Promise<void> {
     } catch { continue; }
     const failed = state.spec_failures?.[r.id];
     titles.set(r.id, r.title ?? '');
-    specCands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, reviewed, authorFamily, hash, failures: failed && failed.hash === hash ? failed.count : 0, milestone: r.milestone, version_target: r.version_target });
+    specCands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, reviewed, authorFamily, hash, failures: failed && failed.hash === hash ? failed.count : 0, milestone: r.milestone, version_target: r.version_target, ...(isMainFix(r) ? { main_fix: true } : {}) });
   }
   const after = loadState();
   const toolFamily = { claude: familyOf(`claude@${env.machine}`, families), codex: familyOf(`codex@${env.machine}`, families) };
@@ -293,6 +351,26 @@ async function look(): Promise<void> {
     const job = runSpecCard(senv, p, cfg, titles.get(p.card) ?? '').catch((e) => log(`${p.card}: spec run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
     working.set(p.card, job);
   }
+}
+
+/** Parked cards (a run that ended `RESULT: skipped`, src/lib/run-flow.ts parkSkipped) that are still unchanged, with
+ *  why. A card that changed is unparked and logged; a park the board could not key yet is keyed now; a park whose card
+ *  is out of the open queue is kept, and dropped after a week. */
+async function checkParks(env: FlowEnv, open: Set<string>): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const parks = loadState().parked ?? {};
+  for (const [card, p] of Object.entries(parks)) {
+    // A park never keyed (the board was down) of a card that never came back (done elsewhere) goes after a week.
+    // Out of the open queue (another runner holds it, or it closed): kept, so a claim and release by another runner
+    // that skips it too do not unpark it; dropped after a week.
+    if (!open.has(card)) { if (!(Date.now() - Date.parse(p.at) < 7 * 86400_000)) update((s) => { delete s.parked?.[card]; }); else out.set(card, p.why); continue; }
+    const key = await readParkKey(env.api, card, p.at);
+    const st = key === 'changed' ? 'changed' : parkStatus(p, key);
+    if (st === 'changed') { update((s) => { delete s.parked?.[card]; }); lastSkip.delete(card); log(`${card}: unparked: the card changed`); continue; }
+    if (st === 'pending' && key) update((s) => { if (s.parked?.[card]) s.parked[card].key = key!; });
+    out.set(card, p.why);
+  }
+  return out;
 }
 
 /** config.json `families` (actor or prefix* → model family), {} when absent or malformed (the board checks it). */
@@ -327,7 +405,13 @@ async function selfUpdate(cfg: RunnerConfig): Promise<boolean> {
   if (!mayUpdate({ update: cfg.update, joined: joined(), busy: busy(), stopping })) return false; // a card started while git fetched
   log(`self-update: ${plan.reason}; updating`);
   const npm = [path.join(path.dirname(process.execPath), 'npm'), which('npm')].find((p) => p && fs.existsSync(p)) ?? 'npm';
-  const r = await applyUpdate(KIT, plan, npm);
+  // A board in the SQLite store on this Mac: a checked copy of its db before the kit moves (docs/storage.md).
+  const beforeMove = () => {
+    const c = boardDbCopy(ROOT);
+    if (c.copy) log(`self-update: board db copied to ${c.copy} (integrity_check ok)`);
+    return c.error ? `the board db copy before the update failed (${c.error})` : null;
+  };
+  const r = await applyUpdate(KIT, plan, npm, undefined, { beforeMove });
   if (!r.ok) { if (r.stuck) updateStuck = r.reason; note(`update failed: ${r.reason}`); return false; }
   note('');
   log(`self-update: ${r.reason}; restarting`);
@@ -368,6 +452,9 @@ function status(): void {
   console.log(`backoff: ${bo.length ? bo.map(([t, u]) => `${t} until ${u}`).join('; ') : 'none'}`);
   const held = Object.values(s.held ?? {});
   console.log(`held: ${held.length ? held.join('; ') : 'none'}`);
+  let parked: string;
+  try { parked = readParked(PARKED_FILE).map((p) => `${p.card} (alarm ${p.alarm}, ${p.state}, ${p.resumes} resume(s))`).join('; ') || 'none'; } catch (e: any) { parked = `unreadable: ${oneLine(e.message, 120)}`; }
+  console.log(`parked on a card alarm: ${parked}`);
   const hold = stateHold();
   if (hold) console.log(`STOPPED: ${hold}`);
   console.log(`kit: ${VERSION}${COMMIT ? ` (${COMMIT})` : ''}; self-update ${cfg ? (updateOn(cfg) ? 'on' : 'off') : '?'}${s.update?.note ? `; held: ${s.update.note} (${s.update.at})` : ''}`);
@@ -400,12 +487,24 @@ async function main(): Promise<void> {
   const beats = setInterval(() => { void heartbeat(); }, Number(process.env.DASKS_HEARTBEAT_MS) || 60_000);
   beats.unref();
   if (argv.includes('--once')) {
+    onceMode = true;
     await look();
     await Promise.all([...working.values()]);
     clearInterval(beats);
     return;
   }
   log(`runner started; board ${boardUrl()}; settings ${runnerConfigFile()}`);
+  // Card alarms: look for fired alarms of parked builds between looks (DASKS_RUNNER_ALARM_MS, 0 = off).
+  const alarmMs = alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS);
+  let alarmBusy = false;   // one alarm pass at a time, however long the board takes
+  const alarms = alarmMs ? setInterval(() => {
+    if (stopping || alarmBusy) return;
+    let cfg: RunnerConfig;
+    try { cfg = runnerConfig(configDoc()); } catch (e: any) { log(`alarm step skipped (${oneLine(e.message, 200)})`); return; }
+    alarmBusy = true;
+    parkerFor(cfg).tick().catch((e) => log(`alarm step failed (${oneLine(e?.message ?? e, 200)})`)).finally(() => { alarmBusy = false; });
+  }, alarmMs) : null;
+  alarms?.unref();
   while (!stopping) {
     try { await look(); } catch (e: any) { log(`look failed: ${e.message}`); }
     const cfg = (() => { try { return runnerConfig(configDoc()); } catch { return null; } })();

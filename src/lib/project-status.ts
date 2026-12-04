@@ -1,8 +1,8 @@
 // Project status (docs/api.md#project-status): where each project stands, read-only. Counts by status, what is in
 // progress, what is blocked and on whom, what finished lately, and the version's progress when version mode is on.
 // Pure: the server hands in the board, the stuck report and when each done card closed. No file read, no write.
-import type { Board, Goal, Task } from './schema.ts';
-import { CLOSED, depsOf, taskAgeHours } from './ready.ts';
+import { type Board, type Goal, isClosedStatus, localeOrder, type Task } from './schema.ts';
+import { depsOf, taskAgeHours } from './ready.ts';
 import type { StuckItem, StuckReason, StuckReport } from './stuck.ts';
 import { versionStatus } from './version-mode.ts';
 
@@ -58,21 +58,41 @@ function waitsOn(i: StuckItem, t: Task): string[] {
   }
 }
 
+/** What every project's status reads from the whole board, built once per board and stuck report (the overview reads
+ *  it for each project): cards by project, each card's status, the stuck items by project, the cards listed as waiting
+ *  on a person. */
+interface BoardIndex { byGoal: Map<string, Task[]>; statusOf: Map<string, string>; stuckByGoal: Map<string, StuckItem[]>; listed: Set<string> }
+const indexMemo = new WeakMap<readonly Task[], { items: readonly StuckItem[]; index: BoardIndex }>();
+function boardIndex(inp: StatusInput): BoardIndex {
+  const hit = indexMemo.get(inp.board.tasks);
+  if (hit && hit.items === inp.stuck.items) return hit.index;
+  const byGoal = new Map<string, Task[]>(), statusOf = new Map<string, string>(), stuckByGoal = new Map<string, StuckItem[]>();
+  for (const t of inp.board.tasks) {
+    let l = byGoal.get(t.goal); if (!l) byGoal.set(t.goal, l = []); l.push(t);
+    statusOf.set(t.id, t.status); // a duplicate id: the last one wins, as in new Map(entries)
+  }
+  for (const i of inp.stuck.items) { let l = stuckByGoal.get(i.goal); if (!l) stuckByGoal.set(i.goal, l = []); l.push(i); }
+  const index = { byGoal, statusOf, stuckByGoal, listed: new Set(inp.stuck.items.filter((i) => i.reason === 'blocked-user').map((i) => i.id)) };
+  indexMemo.set(inp.board.tasks, { items: inp.stuck.items, index });
+  return index;
+}
+
 /** One project's status. Throws on an unknown project. */
 export function projectStatus(app: string, inp: StatusInput): ProjectStatus {
   const g = inp.board.goals.find((x) => x.id === app);
   if (!g) throw new Error(`no project "${app}"`);
-  const tasks = inp.board.tasks.filter((t) => t.goal === app);
+  const idx = boardIndex(inp);
+  const tasks = idx.byGoal.get(app) ?? [];
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const card = (t: Task): StatusCard => ({ id: t.id, title: t.title, status: t.status });
 
   const counts = { todo: 0, doing: 0, review: 0, 'blocked-on-user': 0, done: 0, cancelled: 0, open: 0 };
   for (const t of tasks) {
     if (t.status in counts) counts[t.status as typeof COUNTED[number]]++;
-    if (!CLOSED.has(t.status)) counts.open++;
+    if (!isClosedStatus(t.status)) counts.open++;
   }
 
-  const vs = versionStatus(g, inp.board.tasks);
+  const vs = versionStatus(g, tasks); // it reads only the goal's own cards
   const version = vs ? {
     milestone: vs.milestone, title: g.milestones.find((m) => m.id === vs.milestone)?.title || vs.milestone,
     done: vs.done, total: vs.total, open: vs.open, pct: vs.total ? Math.round((vs.done / vs.total) * 100) : 0, ready: vs.ready, gate_card: vs.gate_card,
@@ -80,41 +100,42 @@ export function projectStatus(app: string, inp: StatusInput): ProjectStatus {
 
   const active = tasks.filter((t) => t.status === 'doing' || t.status === 'review')
     .map((t) => ({ ...card(t), claimed_by: t.claimed_by ?? '', now: t.now ?? '', age_hours: hours(t.status === 'doing' ? startedHours(t, inp.now) : taskAgeHours(t, inp.now)) }))
-    .sort((a, b) => (a.status === b.status ? 0 : a.status === 'doing' ? -1 : 1) || b.age_hours - a.age_hours || a.id.localeCompare(b.id));
+    .sort((a, b) => (a.status === b.status ? 0 : a.status === 'doing' ? -1 : 1) || b.age_hours - a.age_hours || localeOrder(a.id, b.id));
 
   // A missing dependency old enough for the ready queue to ignore (all of them direct and ignored) blocks nothing; the
   // card still waits on any open dependency it has.
   const ignored = (i: StuckItem) => i.reason === 'dep-missing' && i.missing.every((d) => i.missing_ignored.includes(d));
-  const stuck = inp.stuck.items.filter((i) => i.goal === app && BLOCKING.has(i.reason) && byId.has(i.id));
-  const listed = new Set(inp.stuck.items.filter((i) => i.reason === 'blocked-user').map((i) => i.id));
-  const statusOf = new Map(inp.board.tasks.map((t) => [t.id, t.status]));
+  const stuck = (idx.stuckByGoal.get(app) ?? []).filter((i) => BLOCKING.has(i.reason) && byId.has(i.id));
+  const { listed, statusOf } = idx;
   const rows: ProjectStatus['blocked'] = stuck.flatMap((i) => {
     const t = byId.get(i.id)!;
     if (ignored(i)) {
-      const open = depsOf(t).filter((d) => statusOf.has(d) && !CLOSED.has(statusOf.get(d)!));
+      const open = depsOf(t).filter((d) => statusOf.has(d) && !isClosedStatus(statusOf.get(d)!));
       return open.length ? [{ ...card(t), reason: 'dep-open' as const, on: open, age_hours: hours(i.age_hours) }] : [];
     }
     const ask = i.reason === 'blocked-user' ? firstLine(t.needs_user) : '';
     return [{ ...card(t), reason: i.reason, on: waitsOn(i, t), ...(ask ? { ask } : {}), age_hours: hours(i.age_hours) }];
   });
+  const rowAt = new Map<string, number>();
+  rows.forEach((r, i) => { if (!rowAt.has(r.id)) rowAt.set(r.id, i); }); // the first row of a card, as findIndex finds it
   for (const t of tasks) {
-    if (CLOSED.has(t.status) || listed.has(t.id)) continue;
+    if (isClosedStatus(t.status) || listed.has(t.id)) continue;
     const cancelled = depsOf(t).filter((d) => statusOf.get(d) === 'cancelled');
     if (!cancelled.length) continue;
     const row = { ...card(t), reason: 'dep-cancelled' as const, on: cancelled, age_hours: hours(taskAgeHours(t, inp.now)) };
-    const at = rows.findIndex((r) => r.id === t.id);
-    if (at < 0) rows.push(row); else rows[at] = row;
+    const at = rowAt.get(t.id);
+    if (at === undefined) { rowAt.set(t.id, rows.length); rows.push(row); } else rows[at] = row;
   }
   const blocked_counts: Partial<Record<BlockReason, number>> = {};
   for (const r of rows) blocked_counts[r.reason] = (blocked_counts[r.reason] ?? 0) + 1;
-  const blocked = rows.sort((a, b) => Number(b.reason === 'blocked-user') - Number(a.reason === 'blocked-user') || b.age_hours - a.age_hours || a.id.localeCompare(b.id));
+  const blocked = rows.sort((a, b) => Number(b.reason === 'blocked-user') - Number(a.reason === 'blocked-user') || b.age_hours - a.age_hours || localeOrder(a.id, b.id));
 
   const since = inp.now.getTime() - RECENT_DAYS * 86_400_000;
   // `updated` moves with every write, so a card not updated in the window cannot have closed in it.
   const done = tasks.filter((t) => t.status === 'done' && Date.parse(t.updated) >= since)
     .map((t) => ({ ...card(t), done_at: (inp.doneAt ? inp.doneAt(t) : null) ?? t.updated }))
     .filter((d) => Date.parse(d.done_at) >= since)
-    .sort((a, b) => Date.parse(b.done_at) - Date.parse(a.done_at) || a.id.localeCompare(b.id));
+    .sort((a, b) => Date.parse(b.done_at) - Date.parse(a.done_at) || localeOrder(a.id, b.id));
 
   const C = STATUS_CAPS;
   return {

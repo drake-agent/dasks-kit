@@ -124,7 +124,8 @@ build2           idle  last seen 2026-11-03 10:42:31  slots 1  claude  -  v1.0.0
 BEHIND: that Mac's kit commit is older than the board's own kit (an ancestor of it). The board page has the same list
 under More → Fleet. A machine with no heartbeat for `fleet.dead_min` minutes (config,
 default 15) is **quiet**: the board releases every card its runner (`runner@<machine>`) still holds in doing, with a note
-on the card, so another Mac can take it. If another Mac took it, a runner that comes back finds the card on another run
+on the card, so another Mac can take it (a card whose PR is open and not a draft goes to review instead:
+[cards.md](cards.md#release)). If another Mac took it, a runner that comes back finds the card on another run
 and leaves it alone. Cards claimed by interactive sessions are never released this way.
 
 | Route | What |

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { authHeader, client } from '../mcp/board-client.mjs';
-import { boardUrl } from '../src/lib/connection.mjs';
+import { boardUrl, runHeader } from '../src/lib/connection.mjs';
 
 const [command, card, ...rest] = process.argv.slice(2);
 const usage = 'dasks-outcome stuck [--json]\ndasks-outcome outcome <card> <state> --note "one line" --evidence <path-or-PR> [--job <id>] [--run-id <id>] [--attempt <N>] [--handoff-file F] [--cause quota|rate-limit]\ndasks-outcome outcome-or-fail <card> --job <id> --log <path> [--cause quota|rate-limit]';
@@ -15,7 +15,9 @@ async function main() {
   }
   if (!['outcome', 'outcome-or-fail'].includes(command) || !card) throw new Error(usage);
   const state = command === 'outcome' ? rest.shift() : undefined;
-  const body = { ...(state ? { state } : {}), evidence: [], ...(process.env.DASKS_RUN_ID ? { run_id: process.env.DASKS_RUN_ID } : {}), ...(process.env.DASKS_ATTEMPT ? { attempt: Number(process.env.DASKS_ATTEMPT) } : {}) };
+  // The run in the environment belongs to DASKS_RUN_CARD when the runner set one: another card's outcome does not carry it.
+  const ownRun = !process.env.DASKS_RUN_CARD || process.env.DASKS_RUN_CARD === card;
+  const body = { ...(state ? { state } : {}), evidence: [], ...(ownRun && process.env.DASKS_RUN_ID ? { run_id: process.env.DASKS_RUN_ID } : {}), ...(ownRun && process.env.DASKS_ATTEMPT ? { attempt: Number(process.env.DASKS_ATTEMPT) } : {}) };
   for (let i = 0; i < rest.length; i += 2) {
     const option = rest[i]; const value = rest[i + 1];
     if (value === undefined || value.startsWith('--')) throw new Error(`missing value for ${option}`);
@@ -35,7 +37,7 @@ async function main() {
   const base = boardUrl();
   const auth = authHeader();
   let response;
-  try { response = await fetch(`${base}/api/tasks/${encodeURIComponent(card)}/${command}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': process.env.DASKS_ACTOR || 'dasks-cli', ...auth }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) }); }
+  try { response = await fetch(`${base}/api/tasks/${encodeURIComponent(card)}/${command}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': process.env.DASKS_ACTOR || 'dasks-cli', ...auth, ...runHeader('POST', `/api/tasks/${encodeURIComponent(card)}/${command}`) }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) }); }
   catch { throw new Error('Dasks API request failed'); }
   const text = await response.text();
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${text}`);

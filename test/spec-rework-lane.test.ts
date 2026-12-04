@@ -80,3 +80,39 @@ test('spec-rework lane: left only when the spec turns ready (spec PUT, review, u
     assert.equal(t.spec_state, 'ready');
   } finally { await s.stop(); cleanup(); }
 });
+
+test('a capped card sent to spec-rework is claimable again once its rewritten spec turns ready: a new reset epoch', async () => {
+  // Hands-off sends a card at retry_cap to its spec stage (todo, lane spec-rework). Leaving the lane on a ready spec while
+  // the failed runs still counted left a card in the ready queue that every claim refused (409 retry-cap).
+  const { root, cleanup } = tempRepo([task({ id: 'beta.t-cap', status: 'doing' as any, lane: 'claude', next_owner: 'beta-lead' }), task({ id: 'beta.t-free', ...RW })]);
+  const s = await serve(root, {}, undefined, { hands_off: { enabled: true } });
+  try {
+    const call = async (method: string, route: string, body: unknown, actor: string) => {
+      const r = await fetch(s.url + route, { method, headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actor }, body: JSON.stringify(body) });
+      return { status: r.status, text: await r.text() };
+    };
+    const get = async (id: string) => (await fetch(`${s.url}/api/tasks/${id}`)).json() as Promise<any>;
+    for (const j of ['j1', 'j2']) {
+      if ((await get('beta.t-cap')).status !== 'doing') assert.equal((await call('POST', '/api/tasks/beta.t-cap', { status: 'doing' }, 'job-runner')).status, 200);
+      const o = await call('POST', '/api/tasks/beta.t-cap/outcome', { state: 'failed', note: 'tests failed', job: j }, 'job-runner');
+      assert.equal(o.status, 200, o.text);
+    }
+    let t = await get('beta.t-cap');
+    assert.deepEqual([t.status, t.lane], ['todo', 'spec-rework'], 'capped: back to its spec stage');
+    assert.equal((await call('POST', '/api/tasks/beta.t-cap/claim', { who: 'job-runner' }, 'job-runner')).status, 409, 'capped');
+    const epoch = Number(t.reset_epoch || 0);
+    assert.equal((await call('PUT', '/api/tasks/beta.t-cap/spec', { text: card('beta.t-cap'), expected_spec_version: 0 }, A)).status, 200);
+    assert.equal((await get('beta.t-cap')).reset_epoch ?? '', t.reset_epoch ?? '', 'a draft is no reset');
+    const rv = await call('POST', '/api/tasks/beta.t-cap/spec/review', { spec_version: 1, verdict: 'pass' }, C);
+    assert.equal(rv.status, 200, rv.text);
+    t = await get('beta.t-cap');
+    assert.deepEqual([t.lane, t.spec_state, Number(t.reset_epoch)], ['none', 'ready', epoch + 1], 'ready: lane left and a new epoch');
+    const cl = await call('POST', '/api/tasks/beta.t-cap/claim', { who: 'job-runner' }, 'job-runner');
+    assert.equal(cl.status, 200, cl.text);
+    // A spec-rework card that is not capped keeps its epoch.
+    assert.equal((await call('PUT', '/api/tasks/beta.t-free/spec', { text: card('beta.t-free'), expected_spec_version: 0 }, A)).status, 200);
+    assert.equal((await call('POST', '/api/tasks/beta.t-free/spec/review', { spec_version: 1, verdict: 'pass' }, C)).status, 200);
+    t = await get('beta.t-free');
+    assert.deepEqual([t.lane, t.reset_epoch ?? ''], ['none', ''], 'not capped: no reset');
+  } finally { await s.stop(); cleanup(); }
+});

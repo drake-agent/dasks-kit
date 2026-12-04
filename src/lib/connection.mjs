@@ -76,3 +76,16 @@ export function machineName() {
   const clean = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 16);
   return clean(process.env.DASKS_MACHINE) || clean(readClient().machine) || clean(os.hostname().split('.')[0]) || 'local';
 }
+
+/** The run header an agent sends on its own card writes (docs/api.md "Run fencing"): {'X-Dasks-Run': DASKS_RUN_ID} for a
+ *  write (not GET) to /api/tasks/<DASKS_RUN_CARD> or anything under it, else {}. A write to any other card names no run,
+ *  so an agent's note on another card is never fenced by its own run. Both variables come from the runner.
+ *  @returns {Record<string, string>} */
+export function runHeader(method, path, env = process.env) {
+  const run = String(env.DASKS_RUN_ID ?? '').trim(), card = String(env.DASKS_RUN_CARD ?? '').trim();
+  if (!run || !card || String(method).toUpperCase() === 'GET') return {};
+  const m = /^\/api\/tasks\/([^/?#]+)(?:[/?#]|$)/.exec(String(path));
+  let id = '';
+  try { id = m ? decodeURIComponent(m[1]) : ''; } catch { return {}; }
+  return id === card ? { 'X-Dasks-Run': run } : {};
+}

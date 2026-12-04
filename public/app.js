@@ -618,6 +618,25 @@ function progressSection() {
     : `<div class="ds-empty" data-variant="list"><p class="ds-empty-desc">${esc(t('prog.none'))}</p></div>`;
   return `<section class="prog"><div class="sec-head"><h2 class="sec-title">${esc(t('prog.title'))}</h2><a class="sec-link" href="#/goals">${esc(t('home.goals.all'))} <span class="ico ico-right" aria-hidden="true"></span></a></div>${body}</section>`;
 }
+/** Milestone progress (GET /api/milestones, shipped in /api/board as `milestones`): one row per active milestone or
+ *  version target, with the roll-up numbers, criteria met and a red flag when the done criteria are not checkable. */
+const msViews = () => (S.data.milestones || []).flatMap((g) => g.milestones);
+const msView = (id) => msViews().find((m) => m.id === id);
+function milestoneRow(m) {
+  const weak = m.criteria_warnings.length ? `<span class="chip late ms-weak" title="${esc(m.criteria_warnings.join('\n'))}">${esc(t('ms.weak'))}</span>` : '';
+  const late = m.late ? `<span class="chip late">${esc(t('late'))}</span>` : '';
+  const crit = m.criteria.length ? `<span class="ms-crit">${esc(t('ms.crit', { m: m.criteria_met, n: m.criteria.length }))}</span>` : '';
+  return `<button type="button" class="ms-line" data-action="select" data-id="${esc(m.id)}" data-weak="${m.criteria_warnings.length ? 1 : 0}">
+    <span class="ms-name"><span class="pr-app">${esc(appName(m.goal))}</span> <span class="pr-stage">${esc(tt(m))}</span></span>
+    <span class="ms-bar">${pctBar(m.pct, m.late)}<span class="pr-pct">${m.pct}%</span></span>
+    <span class="ms-meta"><span class="counts">${m.done}/${m.total}</span>${crit}${late}${weak}</span></button>`;
+}
+function milestoneSection() {
+  const list = msViews().filter((m) => m.status === 'active' || m.current);
+  const body = list.length ? `<div class="ms-lines">${list.map(milestoneRow).join('')}</div>`
+    : `<div class="ds-empty" data-variant="list"><p class="ds-empty-desc">${esc(t('ms.noactive'))}</p></div>`;
+  return `<section class="ms-progress"><div class="sec-head"><h2 class="sec-title">${esc(t('ms.title'))}</h2></div>${body}</section>`;
+}
 const FOLD_TOP = 8;
 /** Records: important work (open p0 cards, in your-turn order). */
 function folderModel() {
@@ -662,6 +681,7 @@ function viewHome() {
       <section><h2 class="sec-title">${esc(t('home.turn.first'))}</h2>${turnList(turn, 'home-turn', true)}</section>
       <section><h2 class="sec-title">${esc(t('home.running'))} <span class="n">${running.length}</span></h2><p class="turn-split">${esc(t('today.recent', { n: running.filter((x) => Date.now() - (Date.parse(x.updated) || 0) < STUCK_MS()).length, h: 6 }))}</p>${missionList(running, 'home-run', true)}</section>
     </div>
+    ${milestoneSection()}
     ${progressSection()}</div></div>`;
 }
 
@@ -872,6 +892,7 @@ function qvFacts(x) {
   // Shown once the card has a spec state, so a lifted block shows where it landed.
   if (x.spec_state && x.spec_state !== 'none') rows.push(['spec', esc(enumLabel('spec', x.spec_state))]);
   const pr = qvPr(x); if (pr) rows.push(['pr', pr]);
+  if (x.project) rows.push(['project', esc(x.project)]);
   if (x.secrets) rows.push(['secrets', `<code>${esc(x.secrets)}</code> <span class="qv-dim">${esc(t('secrets.hint'))}</span>`]);
   const bl = qvBlockers(x);
   if (bl.length) rows.push(['blockers', bl.map((b) => (b.task ? `<a href="#" class="qv-dep" data-action="select" data-id="${esc(b.id)}">${esc(tt(b.task))}</a> <span class="status st-${esc(b.task.status)}">${esc(stLabel(b.task.status))}</span>` : `<span class="mono">${esc(b.id)}</span>`)).join('<br>')]);
@@ -1031,7 +1052,9 @@ function goalPanel(g) {
 function milestonePanel(m) {
   const mr = D.roll(m.id) || { pct: 0, done: 0, total: 0 };
   const tasks = S.data.tasks.filter((x) => x.milestone === m.id);
-  return `<div class="kind">${esc(t('milestone'))} · ${esc(appName(appOf(m.id)))} · ${mr.done}/${mr.total} · ${mr.pct}%${mr.late ? ` · <span style="color:var(--late)">${esc(t('late'))}</span>` : ''}</div><h2>${esc(tt(m))}</h2>
+  const mv = msView(m.id);
+  const warn = mv?.criteria_warnings.length ? `<div class="ds-banner ms-warn"><div class="ds-banner-body"><div class="ds-banner-title">${esc(t('ms.weak'))}</div><ul>${mv.criteria_warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul><div class="muted">${esc(t('ms.weak.how'))}</div></div></div>` : '';
+  return `${warn}<div class="kind">${esc(t('milestone'))} · ${esc(appName(appOf(m.id)))} · ${mr.done}/${mr.total} · ${mr.pct}%${mr.late ? ` · <span style="color:var(--late)">${esc(t('late'))}</span>` : ''}</div><h2>${esc(tt(m))}</h2>
   <form data-form="node" data-id="${esc(m.id)}" ${baseAttrs(m, ['title', 'status', 'due', 'done_criteria'])}>
     ${field(t('f.title'), `<input class="ds-input" name="title" value="${esc(m.title)}" required>`)}
     <div class="grid2">
@@ -1050,7 +1073,7 @@ function taskPanel(x) {
   const dt = (k, html) => `<dt>${esc(t(k))}</dt><dd>${html}</dd>`;
   return `<div class="kind">${esc(t('task'))} · ${esc(x.id)}</div><h2>${esc(tt(x))}</h2>
   <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><span class="status st-${esc(x.status)}">${esc(stLabel(x.status))}</span>
-    <span class="chip">${esc(enumLabel('kind', x.kind))}</span><span class="chip">${esc(x.priority)}</span>${x.approvals !== 'none' ? `<span class="chip">${esc(t('needs.approval', { a: enumLabel('appr', x.approvals) }))}</span>` : ''}</div>
+    <span class="chip">${esc(enumLabel('kind', x.kind))}</span><span class="chip">${esc(x.priority)}</span>${x.project ? `<span class="chip project" title="${esc(t('qv.f.project'))}">${esc(x.project)}</span>` : ''}${x.approvals !== 'none' ? `<span class="chip">${esc(t('needs.approval', { a: enumLabel('appr', x.approvals) }))}</span>` : ''}</div>
   ${x.summary ? `<section class="handoff-summary"><h3>${esc(t('sec.summary'))}</h3><div class="summary-text">${esc(x.summary)}</div>${x.summary_by ? `<div class="muted">${esc(x.summary_by)}${x.summary_at ? ` · ${stamp(x.summary_at)} (${esc(agoText(x.summary_at))})` : ''}</div>` : ''}</section>` : ''}
   ${x.needs_user ? `<section><h3>${esc(t('sec.needs'))}</h3><div>${esc(x.needs_user)}</div></section>` : ''}
   ${specBlockHtml(x)}
@@ -1076,6 +1099,8 @@ function taskPanel(x) {
     ${x.pr_summary ? dt('kv.prsum', esc(x.pr_summary)) : ''}
     ${x.result ? `<dt>${esc(t('kv.result'))}</dt><dd style="white-space:pre-wrap">${foldedText(x.result, `${x.id}|result`)}</dd>` : ''}
     ${x.claimed_by ? dt('kv.claimed', `${esc(x.claimed_by)} · ${stamp(x.claimed_at)} (${esc(agoText(x.claimed_at))})`) : ''}
+    ${x.stage ? dt('kv.stage', `${esc(x.stage)}${x.stage_at ? ` · ${esc(agoText(x.stage_at))}` : ''}${x.stage_stall_min ? ` <span class="stage-stall">${esc(t('stage.stall', { m: x.stage_stall_min, t: x.holder_seen ? agoText(x.holder_seen) : '-' }))}</span>` : ''}`) : ''}
+    <dt data-alarm-dt="${esc(x.id)}" hidden>${esc(t('kv.alarm'))}</dt><dd class="alarm-row" data-alarm="${esc(x.id)}" hidden></dd>
     ${dt('kv.version', esc(x.version ?? 0))}
     ${dt('kv.startedby', `${esc(enumLabel('by', x.started_by))}${x.started_at ? ` · ${stamp(x.started_at)}` : ''}`)}
     ${dt('kv.updated', `${stamp(x.updated)} (${esc(agoText(x.updated))})`)}
@@ -1084,6 +1109,21 @@ function taskPanel(x) {
   <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}"><p class="empty">${esc(t('loading'))}</p></div></section>
   <section><h3>${esc(t('sec.body'))}</h3>${cardLead(x) ? `<p class="lead">${esc(cardLead(x))}</p>` : ''}<pre class="body">${esc(foldLog(x.body).plain)}</pre>${rawToggle(x.body, `${x.id}|body`)}</section>
   <section><h3>${esc(t('sec.addnote'))}</h3><form data-form="note" data-id="${esc(x.id)}"><textarea class="ds-input" name="note" rows="2" placeholder="${esc(t('note.ph'))}"></textarea><div class="actions" style="margin-top:8px"><button class="ds-button" data-variant="secondary" type="submit">${esc(t('note.add'))}</button></div></form></section>`;
+}
+
+/** The card panel's alarm row (GET /api/tasks/:id carries the card's alarms): the next pending one, on one line. */
+function fillAlarm(id, alarms) {
+  const dd = document.querySelector(`[data-alarm="${CSS.escape(id)}"]`), dtEl = document.querySelector(`[data-alarm-dt="${CSS.escape(id)}"]`);
+  if (!dd || !dtEl) return;
+  const pending = alarms.filter((a) => a.state === 'pending');
+  const next = pending[0];
+  dd.hidden = dtEl.hidden = !next;
+  if (!next) { dd.textContent = ''; return; }
+  const local = new Date(next.at);
+  const when = Number.isFinite(local.getTime()) ? `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, '0')}-${String(local.getDate()).padStart(2, '0')} ${String(local.getHours()).padStart(2, '0')}:${String(local.getMinutes()).padStart(2, '0')}` : next.at;
+  // the count first: the prompt is cut at the panel's edge (the whole prompt is the row's tooltip)
+  dd.textContent = t('alarm.next', { at: when }) + (pending.length > 1 ? ` ${t('alarm.more', { n: pending.length - 1 })}` : '') + ` · ${next.prompt.replace(/\s+/g, ' ')}`;
+  dd.title = next.prompt;
 }
 
 // ---------- activity log (GET /api/tasks/:id carries the last 50 entries) ----------
@@ -1095,6 +1135,7 @@ async function fillActivity(id, n = 0) {
     const x = await api(`/api/tasks/${encodeURIComponent(id)}`);
     const acts = (x.activity || []).slice().reverse();
     ACTS.set(id, acts);
+    fillAlarm(id, x.alarms || []);
     if (!el.isConnected) return;
     el.innerHTML = actsHtml(acts, n);
   } catch (e) { el.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
