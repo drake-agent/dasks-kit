@@ -8,6 +8,7 @@ import { parseTouches, touchesOverlap, touchesValue } from './touches.ts';
 import { toolIdentity } from './spec-state.ts';
 import { HUMAN_STEP_RULE } from './human-steps.ts';
 import { versionHold } from './version-mode.ts';
+import { redact } from './redact.ts';
 
 export type Tool = 'claude' | 'codex';
 
@@ -101,6 +102,10 @@ export interface Candidate {
   kind?: string; pushed?: boolean;
   /** the card's milestone and its goal's version target (docs/versions.md) */
   milestone?: string; version_target?: string;
+  /** the fix for its repo's red main (isMainFix): it starts first, also past the PR-first hold */
+  main_fix?: boolean;
+  /** why the card is parked (its last run ended `RESULT: skipped` and the card has not changed since) */
+  parked?: string;
 }
 export interface Running { card: string; tool: Tool; repo: string; touches: string[] }
 export interface PickInput {
@@ -123,8 +128,16 @@ export interface Picked { card: string; tool: Tool; repo: string; touches: strin
 
 const PRIO = (p: string) => { const m = /^p(\d)$/.exec(p); return m ? Number(m[1]) : 9; };
 
-/** The cards to start now, and why the others wait. Order: the user's pushes, then bug fixes (kind bug), then priority;
- *  the board's ready order within each. Ready means what `dask ready` shows: open, unclaimed, deps done, spec ready
+/** The fix card for a red main (docs/runner.md "A red main's fix card"): kind `bug` and a title that starts with
+ *  `main is red:` (any case), e.g. `main is red: web 1a2b3c4d5e6f`. Whoever sees the red main files it. */
+export function isMainFix(t: { kind?: string; title?: string }): boolean {
+  // A rethink of a fix card (title `Rethink: main is red: …`) still fixes the red main.
+  return t.kind === 'bug' && /^(?:rethink:\s*)*main is red:/i.test(String(t.title ?? '').trim());
+}
+
+/** The cards to start now, and why the others wait. Order: a red main's fix card, the user's pushes, then bug fixes
+ *  (kind bug), then priority; the board's ready order within each. A main fix is not held by PR-first; a parked card
+ *  waits. Ready means what `dask ready` shows: open, unclaimed, deps done, spec ready
  *  (the caller passes that list). */
 export function pickCards(x: PickInput): { picked: Picked[]; skipped: { card: string; why: string }[] } {
   const picked: Picked[] = [], skipped: { card: string; why: string }[] = [];
@@ -132,10 +145,11 @@ export function pickCards(x: PickInput): { picked: Picked[]; skipped: { card: st
   // Touches only conflict inside one repo: `src/` in two projects' checkouts is two different folders.
   const holding = x.running.map((r) => ({ repo: r.repo, touches: r.touches }));
   let slots = Math.min(x.cfg.max_parallel - x.running.length, x.cfg.daily_cap - x.startedToday - x.running.length);
-  const first = (c: Candidate) => (c.pushed ? 0 : c.kind === 'bug' ? 1 : 2);
+  const first = (c: Candidate) => (c.main_fix ? 0 : c.pushed ? 1 : c.kind === 'bug' ? 2 : 3);
   const order = x.ready.map((c, i) => ({ c, i })).sort((a, b) => first(a.c) - first(b.c) || PRIO(a.c.priority) - PRIO(b.c.priority) || a.i - b.i).map((o) => o.c);
   for (const c of order) {
     if (busy.has(c.id)) continue;
+    if (c.parked) { skipped.push({ card: c.id, why: `parked: its last run ended RESULT: skipped (${c.parked}); it waits until the card changes` }); continue; }
     const off = versionHold(c);
     if (off) { skipped.push({ card: c.id, why: off }); continue; }
     if (c.spec_state !== undefined && c.spec_state !== 'ready') { skipped.push({ card: c.id, why: `spec is ${c.spec_state || 'none'}, not ready` }); continue; }
@@ -149,7 +163,7 @@ export function pickCards(x: PickInput): { picked: Picked[]; skipped: { card: st
     if (until && Date.parse(until) > x.now.getTime()) { skipped.push({ card: c.id, why: `${tool} backs off until ${until}` }); continue; }
     const repo = x.repos.get(c.goal);
     if (!repo) { skipped.push({ card: c.id, why: `project ${c.goal} has no repo in config.json (projects[].repo)` }); continue; }
-    const held = x.held?.get(repo);
+    const held = c.main_fix ? undefined : x.held?.get(repo);
     if (held) { skipped.push({ card: c.id, why: held }); continue; }
     if (holding.some((h) => h.repo === repo && touchesOverlap(h.touches, c.touches))) { skipped.push({ card: c.id, why: 'touches overlap a card being built' }); continue; }
     if (slots <= 0) { skipped.push({ card: c.id, why: x.startedToday + x.running.length >= x.cfg.daily_cap ? `daily cap ${x.cfg.daily_cap} reached` : `all ${x.cfg.max_parallel} slots busy` }); continue; }
@@ -177,6 +191,8 @@ export interface SpecCandidate {
   hash?: string;
   /** the card's milestone and its goal's version target: a held card takes no spec slot */
   milestone?: string; version_target?: string;
+  /** the fix for its repo's red main (isMainFix): its spec is written first */
+  main_fix?: boolean;
 }
 export interface SpecPickInput {
   cands: SpecCandidate[];
@@ -206,7 +222,7 @@ export function pickSpecCards(x: SpecPickInput): { picked: SpecPicked[]; skipped
   const picked: SpecPicked[] = [], skipped: { card: string; why: string }[] = [];
   const busy = new Set(x.running.map((r) => r.card));
   let slots = Math.min(x.cfg.max_parallel - x.running.length, x.cfg.daily_cap - x.startedToday - x.running.length);
-  const order = x.cands.map((c, i) => ({ c, i })).sort((a, b) => (a.c.failures ?? 0) - (b.c.failures ?? 0) || PRIO(a.c.priority) - PRIO(b.c.priority) || a.i - b.i).map((o) => o.c);
+  const order = x.cands.map((c, i) => ({ c, i })).sort((a, b) => Number(!!b.c.main_fix) - Number(!!a.c.main_fix) || (a.c.failures ?? 0) - (b.c.failures ?? 0) || PRIO(a.c.priority) - PRIO(b.c.priority) || a.i - b.i).map((o) => o.c);
   const free = (t: Tool) => x.tools.has(t) && !(x.backoff[t] && Date.parse(x.backoff[t]!) > x.now.getTime());
   const twoFamilies = !!x.toolFamily.claude && !!x.toolFamily.codex && x.toolFamily.claude !== x.toolFamily.codex;
   for (const c of order) {
@@ -218,7 +234,7 @@ export function pickSpecCards(x: SpecPickInput): { picked: SpecPicked[]; skipped
     const lane = c.lane as Tool;
     const repo = x.repos.get(c.goal);
     if (!repo) continue;
-    const held = x.held?.get(repo);
+    const held = c.main_fix ? undefined : x.held?.get(repo);
     if (held) { skipped.push({ card: c.id, why: `spec: ${held}` }); continue; }
     if ((c.failures ?? 0) >= SPEC_RETRIES) { skipped.push({ card: c.id, why: `spec: ${c.failures} spec runs on this card text failed; it waits until the card changes` }); continue; }
     let drafter: Tool | null, reviewer: Tool | null;
@@ -367,6 +383,13 @@ export function withFollowUps(body: string, lines: string[]): string {
   return `${body.slice(0, at)}${section}\n${next < 0 ? '' : `\n${rest.slice(next)}`}`;
 }
 
+/** The PR body with these follow-ups, or null when the body already says exactly that (trailing whitespace aside: `gh`
+ *  prints the body with a newline): an unchanged PR costs no edit call. */
+export function followUpsEdit(body: string, lines: string[]): string | null {
+  const next = withFollowUps(body, lines);
+  return next.trimEnd() === body.trimEnd() ? null : next;
+}
+
 /** A runner PR's body: open findings first when any are left, follow-ups in their own section. */
 export function prBody(o: { summary: string; card: string; note: string; open: string[]; blocked: boolean; followUps: string[]; skipped?: string[]; actor: string }): string {
   const open = o.open.length ? [o.blocked ? 'Not clean after the last review pass; this PR stays a draft. Open findings:' : 'Findings still to check:', ...o.open.map((l) => '  ' + l), ''] : [];
@@ -397,12 +420,19 @@ export function runnerRules(card: string, branch: string, base: string): string 
     `Do not run \`dask begin\`, \`dask claim\`, \`dask submit\`, \`dask release\` or \`dask block\`, do not push, do not open a PR and never merge: the runner gets a cross-model review, pushes the branch and opens a draft PR after you stop.`,
     `Do the card's work here and commit it on ${branch}; every commit message starts with "${card}: ". Commit often: if this run is stopped, the runner tries to save uncommitted changes as a WIP commit, but that can fail.`,
     'If the card cannot be done as written (a missing decision, a wrong spec), make no commits and say why in the RESULT line.',
+    'If there is nothing to do on this card now for a reason outside it (the change is already on the default branch, or it waits on something outside this repo), make no commits and end with `RESULT: skipped <why>`: the runner then leaves the card alone until the card changes.',
     BUILD_METHOD_RULE,
     HUMAN_STEP_RULE,
     HEADLESS_WAIT_RULE,
+    alarmRule(card),
     helperRule(card),
-    'End your final message with exactly one line: `RESULT: built <one-line summary>` or `RESULT: stopped <why>`.',
+    'End your final message with exactly one line: `RESULT: built <one-line summary>`, `RESULT: stopped <why>`, `RESULT: skipped <why>` or `RESULT: alarm <id>`.',
   ].join('\n');
+}
+
+/** How a build waits longer than one tool call: a card alarm, then a parked session (src/lib/alarm-park.ts). */
+export function alarmRule(card: string): string {
+  return `To wait longer than one tool call (CI, a review, the user's answer), set a card alarm: \`dask alarm ${card} --in 10m "<what to do when it rings>"\` (1m to 24h, or --at <ISO time>) prints its id. Then end your turn with \`RESULT: alarm <id>\`: the runner keeps the claim, parks this session and resumes it here with that prompt when the alarm fires (or sooner, when the user answers on the card). Only Claude builds are resumed; a Codex build that ends this way counts as not built.`;
 }
 
 /** How a code reviewer writes findings, for both passes. Examples stay inside sentences: the reader only takes whole lines. */
@@ -541,7 +571,7 @@ export interface RunRecord {
   handback?: { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[] };
 }
 
-export interface HistoryRow { card: string; tool: Tool; started: string; ended: string; outcome: 'review' | 'released' | 'rate-limited' | 'error' | 'spec-ready' | 'spec-draft'; detail: string; log: string; pr?: string }
+export interface HistoryRow { card: string; tool: Tool; started: string; ended: string; outcome: 'review' | 'released' | 'rate-limited' | 'error' | 'skipped' | 'spec-ready' | 'spec-draft' | 'parked'; detail: string; log: string; pr?: string }
 export interface RunnerState {
   backoff: Partial<Record<Tool, string>>;
   running: Record<string, RunRecord>;
@@ -555,6 +585,27 @@ export interface RunnerState {
   spec_failures?: Record<string, { hash: string; count: number; at: string }>;
   /** Why the last self-update check held (src/lib/self-update.ts), for `--status`. */
   update?: { at: string; note: string };
+  /** Cards parked after a run that ended `RESULT: skipped`: the card's parkKey right after the release ('' = not read
+   *  yet), the run's reason, and when its run started (changes are looked for from then on). */
+  parked?: Record<string, Park>;
+}
+export interface Park { key: string; why: string; at: string }
+
+/** What a parked card's spec is compared by: its spec version (a new version may leave the task file alone). Writes
+ *  to the task itself are read from its activity (readParkKey). */
+export function parkKey(spec: { metadata?: { version?: unknown } } | null | undefined): string {
+  return `v${Number(spec?.metadata?.version ?? 0)}`;
+}
+/** Runners and their build and review tools: their claims, releases and notes are no change to a parked card, so two
+ *  runners that both skip a card do not unpark it for each other. */
+export const RUNNER_ACTOR = /^(?:runner|claude|codex)@/;
+/** none: not parked; parked: unchanged (or unreadable: key null); changed: the card changed, start it again; pending: the
+ *  park's key was never read (the board was down), the caller keys it now. */
+export function parkStatus(p: Park | undefined, key: string | null): 'none' | 'parked' | 'changed' | 'pending' {
+  if (!p) return 'none';
+  if (!p.key) return 'pending';
+  if (key === null || key === p.key) return 'parked';
+  return 'changed';
 }
 export const emptyState = (): RunnerState => ({ backoff: {}, running: {}, history: [], daily: { day: '', count: 0 } });
 
@@ -573,16 +624,33 @@ export function countStart(s: RunnerState, now: Date, delta: 1 | -1): void {
   s.daily = { day, count: Math.max(0, n + delta) };
 }
 
+/** The card's parkKey now; 'changed' when anyone but a runner (RUNNER_ACTOR) wrote the card, or a spec version was
+ *  written, since `since` (the skipped run's start: a change made during the run is what the park would wait for);
+ *  null when unreadable. Board times have whole seconds, so `since` is cut to its second (a same-second write counts). */
+export async function readParkKey(api: (method: string, route: string) => Promise<any>, card: string, since: string): Promise<string | null> {
+  let task: any, spec: any = null;
+  try { task = await api('GET', `/api/tasks/${card}?log=50`); } catch { return null; }
+  try { spec = await api('GET', `/api/tasks/${card}/spec`); } catch (e: any) { if (e?.status !== 404) return null; }
+  const t0 = Math.floor(Date.parse(since) / 1000) * 1000;
+  const after = (at: unknown) => !Number.isFinite(t0) || Date.parse(String(at ?? '')) >= t0;
+  if ((Array.isArray(task?.activity) ? task.activity : []).some((a: any) => after(a?.at) && !RUNNER_ACTOR.test(String(a?.actor ?? '')))) return 'changed';
+  if (spec && after(spec.metadata?.at)) return 'changed';
+  return parkKey(spec);
+}
+
 // ---------- one attempt ----------
 
 export type Verdict =
   | { ok: true }
-  | { ok: false; kind: 'stopped' | 'rate-limited' | 'failed'; reason: string };
+  | { ok: false; kind: 'stopped' | 'rate-limited' | 'failed' | 'skipped'; reason: string };
 
 /** Did this attempt build the card? Only an agent that exited 0, was not stopped, ended with `RESULT: built …` and made
  *  commits after start_sha did. Commits of a failed attempt are kept for the next one but do not make it a success. */
 export function attemptVerdict(a: { code: number | null; stopped: string; result: string; newCommits: number; raw: string }): Verdict {
   if (a.stopped) return { ok: false, kind: 'stopped', reason: `timeout: ${a.stopped}` };
+  // A builder that exited 0 and said skipped was not rate-limited, whatever its reason's words.
+  const skip = /^RESULT:\s*skipped\b\s*(.*)$/.exec(a.result);
+  if (skip && a.code === 0 && a.newCommits === 0) return { ok: false, kind: 'skipped', reason: `skipped: ${redact(skip[1].trim()) || 'no reason given'}` };
   if (a.newCommits === 0 && RATE_LIMITED.test(a.raw)) return { ok: false, kind: 'rate-limited', reason: 'usage or rate limit' };
   const said = a.result ? ` (${a.result})` : ' and no RESULT line';
   if (a.code !== 0) return { ok: false, kind: 'failed', reason: `the agent exited ${a.code} with ${a.newCommits} new commit(s)${said}` };

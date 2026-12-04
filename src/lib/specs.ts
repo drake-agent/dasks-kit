@@ -6,7 +6,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HttpError, commitFiles, isoLocal, readTask, updateTask, withRepoLock } from './write.ts';
-import { assertProtectedWrite, autoOkOnlyChange, fieldsAfterSpecWrite, reworkDone } from './spec-state.ts';
+import { assertProtectedWrite, autoOkOnlyChange, fieldsAfterSpecWrite, reworkDone, reworkReset } from './spec-state.ts';
 import { TASK_ID_RE, isTaskId } from './schema.ts';
 import { checkCard } from './contract.ts';
 import { loadConfig } from './config.ts';
@@ -176,7 +176,7 @@ export function writeSpec(root: string, id: string, put: SpecPut, actor: string,
     // A spec-rework card goes back to the pool (src/lib/park.ts) only when its spec turns ready: here only the auto-ok
     // carry of a pass; a draft still waits for its review (reviewSpec / unblockSpec move it then).
     const lane = reworkDone(task, f.spec_state);
-    if (lane || f.spec_state !== task.spec_state || task.spec_review != null) updateTask(root, id, lane ?? {}, actor, { specFields: f, action: 'spec', extraFiles: w.files, now, warnings: [] });
+    if (lane || f.spec_state !== task.spec_state || task.spec_review != null) updateTask(root, id, lane ?? {}, actor, { specFields: f, action: 'spec', extraFiles: w.files, now, warnings: [], ...(lane ? reworkReset(root, task) : {}) });
     else commitFiles(root, w.files, `${actor}: spec ${id} v${w.rec.version}`);
     return view(w.text, w.rec);
   });

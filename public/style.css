@@ -977,3 +977,20 @@ button.fold-btn[aria-expanded="true"] { background: var(--ds-color-bg-surface-su
 .lv-hunk { color: var(--faint); }
 .lv-diff { margin: 0; padding: var(--ds-space-2); max-height: 280px; overflow: auto; font-family: var(--mono); font-size: var(--ds-type-caption-size);
   background: var(--ds-color-bg-surface-raised); border: 1px solid var(--line-subtle); border-radius: var(--ds-radius-sm); white-space: pre; }
+
+/* Home: milestone progress (one row per active milestone; red chip = done criteria not checkable). */
+.ms-lines { display: grid; border: 1px solid var(--ds-color-border-subtle); border-radius: 10px; background: var(--ds-color-bg-surface); overflow: hidden; }
+.ms-line { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 17em; align-items: center; gap: var(--ds-space-2) var(--ds-space-4); padding: var(--ds-space-2) var(--ds-space-4); background: none; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }
+.ms-line + .ms-line { border-top: 1px solid var(--ds-color-border-subtle); }
+.ms-line:hover { background: var(--ds-color-bg-surface-sunken); }
+.ms-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ms-bar { display: flex; align-items: center; gap: var(--ds-space-2); min-width: 0; }
+.ms-bar .ds-progress { flex: 1; min-width: 0; width: auto; }
+.ms-meta { display: flex; align-items: center; gap: var(--ds-space-2); flex-wrap: wrap; font-size: 13px; }
+.ms-crit { color: var(--ds-color-text-secondary); }
+.ms-warn { background: var(--ds-color-status-danger-bg); color: var(--ds-color-status-danger-text); margin-bottom: var(--ds-space-3); }
+.ms-warn ul { margin: 4px 0; padding-left: 1.2em; }
+@media (max-width: 640px) { .ms-line { grid-template-columns: minmax(0, 1fr); padding: var(--ds-space-2) var(--ds-space-3); } .ms-meta { justify-content: flex-start; } }
+/* Card stage held too long (stage_stall_min): amber, as a needs-a-look sign. The alarm row stays on one line. */
+.panel .kv .stage-stall { color: var(--ds-color-status-warning-text); font-weight: var(--ds-weight-semibold); }
+.panel .kv dd.alarm-row { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

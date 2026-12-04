@@ -11,12 +11,15 @@ const PROG = /^(gb|dasks)$/.test(process.env.DASKS_PROG || '') ? process.env.DAS
 
 const USAGE = `%P — Dasks board CLI (alias: gb).
   %P goals                                   goals + milestones + progress
-  %P tasks [--app A] [--status S[,S]] [--owner O] [--mine] [--q TEXT] [--lane L]
+  %P tasks [--app A] [--status S[,S]] [--owner O] [--mine] [--q TEXT] [--lane L] [--project P]
+  %P milestones [app]                        milestone progress and done criteria (! = criteria not checkable)
+  %P milestone add <app> <id> "<title>" --criteria "first|second" [--status S] [--due YYYY-MM-DD]
+  %P project add <id> "<title>" --milestone <id> --milestone-title ".." --criteria "a|b" [--why ..] [--owner O]
   %P show <id>                               task with body and activity
   %P new <app> "<title>" [--title-ko ..] [--title-en ..] [--milestone M] [--body TEXT] [--kind K] [--priority P]
-                 [--lane L] [--status S] [--deps id,id] [--secrets label,label] app = any goal id (%P goals), e.g. demo
+                 [--lane L] [--status S] [--deps id,id] [--secrets label,label] [--project P] app = any goal id, e.g. demo
   %P update <id> [--status S] [--note TEXT] [--what ..] [--why ..] [--do ..] [--rec ..] [--after ..]
-                 [--pr URL] [--pr-summary ..] [--needs-user ..] [--title ..] [--title-ko ..] [--title-en ..] [--deps id,id|""] [--secrets label,label|""] [--version N]
+                 [--pr URL] [--pr-summary ..] [--needs-user ..] [--title ..] [--title-ko ..] [--title-en ..] [--deps id,id|""] [--secrets label,label|""] [--project P|""] [--version N]
   %P stuck                                stuck reasons, ages and top blockers (read-only)
   %P status [app]                          where each project stands, or one project: counts, in progress, blocked
                                              and on whom, done lately, version progress (read-only)
@@ -115,6 +118,7 @@ function line(t) {
 function printTask(t) {
   const out = [`${t.id}  (v${t.version ?? 0})`, `  ${t.title}`, `  status ${t.status} · owner ${t.owner} · lane ${t.lane} · ${t.kind} · ${t.priority}`];
   if (t.claimed_by) out.push(`  claimed by ${t.claimed_by} at ${t.claimed_at}`);
+  if (t.project) out.push(`  project: ${t.project}`);
   if (t.depends_on) out.push(`  depends on: ${t.depends_on}`);
   if (t.secrets) out.push(`  needs keys: ${t.secrets} (dasks-secret run --labels ${t.secrets.split(/[\s,]+/).filter(Boolean).join(',')} -- …)`);
   if (t.pr) out.push(`  PR ${t.pr}`);
@@ -146,7 +150,7 @@ async function main() {
     case 'goals':
       return show(await board.goals(), (r) => r.goals.map((g) => `${g.app.padEnd(7)} ${String(g.pct).padStart(3)}%  ${g.title}${g.repo ? `  ${g.repo}` : ''}\n${g.milestones.map((m) => `   ${m.id.padEnd(28)} ${m.status.padEnd(8)} ${String(m.pct).padStart(3)}%  ${m.title}`).join('\n')}`).join('\n'));
     case 'tasks': {
-      const f = { app: opt.app, status: opt.status, owner: opt.owner, lane: opt.lane, kind: opt.kind, milestone: opt.milestone, query: opt.q };
+      const f = { app: opt.app, status: opt.status, owner: opt.owner, lane: opt.lane, kind: opt.kind, milestone: opt.milestone, project: opt.project, query: opt.q };
       if (opt.mine) f.claimed_by = actor;
       return show(await board.tasks(f), (r) => r.map(line).join('\n') || '(no tasks)');
     }
@@ -168,17 +172,33 @@ async function main() {
         const group = (name, o) => { const e = Object.entries(o).slice(0, 15); const w = Math.max(0, ...e.map(([k]) => k.length)); return [`${name}:`, ...e.map(([k, n]) => `  ${k.padEnd(w)}  ${String(n).padStart(4)}`)]; };
         return [`todo ${r.total} · created in the last 24 h ${r.created_last_24h}`, ...group('by goal', r.by_goal), ...group('by creator', r.by_creator), ...group('by id family', r.by_id_family), ...group('by spec state', r.by_spec_state)].join('\n');
       });
+    case 'milestones':
+      return show(await board.milestones({ app: args[0] }), (r) => r.goals.map((g) => [g.id, ...g.milestones.map((m) =>
+        `   ${m.criteria_warnings.length ? '!' : ' '} ${m.id.padEnd(26)} ${m.status.padEnd(8)} ${String(m.done).padStart(3)}/${String(m.total).padEnd(3)} ${String(m.pct).padStart(5)}%  criteria ${m.criteria_met}/${m.criteria.length}  ${m.title}`
+        + m.criteria_warnings.map((w) => `\n       ${w}`).join(''))].join('\n')).join('\n'));
+    case 'milestone': {
+      if (args[0] !== 'add') die(`usage: ${PROG} milestone add <app> <id> "<title>" --criteria "a|b"`);
+      if (args.length < 4) die(`usage: ${PROG} milestone add <app> <id> "<title>" --criteria "a|b"`);
+      const f = { id: args[2], title: args.slice(3).join(' '), done_criteria: opt.criteria ? String(opt.criteria).split('|') : undefined, status: opt.status, due: opt.due };
+      return show(await board.addMilestone(args[1], f), (r) => [`added ${r.id}`, ...r.criteria_warnings.map((w) => `warning: ${w}`)].join('\n'));
+    }
+    case 'project': {
+      if (args[0] !== 'add' || args.length < 3 || !opt.milestone) die(`usage: ${PROG} project add <id> "<title>" --milestone <id> --milestone-title ".." --criteria "a|b"`);
+      const f = { id: args[1], title: args.slice(2).join(' '), why: opt.why, owner: opt.owner,
+        milestone: { id: opt.milestone, title: opt['milestone-title'] ?? 'First milestone', done_criteria: opt.criteria ? String(opt.criteria).split('|') : undefined } };
+      return show(await board.addGoal(f), (r) => [`added project ${r.id}`, ...r.criteria_warnings.map((w) => `warning: ${w}`)].join('\n'));
+    }
     case 'show': need(1, '<id>'); return show(await board.task(args[0]), printTask);
     case 'new': {
       need(2, '<app> "<title>"');
-      const f = { goal: args[0], title: args.slice(1).join(' '), ...pick(opt, { milestone: 'milestone', body: 'body', kind: 'kind', priority: 'priority', lane: 'lane', status: 'status', 'needs-user': 'needs_user', deps: 'depends_on', secrets: 'secrets', ...TITLES, ...CTX }) };
+      const f = { goal: args[0], title: args.slice(1).join(' '), ...pick(opt, { milestone: 'milestone', body: 'body', kind: 'kind', priority: 'priority', lane: 'lane', status: 'status', 'needs-user': 'needs_user', deps: 'depends_on', secrets: 'secrets', project: 'project', ...TITLES, ...CTX }) };
       delete f.note;
       // Over the goal's todo limit the board keeps the card as an idea (202): say so instead of printing a task.
       return show(await board.create(f), (r) => (r.intake === 'idea'
         ? `not created: ${r.goal} has ${r.open_todo} todo (limit ${r.limit}); kept as idea ${r.idea.id} (promote it when there is room: ${PROG} idea promote ${r.idea.id})`
         : printTask(r)));
     }
-    case 'update': need(1, '<id> [--status S] [--note TEXT] …'); return show(await board.update(args[0], pick(opt, { status: 'status', title: 'title', ...TITLES, 'needs-user': 'needs_user', priority: 'priority', result: 'result', deps: 'depends_on', secrets: 'secrets', ...CTX })), printTask);
+    case 'update': need(1, '<id> [--status S] [--note TEXT] …'); return show(await board.update(args[0], pick(opt, { status: 'status', title: 'title', ...TITLES, 'needs-user': 'needs_user', priority: 'priority', result: 'result', deps: 'depends_on', secrets: 'secrets', project: 'project', ...CTX })), printTask);
     case 'claim': need(1, '<id>'); return show(await board.claim(args[0], { ...pick(opt, { who: 'who', note: 'note' }), ...(opt.force ? { force: true } : {}) }), printTask);
     case 'release': need(1, '<id>'); return show(await board.release(args[0], { ...pick(opt, { note: 'note' }), ...(opt.force ? { force: true } : {}) }), printTask);
     case 'finish':

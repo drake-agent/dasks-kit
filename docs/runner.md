@@ -24,7 +24,10 @@ flowchart LR
 - **Claim.** The claim asks the board to refuse it while a card with overlapping `touches:` is being worked in the same
   repo, so two runners on different machines cannot start colliding cards. A card that already has a PR is held on the
   PR's real files (`touches_actual`, [cards.md](cards.md#touches)), which the runner stores right after it hands the PR
-  back. The board answers with a run id.
+  back. The board answers with a run id. The runner sends it as `X-Dasks-Run` on its own writes for the card, and the
+  agent gets it as `DASKS_RUN_ID` (with `DASKS_RUN_CARD`), so its `dask` and MCP writes to the card send it too. If
+  another run claims the card meanwhile, the board refuses those writes (409 `stale-run`, [api.md](api.md#run-fencing)),
+  and the runner stops the agent at once: nothing is pushed, no PR is opened and no attempt is counted.
 - **Recovery record.** Saved in `~/.dasks/runner/state.json` right after the claim. If the runner dies, the next start
   stops what it left running and gives the card back. A record goes away only after the board confirmed the release or
   the hand-back.
@@ -97,8 +100,41 @@ flowchart LR
   it off. [specs.md](specs.md).
 - **Heartbeat.** Every look, and every minute between, the runner tells the board it is alive and what it is working
   ([fleet.md](fleet.md)). A runner silent for `fleet.dead_min` loses its cards to the pool.
-- **Order.** Cards you pushed start first, then bug fixes (cards of kind `bug`: `dasks new <app> "…" --kind bug`), then
-  the rest by priority. `dask ready` and MCP `ready_tasks` list them in the same order.
+- **Order.** A red main's fix card starts first (below), then cards you pushed, then bug fixes (cards of kind `bug`:
+  `dasks new <app> "…" --kind bug`), then the rest by priority. `dask ready` and MCP `ready_tasks` list the cards you
+  pushed and bug fixes in the same order.
+- **A red main's fix card.** When a repo's default branch is red, whoever sees it files one card of kind `bug` whose
+  title starts with `main is red:` (any case), for example `dasks new web "main is red: web 1a2b3c4" --kind bug`. That
+  title prefix on a bug card is the only marker (its rethink card, `Rethink: main is red: …`, keeps it). The runner
+  starts such a card before every other ready card, and the PR-first limit does not hold it, since landing it is what
+  lets the repo's other PRs go green. While such a card waits for its spec, no other build starts (the spec pass takes
+  the next free slot), and the PR-first limit does not hold its spec either. Every other rule still holds: a ready spec, its lane, touches of a card being built, the slots.
+- **Skipped runs park the card.** A build may end `RESULT: skipped <why>` with no commits when there is nothing to do
+  for a reason outside the card (the change is already on the default branch, or it waits on something outside the
+  repo). The card goes back with no attempt counted, and the runner parks it: later looks leave it alone, with the line
+  `<card>: skipped: parked: its last run ended RESULT: skipped (<why>); it waits until the card changes`. Any change to
+  the card unparks it (`<card>: unparked: the card changed`): a write to it (status, body, a note) by anyone but a
+  runner, or a new spec version. Writes by runners and their tools (`runner@…`, `claude@…`, `codex@…`) do not count, so
+  two runners that both skip a card leave it parked. The runner reads the card's activity since the skipped run started
+  and its spec version; nothing new is stored on the board. A card someone changed while the run was going is not
+  parked. The parks live in the runner's state file (`parked`). When the wait was on something outside the repo, a note
+  on the card once it is done starts it again.
+- **An old PR is not reused.** The runner hands a card back with the open PR of its branch, or opens a new draft PR. A
+  closed or merged PR of an earlier attempt never takes the card back to review.
+
+## Waiting on a card alarm
+
+A Claude build that has to wait longer than one tool call (CI, a review, your answer) sets a card alarm
+([cards.md](cards.md#alarms)) and ends with `RESULT: alarm <id>`. If the board lists that alarm for the runner's claim,
+the run is parked: the claim stays, the slot is freed for another card, the worktree stays, and
+`~/.dasks/runner/parked.json` keeps what resuming needs. When the alarm fires (or you decide on the card), the runner
+acks it and resumes the same Claude session in the same worktree with the alarm's prompt; the run then goes on as any
+build. A resume needs a free slot; a fired alarm is acked at once anyway, and the run waits for a slot with the
+holder's alive beat. A parked card is never started again as a new run. An alarm that is cancelled or dropped, a card with another holder, or a missing
+worktree gives the card back; after 10 resumes the next one gives it back too. A Codex build has no session to resume,
+so `RESULT: alarm` counts as not built. The runner looks for fired alarms every minute (`DASKS_RUNNER_ALARM_MS`; `0` =
+off, and then no build is parked, nor with `--once`); `dasks-runner --status` lists parked builds. The runner sets the card stage to `building` and `reviewing` as it
+goes.
 
 ## Stopped builds keep their work
 
@@ -145,15 +181,22 @@ A card not clean after its 2 review passes can never be reviewed again: its pass
 **rethink card** in the same look: a new card, `<card>-rethink-1`, with the old card's goal, lane, priority, milestone and
 `depends_on`. Its body starts with the line `rethink: <old card>`, lists the open findings, asks to re-check the design
 and change the approach rather than repeat the fix, and carries the start of the old card's spec (or body; the
-body stays small, the rest is one `dask card <old card>` away). Being a new card it gets
+body stays small, the rest is one `dask card <old card>` away). A `## Prior findings` section lists every finding of
+the old card's stored review passes once, with its `file:line`, its claim and how it ended (`fixed`, `open` or
+`follow-up`), then each pass's verdict and the card's spec review, so the new attempt starts from what failed. It is
+built from the board's review rows only, at most 12 findings and 900 bytes (open findings are kept first; the rest are
+counted with a pointer to `GET /api/tasks/<old card>/review-runs`), each line one line of plain text with secrets
+redacted and quoted spans (`` `…` ``, `"…"`) left out of the claims. If the review rows cannot be read, the card is filed without it. Being a new card it gets
 its own 2 review passes, and it is built from the default branch; the old branch `dasks/<old card>` stays for reference.
 Like any card it needs a ready spec before it is built (the spec pass writes one when `spec` is on). The old card gets a
 note naming it, and your message on the old card says which card took over.
 
 A rethink card that is itself not clean after 2 passes gets the next one (`-rethink-2`, and so on). One line of cards
 gets at most `rethinks` of them (default 3); after that the message says the line is used up and the card waits for
-you, as before. `rethinks: 0` turns this off. A goal over its todo limit turns the rethink into an idea; the message
-says so.
+you, as before. `rethinks: 0` turns this off. The goal's todo limit (`intake`) does not hold a rethink card: its first
+body line `rethink: <card>` names a card of the same goal that it takes over, so it adds no work. A `rethink:` line
+naming a card the goal does not have is held like any other card, and then the message says the rethink became an
+idea.
 
 **While the rethink card is open** (any status but done or cancelled), the old card asks you nothing: the rethink card
 is already handling it. A card in review, blocked at the review limit (the runner's `NEEDS-SPEC (…): not clean after N
@@ -287,7 +330,10 @@ starts a copy of itself). It does not update, and says why in its log, in `dask 
 - the checkout has local changes, is on another branch, or has commits the remote does not (it never resets, stashes or
   forces anything of yours);
 - the new kit needs a board schema newer than the board's (`/api/health` `schema.version`): update the board first;
-- the fetch fails, or the kit folder is not a git clone.
+- the fetch fails, or the kit folder is not a git clone;
+- this Mac's board keeps its data in the SQLite store and the checked copy of the db taken right before the kit moves
+  fails its integrity check ([storage.md](storage.md) "Copies before a risky step"; only when `update` was turned on
+  on the board's own Mac).
 
 The new dependencies are installed in a staging folder beside the kit first; only when that `npm ci` succeeds does the
 checkout move and its `node_modules` get swapped, so a failed install (offline, say) leaves the runner as it was. The heartbeat carries the kit commit, so

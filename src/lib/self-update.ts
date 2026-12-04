@@ -6,6 +6,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runBounded, why } from './proc.ts';
+import { type Config, configFile, storeDbPath } from './config.ts';
+import { checkedDbCopy, type CopyOpts, pruneCopies } from './board-sqlite.ts';
 
 export type UpdatePlan =
   | { action: 'none'; reason: string }
@@ -60,11 +62,42 @@ export async function planUpdate(kit: string, boardSchema: number | null): Promi
   return { action: 'update', reason: `${target} moved to ${next.slice(0, 12)}`, from, to: next };
 }
 
+/** The checked copies of a sqlite-mode board db the runner keeps before an update (<db folder>/backups/). */
+export const PRE_UPDATE_RE = /^\d{4}-\d\d-\d\dT[\d-]+Z-pre-update\.db$/;
+export const PRE_UPDATE_KEPT = 5;
+/** Before the kit moves on a Mac whose board keeps its data in the SQLite store (config.json store.mode sqlite, the db
+ *  on this disk): a checked copy of the db (checkedDbCopy) at <db folder>/backups/<time>-pre-update.db, the older ones
+ *  pruned. copy: null with no error = nothing to copy (git store, no board config, no db here). An error means the config
+ *  or db could not be read, or the copy or its check failed: the update must not go on. */
+export function boardDbCopy(root: string, now = new Date(), o: CopyOpts = {}): { copy: string | null; error?: string } {
+  // Only a missing config or db means nothing to copy; any other error (no permission, bad JSON) holds the update.
+  let store: { mode?: unknown; sqlite_path?: unknown } | undefined;
+  let text: string;
+  try { text = fs.readFileSync(configFile(root), 'utf8'); } catch (e: any) { // not-board: config.json
+    return e?.code === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot read the board config ${configFile(root)} (${e?.code ?? e?.message})` };
+  }
+  try { store = JSON.parse(text)?.store; } catch (e: any) { return { copy: null, error: `the board config ${configFile(root)} is not JSON (${e?.message})` }; }
+  if (store?.mode !== 'sqlite') return { copy: null };
+  const db = storeDbPath({ store: { mode: 'sqlite', sqlite_path: typeof store.sqlite_path === 'string' ? store.sqlite_path : '' } } as Pick<Config, 'store'>);
+  try { fs.statSync(db); } catch (e: any) { // not-board: the db file
+    return e?.code === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot reach the board db ${db} (${e?.code ?? e?.message})` };
+  }
+  const dir = path.join(path.dirname(db), 'backups');
+  const dest = path.join(dir, `${now.toISOString().replace(/[:.]/g, '-')}-pre-update.db`);
+  try {
+    fs.mkdirSync(dir, { recursive: true }); // not-board: backups folder
+    checkedDbCopy(db, dest, o);
+  } catch (e: any) { return { copy: null, error: String(e?.message ?? e) }; }
+  pruneCopies(dir, PRE_UPDATE_RE, PRE_UPDATE_KEPT, path.basename(dest));
+  return { copy: dest };
+}
+
 /** Install plan.to's dependencies when its lockfile differs, then fast-forward. The install runs first, in a staging
  *  folder beside the kit with that commit's package.json and package-lock.json: `npm ci` empties node_modules before it
  *  installs, so it never runs on the runner's own. Only after it succeeded does the kit move and its node_modules get
- *  swapped for the new one; a failed install leaves the checkout and node_modules as they were, and the update held. */
-export async function applyUpdate(kit: string, plan: Extract<UpdatePlan, { action: 'update' }>, npm: string, rename: (a: string, b: string) => void = fs.renameSync): Promise<{ ok: boolean; reason: string; deps: boolean; stuck?: boolean }> {
+ *  swapped for the new one; a failed install leaves the checkout and node_modules as they were, and the update held.
+ *  o.beforeMove runs right before the fast-forward; a reason it returns holds the update the same way. */
+export async function applyUpdate(kit: string, plan: Extract<UpdatePlan, { action: 'update' }>, npm: string, rename: (a: string, b: string) => void = fs.renameSync, o: { beforeMove?: () => string | null } = {}): Promise<{ ok: boolean; reason: string; deps: boolean; stuck?: boolean }> {
   const lock = async (rev: string) => (await git(kit, ['rev-parse', `${rev}:package-lock.json`])).out.trim();
   const deps = (await lock(plan.from)) !== (await lock(plan.to));
   let stage = '';
@@ -81,6 +114,9 @@ export async function applyUpdate(kit: string, plan: Extract<UpdatePlan, { actio
       const r = await runBounded(npm, ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stage, timeoutMs: NPM_MS, env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH ?? ''}` } });
       if (r.code !== 0 || !fs.existsSync(path.join(stage, 'node_modules'))) return { ok: false, deps, reason: `npm ci for ${plan.to.slice(0, 12)} failed (${why(r, 160)}); not updated, the runner keeps its dependencies` };
     }
+    // The last step before the kit moves (the board db copy): an error holds the update with nothing changed.
+    const stop = o.beforeMove?.();
+    if (stop) return { ok: false, deps, reason: `${stop}; not updated` };
     const ff = await git(kit, ['merge', '--ff-only', '-q', plan.to]);
     if (ff.code !== 0) return { ok: false, reason: `fast-forward failed (${why(ff, 160)}); not updated`, deps };
     if (!deps) return { ok: true, reason: `fast-forwarded to ${plan.to.slice(0, 12)}`, deps };

@@ -179,11 +179,12 @@ export class Backup {
     const s = this.status();
     const now = () => new Date().toISOString();
     const fail = (msg: string) => this.keep({ ...s, last_try_at: now(), last_error: msg, failures: s.failures + 1 });
-    // sqlite store (docs/storage.md): export pending writes first (a child process, so the server keeps serving), then
-    // push the export branch of the store's export repo instead of the data repo's HEAD.
+    // sqlite store (docs/storage.md): export pending writes first (a child process, so the server keeps serving; it ends
+    // with the server, so a stopped board leaves no export holding the export lock), then push the export branch of the
+    // store's export repo instead of the data repo's HEAD.
     let repo = this.root; let rev = 'HEAD';
     if (boardFiles.storeHead(this.root) !== null) {
-      const ex = await runBounded(process.execPath, ['--disable-warning=ExperimentalWarning', BOARD_STORE, 'export', '--root', this.root, '--db', sqliteStore.sqliteBoard()!.dbPath], { timeoutMs: EXPORT_TIMEOUT_MS });
+      const ex = await runBounded(process.execPath, ['--disable-warning=ExperimentalWarning', BOARD_STORE, 'export', '--root', this.root, '--db', sqliteStore.sqliteBoard()!.dbPath], { timeoutMs: EXPORT_TIMEOUT_MS, stopWithParent: true });
       if (ex.code !== 0) return fail(`the sqlite export failed, nothing pushed (${why(ex, 300)})`);
       repo = sqliteStore.exportRepo()!; rev = sqliteStore.exportRef();
     }

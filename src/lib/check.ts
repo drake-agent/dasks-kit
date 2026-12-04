@@ -1,6 +1,6 @@
 // `dasks check`: schema, unknown ids, dangling links, one goal per app (plus any extra goals under the north star).
 import path from 'node:path';
-import { APPROVALS, type Board, DATE_RE, GOAL_ID_RE, REQUIRED_GOAL_IDS, type Issue, MAX_TITLE_LEN, KINDS, LINK_TYPES, ALL_STATUSES, MAX_RESULT_LINES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MAX_NOW_CHARS, MAX_TASK_BYTES, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, MAX_ID_LEN, ACTOR_RE, SECRET_LABEL_RE, MAX_SECRETS, SPEC_STATES, isFamily, VERDICTS, MAX_BLOCK_NOTE_BYTES } from './schema.ts';
+import { APPROVALS, type Board, DATE_RE, GOAL_ID_RE, REQUIRED_GOAL_IDS, type Issue, MAX_TITLE_LEN, KINDS, LINK_TYPES, ALL_STATUSES, MAX_RESULT_LINES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MAX_NOW_CHARS, STAGES, MAX_TASK_BYTES, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, MAX_ID_LEN, ACTOR_RE, SECRET_LABEL_RE, MAX_SECRETS, SPEC_STATES, isFamily, VERDICTS, MAX_BLOCK_NOTE_BYTES, MAX_PROJECT_CHARS } from './schema.ts';
 import { isAllowedLane } from './lanes.ts';
 import { parsePush } from './push.ts';
 import { cleanStoredProfile } from './profile.ts';
@@ -22,10 +22,10 @@ export function isHttpUrl(s: string): boolean {
 /** Validate one task in isolation (shape only). `idx` enables reference checks (milestone -> goal, known goal ids). */
 export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goals?: Set<string> }): string[] {
   const e: string[] = [];
-  const present: string[] = (t as any).__present ?? Object.keys(t);
+  const present = new Set<string>((t as any).__present ?? Object.keys(t));
   for (const k of TASK_FIELDS) {
     if (k === 'pr') continue;
-    if (!present.includes(k)) e.push(`missing field "${k}"`);
+    if (!present.has(k)) e.push(`missing field "${k}"`);
   }
   for (const k of ((t as any).__unknown ?? []) as string[]) e.push(`unknown field "${k}"`);
   if (!t.id || t.id.length > MAX_ID_LEN || !TASK_ID_RE.test(t.id)) e.push(`bad id "${t.id}" (want <goal>.t-<slug>)`);
@@ -70,6 +70,7 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
     ls.forEach((l, i) => { if (!SECRET_LABEL_RE.test(l)) e.push(`secrets: item ${i + 1} is not a secret label name`); });
     if (ls.length > MAX_SECRETS) e.push(`secrets: at most ${MAX_SECRETS} labels`);
   }
+  if (t.project !== undefined && t.project !== '' && (!t.project.trim() || t.project.length > MAX_PROJECT_CHARS || /[\r\n]/.test(t.project))) e.push(`project must be one line of 1-${MAX_PROJECT_CHARS} characters`);
   if (t.pr && !isHttpUrl(t.pr)) e.push(`pr must be a URL, got "${t.pr}"`);
   if (t.pr_summary && /\n\s*\n/.test(t.pr_summary.trim())) e.push('pr_summary must be one paragraph');
   if (t.result && t.result.trim().split('\n').length > MAX_RESULT_LINES) e.push(`result is over ${MAX_RESULT_LINES} lines`);
@@ -85,6 +86,9 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
   if (t.now && t.now.length > MAX_NOW_CHARS) e.push(`now is over ${MAX_NOW_CHARS} characters`);
   if (t.now_by && !ACTOR_RE.test(t.now_by)) e.push(`bad now_by "${t.now_by}"`);
   if (t.now_at && !isValidTimestamp(t.now_at)) e.push(`bad now_at "${t.now_at}"`);
+  if (t.stage && !(STAGES as readonly string[]).includes(t.stage)) e.push(`bad stage "${String(t.stage).slice(0, 40)}"`);
+  if (t.stage_by && !ACTOR_RE.test(t.stage_by)) e.push(`bad stage_by "${t.stage_by}"`);
+  if (t.stage_at && !isValidTimestamp(t.stage_at)) e.push(`bad stage_at "${t.stage_at}"`);
   if (t.status === 'blocked-on-user' && !t.needs_user?.trim()) e.push('status blocked-on-user requires needs_user');
   for (const k of ['created', 'updated'] as const) if (!isValidTimestamp(t[k] ?? '')) e.push(`bad ${k} "${t[k]}"`);
   if (t.started_at && !isValidTimestamp(t.started_at)) e.push(`bad started_at "${t.started_at}"`);
@@ -112,10 +116,10 @@ export function blockNoteError(v: unknown): string | null {
   return null;
 }
 /** Spec state and block fields. The loader keeps spec_review / blocked_spec_version raw. */
-function specFieldErrors(t: Task, present: string[]): string[] {
+function specFieldErrors(t: Task, present: ReadonlySet<string>): string[] {
   const e: string[] = [];
   // Present means checked, null included; only spec_review may be null (= no review).
-  const has = (k: string) => present.includes(k) && (t as any)[k] !== undefined && !(k === 'spec_review' && (t as any)[k] === null);
+  const has = (k: string) => present.has(k) && (t as any)[k] !== undefined && !(k === 'spec_review' && (t as any)[k] === null);
   const s = (v: unknown) => String(typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 40);
   if (has('spec_state') && !(SPEC_STATES as readonly unknown[]).includes(t.spec_state)) e.push(`bad spec_state "${s(t.spec_state)}" (want ${SPEC_STATES.join('|')})`);
   if (has('blocked_by') && !(typeof t.blocked_by === 'string' && ACTOR_RE.test(t.blocked_by))) e.push(`bad blocked_by "${s(t.blocked_by)}"`);
