@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { alarmOf, alarmParker, MAX_RESUMES, parkedCards, pickSteps, readParked, resumePrompt, type Parked } from '../src/lib/alarm-park.ts';
+import { alarmOf, alarmParker, MAX_RESUMES, parkedCards, parkedRunFor, pickSteps, readParked, resumePrompt, type Parked } from '../src/lib/alarm-park.ts';
 import { runnerRules } from '../src/lib/runner.ts';
 
 const rec = (card = 'beta.t-one') => ({ tool: 'claude', run_id: 'run-1', attempt: 1, job: 'runner-x', machine: 'mini', since: '2026-11-20T10:00:00Z', deadline: '2026-11-20T22:00:00Z',
@@ -131,4 +131,14 @@ test('review fixes: a fired alarm is acked even with no free slot, and a lost ac
     assert.equal(started.length, 2, 'resumed'); assert.match(started[1], /again/);
     assert.deepEqual(released, []);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('merge review: a parked run names its run only on the parker\'s own calls, never on a new claim', () => {
+  assert.equal(parkedRunFor('/api/tasks/beta.t-one/alarms/a-0000000a/ack', 'run-1'), 'run-1');
+  assert.equal(parkedRunFor('/api/tasks/beta.t-one/alive', 'run-1'), 'run-1');
+  assert.equal(parkedRunFor('/api/tasks/beta.t-one/release', 'run-1'), 'run-1');
+  assert.equal(parkedRunFor('/api/tasks/beta.t-one/claim', 'run-1'), '', 'a new claim starts a new run');
+  assert.equal(parkedRunFor('/api/tasks/beta.t-one', 'run-1'), '');
+  assert.equal(parkedRunFor('/api/tasks/beta.t-one/spec', 'run-1'), '');
+  assert.equal(parkedRunFor('/api/tasks/beta.t-one/release', ''), '');
 });

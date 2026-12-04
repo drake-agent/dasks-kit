@@ -16,7 +16,7 @@ import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.
 import { cardTouches, countAllOpenPrs, emptyState, isMainFix, parkStatus, pickCards, readParkKey, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, FENCED, handBack, resumeCard, routeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
-import { alarmParker, alarmPollMs, parkedCards, readParked } from '../lib/alarm-park.ts';
+import { alarmParker, alarmPollMs, parkedCards, parkedRunFor, readParked } from '../lib/alarm-park.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
 import { endGroup, type Supervised } from '../lib/supervise.ts';
@@ -144,7 +144,7 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     api: async (method, route, body, as) => {
       // A write to a card this runner works names the card's run (X-Dasks-Run, docs/api.md "Run fencing").
       const card = method !== 'GET' ? routeCard(route) : '';
-      const run = card ? String(loadState().running[card]?.run_id ?? '') || parkedRun(card) : '';
+      const run = card ? String(loadState().running[card]?.run_id ?? '') || parkedRunFor(route, parkedRun(card)) : '';
       // A board that stops answering must not hold up the look or the heartbeat forever.
       const r = await fetch(url + route, { method, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS), headers: { 'X-Dasks-Actor': as ?? actor, ...authHeader(), ...(run ? { 'X-Dasks-Run': run } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
       const text = await r.text();

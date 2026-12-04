@@ -707,7 +707,7 @@ function setWarningHeader(warnings: string[], res: http.ServerResponse) {
 /** Split the side-by-side options off a write body; what is left is the field patch. */
 function writeOpts(body: Body, req?: http.IncomingMessage): { opts: UpdateOpts; rest: Body } {
   const { expected_version, what, why, do: doField, rec, after, ...rest } = body;
-  const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(pr); return !!st?.ok && st.state === 'MERGED'; } };
+  const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(cardPr(pr) ?? pr); return !!st?.ok && st.state === 'MERGED'; } };
   const run = req ? runOf(req) : '';
   if (run) opts.run = run; // checked again under the repo lock (updateTask)
   if (expected_version !== undefined && expected_version !== null && expected_version !== '') {

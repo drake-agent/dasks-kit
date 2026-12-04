@@ -179,5 +179,12 @@ export function parkedCards(file: string): Set<string> {
   try { return new Set(readParked(file).map((p) => p.card)); } catch { return new Set(); }
 }
 
+/** The run a board call names for a card parked here: only the parker's own calls on that card (its alarm ack, the
+ *  alive beat, the release that gives it back) speak for the parked run. Any other write, a new claim above all, names
+ *  none: a claim sent with the old run would continue it on the board instead of starting (and fencing) a new one. */
+export function parkedRunFor(route: string, parkedRun: string): string {
+  return parkedRun && /^\/api\/tasks\/[^/?#]+\/(?:alarms\/[^/?#]+\/ack|alive|release)$/.test(route) ? parkedRun : '';
+}
+
 /** DASKS_RUNNER_ALARM_MS: how often the runner looks for fired alarms; default 60000; 0 = off; a bad value = the default. */
 export const alarmPollMs = (v: string | undefined): number => { if (v === undefined || v === '') return 60_000; const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : 60_000; };
