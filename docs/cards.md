@@ -6,6 +6,22 @@ A card is one Markdown file with YAML front matter in the board's data repo: `da
 Statuses: `todo` → `doing` → `review` or `blocked-on-user` → `done` (or `cancelled`). A claim moves a card to `doing` and
 names its holder; a release gives it back.
 
+## Release
+
+A release (the release route, or the board releasing a quiet runner's card: [fleet.md](fleet.md)) of a `doing` card
+sends it back to `todo`, the ready pool, where the next run resumes the saved work. One exception: when the card's `pr`
+is a GitHub PR that is open and not a draft, the card goes to `review` with its PR, where the PR is already waiting. A
+draft, a closed or merged PR, or a PR the board cannot read (no `gh`, an error, a timeout) sends the card to `todo` as
+before. A link to a PR sub page (`/pull/12/files`, `/commits`) counts as the card's PR everywhere the board reads it; PR
+number 0 does not.
+
+## Notes
+
+New notes go at the end of the card's `## Notes` section (one section, also on a card whose body has CRLF line endings).
+When a write would push the card past its size limit, the oldest notes move to the notes archive
+(`data/notes/<project>/t-<slug>.md`) and the card keeps a `(N older notes: …)` line. The newest 3 notes always stay, and
+so do a `launch_gate` note and the newest claim lock line (`claim: #<job> open|closed`): both are read from the card.
+
 ## Versions
 
 A project can build one milestone at a time: set `version_target` on its goal and the runner starts only that milestone's

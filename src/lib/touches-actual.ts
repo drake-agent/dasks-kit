@@ -2,6 +2,7 @@
 // with that head's commit in `touches_sha`. The runner writes both after it opens or updates the card's PR. The board's
 // claim check then holds a doing card on this list instead of its planned `touches:` line. Pure: no I/O.
 import { literalTouch, normPath } from './touches.ts';
+import { cardPr } from './pr-status.ts';
 
 /** The longest stored list, in characters of the joined `a, b` value. A longer PR is shortened to folder entries. */
 export const TOUCHES_CAP = 3000;
@@ -55,6 +56,6 @@ export function lockTouches(t: { touches_actual?: string }, planned: string[]): 
 
 /** `https://github.com/<owner>/<repo>/pull/<n>` → the REST route of its file list; null for any other link. */
 export function prFilesRoute(pr: string): string | null {
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/.exec(pr.trim());
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)$/.exec(cardPr(pr) ?? '');
   return m ? `repos/${m[1]}/${m[2]}/pulls/${m[3]}/files?per_page=100` : null;
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { authHeader, client } from '../mcp/board-client.mjs';
-import { boardUrl } from '../src/lib/connection.mjs';
+import { boardUrl, runHeader } from '../src/lib/connection.mjs';
 
 const [command, card, ...rest] = process.argv.slice(2);
 const usage = 'dasks-outcome stuck [--json]\ndasks-outcome outcome <card> <state> --note "one line" --evidence <path-or-PR> [--job <id>] [--run-id <id>] [--attempt <N>] [--handoff-file F] [--cause quota|rate-limit]\ndasks-outcome outcome-or-fail <card> --job <id> --log <path> [--cause quota|rate-limit]';
@@ -35,7 +35,7 @@ async function main() {
   const base = boardUrl();
   const auth = authHeader();
   let response;
-  try { response = await fetch(`${base}/api/tasks/${encodeURIComponent(card)}/${command}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': process.env.DASKS_ACTOR || 'dasks-cli', ...auth }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) }); }
+  try { response = await fetch(`${base}/api/tasks/${encodeURIComponent(card)}/${command}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': process.env.DASKS_ACTOR || 'dasks-cli', ...auth, ...runHeader('POST', `/api/tasks/${encodeURIComponent(card)}/${command}`) }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) }); }
   catch { throw new Error('Dasks API request failed'); }
   const text = await response.text();
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${text}`);

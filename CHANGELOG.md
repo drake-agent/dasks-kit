@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+**Stability**
+
+- Run fencing: card writes take an optional `X-Dasks-Run` header. A write naming a run that no longer owns the card gets
+  409 `stale-run`, writes nothing and renews no lease; no header works as before. The runner sends it, hands the agent
+  `DASKS_RUN_ID`, and stops a run the board fenced off; `dask`, the MCP client and `dasks-outcome` send it on the run's
+  own card. See docs/api.md.
+- A released `doing` card whose GitHub PR is open and not a draft goes to `review` with its PR instead of `todo` (the
+  release route and the quiet-runner release). Drafts, closed PRs and unreadable ones go to `todo` as before.
+- A PR sub page link (`/pull/12/files`) counts as the card's PR in the review triage, the PR status sweep, the rethink
+  close, the PR file list and `dask captain-merge`. PR number 0 is not a PR.
+- `append_block` archives older notes before it drops any of its own lines; a block-only write with no room for one
+  line answers 413 with the reason.
+- One shared list of credential shapes for lessons, card messages, outcome lines and the redactor. Lessons and outcome
+  lines now also refuse xAI keys, GitLab, npm, Hugging Face, Groq and Stripe tokens.
+- A note on a card with CRLF line endings goes into its one Notes section instead of a second one.
+- Note archiving keeps the newest claim lock line (`claim: #<job> open|closed`), so the card still says who holds it.
+- A `rethink:` link is read with markdown around it (`**rethink:**`, a bullet, a code span).
+- The SQLite store refuses a file under a file and a file where a folder is (409), as git does.
+
 ## 1.2.0 — 2026-11-25
 
 - Optional SQLite board store: with `store.mode` `sqlite` in `config.json` the board keeps its `data/` files as rows of

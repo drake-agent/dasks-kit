@@ -8,9 +8,12 @@
 import { BoardError, type FlowEnv } from './run-flow.ts';
 import { depsOf } from './ready.ts';
 import { runBounded, why } from './proc.ts';
+import { cardPr } from './pr-status.ts';
 import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
 
-const LINE = /^rethink:[ \t]*([a-z][a-z0-9]*\.t-[a-z0-9-]+)[ \t]*$/m;
+// A line of its own; markdown around the key (`**rethink:**`, `**rethink**:`, a `- ` bullet) or a code span around the id
+// is the same link, so an edited body never hides a card's line from the walk.
+const LINE = /^(?:[-*][ \t]+)?(?:\*\*)?rethink(?:\*\*)?:(?:\*\*)?[ \t]*`?([a-z][a-z0-9]*\.t-[a-z0-9-]+)`?[ \t]*$/m;
 const SUFFIX = /-rethink-(\d+)$/;
 const BODY_BYTES = 2800;      // the rethink card's body: task files are kept small (MAX_TASK_BYTES)
 const FINDINGS_BYTES = 900;
@@ -141,7 +144,6 @@ export interface PrView { state: string; comments: string[] }
 /** GitHub calls of the close step; null from view = could not be read. close never deletes the branch. */
 export interface PrIo { view(pr: string): Promise<PrView | null>; comment(pr: string, body: string): Promise<boolean>; close(pr: string): Promise<boolean> }
 
-const PR_URL = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/;
 
 /** The `gh` CLI as PrIo, bounded so a slow gh never holds up a heartbeat. */
 export function ghIo(gh: string | null): PrIo {
@@ -188,13 +190,14 @@ export async function closeSuperseded(env: Pick<FlowEnv, 'api'>, io: PrIo, finis
  *  reason, PR merged), leave it and the cards above it; retry: not now (a step failed, or the card is held or was
  *  unblocked), the next look looks again. */
 async function supersede(env: Pick<FlowEnv, 'api'>, io: PrIo, b: any, r: any, all: any[], say: (s: string) => void): Promise<'ok' | 'held' | 'retry'> {
-  const pr = String(b.pr ?? '').trim();
+  // cardPr: a PR sub page (`/files`) is the same PR; gh is given the plain URL.
+  const raw = String(b.pr ?? '').trim(), pr = cardPr(raw) ?? raw;
   try {
     if (b.status === 'cancelled') {
       if (!String(b.result ?? '').startsWith(`superseded by ${r.id}`)) return 'held';   // cancelled for another reason
     } else {
       if (b.spec_state !== 'blocked' || b.claimed_by || b.status === 'doing') { say(`left alone for done rethink ${r.id}: no longer blocked at the review limit, or someone holds it`); return 'retry'; }
-      if (pr && !PR_URL.test(pr)) { say(`left alone for done rethink ${r.id}: its pr field is not a GitHub PR (${oneLine(pr, 100)})`); return 'retry'; }
+      if (pr && !cardPr(pr)) { say(`left alone for done rethink ${r.id}: its pr field is not a GitHub PR (${oneLine(pr, 100)})`); return 'retry'; }
       if (pr) {
         const v = await io.view(pr);
         if (!v) { say(`not finished yet: ${pr} could not be read`); return 'retry'; }
@@ -206,7 +209,7 @@ async function supersede(env: Pick<FlowEnv, 'api'>, io: PrIo, b: any, r: any, al
       });
       say(`cancelled as superseded by ${r.id}`);
     }
-    if (pr && PR_URL.test(pr)) {
+    if (pr && cardPr(pr)) {
       const v = await io.view(pr);
       if (!v) { say(`${pr} not closed yet: it could not be read`); return 'retry'; }
       if (v.state === 'OPEN') {

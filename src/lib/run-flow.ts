@@ -57,6 +57,26 @@ export interface FlowEnv {
   codemap?: (repo: string) => MapView | null;
   /** How often a build, review or fix phase posts the card's live window (ms; unset or 0 = never). */
   liveMs?: number;
+  /** True once the board refused a write of this run (`runId`) as stale (409 stale-run): another run owns the card. */
+  fenced?: (card: string, runId: string) => boolean;
+}
+
+/** The card a board route writes to (/api/tasks/<id>, or anything under it), '' for none. */
+export function routeCard(route: string): string {
+  const m = /^\/api\/tasks\/([^/?#]+)(?:[/?#]|$)/.exec(route);
+  try { return m ? decodeURIComponent(m[1]) : ''; } catch { return ''; }
+}
+
+/** The environment that tells an agent (and `dask`, the MCP client) which run it works for: its card writes send
+ *  X-Dasks-Run with it (docs/api.md "Run fencing"). Empty when the claim named no run. */
+export const runEnv = (card: string, runId: string): Record<string, string> => (runId ? { DASKS_RUN_ID: runId, DASKS_RUN_CARD: card } : {});
+
+export const FENCED = 'fenced: another run claimed the card';
+/** A run the board fenced off stops here: nothing more is pushed or handed back, and the attempt does not count. */
+async function fencedStop(env: FlowEnv, card: string, r: RunRecord): Promise<boolean> {
+  if (!r.run_id || !env.fenced?.(card, r.run_id)) return false;
+  await settle(env, card, r, FENCED, false);
+  return true;
 }
 
 const TOOL_NAME: Record<Tool, string> = { claude: 'Claude', codex: 'Codex' };
@@ -266,7 +286,7 @@ export async function recordReview(env: FlowEnv, card: string, r: RunRecord, pas
 async function phase(env: FlowEnv, card: string, r: RunRecord, cfg: RunnerConfig, tool: Tool, cmd: { cmd: string; args: string[] }, logFile: string) {
   const agent = supervise({
     cmd: cmd.cmd, args: cmd.args, cwd: r.dir, logFile, cardStart: Date.parse(r.since), limits: cfg, tickMs: env.tickMs, graceMs: env.graceMs,
-    env: { ...process.env, ...env.agentEnv, DASK_TOOL: tool, DASK_SESSION: 'runner' },
+    env: { ...process.env, ...env.agentEnv, ...runEnv(card, r.run_id), DASK_TOOL: tool, DASK_SESSION: 'runner' },
     onStart: (pid) => env.update((s) => { if (s.running[card]) s.running[card].pid = pid; }),
     activity: () => worktreeStamp(r.dir), activityMs: env.activityMs,
     onKept: (idle) => env.log(`${card}: past ${cfg.timeout_min} min and still writing (last change ${Math.floor(idle)} min ago): kept until ${cfg.idle_min} min without a change or ${cfg.max_min} min in all`),
@@ -323,6 +343,7 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
     const prompt = pass === 1 ? reviewPrompt(card, r.base, tool) : recheckPrompt(card, r.base, tool, previous, since);
     const rlog = logFile.replace(/\.log$/, `.review-${pass}.log`);
     const run = await phase(env, card, r, cfg, reviewer, agentCommand(reviewer, 'review', { model: cfg.model, prompt, dir: r.dir, session: randomUUID() }), rlog);
+    if (await fencedStop(env, card, r)) return null;
     if (run.stopped) { await settle(env, card, r, env.stopping() ? 'the runner was stopped' : `timeout during the review: ${run.stopped}`, !env.stopping()); return null; }
     const read = readCodeReview(run.text);
     if (run.code !== 0 && !read.findings.length && !read.verdict) {
@@ -348,6 +369,7 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
     save({ phase: 'fixing' });
     const before = commitsAfter(r.repo, r.start_sha, r.branch);
     const fx = await phase(env, card, r, cfg, tool, agentCommand(tool, 'fix', { model: cfg.model, prompt: fixPrompt(card, r.branch, bad), dir: r.dir, session, resume: true }), logFile.replace(/\.log$/, '.fix.log'));
+    if (await fencedStop(env, card, r)) return null;
     if (fx.stopped) { await settle(env, card, r, env.stopping() ? 'the runner was stopped' : `timeout during the fix pass: ${fx.stopped}`, !env.stopping()); return null; }
     out.fixTexts.push(fx.text);
     notes.push(`fix by ${TOOL_NAME[tool]} (exit ${fx.code}, ${commitsAfter(r.repo, r.start_sha, r.branch) - before} new commit(s))`);
@@ -407,7 +429,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
     await settle(env, card, r, `could not set up the worktree: ${e.message}`, false); return;
   }
 
-  const ds = spawnSync('python3', [path.join(env.kit, 'bin/dask'), 'start', card, '--no-copy', '--tool', tool], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env.agentEnv, DASK_SESSION: 'runner' } });
+  const ds = spawnSync('python3', [path.join(env.kit, 'bin/dask'), 'start', card, '--no-copy', '--tool', tool], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env.agentEnv, ...runEnv(card, r.run_id), DASK_SESSION: 'runner' } });
   if (ds.status !== 0) {
     const why = `dask start failed: ${oneLine(ds.stderr || String(ds.error), 300)}`;
     fs.appendFileSync(logFile, why + '\n');
@@ -433,6 +455,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   const newCommits = commitsAfter(repo, r.start_sha, branch);
   env.log(`${card}: ${tool} ended (exit ${build.code}${build.stopped ? `, stopped: ${build.stopped}` : ''}); ${newCommits} new commit(s); ${result || 'no RESULT line'}`);
 
+  if (await fencedStop(env, card, r)) return;
   if (env.stopping() && build.stopped) { await settle(env, card, r, 'the runner was stopped', false); return; }
   const verdict = attemptVerdict({ code: build.code, stopped: build.stopped, result, newCommits, raw: build.raw });
   if (!verdict.ok) {
@@ -450,6 +473,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
 
   const rv = await reviewStage(env, card, r, cfg, tool, session, logFile, save);
   if (!rv) return;
+  if (await fencedStop(env, card, r)) return;
   humanSteps = mergeHumanSteps([...humanSteps, ...rv.fixTexts.flatMap(humanStepsOf)]);
   if (env.stopping()) { await settle(env, card, r, 'the runner was stopped', false); return; }
 

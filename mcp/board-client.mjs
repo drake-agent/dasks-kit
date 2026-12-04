@@ -1,7 +1,7 @@
 // Dasks HTTP client shared by the MCP server (dasks-mcp.mjs) and the `dasks` CLI (board-cli.mjs). Zero dependencies.
 // Board URL and token: src/lib/connection.mjs (env, else ~/.dasks/client.json). DASKS_ACTOR names the writer.
 import { randomUUID } from 'node:crypto';
-import { authHeader, boardToken, boardUrl, machineName, trustBoardCa } from '../src/lib/connection.mjs';
+import { authHeader, boardToken, boardUrl, machineName, runHeader, trustBoardCa } from '../src/lib/connection.mjs';
 
 export { authHeader, machineName };
 export const ACTOR_RE = /^[A-Za-z0-9._@-]{1,40}$/;
@@ -64,7 +64,7 @@ export function client({ url = boardUrl(), actor = envActor(), token = boardToke
     const started = Date.now();
     const send = () => fetch(base + path, {
       method, signal: ctl.signal,
-      headers: { ...(actor ? { 'X-Dasks-Actor': actor } : {}), ...auth, ...(write ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { ...(actor ? { 'X-Dasks-Actor': actor } : {}), ...auth, ...runHeader(method, path), ...(write ? { 'Content-Type': 'application/json' } : {}) },
       body: write ? JSON.stringify(body ?? {}) : undefined,
     });
     let r, data;

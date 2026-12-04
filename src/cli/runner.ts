@@ -15,7 +15,7 @@ import { boardRoot, configFile } from '../lib/config.ts';
 import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.mjs';
 import { cardTouches, countAllOpenPrs, emptyState, pickCards, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
-import { BoardError, handBack, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
+import { BoardError, FENCED, handBack, routeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
 import { endGroup, type Supervised } from '../lib/supervise.ts';
@@ -138,10 +138,14 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     kit: KIT, runsDir: path.join(HOME, 'runs'), worktreesDir: path.join(HOME, 'worktrees'), machine, actor, boardUrl: url,
     agentEnv: { DASKS_URL: url, DASKS_MACHINE: machine },
     api: async (method, route, body, as) => {
+      // A write to a card this runner works names the card's run (X-Dasks-Run, docs/api.md "Run fencing").
+      const card = method !== 'GET' ? routeCard(route) : '';
+      const run = card ? String(loadState().running[card]?.run_id ?? '') : '';
       // A board that stops answering must not hold up the look or the heartbeat forever.
-      const r = await fetch(url + route, { method, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS), headers: { 'X-Dasks-Actor': as ?? actor, ...authHeader(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+      const r = await fetch(url + route, { method, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS), headers: { 'X-Dasks-Actor': as ?? actor, ...authHeader(), ...(run ? { 'X-Dasks-Run': run } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
       const text = await r.text();
       let j: any = text; try { j = JSON.parse(text); } catch { /* text */ }
+      if (run && r.status === 409 && j?.rule === 'stale-run') fenceRun(card, run);
       if (!r.ok) throw new BoardError(r.status, `${method} ${route} -> ${r.status} ${oneLine(j?.error ?? text, 300)}${j?.reasons ? ': ' + oneLine(j.reasons.join('; '), 500) : ''}`, j);
       return j;
     },
@@ -154,7 +158,18 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     rethinks: cfg.rethinks,
     codemap: (repo) => codemap.view(repo),
     liveMs: Number(process.env.DASKS_RUNNER_LIVE_MS ?? 15_000),
+    fenced: (_card, runId) => fencedRuns.has(runId),
   };
+}
+
+/** Runs the board fenced off (a write of theirs answered 409 stale-run): their agent is stopped and the run ends
+ *  without pushing or handing back (run-flow.ts fencedStop). Keyed by run id, so a later claim of the card starts clean. */
+const fencedRuns = new Set<string>();
+function fenceRun(card: string, run: string): void {
+  if (fencedRuns.has(run)) return;
+  fencedRuns.add(run);
+  log(`${card}: run ${run} is fenced off (another run claimed the card); stopping it`);
+  active.get(card)?.stop(FENCED);
 }
 
 /** A card's text (its spec, else the board body) and its answer key's authors (Acceptance tests, Oracle). */

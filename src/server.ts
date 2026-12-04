@@ -27,7 +27,8 @@ import { Backup, backupView, remoteShown } from './lib/backup.ts';
 import { buildSummary, readSummary, saveSummary, summaryDue } from './lib/summary.ts';
 import { buildTriage } from './lib/triage.ts';
 import { openRethinkTargets, replacedByRethink } from './lib/rethink.ts';
-import { PrStatusCache } from './lib/pr-status.ts';
+import { cardPr, PrStatusCache, prReady } from './lib/pr-status.ts';
+import { runFence, runOf } from './lib/run-fence.ts';
 import { machineName } from './lib/connection.mjs';
 import { execFileSync } from 'node:child_process';
 import { CaptainChat, CaptainLease } from './lib/captain.ts';
@@ -273,24 +274,34 @@ setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000).u
 const fleet = new Fleet(ROOT);
 const lease = new CaptainLease(ROOT);
 const chat = new CaptainChat(ROOT);
+/** The PR to send a released doing card to review with: its plain URL when gh reads it open and not a draft, else
+ *  undefined (no PR link, a draft, closed, or unreadable: the card goes to todo as before). */
+async function releasePr(t: Task | undefined): Promise<string | undefined> {
+  const pr = t && t.status === 'doing' && t.claimed_by ? cardPr(t.pr) : null;
+  return pr && await prReady(pr, ghBin()) === 'ready' ? pr : undefined;
+}
+
 /** Cards a quiet runner holds go back to the pool, with a note, so another machine can take them. A runner that comes
  *  back finds its card on no run of its own and gives up on it (its release names the old run). */
-function releaseDeadRunners() {
+let releasingDead = false;
+async function releaseDeadRunners() {
   const quiet = new Set(fleet.list(cfg.fleet.dead_min).filter((m) => m.quiet).map((m) => m.machine));
-  if (!quiet.size) return;
+  if (!quiet.size || releasingDead) return;
+  releasingDead = true;
   let changed = false;
-  for (const { id, machine } of deadRunnerCards(board.tasks, quiet)) {
+  try { for (const { id, machine } of deadRunnerCards(board.tasks, quiet)) {
     try {
       const seen = fleet.get(machine)?.last_seen ?? '';
-      withRepoLock(ROOT, () => updateTask(ROOT, id, {}, 'board', { claim: { op: 'release', who: 'board', force: true }, action: 'release',
+      const prReadyUrl = await releasePr(board.tasks.find((t) => t.id === id));
+      withRepoLock(ROOT, () => updateTask(ROOT, id, {}, 'board', { claim: { op: 'release', who: 'board', force: true, prReady: prReadyUrl }, action: 'release',
         appendNote: `claim: released by the board: runner@${machine} sent no heartbeat for ${cfg.fleet.dead_min} min (last seen ${seen}); the card is free for another machine`, warnings: [], staleHours: cfg.stale_hours }));
       console.error(`fleet: ${machine} is quiet; released ${id}`);
       changed = true;
     } catch (e: any) { console.error(`fleet: could not release ${id} of quiet ${machine}: ${e.message}`); }
-  }
+  } } finally { releasingDead = false; }
   if (changed) reloadAfterWrite();
 }
-setInterval(releaseDeadRunners, Math.max(1000, Math.min(60_000, cfg.fleet.dead_min * 60_000 / 3))).unref();
+setInterval(() => { void releaseDeadRunners(); }, Math.max(1000, Math.min(60_000, cfg.fleet.dead_min * 60_000 / 3))).unref();
 
 /** This board's kit commit, and whether a runner's kit commit is behind it (an ancestor of it): true, false, or null
  *  when this kit does not know that commit (the runner is ahead, or not on a git clone). Read once per commit. */
@@ -326,7 +337,7 @@ const ghBin = () => {
   return null;
 };
 const prStatus = new PrStatusCache(ROOT, ghBin);
-const reviewPrs = () => board.tasks.flatMap((t) => (t.status === 'review' && t.pr ? [t.pr] : []));
+const reviewPrs = () => board.tasks.flatMap((t) => { const pr = t.status === 'review' ? cardPr(t.pr) : null; return pr ? [pr] : []; });
 setInterval(() => { if (!stopping) void prStatus.refresh(reviewPrs()); }, 5 * 60_000).unref();
 setTimeout(() => { if (!stopping) void prStatus.refresh(reviewPrs()); }, 2000).unref();
 function reviewTriage() {
@@ -525,9 +536,11 @@ function setWarningHeader(warnings: string[], res: http.ServerResponse) {
 }
 
 /** Split the side-by-side options off a write body; what is left is the field patch. */
-function writeOpts(body: Body): { opts: UpdateOpts; rest: Body } {
+function writeOpts(body: Body, req?: http.IncomingMessage): { opts: UpdateOpts; rest: Body } {
   const { expected_version, what, why, do: doField, rec, after, ...rest } = body;
   const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours };
+  const run = req ? runOf(req) : '';
+  if (run) opts.run = run; // checked again under the repo lock (updateTask)
   if (expected_version !== undefined && expected_version !== null && expected_version !== '') {
     const v = typeof expected_version === 'number' ? expected_version : /^\d+$/.test(String(expected_version)) ? Number(expected_version) : NaN;
     if (!Number.isInteger(v) || v < 0) throw new HttpError(400, 'expected_version must be a non-negative integer');
@@ -1300,6 +1313,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const rr = req.method === 'POST' ? /^\/api\/tasks\/([^/]+)\/review-runs$/.exec(p) : null;
     const body = await readJson(req, sp ? SPEC_MAX_BODY : rr ? REVIEW_RUN_MAX_BODY : MAX_BODY, !!(sp || rr));
     if (actor === 'user') requireHuman(req, sessionsOrNull); // again: the session may have been logged out mid-body
+    // Run fencing (lib/run-fence.ts): a card write naming a run other than the card's is refused before any route runs.
+    const fenced = runFence(req, p, (id) => board.tasks.find((t) => t.id === id));
+    if (fenced) return send(res, 409, fenced);
     // PUT /api/tasks/:id/spec {text, expected_spec_version, note?}: shape 400 → task 404 → size 413 → version 409 →
     // contract 422 → a new version.
     if (sp) {
@@ -1495,7 +1511,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     }
     const resetRoute = /^\/api\/tasks\/([^/]+)\/reset-attempts$/.exec(p);
     if (resetRoute) {
-      const { opts, rest } = writeOpts(body);
+      const { opts, rest } = writeOpts(body, req);
       const { reason } = parseResetAttempts(rest);
       const rid = safeDecode(resetRoute[1]);
       const t = withRepoLock(ROOT, () => resetAttempts(ROOT, rid, reason, actor, { ...opts, ...(actor === 'user' ? { statusGate: (cur: Task) => receiptFirst(cur) } : {}) }));
@@ -1513,7 +1529,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const id = safeDecode(outcomeRoute[1]);
       const missing = outcomeRoute[2] === 'outcome-or-fail';
       const input = missing ? parseOutcomeOrFail(body) : body;
-      const { opts } = writeOpts(body);
+      const { opts } = writeOpts(body, req);
       const t = recordOutcome(ROOT, id, input, actor, opts, missing);
       reloadAfterWrite();
       setWarningHeader(opts.warnings!, res);
@@ -1533,7 +1549,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const c = /^\/api\/tasks\/([^/]+)\/(claim|release|finish)$/.exec(p);
     if (c) {
       const id = safeDecode(c[1]); taskOrThrow(id);
-      const { opts, rest } = writeOpts(body);
+      const { opts, rest } = writeOpts(body, req);
       const op = c[2] as 'claim' | 'release' | 'finish';
       const { who, force, note, result, pr, pr_summary, status, summary, run_id, exclusive_touches } = parseCardAction(op, rest);
       let fields: Record<string, unknown> = {};
@@ -1549,6 +1565,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       } else {
         opts.claim = { op, who: whoOf(who, actor), force: bool(force), ...(run_id ? { runId: run_id.trim() } : {}) };
         opts.action = c[2];
+        // A doing card with a PR link: read whether the PR is open and ready (not a draft) before the lock; updateTask
+        // sends it to review only while the card still links that PR. Any doubt leaves it going to todo.
+        if (op === 'release') opts.claim.prReady = await releasePr(board.tasks.find((t) => t.id === id));
       }
       // The handoff summary (≤5 lines) rides along with a finish or a release: the next agent reads it first.
       if (summary !== undefined) fields.summary = summary;
@@ -1574,7 +1593,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (m) {
       const id = safeDecode(m[1]);
       if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
-      const { opts, rest } = writeOpts(body);
+      const { opts, rest } = writeOpts(body, req);
       const { if_status, body: newBody, note, append_block, housekeeping, reopen, job_end, push, sweep, fields } = parseTaskPatch(rest);
       // status → doing takes the card like a claim: updateTask runs the same spec-index guard under the lock.
       opts.specGate = specIndexGuard(res);
