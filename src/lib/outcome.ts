@@ -108,9 +108,14 @@ function countFailedRuns(root: string, t: Task, which: (cause: OutcomeCause | un
   const failed = (o: OutcomeRecord) => (o.as_state ?? o.state) === 'failed' || (o.as_state === 'needs-spec' && o.as_cause === 'infra');
   return new Set(taskOutcomes(root, t.id).filter((o) => failed(o) && which(o.as_cause ?? o.cause) && (o.reset_epoch ?? 0) === epoch).map((o) => o.run_id ?? o.job)).size;
 }
-export function assertRetryAllowed(root: string, t: Task): void {
+/** False when the card is capped in its reset epoch: the terminal lane, or retry_cap, quota_retry_cap or infra_retry_cap
+ *  reached. */
+export function retryAllowed(root: string, t: Task): boolean {
   const cfg = loadConfig(root);
-  if (t.lane === 'failed-terminal' || failedRuns(root, t) >= cfg.retry_cap || causedRuns(root, t) >= cfg.quota_retry_cap || infraRuns(root, t) >= cfg.infra_retry_cap)
+  return !(t.lane === 'failed-terminal' || failedRuns(root, t) >= cfg.retry_cap || causedRuns(root, t) >= cfg.quota_retry_cap || infraRuns(root, t) >= cfg.infra_retry_cap);
+}
+export function assertRetryAllowed(root: string, t: Task): void {
+  if (!retryAllowed(root, t))
     throw new HttpError(409, 'retry cap reached: the user or the card\'s owner must reset the attempts', { rule: 'retry-cap' });
 }
 export function resetAttempts(root: string, id: string, reason: unknown, actor: string, opts: UpdateOpts = {}): Task {

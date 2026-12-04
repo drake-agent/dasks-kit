@@ -528,7 +528,8 @@ export interface UpdateOpts {
   reopen?: boolean;
   outcome?: string;
   extraFiles?: { rel: string; content: string }[] | ((next: Task) => { rel: string; content: string }[]);
-  resetAttempts?: { reason: string };
+  /** A new reset epoch. keepClaim: a live claim and its run stay (the spec-rework reset of src/lib/spec-state.ts). */
+  resetAttempts?: { reason: string; keepClaim?: boolean };
   ifStatus?: string | string[]; body?: string; appendNote?: string; appendBlock?: { heading: string; lines: string[] }; now?: Date;
   /** Optimistic lock: refuse with 409 unless the task is still at this version. Omitted = unconditional. */
   expectedVersion?: number;
@@ -886,8 +887,10 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     }
     if (opts.resetAttempts) {
       next.reset_epoch = String(Number(cur.reset_epoch || 0) + 1);
-      next.attempt = '0'; next.run_id = '';
-      next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = '';
+      if (!opts.resetAttempts.keepClaim) {
+        next.attempt = '0'; next.run_id = '';
+        next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = '';
+      }
     }
     if (startsRun) {
       // started_at is also the run identity job runners check: never reuse the previous run's value (1 s resolution).
@@ -1254,7 +1257,11 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
         if (dup) throw new HttpError(409, `near-duplicate of ${dup}`, { rule: 'near-duplicate', existing: dup });
       }
       const limit = intakeLimit(ik, goal), n = mine.filter((x) => x.status === 'todo').length;
-      if (t.status === 'todo' && limit > 0 && n >= limit) return intakeIdea(root, input, actor, goal, n, limit, now);
+      // A rethink card (first body line `rethink: <card>`, naming a card of this goal) takes over a card blocked at the
+      // review limit, so it adds no work; as an idea it would leave that card's PR waiting while PR-first holds the todo.
+      const replaces = /^rethink:[ \t]*(\S+)[ \t]*(?:\n|$)/.exec(String(t.body ?? '').trimStart())?.[1];
+      const isRethink = !!replaces && mine.some((x) => x.id === replaces);
+      if (t.status === 'todo' && limit > 0 && n >= limit && !isRethink) return intakeIdea(root, input, actor, goal, n, limit, now);
     }
     const entry: Activity = { at: ts, actor, action: 'create', to: t.status, ...(copts.idea ? { note: `from idea ${copts.idea}` } : {}) };
     commitFiles(root, [

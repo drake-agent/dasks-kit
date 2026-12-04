@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { MERGE_DIFFS, scannedClean } from './gitleaks-output.ts';
 import {
-  agentCommand, agentText, attemptVerdict, continuePrompt, countStart, fixPrompt, prBody, RATE_LIMITED, readCodeReview, recheckPrompt, resumeLine, resultLine, reviewPrompt, runnerRules, followUpsEdit,
+  agentCommand, agentText, attemptVerdict, continuePrompt, countStart, fixPrompt, prBody, RATE_LIMITED, readCodeReview, readParkKey, recheckPrompt, resumeLine, resultLine, reviewPrompt, runnerRules, followUpsEdit,
   type HistoryRow, type Picked, type RunnerConfig, type RunnerState, type RunRecord, type Tool,
 } from './runner.ts';
 import { REVIEW_PASSES } from './review-runs.ts';
@@ -22,6 +22,7 @@ import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
 import { claimWarnings } from './codemap/overlap.ts';
 import { livePusher } from './live-push.ts';
+import { redact } from './redact.ts';
 import type { MapView } from './codemap/map.ts';
 
 export class BoardError extends Error {
@@ -403,6 +404,18 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
   return out;
 }
 
+/** A build that ended `RESULT: skipped <why>` with no commits: the card goes back uncounted and is parked in the runner
+ *  state until the card changes (docs/runner.md "Skipped runs park the card"). Not parked when someone else changed the
+ *  card during the run; keyed on the next look when the board could not be read now. */
+async function parkSkipped(env: FlowEnv, card: string, r: RunRecord, reason: string): Promise<void> {
+  const settled = await settle(env, card, r, reason, false, 'skipped');
+  const why = reason.replace(/^skipped:\s*/, '');
+  const key = settled ? await readParkKey(env.api, card, r.since) : null;
+  if (key === 'changed') { env.log(`${card}: not parked: the card changed during the run`); return; }
+  env.update((s) => { (s.parked ??= {})[card] = { key: key ?? '', why, at: r.since }; });
+  env.log(`${card}: parked until the card changes (${oneLine(why, 200)})`);
+}
+
 export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title: string): Promise<void> {
   const { card, tool, repo } = p;
   const t0 = new Date();
@@ -478,7 +491,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   const result = resultLine(build.text);
   let humanSteps = humanStepsOf(build.text);
   const newCommits = commitsAfter(repo, r.start_sha, branch);
-  env.log(`${card}: ${tool} ended (exit ${build.code}${build.stopped ? `, stopped: ${build.stopped}` : ''}); ${newCommits} new commit(s); ${result || 'no RESULT line'}`);
+  env.log(`${card}: ${tool} ended (exit ${build.code}${build.stopped ? `, stopped: ${build.stopped}` : ''}); ${newCommits} new commit(s); ${redact(result) || 'no RESULT line'}`);
 
   if (await fencedStop(env, card, r)) return;
   if (env.stopping() && build.stopped) { await settle(env, card, r, 'the runner was stopped', false); return; }
@@ -493,6 +506,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
     // A reported step is listed for the human even when the run built nothing.
     try { for (const s of humanSteps) await env.api('POST', `/api/tasks/${card}`, { note: humanStepLine(s) }); }
     catch (e: any) { env.log(`${card}: a human step was not noted: ${oneLine(e.message, 200)}`); }
+    if (verdict.kind === 'skipped') { await parkSkipped(env, card, r, verdict.reason); return; }
     await settle(env, card, r, verdict.reason, true); return;
   }
 
@@ -521,7 +535,8 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   let pr = '';
   try {
     git(dir, 'push', '-u', 'origin', `refs/heads/${branch}:refs/heads/${branch}`);
-    const have = spawnSync('gh', ['pr', 'view', branch, '--json', 'url', '-q', '.url'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    // Only an open PR is this work's: a closed or merged one of an earlier attempt never takes the hand-back to review.
+    const have = spawnSync('gh', ['pr', 'view', branch, '--json', 'url,state', '-q', 'select(.state == "OPEN") | .url'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
     pr = have.status === 0 ? have.stdout.trim() : '';
     if (pr) {
       if (!updateOpenPr(env, card, dir, pr, rv)) { await settle(env, card, r, `${pr} could not be put back to draft`, true); return; }

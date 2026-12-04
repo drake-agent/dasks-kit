@@ -148,7 +148,9 @@ While it is on:
   `POST /api/asks` conflict ask and a `needs-user` outcome are kept as a card note. A doing card goes back to its spec
   stage (todo, lane `spec-rework`, its owner next), where the spec writer can still ask you. A doing card whose run
   hits `retry_cap` goes there too instead of `failed-terminal`; a review card stays in review. Its failed runs still
-  count, so nobody claims it before a reset.
+  count, so nobody claims it before a reset. The rewritten spec is that reset: when the spec of a capped card in
+  `spec-rework` turns ready (a passing review, an unblock or an auto-ok carry), the same write starts a new reset epoch
+  and the card can be claimed again. A spec run that holds the card keeps its claim.
 - **What still reaches you:** anything at the spec stage (a card not yet in doing), your own writes, a taste pick
   (`kind: taste`), and a question about money, deleting data, a secret or credential (a token, key, password or
   login), a physical device or a UI or design choice. The match is by words and errs toward asking: a stray word (say

@@ -100,8 +100,27 @@ flowchart LR
   it off. [specs.md](specs.md).
 - **Heartbeat.** Every look, and every minute between, the runner tells the board it is alive and what it is working
   ([fleet.md](fleet.md)). A runner silent for `fleet.dead_min` loses its cards to the pool.
-- **Order.** Cards you pushed start first, then bug fixes (cards of kind `bug`: `dasks new <app> "…" --kind bug`), then
-  the rest by priority. `dask ready` and MCP `ready_tasks` list them in the same order.
+- **Order.** A red main's fix card starts first (below), then cards you pushed, then bug fixes (cards of kind `bug`:
+  `dasks new <app> "…" --kind bug`), then the rest by priority. `dask ready` and MCP `ready_tasks` list the cards you
+  pushed and bug fixes in the same order.
+- **A red main's fix card.** When a repo's default branch is red, whoever sees it files one card of kind `bug` whose
+  title starts with `main is red:` (any case), for example `dasks new web "main is red: web 1a2b3c4" --kind bug`. That
+  title prefix on a bug card is the only marker (its rethink card, `Rethink: main is red: …`, keeps it). The runner
+  starts such a card before every other ready card, and the PR-first limit does not hold it, since landing it is what
+  lets the repo's other PRs go green. While such a card waits for its spec, no other build starts (the spec pass takes
+  the next free slot), and the PR-first limit does not hold its spec either. Every other rule still holds: a ready spec, its lane, touches of a card being built, the slots.
+- **Skipped runs park the card.** A build may end `RESULT: skipped <why>` with no commits when there is nothing to do
+  for a reason outside the card (the change is already on the default branch, or it waits on something outside the
+  repo). The card goes back with no attempt counted, and the runner parks it: later looks leave it alone, with the line
+  `<card>: skipped: parked: its last run ended RESULT: skipped (<why>); it waits until the card changes`. Any change to
+  the card unparks it (`<card>: unparked: the card changed`): a write to it (status, body, a note) by anyone but a
+  runner, or a new spec version. Writes by runners and their tools (`runner@…`, `claude@…`, `codex@…`) do not count, so
+  two runners that both skip a card leave it parked. The runner reads the card's activity since the skipped run started
+  and its spec version; nothing new is stored on the board. A card someone changed while the run was going is not
+  parked. The parks live in the runner's state file (`parked`). When the wait was on something outside the repo, a note
+  on the card once it is done starts it again.
+- **An old PR is not reused.** The runner hands a card back with the open PR of its branch, or opens a new draft PR. A
+  closed or merged PR of an earlier attempt never takes the card back to review.
 
 ## Stopped builds keep their work
 
@@ -148,15 +167,22 @@ A card not clean after its 2 review passes can never be reviewed again: its pass
 **rethink card** in the same look: a new card, `<card>-rethink-1`, with the old card's goal, lane, priority, milestone and
 `depends_on`. Its body starts with the line `rethink: <old card>`, lists the open findings, asks to re-check the design
 and change the approach rather than repeat the fix, and carries the start of the old card's spec (or body; the
-body stays small, the rest is one `dask card <old card>` away). Being a new card it gets
+body stays small, the rest is one `dask card <old card>` away). A `## Prior findings` section lists every finding of
+the old card's stored review passes once, with its `file:line`, its claim and how it ended (`fixed`, `open` or
+`follow-up`), then each pass's verdict and the card's spec review, so the new attempt starts from what failed. It is
+built from the board's review rows only, at most 12 findings and 900 bytes (open findings are kept first; the rest are
+counted with a pointer to `GET /api/tasks/<old card>/review-runs`), each line one line of plain text with secrets
+redacted and quoted spans (`` `…` ``, `"…"`) left out of the claims. If the review rows cannot be read, the card is filed without it. Being a new card it gets
 its own 2 review passes, and it is built from the default branch; the old branch `dasks/<old card>` stays for reference.
 Like any card it needs a ready spec before it is built (the spec pass writes one when `spec` is on). The old card gets a
 note naming it, and your message on the old card says which card took over.
 
 A rethink card that is itself not clean after 2 passes gets the next one (`-rethink-2`, and so on). One line of cards
 gets at most `rethinks` of them (default 3); after that the message says the line is used up and the card waits for
-you, as before. `rethinks: 0` turns this off. A goal over its todo limit turns the rethink into an idea; the message
-says so.
+you, as before. `rethinks: 0` turns this off. The goal's todo limit (`intake`) does not hold a rethink card: its first
+body line `rethink: <card>` names a card of the same goal that it takes over, so it adds no work. A `rethink:` line
+naming a card the goal does not have is held like any other card, and then the message says the rethink became an
+idea.
 
 **While the rethink card is open** (any status but done or cancelled), the old card asks you nothing: the rethink card
 is already handling it. A card in review, blocked at the review limit (the runner's `NEEDS-SPEC (…): not clean after N
