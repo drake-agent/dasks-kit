@@ -87,7 +87,7 @@ export const MAX_BLOCK_NOTE_BYTES = 1024;
 // `claim_seen`: the claim holder's last own write (the claim lease heartbeat).
 // `now` + `now_by` / `now_at` / `now_lint`: the now line, what the agent is doing right now.
 // `touches_actual` + `touches_sha`: the files the card's PR head changes and that head's commit (lib/touches-actual.ts).
-const TASK_EXTRA_FIELDS = ['started_at', 'version', 'claimed_by', 'claimed_at', 'claim_seen', 'title_ko', 'title_en', 'idea', 'depends_on', 'next_owner', 'run_id', 'attempt', 'reset_epoch', 'pushed', 'secrets', 'summary', 'summary_by', 'summary_at', 'now', 'now_by', 'now_at', 'now_lint', 'touches_actual', 'touches_sha', ...SPEC_TASK_FIELDS] as const;
+const TASK_EXTRA_FIELDS = ['started_at', 'version', 'claimed_by', 'claimed_at', 'claim_seen', 'title_ko', 'title_en', 'idea', 'depends_on', 'next_owner', 'run_id', 'attempt', 'reset_epoch', 'pushed', 'secrets', 'summary', 'summary_by', 'summary_at', 'now', 'now_by', 'now_at', 'now_lint', 'touches_actual', 'touches_sha', 'project', ...SPEC_TASK_FIELDS] as const;
 export const TASK_OPTIONAL_FIELDS = ['pr', ...TASK_EXTRA_FIELDS] as const;
 export const TASK_ALL_FIELDS = [...TASK_FIELDS, ...TASK_EXTRA_FIELDS] as const;
 /** Languages with their own display title (title_ko, title_en). */
@@ -100,6 +100,17 @@ export const MAX_RESULT_LINES = 10;
 export const MAX_SUMMARY_LINES = 5;
 export const MAX_SUMMARY_LINE = 200;
 export const MAX_SUMMARY_CHARS = 1000;
+/** Card `project`: one line of at most this many characters. */
+export const MAX_PROJECT_CHARS = 60;
+/** A card's `project` as stored: spaces folded and trimmed; '' clears it. Throws a message for a bad value. */
+export function normProject(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  if (typeof v !== 'string') throw new Error('project must be a string');
+  if (/[\r\n]/.test(v)) throw new Error('project must be one line');
+  const s = v.replace(/\s+/g, ' ').trim();
+  if (s.length > MAX_PROJECT_CHARS) throw new Error(`project is over ${MAX_PROJECT_CHARS} characters`);
+  return s;
+}
 /** Now line: one plain line, what the card's agent is doing right now (lib/now-line.ts normNow). */
 export const MAX_NOW_CHARS = 120;
 
@@ -170,6 +181,8 @@ export interface Task {
    *  the PR. The board's claim check holds a doing card on this list instead of its planned `touches:`. */
   touches_actual?: string;
   touches_sha?: string;
+  /** The small project a card belongs to inside its goal (one line, 1-60 characters; normProject). Optional. */
+  project?: string;
   /** Spec state (stored when a spec write, review or block changed it; absent = derived on read, lib/spec-state.ts). */
   spec_state?: string;
   blocked_by?: string;

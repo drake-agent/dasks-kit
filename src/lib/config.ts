@@ -79,7 +79,13 @@ export interface Config {
   /** Hands-off mode (src/lib/hands-off.ts, docs/captain.md): build-stage stops never ask the person; merges land without a
    *  merge OK. Re-read on each request; `dasks hands-off on|off` flips it. */
   hands_off: HandsOffConfig;
+  /** Milestone done criteria (src/lib/milestones.ts): "warn" (default) flags weak criteria in the milestones view and in
+   *  the reply of a milestone write; "enforce" refuses a milestone write whose criteria are not checkable (400). */
+  milestones: MilestonesConfig;
 }
+
+export interface MilestonesConfig { criteria: 'warn' | 'enforce' }
+export const DEFAULT_MILESTONES: MilestonesConfig = { criteria: 'warn' };
 
 export interface HandsOffConfig { enabled: boolean }
 export const DEFAULT_HANDS_OFF: HandsOffConfig = { enabled: false };
@@ -156,6 +162,7 @@ export const DEFAULT_CONFIG: Config = {
   summary: DEFAULT_SUMMARY,
   review: DEFAULT_REVIEW,
   hands_off: DEFAULT_HANDS_OFF,
+  milestones: DEFAULT_MILESTONES,
 };
 
 export function expandHome(p: string): string {
@@ -188,6 +195,7 @@ export function loadConfig(root: string): Config {
     summary: { ...DEFAULT_SUMMARY, ...(user.summary ?? {}) },
     review: { ...DEFAULT_REVIEW, ...(user.review ?? {}) },
     hands_off: { ...DEFAULT_HANDS_OFF, ...(user.hands_off ?? {}) },
+    milestones: { ...DEFAULT_MILESTONES, ...(user.milestones ?? {}) },
   };
   for (const e of backupConfigErrors(user.backup)) throw new Error(`config: ${e}`);
   validateConfig(cfg);
@@ -226,6 +234,7 @@ function validateConfig(cfg: Config): void {
   if (!Number.isInteger(gap) || (gap !== 0 && (gap < 60 || gap > 86400))) throw new Error('config: captain.watch_gap_sec must be 0 (off) or 60-86400');
   for (const k of ['auto_merge', 'same_machine_review'] as const) if (typeof cfg.captain[k] !== 'boolean') throw new Error(`config: captain.${k} must be true or false`);
   if (typeof cfg.summary.at !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.summary.at)) throw new Error('config: summary.at must be HH:MM (24 h, this Mac\'s time zone)');
+  if (cfg.milestones.criteria !== 'warn' && cfg.milestones.criteria !== 'enforce') throw new Error('config: milestones.criteria must be "warn" or "enforce"');
   if (typeof cfg.hands_off.enabled !== 'boolean') throw new Error('config: hands_off.enabled must be true or false');
   if (!(Number.isFinite(cfg.review.stale_days) && cfg.review.stale_days > 0)) throw new Error('config: review.stale_days must be a number > 0');
   if (!Number.isInteger(cfg.server.port) || cfg.server.port < 1024 || cfg.server.port > 65535) throw new Error('config: bad server.port');

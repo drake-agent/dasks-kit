@@ -50,6 +50,26 @@
   cards 413 → 179 ms. The board does that load at start and every 10 minutes.
 - The runner edits a PR body only when its follow-ups changed.
 
+**Milestones and API**
+
+- Milestone done criteria are checked: an empty, placeholder, link-only, too-short or wish-only line ("is better") is
+  flagged. Warn only by default: a red flag on Home and in the milestone panel, and `criteria_warnings` in
+  `GET /api/milestones` and milestone write replies. Config `"milestones": {"criteria": "enforce"}` refuses such writes
+  instead. Existing boards and the demo work as before. See docs/cards.md.
+- Build cards name the criterion they serve with a `criterion: N` body line; the milestones view links them and lists
+  open build cards that name none.
+- Milestone progress: `GET /api/milestones` (also in `/api/board` as `milestones`), a Milestones section on Home, MCP
+  `list_milestones`, `dasks milestones`; the daily summary starts with the active milestones. The numbers are the
+  roll-up's.
+- Add milestones and projects over the API: `POST /api/nodes/<goal>/milestones` and `POST /api/nodes` (a goal with its
+  first milestone), on the git and the sqlite store. A goal file is written only when it reads back with the old
+  milestones plus the new one; one changed meanwhile is refused (409). MCP `add_milestone`, `dasks milestone add`,
+  `dasks project add`.
+- Cards take an optional `project` (one line, 1-60 characters) on create and update; `GET /api/tasks?project=` filters
+  it, slim reads list it, the card panel shows it.
+- Agent reads: a 404 on `GET /api/tasks/<id>` lists close ids and a hint; an unknown `?goal=` is a 400 that lists the
+  goals; `GET /api/` lists the routes; `DASKS_MCP_READONLY=1` makes the MCP server list and run only read tools.
+
 ## 1.2.0 — 2026-11-25
 
 - Optional SQLite board store: with `store.mode` `sqlite` in `config.json` the board keeps its `data/` files as rows of

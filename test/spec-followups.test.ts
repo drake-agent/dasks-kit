@@ -186,7 +186,7 @@ function mcp(url: string, actor: string) {
   return { proc, rpc, call };
 }
 
-test('MCP: a 409 error text is JSON as a whole, the hint is a field; a 404 has no hint', () => withBoard(async (c) => {
+test('MCP: a 409 error text is JSON as a whole, the hint is a field; a 404 carries the id hint', () => withBoard(async (c) => {
   const id = await c.ready('Mcp stale'); const held = await c.ready('Mcp held');
   assert.equal((await c.call('POST', `/api/tasks/${held}/claim`, {}, E)).status, 200);
   const m = mcp(c.s.url, H);
@@ -206,6 +206,6 @@ test('MCP: a 409 error text is JSON as a whole, the hint is a field; a 404 has n
     r = await m.call('get_task', { id: 'shared.t-nonex' });
     assert.equal(r.err, true);
     j = JSON.parse(r.text);
-    assert.equal(j.http_status, 404); assert.equal('hint' in j, false);
+    assert.equal(j.http_status, 404); assert.match(j.hint, /GET \/api\/tasks/); assert.ok(Array.isArray(j.close));
   } finally { m.proc.kill(); }
 }));

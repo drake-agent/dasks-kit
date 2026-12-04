@@ -12,6 +12,60 @@
   }
  },
  {
+  "name": "list_milestones",
+  "description": "Milestone progress, done criteria with the cards naming them (`criterion: N` line), criteria_warnings.",
+  "inputSchema": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "goal id(s), comma list"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true
+  }
+ },
+ {
+  "name": "add_milestone",
+  "description": "Add a milestone. done_criteria: checkable sentences (what is true when done, how checked).",
+  "inputSchema": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "app",
+    "id",
+    "title"
+   ],
+   "properties": {
+    "app": {
+     "type": "string"
+    },
+    "id": {
+     "type": "string",
+     "description": "<app>.m<slug>"
+    },
+    "title": {
+     "type": "string"
+    },
+    "done_criteria": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "status": {
+     "type": "string"
+    },
+    "due": {
+     "type": "string"
+    }
+   }
+  }
+ },
+ {
   "name": "list_tasks",
   "description": "List board tasks (compact). Filters take one value or a comma list. Use this at session start to find a task matching your work.",
   "inputSchema": {
@@ -45,6 +99,9 @@
      "type": "string"
     },
     "milestone": {
+     "type": "string"
+    },
+    "project": {
      "type": "string"
     }
    }
@@ -529,6 +586,10 @@
      "type": "string",
      "description": "comma-separated names of secrets the work needs (names only, never values)"
     },
+    "project": {
+     "type": "string",
+     "description": "sub-project, ≤60 chars"
+    },
     "what": {
      "type": "string",
      "description": "what this is, one sentence (any language)"
@@ -622,6 +683,10 @@
     "secrets": {
      "type": "string",
      "description": "comma-separated names of secrets the work needs (names only, never values)"
+    },
+    "project": {
+     "type": "string",
+     "description": "sub-project, ≤60 chars"
     },
     "summary": {
      "type": "string",

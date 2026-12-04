@@ -7,6 +7,7 @@ import path from 'node:path';
 import { localDate } from './rollup.ts';
 import { parseHumanStep } from './human-steps.ts';
 import { isClosedStatus } from './schema.ts';
+import { milestoneLines, type MilestonesReply } from './milestones.ts';
 
 export interface SummaryCard { id: string; title: string; goal: string; pr?: string }
 export interface SkippedStep extends SummaryCard { step: string; why: string; at: string }
@@ -24,6 +25,9 @@ export interface Summary {
   skipped: SkippedStep[];
   /** Board-level problems (a failing backup) at the time of writing. */
   warnings: string[];
+  /** Where each active milestone stands (src/lib/milestones.ts milestoneLines); the text leads with it. Absent in a
+   *  summary from an older board. */
+  milestones?: string[];
   /** The same content as plain lines, for a terminal or an agent. */
   text: string;
 }
@@ -40,6 +44,8 @@ export interface SummaryInput {
   stale: { id: string; title: string; goal: string; age_hours: number }[];
   outcomes: { id: string; state: string; at: string; note: string; cause?: string }[];
   warnings: string[];
+  /** The milestones view (GET /api/milestones) at the time of writing. */
+  milestones?: MilestonesReply;
 }
 
 const card = (t: { id: string; title: string; goal: string; pr?: string }): SummaryCard => ({ id: t.id, title: t.title, goal: t.goal, ...(t.pr ? { pr: t.pr } : {}) });
@@ -73,12 +79,13 @@ export function buildSummary(x: SummaryInput): Summary {
   const cards = x.stale.map((s) => ({ ...card(s), hours: Math.round(s.age_hours) }));
   const failures = x.outcomes.filter((o) => o.state === 'failed' && inWindow(o.at, a, b)).map((o) => ({ id: o.id, at: o.at, note: o.note.split('\n')[0].slice(0, 200), ...(o.cause ? { cause: o.cause } : {}) }));
   const s = { at: x.now.toISOString(), day: localDate(x.now), since: x.since.toISOString(), until: x.now.toISOString(), finished,
-    waiting: { asks, approve, blocked }, stuck: { machines, cards }, failures, skipped: skippedSteps(x.tasks, a, b), warnings: x.warnings };
+    waiting: { asks, approve, blocked }, stuck: { machines, cards }, failures, skipped: skippedSteps(x.tasks, a, b), warnings: x.warnings,
+    milestones: x.milestones ? milestoneLines(x.milestones) : [] };
   return { ...s, text: summaryText(s) };
 }
 
 function summaryText(s: Omit<Summary, 'text'>): string {
-  const out = [`Dasks summary ${s.day} (since ${s.since})`];
+  const out = [`Dasks summary ${s.day} (since ${s.since})`, ...(s.milestones ?? [])];
   const list = (head: string, xs: SummaryCard[]) => { out.push(`${head}: ${xs.length}`); for (const c of xs.slice(0, 10)) out.push(`  ${c.id}  ${c.title}${c.pr ? `  ${c.pr}` : ''}`); if (xs.length > 10) out.push(`  … ${xs.length - 10} more`); };
   list('Finished', s.finished);
   list('Waiting on you: decisions', s.waiting.asks);
