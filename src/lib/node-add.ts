@@ -43,6 +43,8 @@ function milestoneEntry(goalId: string, input: Record<string, unknown>, allowed:
   if (typeof status !== 'string' || !(MILESTONE_STATUSES as readonly string[]).includes(status)) throw new HttpError(400, `bad milestone status "${String(status)}" (${MILESTONE_STATUSES.join(', ')})`);
   if (typeof due !== 'string' || (due && !isValidDate(due))) throw new HttpError(400, `bad due "${String(due)}" (a real date YYYY-MM-DD, or empty)`);
   if (done_criteria !== undefined && (!Array.isArray(done_criteria) || done_criteria.some((x) => typeof x !== 'string'))) throw new HttpError(400, 'done_criteria must be a list of strings');
+  // One criterion per entry: its number is its place in the stored list, so an entry may not hold several lines.
+  if ((done_criteria as string[] | undefined)?.some((x) => /[\r\n]/.test(x))) throw new HttpError(400, 'done_criteria: one line per criterion (send several entries)');
   const crit = ((done_criteria as string[] | undefined) ?? []).map((x) => x.trim()).filter(Boolean);
   return { id, title: cleanTitle(title, 'title'), done_criteria: crit, due, status, ...displayTitles(input, where) };
 }
@@ -53,7 +55,8 @@ function readMilestones(text: string, after: boolean): unknown[] | null {
   let o: unknown;
   try { o = YAML.parse(text); } catch { return null; }
   if (!isMap(o)) return null;
-  if (!Object.hasOwn(o, 'milestones')) return after ? null : [];
+  // A missing or empty `milestones:` (null) holds no milestone: before the add it is an empty list.
+  if (!Object.hasOwn(o, 'milestones') || o.milestones === null) return after ? null : [];
   return Array.isArray(o.milestones) ? o.milestones : null;
 }
 
@@ -85,6 +88,8 @@ export function addMilestone(root: string, goalId: string, input: unknown, actor
     // change a milestone is refused here.
     const before = readMilestones(text, false);
     const after = readMilestones(content, true);
+    // The file as read now may hold the id already (a hand edit since the index was read): never a second copy.
+    if (before?.some((m) => isMap(m) && m.id === entry.id)) throw new HttpError(409, `milestone "${String(entry.id)}" already exists in ${rel}`);
     if (!before || !after || !isDeepStrictEqual(after, [...before, entry]))
       throw new HttpError(409, `${rel}: the milestones could not be extended safely; fix the goal file first`);
     nodeAddTest.afterRead?.();

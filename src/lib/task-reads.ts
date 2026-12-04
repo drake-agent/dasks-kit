@@ -20,7 +20,9 @@ export function filterTaskList(tasks: Task[], q: URLSearchParams): Task[] {
   if (status?.includes('all')) status = null;
   else if (status?.includes('open')) status = [...new Set(status.flatMap((s) => (s === 'open' ? OPEN_STATUSES : [s])))];
   const f: Record<string, string[] | null> = { status, lane: multi('lane'), goal: multi('goal'), milestone: multi('milestone'), kind: multi('kind'), owner: multi('owner'), project: multi('project') };
-  return tasks.filter((t) => Object.entries(f).every(([k, v]) => !v || v.includes((t as any)[k] ?? '')));
+  // A project name may hold a comma: the whole value matches too, not only its comma-separated parts.
+  const whole = q.get('project')?.trim();
+  return tasks.filter((t) => Object.entries(f).every(([k, v]) => !v || v.includes((t as any)[k] ?? '') || (k === 'project' && !!whole && t.project === whole)));
 }
 
 /** `?goal=` values that name no goal of the board (an unknown value is a 400 that lists the goals, not an empty list). */

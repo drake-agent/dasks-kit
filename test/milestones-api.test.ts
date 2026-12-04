@@ -109,6 +109,12 @@ test('addMilestone and addGoal on the git store: old milestones kept, bad input 
       assert.throws(() => addMilestone(root, 'gamma', { id: 'gamma.m7', title: 'T', done_criteria: GOOD }, 'tester'), (e: any) => e.status === 409);
       assert.equal(fs.readFileSync(path.join(root, 'data/goals/gamma.yaml'), 'utf8'), text);
     }
+    // An old goal file with an empty `milestones:` takes its first milestone (review pass 1).
+    fs.writeFileSync(path.join(root, 'data/goals/gamma.yaml'), 'id: gamma\nparent: north\ntitle: g\nwhy: ""\nowner: o\nmilestones:\n'); git(root, 'commit', '-qam', 'empty gamma');
+    addMilestone(root, 'gamma', { id: 'gamma.m7', title: 'T', done_criteria: GOOD }, 'tester');
+    assert.deepEqual(readGoal(root, 'gamma').milestones.map((m: any) => m.id), ['gamma.m7']);
+    // One criterion per entry: a multi-line entry is refused (its number would not match a stored line).
+    assert.throws(() => addMilestone(root, 'gamma', { id: 'gamma.m8', title: 'T', done_criteria: [`${GOOD[0]}\n${GOOD[1]}`] }, 'tester'), (e: any) => e.status === 400);
     // A goal file changed between the read and the write is refused (409), not overwritten.
     nodeAddTest.afterRead = () => fs.appendFileSync(path.join(root, 'data/goals/delta.yaml'), '# hand edit\n');
     try { assert.throws(() => addMilestone(root, 'delta', { id: 'delta.m3', title: 'T', done_criteria: GOOD }, 'tester'), (e: any) => e.status === 409); }
@@ -173,6 +179,9 @@ test('HTTP (git store): add milestones and a project, criteria warnings, /api/mi
     const pid = (await p.json()).id;
     assert.equal((await get(`${s.url}/api/tasks/${pid}`)).json.project, 'Canvas A');
     assert.deepEqual((await get(`${s.url}/api/tasks?project=Canvas%20A`)).json.map((t: any) => t.id), [pid]);
+    const comma = await s.post('/api/tasks', { goal: 'beta', title: 'Comma card', project: 'Canvas, Web', body: '## Context\nx\n' });
+    assert.equal(comma.status, 201);
+    assert.deepEqual((await get(`${s.url}/api/tasks?project=${encodeURIComponent('Canvas, Web')}`)).json.map((t: any) => t.id), [(await comma.json()).id], 'a project name with a comma is found whole');
     assert.equal((await get(`${s.url}/api/tasks?fields=slim&goal=beta`)).json.find((t: any) => t.id === pid).project, 'Canvas A');
     assert.equal((await s.post(`/api/tasks/${pid}`, { project: 'Canvas B' })).status, 200);
     assert.equal((await get(`${s.url}/api/tasks/${pid}`)).json.project, 'Canvas B');
