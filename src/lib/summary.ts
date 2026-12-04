@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { localDate } from './rollup.ts';
 import { parseHumanStep } from './human-steps.ts';
+import { isClosedStatus } from './schema.ts';
 
 export interface SummaryCard { id: string; title: string; goal: string; pr?: string }
 export interface SkippedStep extends SummaryCard { step: string; why: string; at: string }
@@ -63,7 +64,7 @@ export function skippedSteps(tasks: SummaryInput['tasks'], since: number, until:
 
 export function buildSummary(x: SummaryInput): Summary {
   const a = x.since.getTime(), b = x.now.getTime();
-  const open = x.tasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled');
+  const open = x.tasks.filter((t) => !isClosedStatus(t.status));
   const finished = x.tasks.filter((t) => t.status === 'done' && inWindow(t.done_at, a, b)).sort((p, q) => Date.parse(p.done_at!) - Date.parse(q.done_at!)).map(card);
   const asks = open.filter((t) => t.live_ask).map(card);
   const approve = open.filter((t) => !t.live_ask && t.status === 'review' && !!t.needs_user?.trim()).map(card);

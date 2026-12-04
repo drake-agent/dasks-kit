@@ -1,7 +1,7 @@
 // Shared rules for many writers on one card: the "## Context" block (what/why/do/rec/after, any language), the
 // review/blocked-on-user context rule, claim holders and the activity log.
 import path from 'node:path';
-import { type Task, TASK_ID_RE } from './schema.ts';
+import { isClosedStatus, type Task, TASK_ID_RE } from './schema.ts';
 import * as boardFiles from './board-files.ts';
 
 // ---------- context block ----------
@@ -89,11 +89,10 @@ export function contextExempt(actor: string, extra: string[] = []): boolean {
 }
 
 // ---------- claims ----------
-export const TERMINAL = ['done', 'cancelled'];
 
 /** Who currently holds the task: an explicit claim, else the owner of a running task. */
 export function holderOf(t: Pick<Task, 'status' | 'owner' | 'claimed_by'>): string {
-  if (TERMINAL.includes(t.status)) return '';
+  if (isClosedStatus(t.status)) return '';
   return t.claimed_by || (t.status === 'doing' ? t.owner : '');
 }
 

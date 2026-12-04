@@ -14,11 +14,11 @@ import { depsOf } from './ready.ts';
 import { formatPush, parsePush } from './push.ts';
 import { loadBoard, loadGoals, parseFrontmatter, taskFromParsed } from './load.ts';
 import { checkTask, isValidDate } from './check.ts';
-import { ALL_STATUSES, goalIdsOf, isMilestoneId, MAX_TITLE_LEN, isTaskId, MAX_TASK_BYTES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MILESTONE_STATUSES, NORTHSTAR_ID, type Task, TASK_ALL_FIELDS, TASK_ID_RE, TASK_OPTIONAL_FIELDS, goalOf, ACTOR_RE, SPEC_TASK_FIELDS } from './schema.ts';
+import { ALL_STATUSES, goalIdsOf, isClosedStatus, isMilestoneId, MAX_TITLE_LEN, isTaskId, MAX_TASK_BYTES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MILESTONE_STATUSES, NORTHSTAR_ID, type Task, TASK_ALL_FIELDS, TASK_ID_RE, TASK_OPTIONAL_FIELDS, goalOf, ACTOR_RE, SPEC_TASK_FIELDS } from './schema.ts';
 import { assertClaimAllowed, currentSpec, historyAfterClaim, newClaimHistory, type SpecFields } from './spec-state.ts';
 import { checkLine, doneLine, LIVE_CHECK_LANE } from './done-line.ts';
 import { lintNow, normNow } from './now-line.ts';
-import { type Activity, type Context, activityContent, activityRelPath, applyContext, contextErrors, contextExempt, holderOf, parseContext, readActivity, TERMINAL } from './collab.ts';
+import { type Activity, type Context, activityContent, activityRelPath, applyContext, contextErrors, contextExempt, holderOf, parseContext, readActivity } from './collab.ts';
 import { holderSeenAt } from './lease.ts';
 import { normTouchesValue, SHA_RE } from './touches-actual.ts';
 import { cleanProfileInput } from './profile.ts';
@@ -737,7 +737,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // A capped card can still be closed: anyone may cancel it, and the user may mark it done. It leaves the terminal lane.
     // In gates: warn any actor may also mark it done, logged like other gate warnings.
     const warnDone = cur.lane === 'failed-terminal' && fields.status === 'done' && actor !== 'user' && loadConfig(root).gates !== 'enforce';
-    const closesCapped = cur.lane === 'failed-terminal' && !opts.claim && (fields.status === 'cancelled' || fields.status === 'done' && (actor === 'user' || warnDone));
+    const closesCapped = cur.lane === 'failed-terminal' && !opts.claim && isClosedStatus(fields.status) && (fields.status === 'cancelled' || actor === 'user' || warnDone);
     if (closesCapped) fields.lane = 'none';
     if (closesCapped && warnDone) gate(root, id, actor, opts.warnings, () => { throw new HttpError(409, `transition ${cur.status} -> done: retry cap reached (failed-terminal); only the user may close it as done`, { rule: 'transition', from: cur.status, to: 'done' }); });
     if (!opts.resetAttempts && !closesCapped && (opts.claim?.op === 'claim' || fields.status === 'doing' && cur.status !== 'doing' || cur.lane === 'failed-terminal' && (opts.claim || fields.status !== undefined && fields.status !== cur.status || fields.lane !== undefined && fields.lane !== cur.lane))) assertRetryAllowed(root, cur);
@@ -800,7 +800,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       if (!opts.claim.force && !staleClaim) {
         if (holder && holder !== who)
           throw new HttpError(409, `task is held by ${holder}${cur.claimed_at ? ` since ${cur.claimed_at}` : ''}; pass force=true to take it over`, { claimed_by: holder, claimed_at: cur.claimed_at ?? '', current_version: curVersion, status: cur.status });
-        if (TERMINAL.includes(cur.status))
+        if (isClosedStatus(cur.status))
           throw new HttpError(409, `task is ${cur.status}; pass force=true to reopen and claim it`, { current_version: curVersion, status: cur.status });
       }
       if (holder && holder !== who) opts.warnings?.push(`took over from ${holder}${staleClaim && !opts.claim.force ? ` (stale claim: no update since ${cur.updated})` : ''}`);
@@ -826,7 +826,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // A housekeeping rename is not a sign of life: it neither refreshes nor revives the claim lease.
     if (next.claimed_by && actor === next.claimed_by && !opts.claim && !opts.housekeeping) next.claim_seen = isoLocal(opts.now);
     if (opts.claim) next.claim_seen = '';
-    if (['todo', ...TERMINAL].includes(next.status) && next.status !== cur.status) { next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = ''; }
+    if ((next.status === 'todo' || isClosedStatus(next.status)) && next.status !== cur.status) { next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = ''; }
     // A run that parks the card on the user is over: it holds nothing.
     if (opts.action === 'finish' && next.status === 'blocked-on-user') { next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = ''; }
     (next as any).__present = [...new Set([...((cur as any).__present ?? []), ...Object.keys(fields)])];
@@ -842,9 +842,9 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     }
     // The now line: stamped like the summary, plus the log mark; same line again keeps them.
     // A finished card has none: the move into done/cancelled clears it in the same write, and a new line is refused after.
-    if (fields.now && TERMINAL.includes(cur.status) && next.status === cur.status)
+    if (fields.now && isClosedStatus(cur.status) && next.status === cur.status)
       throw new HttpError(409, `card is ${cur.status}; a finished card has no now line`, { rule: 'now', status: cur.status });
-    if (TERMINAL.includes(next.status) && next.status !== cur.status) next.now = '';
+    if (isClosedStatus(next.status) && next.status !== cur.status) next.now = '';
     if (!next.now && !cur.now) next.now = cur.now; // '' on a card with no line is no change
     if ((next.now || '') !== (cur.now || '')) {
       next.now_by = next.now ? actor : '';
@@ -1065,7 +1065,7 @@ export function nearDuplicate(tasks: Pick<Task, 'id' | 'goal' | 'status' | 'titl
   };
   // A title with no letters or digits at all ("🔔") has no normalized form: only the same title, exactly, repeats it.
   const exact = key === '' ? title.normalize('NFKC').trim() : '';
-  const hits = tasks.filter((t) => t.goal === goal && !['done', 'cancelled'].includes(t.status)
+  const hits = tasks.filter((t) => t.goal === goal && !isClosedStatus(t.status)
     && ((key !== '' && normTitle(String(t.title ?? '')) === key) || (exact !== '' && String(t.title ?? '').normalize('NFKC').trim() === exact) || idRepeats(t)));
   hits.sort((a, b) => String(a.created ?? '').localeCompare(String(b.created ?? '')) || a.id.localeCompare(b.id));
   return hits[0]?.id ?? null;
@@ -1125,7 +1125,7 @@ function findReplay(root: string, base: string, explicit: boolean, goal: string,
     let t: Task | null = null;
     try { t = readTask(root, id); } catch { /* unparseable: never a replay target */ }
     // A finished card is not the create the client is retrying: cancelling a card and filing it again makes a new one.
-    if (t && !TERMINAL.includes(t.status) && t.goal === goal && t.title === title && bodyKey(t.body ?? '') === key) {
+    if (t && !isClosedStatus(t.status) && t.goal === goal && t.title === title && bodyKey(t.body ?? '') === key) {
       const age = now.getTime() - Date.parse(t.created);
       if (age >= 0 && age <= CREATE_REPLAY_MS) return t;
     }

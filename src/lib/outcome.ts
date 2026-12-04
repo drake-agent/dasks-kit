@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { HttpError, isoLocal, readTask, updateTask, withRepoLock, type UpdateOpts, atomicWrite } from './write.ts';
 import { loadConfig } from './config.ts';
 import { isEvidence } from './transitions.ts';
-import { cardOwner, type Task, type Status } from './schema.ts';
+import { cardOwner, isClosedStatus, type Task, type Status } from './schema.ts';
 import { parseContext } from './collab.ts';
 import { askLive, planAsk, readAsks } from './asks.ts';
 import { parkNote, parkRoute } from './park.ts';
@@ -147,7 +147,7 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
     const epoch = Number(cur.reset_epoch || 0);
     // A done or cancelled card is closed: outcome-or-fail (every launcher job end calls it) never writes there, stale ids
     // included, and answers with the stored response for its key or the card as it is.
-    const terminal = cur.status === 'done' || cur.status === 'cancelled' ? cur.status : undefined;
+    const terminal = isClosedStatus(cur.status) ? cur.status : undefined;
     if (terminal && missingOnly) {
       const stored = input.run_id !== undefined
         ? outcomes.find((o) => o.run_id === input.run_id && (input.attempt === undefined || o.attempt === input.attempt))

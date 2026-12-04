@@ -8,7 +8,7 @@
 import { BoardError, type FlowEnv } from './run-flow.ts';
 import { depsOf } from './ready.ts';
 import { runBounded, why } from './proc.ts';
-import { MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
+import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
 
 const LINE = /^rethink:[ \t]*([a-z][a-z0-9]*\.t-[a-z0-9-]+)[ \t]*$/m;
 const SUFFIX = /-rethink-(\d+)$/;
@@ -46,7 +46,7 @@ export function openRethinkTargets(tasks: readonly { id: string; status: string;
   if (!Array.isArray(tasks)) return null;
   const out = new Set<string>();
   for (const r of tasks) {
-    if (r.status === 'done' || r.status === 'cancelled') continue;
+    if (isClosedStatus(r.status)) continue;
     const b = rethinkOf(r.body);
     if (b && b !== r.id) out.add(b);
   }
@@ -225,7 +225,7 @@ async function supersede(env: Pick<FlowEnv, 'api'>, io: PrIo, b: any, r: any, al
 async function relink(env: Pick<FlowEnv, 'api'>, b: string, r: string, all: any[], say: (s: string) => void): Promise<boolean> {
   let ok = true;
   for (const t of all) {
-    if (t.status === 'done' || t.status === 'cancelled' || !depsOf(t).includes(b)) continue;
+    if (isClosedStatus(t.status) || !depsOf(t).includes(b)) continue;
     const deps = [...new Set(depsOf(t).map((d) => (d === b ? r : d)))].join(', ');
     try {
       const res = await env.api('POST', `/api/tasks/${t.id}`, { depends_on: deps, expected_version: Number(t.version ?? 0), note: `runner: ${b} was superseded by its rethink card ${r}; this card now waits on ${r}.` });

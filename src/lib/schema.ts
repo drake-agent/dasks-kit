@@ -24,6 +24,11 @@ export const KINDS = ['impl', 'bug', 'review', 'ui-test', 'computer-use', 'resea
 // `cancelled` is not a board column; it exists so roll-up can exclude cancelled work.
 export const STATUSES = ['todo', 'doing', 'review', 'done', 'blocked-on-user'] as const;
 export const ALL_STATUSES = [...STATUSES, 'cancelled'] as const;
+/** A card status that has ended its work. */
+export type ClosedStatus = 'done' | 'cancelled';
+/** The one closure rule: a card is closed when its status is done or cancelled. A closed-set test, so an unknown, empty
+ *  or missing status is not closed. test/closed-status.test.ts fails when src/, bin/ or mcp/ spells the pair again. */
+export const isClosedStatus = (status: unknown): status is ClosedStatus => status === 'done' || status === 'cancelled';
 export const ALLOWED_TRANSITIONS: Readonly<Record<Status, readonly Status[]>> = {
   todo: ['doing', 'review', 'cancelled', 'blocked-on-user', 'done'],
   doing: ['todo', 'review', 'done', 'blocked-on-user', 'cancelled'],
