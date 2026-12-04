@@ -16,7 +16,7 @@ const DROP_WATCH = path.resolve(import.meta.dirname, 'drop-watch-preload.ts');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Within this the server shows an outside edit (the sweep runs every 2 s; the rest is room for a loaded machine). */
 const SEEN_MS = 8000;
-const mk = (id: string, over: Record<string, unknown> = {}) => task({ id, goal: 'shared', milestone: 'shared.m1', ...over } as any);
+const mk = (id: string, over: Record<string, unknown> = {}) => task({ id, goal: 'beta', milestone: 'beta.m1', ...over } as any);
 
 function freePort(): Promise<number> {
   return new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = (s.address() as net.AddressInfo).port; s.close(() => res(p)); }); s.on('error', rej); });
@@ -48,20 +48,20 @@ async function seen(url: string, id: string, want: (t: any) => boolean): Promise
 }
 
 async function outsideEdits(nodeArgs: string[]) {
-  const { root, cleanup } = tempRepo([mk('shared.t-hand', { title: 'Hand 0' })]);
+  const { root, cleanup } = tempRepo([mk('beta.t-hand', { title: 'Hand 0' })]);
   const s = await startServer(root, nodeArgs);
   try {
     for (let i = 0; i < 3; i++) {
-      const id = createTask(root, { goal: 'shared', milestone: 'shared.m1', title: `Outside ${i}` } as any, 'other@scratch').id; // another process's commit
+      const id = createTask(root, { goal: 'beta', milestone: 'beta.m1', title: `Outside ${i}` } as any, 'other@scratch').id; // another process's commit
       assert.ok(await seen(s.url, id, (t) => t !== null), `the server never loaded ${id}`);
     }
-    const file = path.join(root, 'data/tasks/shared/t-hand.md');
+    const file = path.join(root, 'data/tasks/beta/t-hand.md');
     for (let i = 1; i <= 3; i++) {
-      fs.writeFileSync(file, serializeTask(mk('shared.t-hand', { title: `Hand ${i}` }))); // not committed
-      assert.ok(await seen(s.url, 'shared.t-hand', (t) => t?.title === `Hand ${i}`), `no reload: hand edit ${i} not shown`);
+      fs.writeFileSync(file, serializeTask(mk('beta.t-hand', { title: `Hand ${i}` }))); // not committed
+      assert.ok(await seen(s.url, 'beta.t-hand', (t) => t?.title === `Hand ${i}`), `no reload: hand edit ${i} not shown`);
     }
     fs.rmSync(file);
-    assert.ok(await seen(s.url, 'shared.t-hand', (t) => t === null), 'no reload: a removed card is still shown');
+    assert.ok(await seen(s.url, 'beta.t-hand', (t) => t === null), 'no reload: a removed card is still shown');
   } finally { await stopServer(s.proc); cleanup(); }
 }
 
@@ -74,30 +74,30 @@ test('outside edits reach the server when the file watcher drops every event', (
 // A server write, then a hand `rm` and `git restore` of that file, while the watcher drops every event: the restored
 // bytes equal what the server last wrote, and the card must still come back.
 test('a card the server wrote, removed and then restored by hand, comes back when the watcher drops every event', async () => {
-  const { root, cleanup } = tempRepo([mk('shared.t-hand', { title: 'Hand 0' })]);
+  const { root, cleanup } = tempRepo([mk('beta.t-hand', { title: 'Hand 0' })]);
   const s = await startServer(root, ['--import', DROP_WATCH]);
   try {
-    const r = await fetch(`${s.url}/api/tasks/shared.t-hand`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'test@scratch' }, body: JSON.stringify({ note: 'saved' }) });
+    const r = await fetch(`${s.url}/api/tasks/beta.t-hand`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'test@scratch' }, body: JSON.stringify({ note: 'saved' }) });
     assert.ok(r.ok, `save: ${r.status}`);
-    const file = path.join(root, 'data/tasks/shared/t-hand.md');
+    const file = path.join(root, 'data/tasks/beta/t-hand.md');
     fs.rmSync(file);
-    assert.ok(await seen(s.url, 'shared.t-hand', (t) => t === null), 'no reload: a removed card is still shown');
-    execFileSync('git', ['restore', '--source=HEAD', '--', 'data/tasks/shared/t-hand.md'], { cwd: root });
-    assert.ok(await seen(s.url, 'shared.t-hand', (t) => t?.title === 'Hand 0' && /saved/.test(t?.body ?? '')), 'no reload: the restored card is not shown');
+    assert.ok(await seen(s.url, 'beta.t-hand', (t) => t === null), 'no reload: a removed card is still shown');
+    execFileSync('git', ['restore', '--source=HEAD', '--', 'data/tasks/beta/t-hand.md'], { cwd: root });
+    assert.ok(await seen(s.url, 'beta.t-hand', (t) => t?.title === 'Hand 0' && /saved/.test(t?.body ?? '')), 'no reload: the restored card is not shown');
   } finally { await stopServer(s.proc); cleanup(); }
 });
 
 test('the sweep stats only watched files and gives up past its file cap instead of reporting unseen files as removed', () => {
-  const { root, cleanup } = tempRepo([mk('shared.t-a'), mk('shared.t-b')]);
+  const { root, cleanup } = tempRepo([mk('beta.t-a'), mk('beta.t-b')]);
   try {
-    for (const rel of ['data/decisions/ledger.jsonl', 'data/tasks/shared/t-a.md.123.tmp', 'data/digest/.last-run', 'data/.hidden/x.md'])
+    for (const rel of ['data/decisions/ledger.jsonl', 'data/tasks/beta/t-a.md.123.tmp', 'data/digest/.last-run', 'data/.hidden/x.md'])
       { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), 'x'); }
     const all = dataStamps(root)!;
-    assert.ok(all.has(path.join('tasks', 'shared', 't-a.md')) && all.has(path.join('goals', 'shared.yaml')));
+    assert.ok(all.has(path.join('tasks', 'beta', 't-a.md')) && all.has(path.join('goals', 'beta.yaml')));
     assert.deepEqual([...all.keys()].filter((k) => /decisions|\.tmp$|\.last-run|\.hidden/.test(k)), []);
     assert.equal(dataStamps(root, all.size)!.size, all.size);
     assert.equal(dataStamps(root, all.size - 1), null, 'past the cap: no partial map');
     assert.ok(unwatched(path.join('decisions', 'x')) && unwatched('decisions') && unwatched('a.tmp') && unwatched(path.join('digest', '.last-run')));
-    assert.ok(!unwatched(path.join('tasks', 'shared', 't-a.md')));
+    assert.ok(!unwatched(path.join('tasks', 'beta', 't-a.md')));
   } finally { cleanup(); }
 });
