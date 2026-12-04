@@ -287,7 +287,10 @@ starts a copy of itself). It does not update, and says why in its log, in `dask 
 - the checkout has local changes, is on another branch, or has commits the remote does not (it never resets, stashes or
   forces anything of yours);
 - the new kit needs a board schema newer than the board's (`/api/health` `schema.version`): update the board first;
-- the fetch fails, or the kit folder is not a git clone.
+- the fetch fails, or the kit folder is not a git clone;
+- this Mac's board keeps its data in the SQLite store and the checked copy of the db taken right before the kit moves
+  fails its integrity check ([storage.md](storage.md) "Copies before a risky step"; only when `update` was turned on
+  on the board's own Mac).
 
 The new dependencies are installed in a staging folder beside the kit first; only when that `npm ci` succeeds does the
 checkout move and its `node_modules` get swapped, so a failed install (offline, say) leaves the runner as it was. The heartbeat carries the kit commit, so

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+**Data safety**
+
+- SQLite store: before a schema migration, and before the runner moves the kit to a new version on a Mac whose board
+  uses the store, the board takes a checked copy of the db: an online `VACUUM INTO` copy in one file (journal mode
+  delete), kept only when `PRAGMA integrity_check` on it says `ok`. Otherwise the copy is removed and the step stops
+  with nothing changed. The 5 newest copies of each kind are kept; older ones and leftover `-wal`/`-shm` files are
+  removed. See docs/storage.md "Copies before a risky step".
+- Git store: every 2 seconds the server stats the files under `data/` and reloads any that changed, so an outside edit
+  shows even when macOS drops the file event. An event for a file that did not change reloads nothing, and an event
+  that names a folder no longer reloads the whole board. See docs/storage.md "Outside edits".
+- Backup: the sqlite export child that a backup tick starts now ends when the board stops, instead of running on and
+  holding the export lock.
+
 ## 1.2.0 — 2026-11-25
 
 - Optional SQLite board store: with `store.mode` `sqlite` in `config.json` the board keeps its `data/` files as rows of

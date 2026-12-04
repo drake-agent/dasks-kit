@@ -11,7 +11,8 @@ retired review fields (`review_verdict`, `review_pass`, `review_cap`) from task 
 server runs the kit's migrations (`src/lib/migrate.ts`) in order, from the board's version up to the kit's:
 
 1. It takes a backup of the whole data repo first: `.git/dasks-backups/<time>-schema-<from>.bundle` (every ref and all
-   history).
+   history). With the SQLite store it is a checked copy of the db instead (`<time>-schema-<from>.db`, docs/storage.md
+   "Copies before a risky step"); a copy that fails its integrity check stops the migration before any step.
 2. Each migration is one commit (`dasks: board schema N -> N+1 (…)`), so `git log` shows what changed.
 3. The server log says what ran and where the backup is: `migrate: board schema 0 -> 1 (…); backup before it: …`.
 
