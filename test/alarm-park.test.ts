@@ -57,7 +57,7 @@ test('park, then resume on the fired alarm: ack first, then the same session sta
     const b = fakeBoard(alarms);
     const started: { p: Parked; prompt: string }[] = [], released: string[] = [];
     const io = { api: b.api, actor: 'runner@mini', machine: 'mini', file: path.join(dir, 'parked.json'), log: () => {}, live: () => new Set<string>(), free: () => 1,
-      start: (p: Parked, prompt: string) => { started.push({ p, prompt }); }, release: async (p: Parked, note: string) => { released.push(`${p.card}: ${note}`); }, exists: () => true };
+      start: (p: Parked, prompt: string) => { started.push({ p, prompt }); }, release: async (p: Parked, note: string) => { assert.ok(parkedCards(path.join(dir, 'parked.json')).has(p.card), 'the entry stays until the release is done (no new run takes the worktree)'); released.push(`${p.card}: ${note}`); }, exists: () => true };
     const k = alarmParker(io);
     assert.equal(await k.park({ card: 'beta.t-one', session: 's-1', record: rec(), title: 'One' }, 'RESULT: alarm a-0000000f'), false, 'an alarm the board does not list: not parked');
     assert.equal(await k.park({ card: 'beta.t-one', session: 's-1', record: rec(), title: 'One' }, 'RESULT: alarm a-0000000a waiting'), true);

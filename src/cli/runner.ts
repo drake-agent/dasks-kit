@@ -158,8 +158,9 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     rethinks: cfg.rethinks,
     codemap: (repo) => codemap.view(repo),
     liveMs: Number(process.env.DASKS_RUNNER_LIVE_MS ?? 15_000),
-    // A build parks on its card alarm only while this runner looks for fired alarms (DASKS_RUNNER_ALARM_MS 0 = never).
-    ...(alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS) ? { park: (run: Parameters<NonNullable<FlowEnv['park']>>[0], result: string) => parkerFor(cfg).park(run, result) } : {}),
+    // A build parks on its card alarm only while this runner looks for fired alarms (the loop mode; not --once, not
+    // DASKS_RUNNER_ALARM_MS=0).
+    ...(alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS) && !onceMode ? { park: (run: Parameters<NonNullable<FlowEnv['park']>>[0], result: string) => parkerFor(cfg).park(run, result) } : {}),
   };
 }
 
@@ -199,6 +200,8 @@ const active = new Map<string, Supervised>();
 const working = new Map<string, Promise<void>>();
 const lastSkip = new Map<string, string>();
 let stopping = false;
+/** `--once`: no alarm poll runs, so no build is parked on its alarm. */
+let onceMode = false;
 let disabledSaid = false;
 let holdSaid = '';
 
@@ -429,6 +432,7 @@ async function main(): Promise<void> {
   const beats = setInterval(() => { void heartbeat(); }, Number(process.env.DASKS_HEARTBEAT_MS) || 60_000);
   beats.unref();
   if (argv.includes('--once')) {
+    onceMode = true;
     await look();
     await Promise.all([...working.values()]);
     clearInterval(beats);

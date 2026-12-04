@@ -116,9 +116,11 @@ export function alarmParker(io: ParkIo) {
   }
 
   async function giveBack(p: Parked, note: string) {
+    // The release (which saves the work and removes the worktree) first, then the entry: while the entry is there the
+    // runner starts no new run of the card in that worktree, and a release that throws is tried again next pass.
+    await io.release(p, note);
     forget(p);
     io.log(`${p.card}: parked session ${p.session} given back (${note})`);
-    await io.release(p, note);
   }
 
   let busy = false;

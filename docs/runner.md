@@ -111,7 +111,7 @@ build. A resume needs a free slot; a fired alarm is acked at once anyway, and th
 holder's alive beat. A parked card is never started again as a new run. An alarm that is cancelled or dropped, a card with another holder, or a missing
 worktree gives the card back; after 10 resumes the next one gives it back too. A Codex build has no session to resume,
 so `RESULT: alarm` counts as not built. The runner looks for fired alarms every minute (`DASKS_RUNNER_ALARM_MS`; `0` =
-off, and then no build is parked); `dasks-runner --status` lists parked builds. The runner sets the card stage to `building` and `reviewing` as it
+off, and then no build is parked, nor with `--once`); `dasks-runner --status` lists parked builds. The runner sets the card stage to `building` and `reviewing` as it
 goes.
 
 ## Stopped builds keep their work
