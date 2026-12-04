@@ -223,3 +223,31 @@ test('a path listing cut at the cap fails the backup and never pushes, even when
     assert.equal(tip(remote, 'dasks-board-mini'), '', 'still nothing pushed');
   } finally { cleanup(); fs.rmSync(remote, { recursive: true, force: true }); }
 });
+
+// A board that stops (SIGTERM, a restart) while a backup tick's sqlite export child runs: the child is detached in its own
+// process group (so a timeout ends it and what it started), and it kept running after the board was gone, holding the
+// export lock. A child started with stopWithParent ends with the process that started it.
+test('runBounded stopWithParent: the child and its group end when the parent process exits', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-proc-exit-'));
+  try {
+    const script = path.join(dir, 'parent.ts');
+    const pidFile = path.join(dir, 'pid');
+    // The parent starts a long child, waits until the child wrote its pid, then exits as the board does after SIGTERM.
+    fs.writeFileSync(script, [
+      `import fs from 'node:fs';`,
+      `import { runBounded } from ${JSON.stringify(path.join(ROOT, 'src/lib/proc.ts'))};`,
+      `void runBounded('/bin/sh', ['-c', 'echo $$ > "$0"; exec sleep 60', ${JSON.stringify(pidFile)}], { timeoutMs: 120_000, stopWithParent: true } as any);`,
+      `const wait = () => { try { if (fs.readFileSync(${JSON.stringify(pidFile)}, 'utf8').trim()) return process.exit(0); } catch { /* not yet */ } setTimeout(wait, 20); };`,
+      'wait();',
+    ].join('\n'));
+    const r = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.status, 0, r.stderr);
+    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(pid > 0);
+    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    for (let i = 0; i < 100 && alive(); i++) await new Promise((x) => setTimeout(x, 20));
+    const still = alive();
+    if (still) process.kill(pid, 'SIGKILL');
+    assert.equal(still, false, 'the child outlived the process that started it');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

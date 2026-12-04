@@ -21,7 +21,7 @@ import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
 import { endGroup, type Supervised } from '../lib/supervise.ts';
 import { secretGate } from '../lib/secret-gate.ts';
 import { versionHolds } from '../lib/version-mode.ts';
-import { applyUpdate, mayUpdate, planUpdate } from '../lib/self-update.ts';
+import { applyUpdate, boardDbCopy, mayUpdate, planUpdate } from '../lib/self-update.ts';
 import { codemapCache } from '../lib/codemap/map.ts';
 import { execFileSync, spawn } from 'node:child_process';
 
@@ -342,7 +342,13 @@ async function selfUpdate(cfg: RunnerConfig): Promise<boolean> {
   if (!mayUpdate({ update: cfg.update, joined: joined(), busy: busy(), stopping })) return false; // a card started while git fetched
   log(`self-update: ${plan.reason}; updating`);
   const npm = [path.join(path.dirname(process.execPath), 'npm'), which('npm')].find((p) => p && fs.existsSync(p)) ?? 'npm';
-  const r = await applyUpdate(KIT, plan, npm);
+  // A board in the SQLite store on this Mac: a checked copy of its db before the kit moves (docs/storage.md).
+  const beforeMove = () => {
+    const c = boardDbCopy(ROOT);
+    if (c.copy) log(`self-update: board db copied to ${c.copy} (integrity_check ok)`);
+    return c.error ? `the board db copy before the update failed (${c.error})` : null;
+  };
+  const r = await applyUpdate(KIT, plan, npm, undefined, { beforeMove });
   if (!r.ok) { if (r.stuck) updateStuck = r.reason; note(`update failed: ${r.reason}`); return false; }
   note('');
   log(`self-update: ${r.reason}; restarting`);

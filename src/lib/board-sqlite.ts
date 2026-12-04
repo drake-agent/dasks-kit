@@ -307,10 +307,70 @@ export function allFiles(): Map<string, Buffer> {
   for (const r of open!.db.prepare('SELECT rel, content FROM files ORDER BY rel').all() as { rel: string; content: Uint8Array }[]) out.set(r.rel, Buffer.from(r.content));
   return out;
 }
-/** A consistent copy of the open db at `dest` (VACUUM INTO a temp file, then rename). */
-export function snapshotDb(dest: string): void {
+/** A checked copy of the open db at `dest` (checkedDbCopy). */
+export function snapshotDb(dest: string, o: CopyOpts = {}): void { checkedDbCopy(open!.db, dest, o); }
+
+/** The files SQLite may keep beside a db. */
+const SIDE_FILES = ['-wal', '-shm', '-journal'];
+export interface CopyOpts { /** Test seam: runs on the raw copy before it is checked. */ afterCopy?: (tmp: string) => void }
+/** A copy of a board db taken before a risky step (a schema migration, a kit update), checked before anything goes on.
+ *  `src`: an open connection, or a db path opened read-only (another process may be writing it; WAL readers do not
+ *  block it). The copy is SQLite's own consistent snapshot (VACUUM INTO, an online copy: it sees one transaction's state,
+ *  never half a write) into a temp file, switched to journal_mode DELETE so it is ONE file, then `PRAGMA integrity_check`
+ *  on it must say exactly `ok`. Only then is it renamed to `dest`. Any failure removes the temp file and its side files
+ *  and throws with SQLite's own words; `dest` is then not written. */
+export function checkedDbCopy(src: DatabaseSync | string, dest: string, o: CopyOpts = {}): void {
   const tmp = `${dest}.${process.pid}.tmp`;
-  fs.rmSync(tmp, { force: true }); // not-board: snapshot file
-  open!.db.prepare('VACUUM INTO ?').run(tmp);
-  fs.renameSync(tmp, dest); // not-board: snapshot file
+  const drop = () => { for (const f of [tmp, ...SIDE_FILES.map((s) => tmp + s)]) fs.rmSync(f, { force: true }); }; // not-board: db copy
+  drop();
+  try {
+    // VACUUM INTO takes an empty file: made first, owner-only, so the copy is never readable by more than its owner.
+    fs.writeFileSync(tmp, '', { mode: 0o600, flag: 'wx' }); // not-board: db copy
+    if (typeof src === 'string') {
+      const db = new (sqliteModule().DatabaseSync)(src, { readOnly: true });
+      try { db.exec('PRAGMA busy_timeout = 15000;'); db.prepare('VACUUM INTO ?').run(tmp); } finally { db.close(); }
+    } else src.prepare('VACUUM INTO ?').run(tmp);
+    o.afterCopy?.(tmp);
+    const c = new (sqliteModule().DatabaseSync)(tmp);
+    let mode = ''; let lines: string[] = []; let board = false;
+    try {
+      mode = String((c.prepare('PRAGMA journal_mode = DELETE').get() as { journal_mode?: unknown } | undefined)?.journal_mode ?? '');
+      lines = (c.prepare('PRAGMA integrity_check').all() as Record<string, unknown>[]).map((r) => String(Object.values(r)[0]));
+      if (lines.length === 1 && lines[0] === 'ok') {
+        const have = c.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${TABLES.map(() => '?').join(', ')})`).get(...TABLES) as { n: number };
+        board = Number(have.n) === TABLES.length
+          && Number((c.prepare(`SELECT COUNT(*) AS n FROM meta WHERE k IN ('db_id', ${IMPORT_META.map(() => '?').join(', ')})`).get(...IMPORT_META) as { n: number }).n) === IMPORT_META.length + 1
+          && !!c.prepare('SELECT 1 FROM files LIMIT 1').get();
+      }
+    } finally { c.close(); }
+    if (mode.toLowerCase() !== 'delete') throw new Error(`journal_mode on the copy is ${mode || 'unknown'}, not delete`);
+    if (lines.length !== 1 || lines[0] !== 'ok') throw new Error(`integrity_check on the copy said: ${lines.slice(0, 3).join('; ') || 'nothing'}`);
+    // An empty or foreign SQLite file passes integrity_check too, but restores no board.
+    if (!board) throw new Error('the copy is not a board store (no board tables, store id, import record or files)');
+    for (const s of SIDE_FILES) fs.rmSync(tmp + s, { force: true }); // not-board: db copy
+    fs.renameSync(tmp, dest); // not-board: db copy
+  } catch (e: any) {
+    drop();
+    throw new Error(`the copy of ${typeof src === 'string' ? src : 'the board db'} failed (${String(e?.message ?? e).split('\n')[0]}); nothing kept`);
+  }
+}
+
+/** Keep the `keep` newest copies in `dir` whose names match `re` (names start with an ISO time, so the name sorts by
+ *  age), always counting `taken` (the copy just made, kept whatever sorts after it, e.g. after the clock was set back),
+ *  and remove the rest; also every -wal/-shm/-journal beside a matching name (a checked copy is one file, so any
+ *  side file is a leftover) and temp files of copies whose process is gone. Returns the names removed. Never throws. */
+export function pruneCopies(dir: string, re: RegExp, keep: number, taken = ''): string[] {
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir); } catch { return []; } // not-board: backups folder
+  const gone: string[] = [];
+  const rm = (n: string) => { try { fs.rmSync(path.join(dir, n), { force: true }); gone.push(n); } catch { /* left for the next prune */ } }; // not-board: backups folder
+  const copies = names.filter((n) => re.test(n) && n !== taken).sort().reverse();
+  for (const n of copies.slice(Math.max(0, keep - (taken && names.includes(taken) ? 1 : 0)))) rm(n);
+  for (const n of names) {
+    const side = /^(.*?)(-wal|-shm|-journal)$/.exec(n);
+    if (side && re.test(side[1])) { rm(n); continue; }
+    const t = /^(.*)\.(\d+)\.tmp(?:-wal|-shm|-journal)?$/.exec(n);
+    if (t && re.test(t[1]) && Number(t[2]) !== process.pid && !alive(Number(t[2]))) rm(n);
+  }
+  return gone;
 }

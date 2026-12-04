@@ -71,6 +71,7 @@ import { nodeProblem } from './lib/node-floor.ts';
 import { buildStage, handsOffMove, handsOffNote, handsOffOn, handsOffWrite, personOnly } from './lib/hands-off.ts';
 import { type Body, parseAnswer, parseCardAction, parseChat, parseLease, parseLeaseCheck, parseNodePatch, parseOutcomeOrFail, parseResetAttempts, parseTaskPatch, versionOf } from './lib/bodies.ts';
 import * as boardFiles from './lib/board-files.ts';
+import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from './lib/data-sweep.ts';
 import { openBoardStore } from './lib/board-store-open.ts';
 
 const ROOT = boardRoot();
@@ -156,6 +157,9 @@ try {
 } catch (e: any) {
   if (e instanceof SchemaTooNew) { console.error(`dasks: ${e.message}`); process.exit(1); }
   schemaProblem = String(e.message).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
+/** data/ as the stat sweep last saw it (lib/data-sweep.ts; git store only), taken before the first load so an edit
+ *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
+let dataSeen: Map<string, string> | null = STORE_MODE === 'git' ? dataStamps(ROOT) : null;
 let board: Board = loadBoard(ROOT);
 /** Spec state per task for the read routes, from one pinned commit (lib/spec-state.ts committedSpecIndex). */
 let specIndex: SpecIndex = { head: '', facts: new Map() };
@@ -262,11 +266,59 @@ function armReload(delay: number) {
 }
 // A full reload every 10 minutes too: a lost file event must not leave a card stale until the next restart.
 setInterval(reload, 10 * 60_000).unref();
-if (STORE_MODE === 'git') try { // sqlite: nothing edits the store by hand; writes reload themselves
+/** Every 2 s (git store) a stat sweep of data/ reports each file that changed since the last sweep or watcher event,
+ *  through the same reload path: macOS drops file events on a busy machine. A file is never skipped for holding what
+ *  this server last wrote (a hand rm then `git restore` brings back exactly those bytes and the card must show again);
+ *  armReload already drops the echo of a write made within 2 s. Stops when the server stops. */
+const SWEEP_MS = 2000;
+let sweepCapSaid = false;
+/** false: the sweep did not run (over the file cap, or it failed); the caller falls back to a reload. */
+function sweepData(): boolean {
+  try {
+    const now = dataStamps(ROOT);
+    if (!now) {
+      if (!sweepCapSaid) console.error(`data sweep: more than ${SWEEP_MAX_FILES} files under data/; the sweep is off (the file watcher and the 10-minute reload still run)`);
+      sweepCapSaid = true; dataSeen = null; return false;
+    }
+    if (dataSeen) {
+      for (const [f, stamp] of now) if (dataSeen.get(f) !== stamp) scheduleReload(f);
+      for (const f of dataSeen.keys()) if (!now.has(f)) scheduleReload(f);
+    } else if (sweepCapSaid) reload(); // back under the cap after it was off: one full reload, then compare from here
+    dataSeen = now;
+    return true;
+  } catch (e: any) { console.error(`data sweep: ${e?.message ?? e}`); return false; }
+}
+/** A file the watcher named: note its stamp so the next sweep does not report it again. false = it is there with the
+ *  stamp already seen, so its content did not change: macOS also reports a mode or extended-attribute change and can
+ *  deliver a late event for a write made before this server started. The first load, a sweep or an earlier event has
+ *  that version already; for a goal file it would cost a full reload. */
+function noteSeen(f: string): boolean {
+  if (!dataSeen) return true;
+  const stamp = stampOf(path.join(ROOT, 'data', f));
+  if (stamp === null) { dataSeen.delete(f); return true; }
+  if (dataSeen.get(f) === stamp) return false;
+  dataSeen.set(f, stamp);
+  return true;
+}
+/** Does the watcher's name stand for a folder (now, or one that held files the sweep saw and is gone)? */
+function namesDirectory(f: string): boolean {
+  try { return boardFiles.statSync(path.join(ROOT, 'data', f)).isDirectory(); } catch {
+    const prefix = f + path.sep;
+    for (const file of dataSeen?.keys() ?? []) if (file.startsWith(prefix)) return true;
+    return false;
+  }
+}
+if (STORE_MODE === 'git') try { // sqlite: cards are not under data/; nothing edits the store by hand; writes reload themselves
   fs.watch(path.join(ROOT, 'data'), { recursive: true }, (_e, f) => {
-    if (f && (String(f).endsWith('.tmp') || String(f).includes('/.') || String(f).startsWith(`decisions${path.sep}`))) return;
-    scheduleReload(f ? String(f) : null);
+    const name = f ? String(f) : null;
+    if (name && unwatched(name)) return;
+    // No name, or a folder's name (macOS can fold the changes under a folder into one event): sweep now, which names
+    // each changed file, instead of reloading the whole board.
+    if (name === null || namesDirectory(name)) { if (!sweepData()) scheduleReload(name); return; }
+    if (noteSeen(name)) scheduleReload(name);
   });
+  const sweep = setInterval(() => { if (stopping) clearInterval(sweep); else sweepData(); }, SWEEP_MS);
+  sweep.unref();
 } catch (e) { console.error('file watcher unavailable; falling back to polling', e); setInterval(reload, 5000); }
 setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000).unref();
 
