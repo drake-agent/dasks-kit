@@ -917,7 +917,7 @@ function getTasks(req: http.IncomingMessage, res: http.ServerResponse, q: URLSea
   // A whole list (no limit) is built and gzipped once per read key and query, in the reply cache /api/board uses. Only
   // the unfiltered list builds every served card; a filtered one uses that build when it is current, else only its own.
   if (opts.limit === null) {
-    const all = !['status', 'lane', 'goal', 'milestone', 'kind', 'owner'].some((k) => q.get(k));
+    const all = !['lane', 'goal', 'milestone', 'kind', 'owner'].some((k) => q.get(k)) && (!q.get('status') || q.get('status')!.split(',').map((x) => x.trim()).includes('all'));
     return sendReply(req, res, () => cachedReply(`tasks?${q.toString()}`, () => `${readKey()}|${q.toString()}`, Infinity, () => {
       const cards = all ? servedCards() : servedCache?.key === readKey() ? servedCache.cards : null;
       return JSON.stringify(filterTaskList(board.tasks, q).map((t) => projectTask(cards?.get(t) ?? publicTask(t), opts.fields)));

@@ -202,6 +202,9 @@ test('parseFlatYaml answers only what YAML.parse answers (or leaves the text to 
     assert.equal(YAML.parse(fm).result, v, JSON.stringify(v));
     assert.equal((parseFlatYaml(fm) ?? YAML.parse(fm)).result, v, JSON.stringify(v));
   }
+  // a long run of spaces inside a value (review pass 2): kept as YAML keeps it
+  const spaced = `a${' '.repeat(5000)}b`;
+  assert.deepEqual(parseFlatYaml(`k:   ${spaced}   `), { k: spaced });
   for (const text of ['k: 1\nk: 2', 'null: x', '1: x', '__proto__: x', 'k: v\n  more', 'k:\n  - a', 'k: v\r', '# c\nk: v', 'k: v\n\nj: w', 'k:v']) assert.equal(parseFlatYaml(text), null, JSON.stringify(text));
   // a deterministic sweep of short tricky values in every form a value line takes
   const atoms = ['a', '0', '1', '.', '-', '+', ':', ' ', '#', '"', "'", '\\', '[', '{', ',', '&', '*', '!', '|', '>', '%', '@', '?', 'e', 'x', 'o', 'true', 'null', '~', 'inf', 'ü', '\u4e2d'];

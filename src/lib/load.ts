@@ -34,7 +34,10 @@ export function parseFlatYaml(raw: string): Record<string, unknown> | null {
     if (colon + 1 < line.length && line[colon + 1] !== ' ') return null;
     // Only ASCII spaces around the value are YAML's separators: any other whitespace (U+3000, U+00A0, …) at either end
     // is part of the value, and String#trim would drop it.
-    const val = line.slice(colon + 1).replace(/^ +| +$/g, '');
+    let a = colon + 1, b = line.length;
+    while (a < b && line.charCodeAt(a) === 32) a++;
+    while (b > a && line.charCodeAt(b - 1) === 32) b--; // one pass each way: a long run of spaces costs its length
+    const val = line.slice(a, b);
     if (/^\s|\s$/.test(val)) return null;
     if (!val) return null; // YAML reads it as null
     if (val === "''" || val === '""') { fm[key] = ''; continue; }
