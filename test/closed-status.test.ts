@@ -34,15 +34,17 @@ test('no file spells the done/cancelled pair outside schema.ts', () => {
     /([\w.]+)\.status\s*([!=]==)\s*'done'\s*(\|\||&&)\s*\1\.status\s*\2\s*'cancelled'/,
     /([\w.]+)\.status\s*([!=]==)\s*'cancelled'\s*(\|\||&&)\s*\1\.status\s*\2\s*'done'/,
   ];
-  // Allowed: the transition table and the status list itself, and the board client's full status list.
-  const allow = new Set(['src/lib/schema.ts', 'mcp/board-client.mjs', 'src/lib/project-status.ts']);
+  // Allowed: full status lists and the transition table (a list of every status, not a closure check), and schema.ts
+  // itself, which owns the rule. Every other line in every file is checked.
+  const allow = new Set(['src/lib/schema.ts']);
+  const listLine = /\b(STATUSES|COUNTED)\b\s*=|^\s*'?[\w-]+'?:\s*\[/;
   const hits: string[] = [];
   for (const top of ['src', 'bin', 'mcp']) {
     for (const f of files(path.join(ROOT, top))) {
       const rel = path.relative(ROOT, f);
       if (allow.has(rel)) continue;
       const text = fs.readFileSync(f, 'utf8');
-      text.split('\n').forEach((line, i) => { if (pair.some((re) => re.test(line))) hits.push(`${rel}:${i + 1}`); });
+      text.split('\n').forEach((line, i) => { if (!listLine.test(line) && pair.some((re) => re.test(line))) hits.push(`${rel}:${i + 1}`); });
     }
   }
   assert.deepEqual(hits, [], 'use isClosedStatus from src/lib/schema.ts');
