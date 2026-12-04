@@ -443,6 +443,7 @@ case "\${FAKE_AGENT:-success}" in
   ratelimit) echo "API Error: 429 rate_limit_error: you have hit your usage limit" >&2; exit 1 ;;
   crash) mkdir -p src/a && echo half > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: half" && exit 3 ;;
   slowclaim) sleep 300 ;;
+  fencehang) printf '%s %s\\n' "$DASKS_RUN_ID" "$DASKS_RUN_CARD" > "$FAKE_DIR/run.env"; sleep 300 & wait ;;
   dirty) mkdir -p src/a && echo half > src/a/half.txt && echo 'KEY=1' > .env && exit 3 ;;
   dirtyhang) mkdir -p src/a && echo half > src/a/half.txt && echo 'KEY=1' > .env; sleep 300 & wait ;;
   dirtybroken) mkdir -p src/a && echo half > src/a/half.txt && git remote set-url origin /nonexistent/remote.git && exit 3 ;;
@@ -1064,6 +1065,28 @@ test('e2e: the recovery record is saved right after the claim and a restart give
     assert.match(again.out, /recovered after a runner restart/, again.out);
     const t = await w.get();
     assert.equal(t.claimed_by, '');
+    assert.deepEqual(w.state().running, {});
+  } finally { await w.stop(); }
+});
+
+test('e2e run fencing: the agent gets its run id; once another run claims the card the build is stopped, nothing is pushed or handed back', async () => {
+  const w = await world({ FAKE_AGENT: 'fencehang', DASKS_RUNNER_LIVE_MS: '300' });
+  try {
+    const p = w.runnerProc('--once');
+    let out = ''; p.stdout!.on('data', (d) => { out += d; }); p.stderr!.on('data', (d) => { out += d; });
+    await until(() => w.read('run.env').trim() !== '', 30000);
+    const mine = (await w.get()).run_id;
+    assert.equal(w.read('run.env').trim(), `${mine} beta.t-build`, 'DASKS_RUN_ID and DASKS_RUN_CARD reach the agent');
+    const r = await fetch(`${w.url}/api/tasks/beta.t-build/claim`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'other@box', Authorization: `Bearer ${w.token}` }, body: JSON.stringify({ force: true }) });
+    assert.equal(r.status, 200);
+    const theirs = (await r.json() as any).run_id;
+    await new Promise((res) => p.once('exit', res));
+    assert.match(out, /fenced off/, out);
+    assert.match(out, /released \(fenced: another run claimed the card\)/, out);
+    const t = await w.get();
+    assert.equal(t.claimed_by, 'other@box', 'the newer claim stays');
+    assert.equal(t.run_id, theirs);
+    assert.doesNotMatch(w.read('gh.args'), /pr create/, 'no PR');
     assert.deepEqual(w.state().running, {});
   } finally { await w.stop(); }
 });

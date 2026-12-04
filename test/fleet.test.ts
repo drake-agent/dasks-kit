@@ -19,14 +19,14 @@ interface Board { home: string; root: string; url: string; net: string; port: nu
 
 /** A board in a temp HOME (its own token store, passphrase and secrets), auth enforced, served on 127.0.0.1 and, under the
  *  test switch, on [::1] as its network address. */
-async function board(cfg: Record<string, unknown> = {}, tasks = [task({ id: 'beta.t-one', title: 'One', body: 'touches: src/a\n' }), task({ id: 'beta.t-two', title: 'Two', body: 'touches: src/a/deep\n' })]): Promise<Board> {
+async function board(cfg: Record<string, unknown> = {}, tasks = [task({ id: 'beta.t-one', title: 'One', body: 'touches: src/a\n' }), task({ id: 'beta.t-two', title: 'Two', body: 'touches: src/a/deep\n' })], extraEnv: Record<string, string> = {}): Promise<Board> {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-fleet-'));
   const { root, cleanup } = tempRepo(tasks);
   const port = await unusedPort();
   const cfgFile = path.join(root, 'test-config.json');
   fs.writeFileSync(cfgFile, JSON.stringify({ server: { hosts: ['127.0.0.1'], port, listen: '::1' }, projects: [{ id: 'beta', name: 'Beta', repo: '/srv/beta' }], ...cfg }));
   const sec = humanSecrets();
-  const env = { ...clean(), HOME: home, DASKS_ROOT: root, DASKS_CONFIG: cfgFile, DASKS_AUTH_MODE: 'enforce', DASKS_TEST_LISTEN_AS_NETWORK: '1', ...sec.env };
+  const env = { ...clean(), HOME: home, DASKS_ROOT: root, DASKS_CONFIG: cfgFile, DASKS_AUTH_MODE: 'enforce', DASKS_TEST_LISTEN_AS_NETWORK: '1', ...sec.env, ...extraEnv };
   const proc = spawn(NODE[0], [...NODE.slice(1), path.join(ROOT, 'src/server.ts')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = ''; proc.stdout!.on('data', (d) => { out += d; }); proc.stderr!.on('data', (d) => { out += d; });
   const url = `http://127.0.0.1:${port}`;
@@ -181,6 +181,27 @@ test('dead runner: no heartbeat for dead_min and the board gives its cards back 
     assert.equal(f.find((m: any) => m.machine === 'quiet').state, 'quiet');
     assert.equal((await call(b.net, 'POST', '/api/tasks/beta.t-one/claim', { actor: 'runner@live', token: l, body: {} })).status, 200, 'another machine takes it');
   } finally { await b.stop(); }
+});
+
+test('dead runner: a released card whose PR is open and ready goes to review with it; a draft PR goes to todo', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-gh-'));
+  const gh = path.join(dir, 'gh');
+  // pull/1 is ready for review, pull/2 is a draft
+  fs.writeFileSync(gh, '#!/bin/sh\ncase "$*" in *pull/1*) echo \'{"state":"OPEN","isDraft":false}\' ;; *) echo \'{"state":"OPEN","isDraft":true}\' ;; esac\n', { mode: 0o755 });
+  const b = await board({ fleet: { dead_min: 0.05 } }, [
+    task({ id: 'beta.t-one', title: 'One', pr: 'https://github.com/example-org/proj/pull/1/files' }),
+    task({ id: 'beta.t-two', title: 'Two', pr: 'https://github.com/example-org/proj/pull/2' }),
+  ], { DASKS_GH: gh });
+  try {
+    const q = b.token(['machine', 'add', 'quiet']);
+    for (const id of ['beta.t-one', 'beta.t-two']) assert.equal((await call(b.net, 'POST', `/api/tasks/${id}/claim`, { actor: 'runner@quiet', token: q, body: {} })).status, 200);
+    await call(b.net, 'POST', '/api/fleet/heartbeat', { actor: 'runner@quiet', token: q, body: { machine: 'quiet', cards: ['beta.t-one', 'beta.t-two'] } });
+    await until(async () => (await call(b.url, 'GET', '/api/tasks/beta.t-one')).body.claimed_by === '' && (await call(b.url, 'GET', '/api/tasks/beta.t-two')).body.claimed_by === '', 15000);
+    const one = (await call(b.url, 'GET', '/api/tasks/beta.t-one')).body, two = (await call(b.url, 'GET', '/api/tasks/beta.t-two')).body;
+    assert.equal(one.status, 'review');
+    assert.equal(one.pr, 'https://github.com/example-org/proj/pull/1/files');
+    assert.equal(two.status, 'todo');
+  } finally { await b.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('touches across machines: an exclusive claim is refused while another machine works an overlapping card', async () => {
