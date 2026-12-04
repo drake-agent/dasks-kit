@@ -67,21 +67,28 @@ export const PRE_UPDATE_RE = /^\d{4}-\d\d-\d\dT[\d-]+Z-pre-update\.db$/;
 export const PRE_UPDATE_KEPT = 5;
 /** Before the kit moves on a Mac whose board keeps its data in the SQLite store (config.json store.mode sqlite, the db
  *  on this disk): a checked copy of the db (checkedDbCopy) at <db folder>/backups/<time>-pre-update.db, the older ones
- *  pruned. copy: null with no error = nothing to copy (git store, no board config, no db here). An error means the copy
- *  or its integrity check failed: the update must not go on. */
+ *  pruned. copy: null with no error = nothing to copy (git store, no board config, no db here). An error means the config
+ *  or db could not be read, or the copy or its check failed: the update must not go on. */
 export function boardDbCopy(root: string, now = new Date(), o: CopyOpts = {}): { copy: string | null; error?: string } {
+  // Only a missing config or db means nothing to copy; any other error (no permission, bad JSON) holds the update.
   let store: { mode?: unknown; sqlite_path?: unknown } | undefined;
-  try { store = JSON.parse(fs.readFileSync(configFile(root), 'utf8'))?.store; } catch { return { copy: null }; } // not-board: config.json
+  let text: string;
+  try { text = fs.readFileSync(configFile(root), 'utf8'); } catch (e: any) { // not-board: config.json
+    return e?.code === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot read the board config ${configFile(root)} (${e?.code ?? e?.message})` };
+  }
+  try { store = JSON.parse(text)?.store; } catch (e: any) { return { copy: null, error: `the board config ${configFile(root)} is not JSON (${e?.message})` }; }
   if (store?.mode !== 'sqlite') return { copy: null };
   const db = storeDbPath({ store: { mode: 'sqlite', sqlite_path: typeof store.sqlite_path === 'string' ? store.sqlite_path : '' } } as Pick<Config, 'store'>);
-  if (!fs.existsSync(db)) return { copy: null }; // not-board: the db file
+  try { fs.statSync(db); } catch (e: any) { // not-board: the db file
+    return e?.code === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot reach the board db ${db} (${e?.code ?? e?.message})` };
+  }
   const dir = path.join(path.dirname(db), 'backups');
   const dest = path.join(dir, `${now.toISOString().replace(/[:.]/g, '-')}-pre-update.db`);
   try {
     fs.mkdirSync(dir, { recursive: true }); // not-board: backups folder
     checkedDbCopy(db, dest, o);
   } catch (e: any) { return { copy: null, error: String(e?.message ?? e) }; }
-  pruneCopies(dir, PRE_UPDATE_RE, PRE_UPDATE_KEPT);
+  pruneCopies(dir, PRE_UPDATE_RE, PRE_UPDATE_KEPT, path.basename(dest));
   return { copy: dest };
 }
 

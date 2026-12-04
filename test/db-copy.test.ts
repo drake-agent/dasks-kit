@@ -33,13 +33,18 @@ const checkOf = (file: string) => {
   const d = new DatabaseSync(file, { readOnly: true });
   try { return [String((d.prepare('PRAGMA journal_mode').get() as any).journal_mode), (d.prepare('PRAGMA integrity_check').all() as any[]).map((r) => r.integrity_check)]; } finally { d.close(); }
 };
-/** A WAL db with a few pages and a write still in its -wal file (another connection keeps it open). */
+/** A board-store-shaped WAL db with a few pages and writes still in its -wal file (another connection keeps it open). */
 function liveDb(dir: string): { file: string; db: DatabaseSync } {
   const file = path.join(dir, 'board.db');
   const db = new DatabaseSync(file);
-  db.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT);');
-  const put = db.prepare('INSERT INTO t (v) VALUES (?)');
-  for (let i = 0; i < 300; i++) put.run(`row ${i} `.repeat(10));
+  db.exec(`PRAGMA journal_mode = WAL;
+    CREATE TABLE files (rel TEXT PRIMARY KEY, content BLOB NOT NULL, mtime_ms INTEGER NOT NULL, seq INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, message TEXT NOT NULL, exported INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE change_files (seq INTEGER NOT NULL, rel TEXT NOT NULL, content BLOB NOT NULL, PRIMARY KEY (seq, rel));
+    CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    INSERT INTO meta (k, v) VALUES ('db_id', 'test-store');`);
+  const put = db.prepare('INSERT INTO files (rel, content, mtime_ms) VALUES (?, ?, 0)');
+  for (let i = 0; i < 300; i++) put.run(`data/tasks/beta/t-${i}.md`, Buffer.from(`row ${i} `.repeat(10)));
   return { file, db };
 }
 
@@ -53,7 +58,7 @@ test('checkedDbCopy: a live WAL db becomes ONE file in journal mode delete whose
     assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith('copy')), ['copy.db'], 'one file: no -wal, -shm or temp file');
     assert.deepEqual(checkOf(dest), ['delete', ['ok']]);
     const c = new DatabaseSync(dest, { readOnly: true });
-    try { assert.equal(Number((c.prepare('SELECT COUNT(*) AS n FROM t').get() as any).n), 300); } finally { c.close(); }
+    try { assert.equal(Number((c.prepare('SELECT COUNT(*) AS n FROM files').get() as any).n), 300); } finally { c.close(); }
     // the same from an open connection (the server's own)
     const dest2 = path.join(dir, 'copy2.db');
     store.checkedDbCopy(db, dest2);
@@ -153,6 +158,63 @@ test('self-update: a sqlite-mode board on this Mac gets a checked db copy before
     assert.equal(fs.readdirSync(backups).length, 5, 'a failed copy leaves nothing and prunes nothing');
   } finally {
     db.close(); fs.rmSync(dir, { recursive: true, force: true });
+    if (env === undefined) delete process.env.DASKS_CONFIG; else process.env.DASKS_CONFIG = env;
+  }
+});
+
+// Review pass 1 findings: each case is an input that kept a copy that could not restore the board, lost the copy just
+// taken, widened who can read it, or let an update go on with no copy at all.
+test('checkedDbCopy: a db that is not a board store (empty, or another SQLite file) is no restore point', () => {
+  const dir = tmpDir();
+  try {
+    const empty = path.join(dir, 'empty.db'); fs.writeFileSync(empty, '');
+    assert.throws(() => store.checkedDbCopy(empty, path.join(dir, 'a.db')), /not a board store/);
+    const file = path.join(dir, 'other.db');
+    const other = new DatabaseSync(file); other.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1);'); other.close(); // integrity_check ok, no board tables
+    assert.throws(() => store.checkedDbCopy(file, path.join(dir, 'b.db')), /not a board store/);
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => /^[ab]\.db/.test(n)), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('checkedDbCopy: the copy is readable by its owner only, from the moment it exists', () => {
+  const b = oldSqliteBoard();
+  const old = process.umask(0o022);
+  try {
+    const dest = path.join(tmpDir(), 'c.db');
+    store.snapshotDb(dest, { afterCopy: (tmp) => assert.equal(fs.statSync(tmp).mode & 0o077, 0, 'the temp copy') });
+    assert.equal(fs.statSync(dest).mode & 0o077, 0);
+  } finally { process.umask(old); b.done(); }
+});
+
+test('pruneCopies never removes the copy just taken, whatever names sort after it', () => {
+  const b = oldSqliteBoard();
+  try {
+    fs.mkdirSync(b.backups, { recursive: true });
+    for (let i = 1; i <= 6; i++) fs.writeFileSync(path.join(b.backups, `2099-01-0${i}T00-00-00-000Z-schema-0.db`), 'x'); // a clock set back
+    const m = migrateBoard(b.root, new Date('2026-02-01T00:00:00.000Z'));
+    assert.ok(fs.existsSync(m.backup), 'the copy the migration reports is there');
+    assert.equal(fs.readdirSync(b.backups).length, 5);
+  } finally { b.done(); }
+});
+
+test('self-update: a board config or db that cannot be read holds the update instead of skipping the copy', { skip: process.getuid?.() === 0 }, () => {
+  const dir = tmpDir();
+  const root = path.join(dir, 'data'); fs.mkdirSync(root);
+  const env = process.env.DASKS_CONFIG;
+  try {
+    const cfg = config({ mode: 'sqlite', sqlite_path: path.join(dir, 'locked', 'board.db') });
+    process.env.DASKS_CONFIG = cfg;
+    fs.chmodSync(cfg, 0o000);
+    assert.match(selfUpdate.boardDbCopy(root).error ?? '', /config/);
+    fs.chmodSync(cfg, 0o644);
+    fs.writeFileSync(cfg, '{"store": ');
+    assert.match(selfUpdate.boardDbCopy(root).error ?? '', /config/);
+    fs.writeFileSync(cfg, JSON.stringify({ store: { mode: 'sqlite', sqlite_path: path.join(dir, 'locked', 'board.db') } }));
+    fs.mkdirSync(path.join(dir, 'locked')); fs.writeFileSync(path.join(dir, 'locked', 'board.db'), ''); fs.chmodSync(path.join(dir, 'locked'), 0o000);
+    assert.ok(selfUpdate.boardDbCopy(root).error, 'a db folder that cannot be read is not "no db"');
+  } finally {
+    try { fs.chmodSync(path.join(dir, 'locked'), 0o755); } catch { /* not made */ }
+    fs.rmSync(dir, { recursive: true, force: true });
     if (env === undefined) delete process.env.DASKS_CONFIG; else process.env.DASKS_CONFIG = env;
   }
 });

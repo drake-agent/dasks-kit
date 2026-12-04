@@ -106,7 +106,7 @@ export function migrateBoard(root: string, now = new Date(), o: CopyOpts = {}): 
     const backup = path.join(dir, `${now.toISOString().replace(/[:.]/g, '-')}-schema-${from}.${sqlite ? 'db' : 'bundle'}`);
     if (sqlite) {
       try { snapshotDb(backup, o); } catch (e: any) { throw new Error(`${e.message}: the board was not migrated`); }
-      pruneCopies(dir, SCHEMA_COPY_RE, SCHEMA_COPIES_KEPT);
+      pruneCopies(dir, SCHEMA_COPY_RE, SCHEMA_COPIES_KEPT, path.basename(backup));
     } else git(root, ['bundle', 'create', '-q', backup, '--all']);
     const applied: string[] = [];
     for (const m of MIGRATIONS.filter((x) => x.to > from)) {

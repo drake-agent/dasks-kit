@@ -315,19 +315,27 @@ export function checkedDbCopy(src: DatabaseSync | string, dest: string, o: CopyO
   const drop = () => { for (const f of [tmp, ...SIDE_FILES.map((s) => tmp + s)]) fs.rmSync(f, { force: true }); }; // not-board: db copy
   drop();
   try {
+    // VACUUM INTO takes an empty file: made first, owner-only, so the copy is never readable by more than its owner.
+    fs.writeFileSync(tmp, '', { mode: 0o600, flag: 'wx' }); // not-board: db copy
     if (typeof src === 'string') {
       const db = new (sqliteModule().DatabaseSync)(src, { readOnly: true });
       try { db.exec('PRAGMA busy_timeout = 15000;'); db.prepare('VACUUM INTO ?').run(tmp); } finally { db.close(); }
     } else src.prepare('VACUUM INTO ?').run(tmp);
     o.afterCopy?.(tmp);
     const c = new (sqliteModule().DatabaseSync)(tmp);
-    let mode = ''; let lines: string[] = [];
+    let mode = ''; let lines: string[] = []; let board = false;
     try {
       mode = String((c.prepare('PRAGMA journal_mode = DELETE').get() as { journal_mode?: unknown } | undefined)?.journal_mode ?? '');
       lines = (c.prepare('PRAGMA integrity_check').all() as Record<string, unknown>[]).map((r) => String(Object.values(r)[0]));
+      if (lines.length === 1 && lines[0] === 'ok') {
+        const have = c.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${TABLES.map(() => '?').join(', ')})`).get(...TABLES) as { n: number };
+        board = Number(have.n) === TABLES.length && !!c.prepare("SELECT v FROM meta WHERE k = 'db_id'").get();
+      }
     } finally { c.close(); }
     if (mode.toLowerCase() !== 'delete') throw new Error(`journal_mode on the copy is ${mode || 'unknown'}, not delete`);
     if (lines.length !== 1 || lines[0] !== 'ok') throw new Error(`integrity_check on the copy said: ${lines.slice(0, 3).join('; ') || 'nothing'}`);
+    // An empty or foreign SQLite file passes integrity_check too, but restores no board.
+    if (!board) throw new Error('the copy is not a board store (no board tables or store id)');
     for (const s of SIDE_FILES) fs.rmSync(tmp + s, { force: true }); // not-board: db copy
     fs.renameSync(tmp, dest); // not-board: db copy
   } catch (e: any) {
@@ -337,15 +345,16 @@ export function checkedDbCopy(src: DatabaseSync | string, dest: string, o: CopyO
 }
 
 /** Keep the `keep` newest copies in `dir` whose names match `re` (names start with an ISO time, so the name sorts by
- *  age) and remove the rest; also every -wal/-shm/-journal beside a matching name (a checked copy is one file, so any
+ *  age), always counting `taken` (the copy just made, kept whatever sorts after it, e.g. after the clock was set back),
+ *  and remove the rest; also every -wal/-shm/-journal beside a matching name (a checked copy is one file, so any
  *  side file is a leftover) and temp files of copies whose process is gone. Returns the names removed. Never throws. */
-export function pruneCopies(dir: string, re: RegExp, keep: number): string[] {
+export function pruneCopies(dir: string, re: RegExp, keep: number, taken = ''): string[] {
   let names: string[] = [];
   try { names = fs.readdirSync(dir); } catch { return []; } // not-board: backups folder
   const gone: string[] = [];
   const rm = (n: string) => { try { fs.rmSync(path.join(dir, n), { force: true }); gone.push(n); } catch { /* left for the next prune */ } }; // not-board: backups folder
-  const copies = names.filter((n) => re.test(n)).sort().reverse();
-  for (const n of copies.slice(keep)) rm(n);
+  const copies = names.filter((n) => re.test(n) && n !== taken).sort().reverse();
+  for (const n of copies.slice(Math.max(0, keep - (taken && names.includes(taken) ? 1 : 0)))) rm(n);
   for (const n of names) {
     const side = /^(.*?)(-wal|-shm|-journal)$/.exec(n);
     if (side && re.test(side[1])) { rm(n); continue; }
