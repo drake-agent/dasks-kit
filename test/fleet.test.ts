@@ -204,6 +204,28 @@ test('dead runner: a released card whose PR is open and ready goes to review wit
   } finally { await b.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('dead runner: a card claimed by another run while the board reads its PR keeps the new claim', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-gh-'));
+  const gh = path.join(dir, 'gh');
+  // The PR read is slow: it says it was asked, then waits for "go" (at most 5 s) and answers ready.
+  fs.writeFileSync(gh, `#!/bin/sh\ntouch "${dir}/asked"\ni=0; while [ ! -f "${dir}/go" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done\necho '{"state":"OPEN","isDraft":false}'\n`, { mode: 0o755 });
+  const b = await board({ fleet: { dead_min: 0.05 } }, [task({ id: 'beta.t-one', title: 'One', pr: 'https://github.com/example-org/proj/pull/1' })], { DASKS_GH: gh });
+  try {
+    const q = b.token(['machine', 'add', 'quiet']), l = b.token(['machine', 'add', 'live']);
+    assert.equal((await call(b.net, 'POST', '/api/tasks/beta.t-one/claim', { actor: 'runner@quiet', token: q, body: {} })).status, 200);
+    await call(b.net, 'POST', '/api/fleet/heartbeat', { actor: 'runner@quiet', token: q, body: { machine: 'quiet', cards: ['beta.t-one'] } });
+    await until(async () => fs.existsSync(path.join(dir, 'asked')), 15000);
+    const took = await call(b.net, 'POST', '/api/tasks/beta.t-one/claim', { actor: 'runner@live', token: l, body: { force: true } });
+    assert.equal(took.status, 200, JSON.stringify(took.body));
+    fs.writeFileSync(path.join(dir, 'go'), '');
+    await new Promise((r) => setTimeout(r, 2500));
+    const one = (await call(b.url, 'GET', '/api/tasks/beta.t-one')).body;
+    assert.equal(one.claimed_by, 'runner@live', 'the release of the quiet run does not clear the newer claim');
+    assert.equal(one.status, 'doing');
+    assert.equal(one.run_id, took.body.run_id);
+  } finally { await b.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('touches across machines: an exclusive claim is refused while another machine works an overlapping card', async () => {
   const b = await board();
   try {

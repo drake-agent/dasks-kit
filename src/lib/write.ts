@@ -665,10 +665,12 @@ export function notesArchiveRelPath(id: string): string {
 
 /** If the task would pass the write limit, move its oldest "## Notes" lines to the archive file (keeping the newest 3).
  *  Returns the archive file to commit with the task, or null when nothing had to move. */
-function compactNotes(root: string, t: Task): { rel: string; content: string } | null {
+function compactNotes(root: string, t: Task, keepTail = 0): { rel: string; content: string } | null {
   const size = () => sizeOf(t);
   if (size() <= WRITE_LIMIT) return null;
-  const m = /(^|\r?\n)## Notes[ \t]*\r?\n([\s\S]*?)(?=\r?\n## |$)/.exec(t.body); // CRLF bodies too
+  // keepTail: the last characters of the body (an appended block) are never read as notes, nor changed.
+  const cut = t.body.length - keepTail, region = t.body.slice(0, cut), kept = t.body.slice(cut);
+  const m = /(^|\r?\n)## Notes[ \t]*\r?\n([\s\S]*?)(?=\r?\n## |$)/.exec(region); // CRLF bodies too
   if (!m) return null;
   const rel = notesArchiveRelPath(t.id);
   const marker = /^- \((\d+) older notes: /;
@@ -680,7 +682,7 @@ function compactNotes(root: string, t: Task): { rel: string; content: string } |
   const lock = lines.findLastIndex((l) => /^- /.test(l) && CLAIM_LOCK.test(l));
   const notes = lines.map((l, i) => (/^- /.test(l) && !marker.test(l) && !launchGateOf(l) && i !== lock ? i : -1)).filter((i) => i >= 0);
   const head = t.body.slice(0, m.index + m[1].length);
-  const tail = t.body.slice(m.index + m[0].length);
+  const tail = region.slice(m.index + m[0].length) + kept;
   const orig = t.body;
   const build = (k: number) => {
     const gone = new Set(notes.slice(0, k));
@@ -921,7 +923,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // Notes that would push the file past the limit move to the notes archive, so status, claim, result and note writes
     // never get stuck on a long-lived task. Only a whole-body replace can still be refused as too big.
     assertNoForgedUserNote(actor, cur.body, next.body); // before notes move to the archive: judge what this write adds
-    const archive = opts.specFields ? null : compactNotes(root, next); // a spec-field write leaves the body as it is
+    const archive = opts.specFields ? null : compactNotes(root, next, block ? blockText(block, block.lines).length : 0); // a spec-field write leaves the body as it is
     if (block) {
       const blockOnly = !Object.keys(fields).length && !opts.claim && opts.body === undefined && !opts.context && !opts.appendNote?.trim();
       fitBlock(next, block, blockOnly, opts.warnings);

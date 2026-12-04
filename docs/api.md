@@ -65,7 +65,8 @@ route takes it: `POST /api/tasks/<id>` and everything under it (claim, release, 
 review-runs, items) and `POST /api/asks/<id>`.
 
 - The header names a run other than the card's `run_id`: 409 `{rule: "stale-run"}`. Nothing is written and the claim's
-  lease is not renewed. This holds for done and cancelled cards too.
+  lease is not renewed. This holds for done and cancelled cards too, and for a card with no run now (an attempt reset
+  ended the run the header names).
 - No header, or an empty one: as before (interactive sessions, bots, older clients).
 - A claim (or a move to `doing`) that names the card's current run continues it: same `run_id` and `attempt`. Without
   the header a new holder's claim starts a new run, so the old run's writes are refused from then on.

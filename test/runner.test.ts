@@ -477,7 +477,7 @@ async function world(env: Record<string, string> = {}) {
   const mainBefore = g(bare, 'rev-parse', 'main').trim();
   for (const t of ['claude', 'codex']) fs.writeFileSync(path.join(fake, t), FAKE_AGENT, { mode: 0o755 });
   fs.writeFileSync(path.join(fake, 'gh'), FAKE_GH, { mode: 0o755 });
-  if (env.NO_GITLEAKS !== '1') fs.writeFileSync(path.join(fake, 'gitleaks'), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$FAKE_DIR/gitleaks.args"\n[ -f "$FAKE_DIR/leak" ] && exit 1\n[ -f "$FAKE_DIR/noscan" ] && { echo "ERR [git] fatal: bad revision" >&2; echo "INF 0 commits scanned." >&2; exit 0; }\necho "INF 1 commits scanned." >&2\nexit 0\n', { mode: 0o755 });
+  if (env.NO_GITLEAKS !== '1') fs.writeFileSync(path.join(fake, 'gitleaks'), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$FAKE_DIR/gitleaks.args"\n[ -x "$FAKE_DIR/onscan" ] && "$FAKE_DIR/onscan"\n[ -f "$FAKE_DIR/leak" ] && exit 1\n[ -f "$FAKE_DIR/noscan" ] && { echo "ERR [git] fatal: bad revision" >&2; echo "INF 0 commits scanned." >&2; exit 0; }\necho "INF 1 commits scanned." >&2\nexit 0\n', { mode: 0o755 });
 
   const card = 'beta.t-build';
   const board = tempRepo([task({ id: card, title: 'Build me', lane: 'claude', priority: 'p1', spec_state: 'ready', body: 'touches: src/a\n\n## Context\nAdd src/a/built.txt.\n' } as any)]);
@@ -1088,6 +1088,38 @@ test('e2e run fencing: the agent gets its run id; once another run claims the ca
     assert.equal(t.run_id, theirs);
     assert.doesNotMatch(w.read('gh.args'), /pr create/, 'no PR');
     assert.deepEqual(w.state().running, {});
+  } finally { await w.stop(); }
+});
+
+test('e2e run fencing: a claim that lands during the secret scan stops the push: no branch on origin, no PR, the newer claim stays', async () => {
+  const w = await world({ FAKE_AGENT: 'success' });
+  try {
+    // The scan is where the runner makes no board request; another run claims the card right then.
+    fs.writeFileSync(path.join(w.fake, 'claim.headers'), `Content-Type: application/json\nX-Dasks-Actor: other@box\nAuthorization: Bearer ${w.token}\n`);
+    fs.writeFileSync(path.join(w.fake, 'onscan'), `#!/bin/bash\n[ -f "$FAKE_DIR/claimed" ] && exit 0\ncurl -s -o "$FAKE_DIR/claimed" -X POST -H @"$FAKE_DIR/claim.headers" -d '{"force":true}' ${w.url}/api/tasks/beta.t-build/claim\n`, { mode: 0o755 });
+    const r = await w.runner('--once');
+    assert.equal(r.status, 0, r.out);
+    assert.ok(w.read('claimed').includes('other@box'), w.read('claimed'));
+    const t = await w.get();
+    assert.equal(t.claimed_by, 'other@box', 'the newer claim stays');
+    assert.equal(t.run_id, JSON.parse(w.read('claimed')).run_id);
+    assert.doesNotMatch(w.read('gh.args'), /pr create/, 'no PR');
+    assert.equal(spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/heads/dasks/beta.t-build'], { cwd: w.bare }).status, 1, 'nothing pushed');
+    assert.match(r.out, /fenced: another run claimed the card/, r.out);
+  } finally { await w.stop(); }
+});
+
+test('e2e: a release during the secret scan (the run_id stays, the claim is gone) also stops the push', async () => {
+  const w = await world({ FAKE_AGENT: 'success' });
+  try {
+    fs.writeFileSync(path.join(w.fake, 'rel.headers'), `Content-Type: application/json\nX-Dasks-Actor: other@box\nAuthorization: Bearer ${w.token}\n`);
+    fs.writeFileSync(path.join(w.fake, 'onscan'), `#!/bin/bash\n[ -f "$FAKE_DIR/released" ] && exit 0\ncurl -s -o "$FAKE_DIR/released" -X POST -H @"$FAKE_DIR/rel.headers" -d '{"force":true}' ${w.url}/api/tasks/beta.t-build/release\n`, { mode: 0o755 });
+    const r = await w.runner('--once');
+    assert.equal(r.status, 0, r.out);
+    const t = await w.get();
+    assert.equal(t.claimed_by, '', w.read('released'));
+    assert.doesNotMatch(w.read('gh.args'), /pr create/, 'no PR');
+    assert.equal(spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/heads/dasks/beta.t-build'], { cwd: w.bare }).status, 1, 'nothing pushed');
   } finally { await w.stop(); }
 });
 

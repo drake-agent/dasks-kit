@@ -16,7 +16,7 @@ import { REVIEW_PASSES } from './review-runs.ts';
 import { supervise, worktreeStamp, type Supervised } from './supervise.ts';
 import { humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { closeRepoView, openRepoView, repoSource, specLoop, TOOL_NAME as SPEC_TOOL_NAME, type AgentRun } from './spec-flow.ts';
-import { originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
+import { keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
 import { SPEC_RETRIES, type SpecPicked } from './runner.ts';
 import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
@@ -79,6 +79,24 @@ async function fencedStop(env: FlowEnv, card: string, r: RunRecord): Promise<boo
   return true;
 }
 
+/** Whether this run still owns the card: 'lost' when it is fenced off already, or the board names another run (or none:
+ *  an attempt reset ended it); with `holder`, also when the card is no longer claimed by this runner (a release keeps the
+ *  run_id). 'unknown' when the board cannot be reached. */
+async function runOwner(env: FlowEnv, card: string, r: RunRecord, holder = false): Promise<'held' | 'lost' | 'unknown'> {
+  if (!r.run_id) return 'held';
+  if (env.fenced?.(card, r.run_id)) return 'lost';
+  const now = await env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`).catch(() => null);
+  if (!now) return 'unknown';
+  if ((now.run_id ?? '') !== r.run_id) return 'lost';
+  return holder && env.actor && (now.claimed_by ?? '') !== env.actor ? 'lost' : 'held';
+}
+/** Runs whose work must stay on this Mac whatever settle's own board read says: the pre-push check found the card lost,
+ *  or could not ask. */
+const keepLocalOnly = new WeakSet<RunRecord>();
+
+/** Runs whose changed worktree could not be set aside: settle leaves it in place rather than delete the files. */
+const keepWorktree = new WeakSet<RunRecord>();
+
 const TOOL_NAME: Record<Tool, string> = { claude: 'Claude', codex: 'Codex' };
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 const stamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
@@ -124,9 +142,13 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'releasing', pending: { reason, count } }); });
   if (r.saved === undefined && r.kind !== 'spec' && r.repo && r.base) {
     // A run that lost the card (a runner back from the dead, say) leaves the branch to the run that holds it now.
-    const now = await env.api('GET', `/api/tasks/${card}?log=0`).catch(() => null);
-    const lost = now?.run_id && r.run_id && now.run_id !== r.run_id;
-    r.saved = lost ? '' : await saveWork({ repo: r.repo, dir: r.dir, branch: r.branch, base: r.base, card, machine: r.machine, reason, gitleaks: env.which('gitleaks') });
+    const lost = keepLocalOnly.has(r) || await runOwner(env, card, r) === 'lost';
+    // Its uncommitted files still stay on this Mac, set aside, so removing the worktree below cannot delete them; a
+    // worktree that could not be set aside is left where it is.
+    let kept = { note: '', safe: true };
+    if (lost) kept = await keepLocal(r.repo, r.dir, r.machine);
+    if (!kept.safe) keepWorktree.add(r);
+    r.saved = lost ? kept.note : await saveWork({ repo: r.repo, dir: r.dir, branch: r.branch, base: r.base, card, machine: r.machine, reason, gitleaks: env.which('gitleaks') });
     const saved = r.saved;
     env.update((s) => { if (s.running[card]) s.running[card].saved = saved; });
     if (saved) env.log(`${card}: ${saved}`);
@@ -149,7 +171,7 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   }
   // Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
   if (r.kind === 'spec') { if (r.dir) closeRepoView(r.repo, r.dir); }
-  else if (r.repo && r.dir) {
+  else if (r.repo && r.dir && !keepWorktree.has(r)) {
     removeWorktree(r.repo, r.dir);
     if (r.base && commitsAfter(r.repo, r.base, r.branch) === 0) gitOk(r.repo, 'branch', '-D', r.branch);
   }
@@ -360,6 +382,7 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
     out.note = notes.join('; ');
     env.log(`${card}: ${out.note}`);
     await recordReview(env, card, r, pass, tool, reviewer, cfg.model, run.text, bad.length, read.followUps.length, read.clean);
+    if (await fencedStop(env, card, r)) return null; // the review write was fenced: no fix agent for a card we lost
     if (read.clean) return { ...out, open: [] };
     const left = bad.length ? bad : ['the reviewer did not say clean and listed nothing that blocks'];
     if (pass === REVIEW_PASSES) return { ...out, open: left, blocked: true };
@@ -486,6 +509,13 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   const scan = spawnSync(gl, ['git', '--no-banner', '--redact', '--log-opts', `${r.base}..${branch} ${MERGE_DIFFS}`, dir], { encoding: 'utf8', timeout: 180_000 });
   // An exit 0 counts only with a scan that read the commits (scannedClean): gitleaks also exits 0 when its git log fails.
   if (scan.status !== 0 || !scannedClean(`${scan.stdout ?? ''}\n${scan.stderr ?? ''}`)) { await settle(env, card, r, 'gitleaks flagged the new commits (or failed); nothing was pushed', true); return; }
+  // The scan made no board request: another run may have claimed the card meanwhile. Ask before the branch or PR moves.
+  const owner = await runOwner(env, card, r, true);
+  if (owner !== 'held') {
+    keepLocalOnly.add(r);
+    await settle(env, card, r, owner === 'lost' ? FENCED : 'could not confirm with the board that this run still holds the card; nothing was pushed', false); return;
+  }
+  if (env.stopping()) { await settle(env, card, r, 'the runner was stopped', false); return; }
   let pr = '';
   try {
     git(dir, 'push', '-u', 'origin', `refs/heads/${branch}:refs/heads/${branch}`);

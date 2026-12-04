@@ -35,3 +35,15 @@ test('a block-only write with no room for one line is refused 413 with the reaso
     assert.ok(warnings.some((w) => /block "Job failure" not added/.test(w)), warnings.join('; '));
   } finally { cleanup(); }
 });
+
+test('a block whose log has its own "## Notes" lines is not read as the card notes: the card body is never cut', () => {
+  const { root, cleanup } = tempRepo([task({ id: 'beta.t-lognotes', body: `\n## Context\n${'z'.repeat(7600)}\nEND-OF-BODY\n` })]);
+  try {
+    const lines = ['## Notes', ...Array.from({ length: 12 }, (_, i) => `- log bullet ${i} ${'q'.repeat(60)}`)];
+    const t = updateTask(root, 'beta.t-lognotes', {}, 'runner@m', { appendBlock: { heading: 'Job failure', lines } });
+    assert.ok(t.body.includes('END-OF-BODY'), 'the card body keeps its end');
+    assert.ok(readTask(root, 'beta.t-lognotes').body.includes('END-OF-BODY'), 'on disk too');
+    assert.ok(t.body.includes('log bullet 11 '), 'the newest block line stays');
+    assert.ok(!/older notes: /.test(t.body), 'no block line is archived as a note');
+  } finally { cleanup(); }
+});

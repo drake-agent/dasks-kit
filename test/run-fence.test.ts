@@ -6,6 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createTask, readTask, updateTask } from '../src/lib/write.ts';
+import { resetAttempts } from '../src/lib/outcome.ts';
 import { tempRepo } from './helpers.ts';
 
 const SERVER = path.resolve(import.meta.dirname, '../src/server.ts');
@@ -48,6 +49,20 @@ test('updateTask: a write naming another run is refused under the lock; no lease
     updateTask(root, t.id, {}, 'b@x', { run: b.run_id, appendNote: 'current run' });
     updateTask(root, t.id, {}, 'b@x', { appendNote: 'no run' });
     updateTask(root, t.id, {}, 'b@x', { run: '', appendNote: 'empty run' });
+  } finally { cleanup(); }
+});
+
+test('updateTask: after an attempt reset the run it ended is refused (409 stale-run, nothing written); no run still passes', () => {
+  const { root, cleanup } = tempRepo();
+  try {
+    const t = createTask(root, { goal: 'beta', title: 'Reset card' }, 'helper');
+    const a = updateTask(root, t.id, {}, 'a@x', { claim: { op: 'claim', who: 'a@x' } });
+    const reset = resetAttempts(root, t.id, 'start over', 'user');
+    assert.equal(reset.run_id ?? '', '');
+    assert.throws(() => updateTask(root, t.id, {}, 'a@x', { run: a.run_id, appendNote: 'late note' }),
+      (e: any) => e.status === 409 && e.data?.rule === 'stale-run');
+    assert.ok(!readTask(root, t.id).body.includes('late note'));
+    updateTask(root, t.id, {}, 'a@x', { appendNote: 'no run' });
   } finally { cleanup(); }
 });
 

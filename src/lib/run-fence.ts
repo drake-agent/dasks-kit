@@ -15,11 +15,12 @@ export function runOf(req: Pick<http.IncomingMessage, 'headers'>): string {
   return typeof v === 'string' ? v.trim().slice(0, 200) : '';
 }
 
-/** Refuse a write that names a run other than the card's current one. A card with no run_id, or a write naming none,
- *  passes. Done and cancelled cards are fenced the same way. */
+/** Refuse a write that names a run other than the card's current one, also on a card with no run now (an attempt reset
+ *  ended the run it names). A write naming none passes. Done and cancelled cards are fenced the same way. */
 export function assertRunCurrent(cur: { run_id?: string; attempt?: string }, sent: string | undefined): void {
-  if (!sent || !cur.run_id || sent === cur.run_id) return;
-  throw new HttpError(409, 'this run no longer owns the card: another run claimed it; nothing was written', { rule: STALE_RUN, attempt: Number(cur.attempt || 0) });
+  if (!sent || sent === cur.run_id) return;
+  throw new HttpError(409, cur.run_id ? 'this run no longer owns the card: another run claimed it; nothing was written'
+    : 'this run no longer owns the card: it has no current run (an attempt reset ended it); nothing was written', { rule: STALE_RUN, attempt: Number(cur.attempt || 0) });
 }
 
 /** Card write routes: /api/tasks/<id> and everything under it, and /api/asks/<id>. */

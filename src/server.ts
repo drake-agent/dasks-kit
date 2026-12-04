@@ -289,11 +289,19 @@ async function releaseDeadRunners() {
   if (!quiet.size || releasingDead) return;
   releasingDead = true;
   let changed = false;
-  try { for (const { id, machine } of deadRunnerCards(board.tasks, quiet)) {
+  // Each card's run as picked here, before any await: a later card may change hands while an earlier one's PR is read.
+  const picked = deadRunnerCards(board.tasks, quiet).map((c) => ({ ...c, was: board.tasks.find((t) => t.id === c.id) }));
+  try { for (const { id, machine, was } of picked) {
     try {
+      const prReadyUrl = await releasePr(was);
+      // Still the same holder and run as picked (the board's view after the await); else another run has it now.
+      const now = board.tasks.find((t) => t.id === id);
+      if (!now || now.claimed_by !== was?.claimed_by || (now.run_id ?? '') !== (was?.run_id ?? '')) continue;
+      // The PR lookup awaited: the runner may have sent a heartbeat, or another run claimed the card. Release only the
+      // run seen above (runId: refused under the lock once the card is on another run), and only while still quiet.
+      if (!fleet.list(cfg.fleet.dead_min).some((m) => m.machine === machine && m.quiet)) continue;
       const seen = fleet.get(machine)?.last_seen ?? '';
-      const prReadyUrl = await releasePr(board.tasks.find((t) => t.id === id));
-      withRepoLock(ROOT, () => updateTask(ROOT, id, {}, 'board', { claim: { op: 'release', who: 'board', force: true, prReady: prReadyUrl }, action: 'release',
+      withRepoLock(ROOT, () => updateTask(ROOT, id, {}, 'board', { claim: { op: 'release', who: 'board', force: true, prReady: prReadyUrl, ...(was?.run_id ? { runId: was.run_id } : {}) }, action: 'release',
         appendNote: `claim: released by the board: runner@${machine} sent no heartbeat for ${cfg.fleet.dead_min} min (last seen ${seen}); the card is free for another machine`, warnings: [], staleHours: cfg.stale_hours }));
       console.error(`fleet: ${machine} is quiet; released ${id}`);
       changed = true;
@@ -1567,7 +1575,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         opts.action = c[2];
         // A doing card with a PR link: read whether the PR is open and ready (not a draft) before the lock; updateTask
         // sends it to review only while the card still links that PR. Any doubt leaves it going to todo.
-        if (op === 'release') opts.claim.prReady = await releasePr(board.tasks.find((t) => t.id === id));
+        if (op === 'release') {
+          opts.claim.prReady = await releasePr(board.tasks.find((t) => t.id === id));
+          if (actor === 'user') requireHuman(req, sessionsOrNull); // again: the session may have ended during the PR read
+        }
       }
       // The handoff summary (≤5 lines) rides along with a finish or a release: the next agent reads it first.
       if (summary !== undefined) fields.summary = summary;
