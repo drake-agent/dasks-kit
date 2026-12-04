@@ -6,12 +6,12 @@
 //   POST   /api/tasks/<card>/alarms/<id>/ack        the holder (a runner) or the user removes a fired one
 //   DELETE /api/tasks/<card>/alarms/<id>            the holder or the user cancels a pending one
 //   POST   /api/tasks/<card>/alive                  {}: the holder's beat (claim_seen; no activity row, stage_at stays)
-import { ackAlarm, ALARM_ID_RE, cancelAlarm, cardAlarms, createAlarm, firedFor } from './alarms.ts';
+import { ackAlarm, ALARM_ID_RE, type AlarmIo, cancelAlarm, cardAlarms, createAlarm, firedFor } from './alarms.ts';
 import { writesAsHolder } from './lease.ts';
 import { isTaskId, type Task } from './schema.ts';
 import { HttpError, updateTask } from './write.ts';
 
-export interface AlarmRouteCtx { root: string; task: (id: string) => Task | undefined; reload: () => void }
+export interface AlarmRouteCtx { root: string; task: (id: string) => Task | undefined; reload: () => void; io: AlarmIo }
 export interface Reply { status: number; body: unknown }
 
 const decode = (s: string) => { try { return decodeURIComponent(s); } catch { throw new HttpError(400, 'bad URL encoding'); } };
@@ -44,7 +44,7 @@ export function alarmWrite(method: string, p: string, body: Record<string, unkno
   const a = /^\/api\/tasks\/([^/]+)\/alarms(?:\/([^/]+)\/ack)?$/.exec(p);
   if (a) {
     const id = card(a[1], ctx);
-    if (!a[2]) return { status: 201, body: createAlarm(ctx.root, id, body, actor) };
+    if (!a[2]) return { status: 201, body: createAlarm(ctx.root, id, body, actor, ctx.io) };
     const aid = decode(a[2]);
     if (!ALARM_ID_RE.test(aid)) return { status: 404, body: { error: `no alarm ${aid} on ${id}` } };
     return { status: 200, body: { ok: true, alarm: ackAlarm(ctx.root, id, aid, actor) } };

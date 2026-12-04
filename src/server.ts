@@ -43,13 +43,13 @@ import { corruptJournalHelp, corruptJournals, createTaskOrIdea, type CreateOpts,
 import { localDate } from './lib/rollup.ts';
 import { pickContext, readActivity } from './lib/collab.ts';
 import { holderSeenAt } from './lib/lease.ts';
-import { alarmTickMs, cardAlarms, ringAlarms, startAlarmTick } from './lib/alarms.ts'; // card alarms (docs/cards.md "Alarms")
+import { ALARM_ACTOR, type AlarmIo, alarmTickMs, cardAlarms, ringAlarms, startAlarmTick } from './lib/alarms.ts'; // card alarms (docs/cards.md "Alarms")
 import { claimHeldByAlarm } from './lib/alarm-store.ts';
 import { alarmRead, alarmWrite, type AlarmRouteCtx } from './lib/alarm-routes.ts';
 import { stageStall } from './lib/stage.ts'; // card stage (docs/cards.md "Stage")
 import { type Board, type Task, ACTOR_RE, goalIdsOf, isTaskId, cardOwner } from './lib/schema.ts';
 import { assertProject, projectIds, milestonesOf, readView, readViewActivity, viewSummaries, writeView } from './lib/views.ts';
-import { filterMessages, parseFilter, parseTimeout, participants, postMessage, readMessages, ROLES as MSG_ROLES, touch, waitMessages } from './lib/messages.ts'; // card messages (informational; no gate reads them)
+import { filterMessages, looksSecret, parseFilter, parseTimeout, participants, postMessage, readMessages, ROLES as MSG_ROLES, touch, waitMessages } from './lib/messages.ts'; // card messages (informational; no gate reads them)
 import { addLesson, DEFAULT_RELEVANT, LESSON_STATUSES, lessonFiles, MAX_TASK_FILES, lessonSummaries, readLessons, relevantLessons, taskFiles, updateLesson } from './lib/lessons.ts';
 import { addIdea, ideaSummaries, IDEA_STATUSES, promoteIdea, readIdeaActivity, readIdeas, updateIdea } from './lib/ideas.ts';
 import { type Authenticator, cookieHeader, LoginLimiter, loadKey, PassphraseAuth, passphraseFile, requireHuman, sameOrigin, secretsDir, sessionCookie, Sessions, sessionTtlMs, UNSAFE_OWN_PASSPHRASE } from './lib/auth.ts';
@@ -296,7 +296,9 @@ function releaseDeadRunners() {
 }
 setInterval(releaseDeadRunners, Math.max(1000, Math.min(60_000, cfg.fleet.dead_min * 60_000 / 3))).unref();
 // Card alarms' due tick (src/lib/alarms.ts): a due alarm becomes a card message to its holder.
-startAlarmTick(ROOT, () => reloadAfterWrite(), alarmTickMs(process.env.DASKS_ALARM_TICK_MS));
+// The alarm messages are card messages from board-alarm (information only, like every message).
+function alarmIoPost(card: string, to: string, request_id: string, text: string, now: Date) { postMessage(ROOT, card, { request_id, to, kind: 'fyi', text }, ALARM_ACTOR, now); }
+startAlarmTick(ROOT, { post: alarmIoPost, secret: looksSecret }, () => reloadAfterWrite(), alarmTickMs(process.env.DASKS_ALARM_TICK_MS));
 
 /** This board's kit commit, and whether a runner's kit commit is behind it (an ancestor of it): true, false, or null
  *  when this kit does not know that commit (the runner is ahead, or not on a git clone). Read once per commit. */
@@ -418,8 +420,10 @@ function publicTask(t: Task) {
 /** Which cards show stage_stall_min now, and their minutes: part of the list and board cache keys, so a stall shows
  *  without a write. '' while no card is stalled. */
 const stallTag = () => board.tasks.map((t) => { const m = stageStall(t, new Date(), cfg.stage.stall_min); return m === null ? '' : `${t.id}:${m}`; }).filter(Boolean).join(',');
+/** Card alarms post through the card messages and refuse a prompt that looks like a secret, as a message would. */
+const alarmIo: AlarmIo = { post: (card, to, requestId, text, now) => alarmIoPost(card, to, requestId, text, now), secret: looksSecret };
 /** Card alarm routes (src/lib/alarm-routes.ts) read the live board. */
-const alarmCtx: AlarmRouteCtx = { root: ROOT, task: (id) => board.tasks.find((t) => t.id === id), reload: () => reloadAfterWrite() };
+const alarmCtx: AlarmRouteCtx = { root: ROOT, task: (id) => board.tasks.find((t) => t.id === id), reload: () => reloadAfterWrite(), io: alarmIo };
 
 // ---------- user decisions ----------
 let askCache: { key: number; map: Map<string, Ask> } | null = null;
@@ -511,7 +515,7 @@ async function answerAsk(req: http.IncomingMessage, res: http.ServerResponse, ca
     const e = appendDecision(ASKS_LEDGER, key, { who: 'user', session: human.sidHash, card, revision, choice, scope, comment }, new Date(), asksHead());
     return applyAnswer(ROOT, card, choice, comment, entryId(e));
   });
-  ringAlarms(ROOT, card, 'the user answered'); // the holder's pending alarms ring now (src/lib/alarms.ts)
+  ringAlarms(ROOT, card, 'the user answered', alarmIo); // the holder's pending alarms ring now (src/lib/alarms.ts)
   reloadAfterWrite();
   return send(res, 200, { effect: out.effect, auto_ok: out.auto_ok, ask: out.ask, task: publicTask(out.task) });
 }
@@ -914,7 +918,7 @@ async function decide(req: http.IncomingMessage, res: http.ServerResponse) {
   // leaves the witness one behind, which never raises a false alarm (it only ever vouches for fewer lines).
   try { withRepoLock(ROOT, () => commitFiles(ROOT, [{ rel: WITNESS_REL, content: witnessContent(e.seq, JSON.stringify(e), ROOT) }], `user: decision #${e.seq} ${card} ${choice}`)); }
   catch (err: any) { console.error(`decisions: witness not committed (${String(err.message).split('\n')[0]})`); }
-  ringAlarms(ROOT, card, `the user decided: ${choice}`); // the holder's pending alarms ring now (src/lib/alarms.ts)
+  ringAlarms(ROOT, card, `the user decided: ${choice}`, alarmIo); // the holder's pending alarms ring now (src/lib/alarms.ts)
   return send(res, 201, e);
 }
 

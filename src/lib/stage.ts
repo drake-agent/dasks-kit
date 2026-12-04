@@ -5,7 +5,7 @@
 // stage_at moves only when the stage changes, never on a heartbeat: the holder's alive beat moves claim_seen, so "alive"
 // and "progressing" stay apart, and a live session stuck in one stage shows stage_stall_min.
 import { HttpError, isoLocal } from './write.ts';
-import { STAGES, type Stage, type Task } from './schema.ts';
+import { isClosedStatus, STAGES, type Stage, type Task } from './schema.ts';
 import { writesAsHolder } from './lease.ts';
 
 /** Stages someone other than the holder may write, also on a done card. */
@@ -19,19 +19,17 @@ export function normStage(v: string): Stage | '' {
   return v as Stage | '';
 }
 
-const closed = (s: string) => s === 'done' || s === 'cancelled';
-
 /** The stage part of a card write, after the claim and the status are settled on `next`. Refuses a stage write the card
  *  cannot take; otherwise moves the stage by the rules above and stamps stage_at/stage_by on a change. */
 export function applyStage(cur: Task, next: Task, fields: Record<string, unknown>, actor: string, now?: Date, prMerged: (pr: string) => boolean = () => false): void {
   const sent = fields.stage as Stage | '' | undefined;
   const moved = next.status !== cur.status;
   if (sent === '') {
-    if (!closed(next.status) || !cur.stage || cur.stage === 'merged')
+    if (!isClosedStatus(next.status) || !cur.stage || cur.stage === 'merged')
       throw new HttpError(409, "stage '' clears only a pre-merge stage on a done or cancelled card", { rule: 'stage', status: next.status });
   } else if (sent !== undefined) {
     const late = AFTER_PR_STAGES.includes(sent);
-    if (next.status === 'cancelled' || next.status === 'done' && !late)
+    if (isClosedStatus(next.status) && (next.status === 'cancelled' || !late))
       throw new HttpError(409, `card is ${next.status}; it takes only ${AFTER_PR_STAGES.join(', ')}`, { rule: 'stage', status: next.status });
     if (cur.claimed_by && actor !== 'user' && !late && !writesAsHolder(cur.claimed_by, actor))
       throw new HttpError(409, `${sent} is the holder's (${cur.claimed_by}) to set; others set only ${AFTER_PR_STAGES.join(', ')}`, { rule: 'stage', claimed_by: cur.claimed_by });

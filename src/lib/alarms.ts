@@ -6,14 +6,14 @@
 // alarm is pending (and for the grace after its time) its holder's claim is not stale (alarm-store.ts claimHeldByAlarm).
 // A user decision on the card rings its holder's pending alarms at once (ringAlarms), without writing the card.
 // Every store change is one synchronous read-modify-write and one atomic replace, so the server's requests and its tick
-// never interleave; a store that cannot be read is never overwritten. Bounds: MAX_PENDING per card, 1 minute to 24 hours
+// never interleave; a store that cannot be read is never overwritten. Card messages and the secret check come from the
+// server (AlarmIo): no module in src/lib imports messages.ts. Bounds: MAX_PENDING per card, 1 minute to 24 hours
 // ahead, a prompt of at most MAX_PROMPT_BYTES of plain text with no secret in it.
 import { randomBytes } from 'node:crypto';
 import { atomicWrite, commitFiles, HttpError, isoLocal, taskRelPath, updateTask, withRepoLock } from './write.ts';
 import { activityContent, activityRelPath } from './collab.ts';
 import { readTaskFile } from './load.ts';
 import { isClosedStatus, type Task } from './schema.ts';
-import { looksSecret, postMessage } from './messages.ts';
 import { writesAsHolder } from './lease.ts';
 import { ALARM_ID_RE, alarmsFile, readAlarms, type Alarm } from './alarm-store.ts';
 
@@ -27,6 +27,9 @@ export const MIN_AHEAD_MS = 60_000;
 export const MAX_AHEAD_MS = 24 * 3600_000;
 /** A fired alarm nobody acked within this long is removed. */
 export const FIRED_TTL_MS = 30 * 60_000;
+
+/** What the server passes in: post one card message (idempotent on its request id) and the message secret check. */
+export interface AlarmIo { post: (card: string, to: string, requestId: string, text: string, now: Date) => void; secret: (s: string) => boolean }
 
 function saveAlarms(root: string, alarms: Alarm[]): void {
   atomicWrite(alarmsFile(root), JSON.stringify({ alarms }, null, 1) + '\n');
@@ -57,11 +60,11 @@ export function parseWhen(body: Record<string, unknown>, now: number): number {
 
 /** The prompt as sent: 1..MAX_PROMPT_BYTES UTF-8 bytes of plain text (newlines and tabs only), no secret. A refusal
  *  never echoes it. */
-export function parsePrompt(v: unknown): string {
+export function parsePrompt(v: unknown, secret: (s: string) => boolean): string {
   if (typeof v !== 'string' || !v.trim()) throw new HttpError(422, 'prompt is required');
   if (Buffer.byteLength(v, 'utf8') > MAX_PROMPT_BYTES) throw new HttpError(422, `prompt is over ${MAX_PROMPT_BYTES} bytes`);
   if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(v)) throw new HttpError(422, 'prompt must be plain text (no control characters)');
-  if (looksSecret(v)) throw new HttpError(422, 'prompt looks like it carries a secret; name the label or path instead');
+  if (secret(v)) throw new HttpError(422, 'prompt looks like it carries a secret; name the label or path instead');
   return v;
 }
 
@@ -76,7 +79,7 @@ function activityNote(root: string, card: string, note: string, now: Date): void
 
 /** POST /api/tasks/<card>/alarms {prompt, in | at}. Order: a closed or unclaimed card 409, not the holder 403, bad input
  *  422, a 4th pending alarm 409. `by` is the claim holder now, never from the body. */
-export function createAlarm(root: string, card: string, body: Record<string, unknown>, actor: string, now = new Date()): Alarm {
+export function createAlarm(root: string, card: string, body: Record<string, unknown>, actor: string, io: AlarmIo, now = new Date()): Alarm {
   const t = cardNow(root, card);
   if (!t) throw new HttpError(404, `no task "${card}"`);
   if (isClosedStatus(t.status)) throw new HttpError(409, `card is ${t.status}; it takes no alarm`);
@@ -85,7 +88,7 @@ export function createAlarm(root: string, card: string, body: Record<string, unk
   const extra = Object.keys(body).filter((k) => !['prompt', 'in', 'at'].includes(k));
   if (extra.length) throw new HttpError(422, `an alarm takes only prompt and in or at (got ${extra.join(', ')})`);
   const at = parseWhen(body, now.getTime());
-  const prompt = parsePrompt(body.prompt);
+  const prompt = parsePrompt(body.prompt, io.secret);
   const all = readAlarms(root);
   if (all.filter((a) => a.card === card && a.state === 'pending').length >= MAX_PENDING) throw new HttpError(409, `card already has ${MAX_PENDING} pending alarms`);
   let id: string;
@@ -139,7 +142,7 @@ export function alarmText(a: Alarm): string {
   while (Buffer.byteLength(text, 'utf8') > MESSAGE_BYTES) text = text.slice(0, -1);
   return text;
 }
-const sendAlarm = (root: string, a: Alarm, now: Date) => postMessage(root, a.card, { request_id: `alarm-${a.id}`, to: a.by, kind: 'fyi', text: alarmText(a) }, ALARM_ACTOR, now);
+const sendAlarm = (io: AlarmIo, a: Alarm, now: Date) => io.post(a.card, a.by, `alarm-${a.id}`, alarmText(a), now);
 const markFired = (root: string, id: string, now: Date) =>
   saveAlarms(root, readAlarms(root).map((x) => (x.id === id ? { ...x, state: 'fired' as const, fired_at: now.toISOString() } : x)));
 
@@ -150,7 +153,7 @@ export interface TickResult { fired: string[]; dropped: string[]; expired: strin
  *  board-alarm with a note that renews the claim (claim_seen), then the alarm is `fired`. A fired alarm nobody acked
  *  within FIRED_TTL_MS is removed (with a note for a runner's). Each step repeats safely (the message is idempotent on
  *  its request id), so a tick cut short goes on where it stopped; a step that fails leaves the alarm for the next tick. */
-export function alarmTick(root: string, now = new Date()): TickResult {
+export function alarmTick(root: string, io: AlarmIo, now = new Date()): TickResult {
   const out: TickResult = { fired: [], dropped: [], expired: [], errors: [] };
   const t0 = now.getTime();
   for (const a of readAlarms(root).sort(soonestFirst)) {
@@ -166,7 +169,7 @@ export function alarmTick(root: string, now = new Date()): TickResult {
       }
       const why = isClosedStatus(t.status) ? `card ${t.status}` : !t.claimed_by ? 'no holder' : t.claimed_by !== a.by ? 'holder changed' : '';
       if (why) { activityNote(root, a.card, `alarm ${a.id} dropped: ${why}`, now); remove(); out.dropped.push(a.id); continue; }
-      sendAlarm(root, a, now);
+      sendAlarm(io, a, now);
       // The version read above: a holder change since is a 409, and the next tick drops the alarm.
       updateTask(root, a.card, {}, ALARM_ACTOR, { expectedVersion: Number(t.version || 0), appendNote: `alarm ${a.id} fired`, beat: true, now });
       markFired(root, a.id, now);
@@ -180,14 +183,14 @@ export function alarmTick(root: string, now = new Date()): TickResult {
  *  Only this card's alarms, and only the current holder's. No card write (a write would bump the version the answer was
  *  recorded for); the note goes to the activity log only. Returns the ids rung. Never throws: a failure leaves the alarm
  *  pending at its own time. */
-export function ringAlarms(root: string, card: string, reason: string, now = new Date()): string[] {
+export function ringAlarms(root: string, card: string, reason: string, io: AlarmIo, now = new Date()): string[] {
   const out: string[] = [];
   try {
     const t = cardNow(root, card);
     if (!t?.claimed_by || isClosedStatus(t.status)) return out;
     for (const a of readAlarms(root).filter((x) => x.card === card && x.state === 'pending' && x.by === t.claimed_by).sort(soonestFirst)) {
       try {
-        sendAlarm(root, a, now);
+        sendAlarm(io, a, now);
         markFired(root, a.id, now);
         out.push(a.id);
         try { activityNote(root, card, `alarm ${a.id} rang early: ${reason}`, now); } catch { /* the message is the record */ }
@@ -198,11 +201,11 @@ export function ringAlarms(root: string, card: string, reason: string, now = new
 }
 
 /** The server's timer: a pass every intervalMs (0 = off), then `reload` after a pass that changed a card. */
-export function startAlarmTick(root: string, reload: () => void, intervalMs: number): () => void {
+export function startAlarmTick(root: string, io: AlarmIo, reload: () => void, intervalMs: number): () => void {
   if (!intervalMs) return () => {};
   const timer = setInterval(() => {
     let r: TickResult;
-    try { r = alarmTick(root); } catch (e: any) { console.error(`alarms: ${e?.message ?? e}`); return; }
+    try { r = alarmTick(root, io); } catch (e: any) { console.error(`alarms: ${e?.message ?? e}`); return; }
     if (r.fired.length || r.dropped.length || r.expired.length) reload();
     if (r.fired.length) console.log(`alarms: fired ${r.fired.join(', ')}`);
     for (const e of r.errors) console.error(`alarms: ${e}`);

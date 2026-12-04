@@ -429,7 +429,9 @@ export async function resumeCard(env: FlowEnv, w: Wake, cfg: RunnerConfig, title
   const t0 = new Date();
   const r: RunRecord = { ...w.record, since: t0.toISOString(), deadline: new Date(t0.getTime() + cfg.max_min * 60000).toISOString(), pid: 0, phase: 'building' };
   delete r.pending; delete r.handback; delete r.saved;
-  fs.appendFileSync(r.log, `\n# ${w.card}: resumed on its card alarm (session ${w.session})\n`);
+  // Back in the recovery records first: a runner that dies from here on gives the card back at its next start.
+  env.update((s) => { s.running[w.card] = r; });
+  try { fs.appendFileSync(r.log, `\n# ${w.card}: resumed on its card alarm (session ${w.session})\n`); } catch { /* the log line is optional */ }
   env.log(`${w.card}: resumed in session ${w.session} (resume ${w.resumes})`);
   await buildCard(env, { card: w.card, tool: r.tool, repo: r.repo, touches: r.touches }, r, cfg, title, { prompt: w.prompt, session: w.session, resume: true, resumes: w.resumes }, t0);
 }

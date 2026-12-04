@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { alarmTick, ackAlarm, cancelAlarm, cardAlarms, createAlarm, firedFor, parseWhen, readAlarms, ringAlarms, MAX_PENDING } from '../src/lib/alarms.ts';
 import { alarmsFile } from '../src/lib/alarm-store.ts';
-import { readMessages } from '../src/lib/messages.ts';
+import { looksSecret, postMessage, readMessages } from '../src/lib/messages.ts';
 import { readActivity } from '../src/lib/collab.ts';
 import { updateTask } from '../src/lib/write.ts';
 import { task, tempRepo } from './helpers.ts';
@@ -17,6 +17,8 @@ const ME = 'human-claude@laptop';
 const NOW = new Date('2026-11-20T10:00:00Z');
 const at = (min: number) => new Date(NOW.getTime() + min * 60_000);
 const claimed = (over: Record<string, unknown> = {}) => task({ id: CARD, status: 'doing', claimed_by: ME, claimed_at: '2026-11-20T09:55:00Z', claim_seen: '2026-11-20T09:55:00Z', ...over } as any);
+/** What the server passes the alarm code: card messages from board-alarm and the message secret check. */
+const io = (root: string) => ({ post: (card: string, to: string, request_id: string, text: string, now: Date) => { postMessage(root, card, { request_id, to, kind: 'fyi', text }, 'board-alarm', now); }, secret: looksSecret });
 const status = (fn: () => unknown) => { try { fn(); return 0; } catch (e: any) { return e.status ?? -1; } };
 
 test('parseWhen: in or at, 1 minute to 24 hours ahead, nothing else', () => {
@@ -32,21 +34,21 @@ test('parseWhen: in or at, 1 minute to 24 hours ahead, nothing else', () => {
 test('create: only the holder of a claimed open card, bounded, never a secret', () => {
   const { root, cleanup } = tempRepo([claimed(), task({ id: 'beta.t-free', status: 'todo' }), task({ id: 'beta.t-shut', status: 'done', result: 'r' } as any)]);
   try {
-    assert.equal(status(() => createAlarm(root, 'beta.t-free', { in: '10m', prompt: 'p' }, ME, NOW)), 409, 'unclaimed');
-    assert.equal(status(() => createAlarm(root, 'beta.t-shut', { in: '10m', prompt: 'p' }, ME, NOW)), 409, 'closed');
-    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'p' }, 'codex@laptop', NOW)), 403, 'not the holder');
-    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: '' }, ME, NOW)), 422);
-    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'x'.repeat(2001) }, ME, NOW)), 422);
-    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'a\u0001b' }, ME, NOW)), 422);
-    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'token ghp_' + 'a'.repeat(36) }, ME, NOW)), 422);
-    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'p', status: 'done' }, ME, NOW)), 422, 'no other fields');
-    const a = createAlarm(root, CARD, { in: '10m', prompt: 'check CI, merge if green' }, ME, NOW);
+    assert.equal(status(() => createAlarm(root, 'beta.t-free', { in: '10m', prompt: 'p' }, ME, io(root), NOW)), 409, 'unclaimed');
+    assert.equal(status(() => createAlarm(root, 'beta.t-shut', { in: '10m', prompt: 'p' }, ME, io(root), NOW)), 409, 'closed');
+    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'p' }, 'codex@laptop', io(root), NOW)), 403, 'not the holder');
+    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: '' }, ME, io(root), NOW)), 422);
+    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'x'.repeat(2001) }, ME, io(root), NOW)), 422);
+    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'a\u0001b' }, ME, io(root), NOW)), 422);
+    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'token ghp_' + 'a'.repeat(36) }, ME, io(root), NOW)), 422);
+    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'p', status: 'done' }, ME, io(root), NOW)), 422, 'no other fields');
+    const a = createAlarm(root, CARD, { in: '10m', prompt: 'check CI, merge if green' }, ME, io(root), NOW);
     assert.match(a.id, /^a-[0-9a-f]{8}$/);
     assert.equal(a.by, ME); assert.equal(a.state, 'pending'); assert.equal(Date.parse(a.at), at(10).getTime());
     // the session's other name on the same machine is the same holder
-    createAlarm(root, CARD, { in: '20m', prompt: 'second' }, 'claude-code@laptop', NOW);
-    createAlarm(root, CARD, { in: '30m', prompt: 'third' }, ME, NOW);
-    assert.equal(status(() => createAlarm(root, CARD, { in: '40m', prompt: 'fourth' }, ME, NOW)), 409, `at most ${MAX_PENDING} pending`);
+    createAlarm(root, CARD, { in: '20m', prompt: 'second' }, 'claude-code@laptop', io(root), NOW);
+    createAlarm(root, CARD, { in: '30m', prompt: 'third' }, ME, io(root), NOW);
+    assert.equal(status(() => createAlarm(root, CARD, { in: '40m', prompt: 'fourth' }, ME, io(root), NOW)), 409, `at most ${MAX_PENDING} pending`);
     assert.deepEqual(cardAlarms(root, CARD).map((x) => x.prompt), ['check CI, merge if green', 'second', 'third'], 'soonest first');
     assert.ok(readActivity(root, CARD).some((r) => r.actor === 'board-alarm' && new RegExp(`alarm ${a.id} set by ${ME}`).test(r.note ?? '')), 'an activity row says so (not a sign of life of the holder)');
     // cancel: the holder or the user, a pending one only
@@ -60,8 +62,8 @@ test('create: only the holder of a claimed open card, bounded, never a secret', 
 test('a runner claim: any agent on the runner\'s machine writes as its holder', () => {
   const { root, cleanup } = tempRepo([claimed({ claimed_by: 'runner@mini' })]);
   try {
-    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'p' }, 'human-claude-runner@laptop', NOW)), 403);
-    const a = createAlarm(root, CARD, { in: '10m', prompt: 'check the CI run' }, 'human-claude-runner@mini', NOW);
+    assert.equal(status(() => createAlarm(root, CARD, { in: '10m', prompt: 'p' }, 'human-claude-runner@laptop', io(root), NOW)), 403);
+    const a = createAlarm(root, CARD, { in: '10m', prompt: 'check the CI run' }, 'human-claude-runner@mini', io(root), NOW);
     assert.equal(a.by, 'runner@mini', 'by is the claim holder, never the sender');
   } finally { cleanup(); }
 });
@@ -69,10 +71,10 @@ test('a runner claim: any agent on the runner\'s machine writes as its holder', 
 test('tick: a due alarm is a card message to its holder, the claim is renewed, it fires once', () => {
   const { root, cleanup } = tempRepo([claimed({ claimed_by: 'runner@mini' })]);
   try {
-    const a = createAlarm(root, CARD, { in: '10m', prompt: 'check CI' }, 'runner@mini', NOW);
-    assert.deepEqual(alarmTick(root, at(5)).fired, [], 'not due yet');
+    const a = createAlarm(root, CARD, { in: '10m', prompt: 'check CI' }, 'runner@mini', io(root), NOW);
+    assert.deepEqual(alarmTick(root, io(root), at(5)).fired, [], 'not due yet');
     const v0 = Number(updateTask(root, CARD, {}, 'nobody', {}).version ?? 0);
-    const r = alarmTick(root, at(11));
+    const r = alarmTick(root, io(root), at(11));
     assert.deepEqual(r.fired, [a.id]);
     const msgs = readMessages(root, CARD);
     assert.equal(msgs.length, 1);
@@ -85,7 +87,7 @@ test('tick: a due alarm is a card message to its holder, the claim is renewed, i
     assert.deepEqual(firedFor(root, 'mini').map((x) => x.id), [a.id]);
     assert.deepEqual(firedFor(root, 'other'), []);
     // a second tick (or a restart) does not fire it again
-    assert.deepEqual(alarmTick(root, at(12)).fired, []);
+    assert.deepEqual(alarmTick(root, io(root), at(12)).fired, []);
     assert.equal(readMessages(root, CARD).length, 1);
     // the runner acks it: gone
     assert.equal(status(() => ackAlarm(root, CARD, a.id, 'runner@other')), 403);
@@ -97,14 +99,14 @@ test('tick: a due alarm is a card message to its holder, the claim is renewed, i
 test('tick: a fired alarm nobody acked expires; a holder change or a closed card drops a pending one', () => {
   const { root, cleanup } = tempRepo([claimed({ claimed_by: 'runner@mini' }), claimed({ id: 'beta.t-other' })]);
   try {
-    const a = createAlarm(root, CARD, { in: '1m', prompt: 'p' }, 'runner@mini', NOW);
-    alarmTick(root, at(2));
-    assert.deepEqual(alarmTick(root, at(40)).expired, [a.id]);
+    const a = createAlarm(root, CARD, { in: '1m', prompt: 'p' }, 'runner@mini', io(root), NOW);
+    alarmTick(root, io(root), at(2));
+    assert.deepEqual(alarmTick(root, io(root), at(40)).expired, [a.id]);
     assert.deepEqual(readAlarms(root), []);
     assert.ok(readActivity(root, CARD).some((r) => r.actor === 'board-alarm' && /no run resumed it/.test(r.note ?? '')));
-    const b = createAlarm(root, 'beta.t-other', { in: '5m', prompt: 'p' }, ME, NOW);
+    const b = createAlarm(root, 'beta.t-other', { in: '5m', prompt: 'p' }, ME, io(root), NOW);
     updateTask(root, 'beta.t-other', {}, 'codex@laptop', { claim: { op: 'claim', who: 'codex@laptop', force: true } });
-    assert.deepEqual(alarmTick(root, at(6)).dropped, [b.id]);
+    assert.deepEqual(alarmTick(root, io(root), at(6)).dropped, [b.id]);
     assert.equal(readMessages(root, 'beta.t-other').length, 0, 'the new holder gets nothing');
   } finally { cleanup(); }
 });
@@ -115,7 +117,7 @@ test('lease grace: a pending alarm keeps a quiet claim from being taken without 
   try {
     // 9 h quiet with a 6 h lease: takeable...
     const take = (now: Date) => status(() => updateTask(root, CARD, {}, 'codex@laptop', { claim: { op: 'claim', who: 'codex@laptop' }, now }));
-    createAlarm(root, CARD, { in: '120m', prompt: 'p' }, ME, NOW);
+    createAlarm(root, CARD, { in: '120m', prompt: 'p' }, ME, io(root), NOW);
     // ... but not while the alarm is pending, nor in its grace after its time
     assert.equal(take(at(60)), 409, 'held by the pending alarm');
     assert.equal(take(at(130)), 409, 'held in the grace after the alarm time');
@@ -129,14 +131,14 @@ test('lease grace: a pending alarm keeps a quiet claim from being taken without 
 test('ringAlarms: the holder\'s pending alarms ring now, as a message, with no card version bump', () => {
   const { root, cleanup } = tempRepo([claimed()]);
   try {
-    const a = createAlarm(root, CARD, { in: '60m', prompt: 'merge once approved' }, ME, NOW);
+    const a = createAlarm(root, CARD, { in: '60m', prompt: 'merge once approved' }, ME, io(root), NOW);
     const v = updateTask(root, CARD, {}, 'nobody', {}).version;
-    assert.deepEqual(ringAlarms(root, CARD, 'the user answered', at(1)), [a.id]);
+    assert.deepEqual(ringAlarms(root, CARD, 'the user answered', io(root), at(1)), [a.id]);
     assert.equal(updateTask(root, CARD, {}, 'nobody', {}).version, v, 'no card write');
     const m = readMessages(root, CARD);
     assert.equal(m.length, 1); assert.equal(m[0].to, ME); assert.match(m[0].text, /merge once approved/);
-    assert.deepEqual(ringAlarms(root, CARD, 'again', at(2)), [], 'rings once');
-    assert.deepEqual(alarmTick(root, at(61)).fired, [], 'the tick does not fire it again');
+    assert.deepEqual(ringAlarms(root, CARD, 'again', io(root), at(2)), [], 'rings once');
+    assert.deepEqual(alarmTick(root, io(root), at(61)).fired, [], 'the tick does not fire it again');
     assert.equal(readMessages(root, CARD).length, 1);
   } finally { cleanup(); }
 });

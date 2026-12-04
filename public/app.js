@@ -1098,7 +1098,8 @@ function fillAlarm(id, alarms) {
   if (!next) { dd.textContent = ''; return; }
   const local = new Date(next.at);
   const when = Number.isFinite(local.getTime()) ? `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, '0')}-${String(local.getDate()).padStart(2, '0')} ${String(local.getHours()).padStart(2, '0')}:${String(local.getMinutes()).padStart(2, '0')}` : next.at;
-  dd.textContent = t('alarm.next', { at: when, prompt: next.prompt.replace(/\s+/g, ' ') }) + (pending.length > 1 ? ` ${t('alarm.more', { n: pending.length - 1 })}` : '');
+  // the count first: the prompt is cut at the panel's edge (the whole prompt is the row's tooltip)
+  dd.textContent = t('alarm.next', { at: when }) + (pending.length > 1 ? ` ${t('alarm.more', { n: pending.length - 1 })}` : '') + ` · ${next.prompt.replace(/\s+/g, ' ')}`;
   dd.title = next.prompt;
 }
 
