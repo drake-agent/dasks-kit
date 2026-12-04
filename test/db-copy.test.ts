@@ -42,7 +42,7 @@ function liveDb(dir: string): { file: string; db: DatabaseSync } {
     CREATE TABLE changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, message TEXT NOT NULL, exported INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE change_files (seq INTEGER NOT NULL, rel TEXT NOT NULL, content BLOB NOT NULL, PRIMARY KEY (seq, rel));
     CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
-    INSERT INTO meta (k, v) VALUES ('db_id', 'test-store');`);
+    INSERT INTO meta (k, v) VALUES ('db_id', 'test-store'), ('root', '/r'), ('branch', 'main'), ('head', 'h'), ('export_repo', '/e'), ('export_branch', 'main'), ('export_head', 'h');`);
   const put = db.prepare('INSERT INTO files (rel, content, mtime_ms) VALUES (?, ?, 0)');
   for (let i = 0; i < 300; i++) put.run(`data/tasks/beta/t-${i}.md`, Buffer.from(`row ${i} `.repeat(10)));
   return { file, db };
@@ -217,4 +217,19 @@ test('self-update: a board config or db that cannot be read holds the update ins
     fs.rmSync(dir, { recursive: true, force: true });
     if (env === undefined) delete process.env.DASKS_CONFIG; else process.env.DASKS_CONFIG = env;
   }
+});
+
+test('checkedDbCopy: a store whose import never finished (tables and id, no files or import record) is no restore point', () => {
+  const dir = tmpDir();
+  try {
+    const half = path.join(dir, 'half.db');
+    const d = new DatabaseSync(half);
+    d.exec(`CREATE TABLE files (rel TEXT PRIMARY KEY, content BLOB NOT NULL, mtime_ms INTEGER NOT NULL, seq INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, message TEXT NOT NULL, exported INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE change_files (seq INTEGER NOT NULL, rel TEXT NOT NULL, content BLOB NOT NULL, PRIMARY KEY (seq, rel));
+      CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); INSERT INTO meta VALUES ('db_id', 'x');`);
+    d.close();
+    assert.throws(() => store.checkedDbCopy(half, path.join(dir, 'c.db')), /not a board store/);
+    assert.ok(!fs.existsSync(path.join(dir, 'c.db')));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

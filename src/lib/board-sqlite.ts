@@ -329,13 +329,15 @@ export function checkedDbCopy(src: DatabaseSync | string, dest: string, o: CopyO
       lines = (c.prepare('PRAGMA integrity_check').all() as Record<string, unknown>[]).map((r) => String(Object.values(r)[0]));
       if (lines.length === 1 && lines[0] === 'ok') {
         const have = c.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${TABLES.map(() => '?').join(', ')})`).get(...TABLES) as { n: number };
-        board = Number(have.n) === TABLES.length && !!c.prepare("SELECT v FROM meta WHERE k = 'db_id'").get();
+        board = Number(have.n) === TABLES.length
+          && Number((c.prepare(`SELECT COUNT(*) AS n FROM meta WHERE k IN ('db_id', ${IMPORT_META.map(() => '?').join(', ')})`).get(...IMPORT_META) as { n: number }).n) === IMPORT_META.length + 1
+          && !!c.prepare('SELECT 1 FROM files LIMIT 1').get();
       }
     } finally { c.close(); }
     if (mode.toLowerCase() !== 'delete') throw new Error(`journal_mode on the copy is ${mode || 'unknown'}, not delete`);
     if (lines.length !== 1 || lines[0] !== 'ok') throw new Error(`integrity_check on the copy said: ${lines.slice(0, 3).join('; ') || 'nothing'}`);
     // An empty or foreign SQLite file passes integrity_check too, but restores no board.
-    if (!board) throw new Error('the copy is not a board store (no board tables or store id)');
+    if (!board) throw new Error('the copy is not a board store (no board tables, store id, import record or files)');
     for (const s of SIDE_FILES) fs.rmSync(tmp + s, { force: true }); // not-board: db copy
     fs.renameSync(tmp, dest); // not-board: db copy
   } catch (e: any) {
