@@ -96,6 +96,25 @@ test('update: a failed npm ci (offline) leaves the checkout and the runner\'s no
   } finally { r.cleanup(); }
 });
 
+test('update: a failed board db copy right before the move holds the update; the checkout and node_modules stay as they were', async () => {
+  const r = repos();
+  try {
+    const from = git(r.kit, 'rev-parse', 'HEAD');
+    r.land({ 'package-lock.json': '{"v":4}\n' });
+    const p = await planUpdate(r.kit, 1);
+    let calls = 0;
+    const out = await applyUpdate(r.kit, p as any, r.npm, undefined, { beforeMove: () => { calls++; return 'the board db copy before the update failed (integrity_check on the copy said: row 3 missing)'; } });
+    assert.equal(calls, 1);
+    assert.equal(out.ok, false);
+    assert.match(out.reason, /board db copy before the update failed .*; not updated$/);
+    assert.equal(git(r.kit, 'rev-parse', 'HEAD'), from);
+    assert.equal(fs.readFileSync(path.join(r.kit, 'node_modules/old.txt'), 'utf8'), 'old');
+    assert.deepEqual(fs.readdirSync(r.base).filter((f) => f.includes('-deps-')), [], 'the staging folder is gone');
+    const ok = await applyUpdate(r.kit, p as any, r.npm, undefined, { beforeMove: () => null });
+    assert.ok(ok.ok, ok.reason);
+  } finally { r.cleanup(); }
+});
+
 test('update: a node_modules swap that fails and cannot be undone keeps the old dependencies and says where', async () => {
   const r = repos();
   try {
