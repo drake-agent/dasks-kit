@@ -200,6 +200,51 @@ test('server: a hand edit still shows, also with a write in between; no full rel
   } finally { cleanup(); }
 });
 
+// macOS also reports a file whose content did not change: a mode or extended-attribute change, or a late event for a
+// write made before the server started. Setting a goal file's mode to the mode it already has makes the watcher report
+// it that way; a goal file costs a full reload, so it must not count as changed.
+test('server: a watcher event for an unchanged goal file during a burst causes no full reload', async () => {
+  const ids = [1, 2, 3].map((i) => `shared.t-b${i}`);
+  const { root, cleanup } = tempRepo(ids.map((id) => mk(id)));
+  try {
+    await withServer(root, async (url) => {
+      const c0 = await counters(url);
+      const goal = path.join(root, 'data/goals/shared.yaml');
+      for (let i = 0; i < 6; i++) {
+        if (i === 3) fs.chmodSync(goal, fs.statSync(goal).mode & 0o777);
+        const r = await note(url, ids[i % 3], `burst ${i}`);
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+      }
+      await sleep(2500); // past the reload debounce's longest wait and one sweep, so every event has been handled
+      const c1 = await counters(url);
+      assert.equal(c1.full - c0.full, 0);
+    });
+  } finally { cleanup(); }
+});
+
+// A busy Mac coalesces file events into one event that names a directory (data/tasks/shared) instead of the files in it;
+// touching the directory makes the watcher report it the same way. The directory is swept, not the whole board reloaded.
+test('server: a watcher event naming a task directory still reloads incrementally', async () => {
+  const { root, cleanup } = tempRepo([mk('shared.t-x'), mk('shared.t-y')]);
+  try {
+    await withServer(root, async (url) => {
+      const c0 = await counters(url);
+      retitle(root, 'shared.t-x', 'Hand edited');
+      const now = new Date();
+      fs.utimesSync(path.dirname(fileOf(root, 'shared.t-x')), now, now);
+      execFileSync('git', ['-C', root, 'commit', '-qam', 'hand edit'], { stdio: 'pipe' });
+      const r = await note(url, 'shared.t-y', 'between');
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      await waitFor(async () => (await getJson(url, '/api/tasks/shared.t-x')).title === 'Hand edited', 'the hand edit shows');
+      await sleep(1200); // past the reload debounce's longest wait, so the directory event has been handled
+      assert.match((await getJson(url, '/api/tasks/shared.t-y')).body, /between/);
+      const c1 = await counters(url);
+      assert.ok(c1.incremental - c0.incremental >= 1);
+      assert.equal(c1.full - c0.full, 0);
+    });
+  } finally { cleanup(); }
+});
+
 test('server: a hand edit shows while file events keep coming', async () => {
   const { root, cleanup } = tempRepo([mk('shared.t-x')]);
   try {
