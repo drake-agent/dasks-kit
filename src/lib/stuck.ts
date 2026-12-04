@@ -1,6 +1,6 @@
-import type { Board } from './schema.ts';
+import { type Board, isClosedStatus } from './schema.ts';
 import { DEFAULT_STUCK, type StuckConfig } from './config.ts';
-import { CLOSED, depsOf, doingAgeHours, taskAgeHours } from './ready.ts';
+import { depsOf, doingAgeHours, taskAgeHours } from './ready.ts';
 
 export const STUCK_REASONS = ['dep-open', 'doing-stale', 'review-stale', 'ready-idle', 'dep-missing', 'cycle', 'blocked-user'] as const;
 export type StuckReason = typeof STUCK_REASONS[number];
@@ -27,7 +27,7 @@ interface Dependencies { depth: number; root: string; missing: string[]; cycle: 
  * (src/lib/rethink.ts replacedByRethink); such a card is not review-stale, the rethink card carries its work. */
 export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts: Partial<StuckConfig> = {}, replaced: (t: Board['tasks'][number]) => boolean = () => false): StuckReport {
   const thresholds = { ...DEFAULT_STUCK, ...opts };
-  const open = board.tasks.filter((t) => !CLOSED.has(t.status));
+  const open = board.tasks.filter((t) => !isClosedStatus(t.status));
   const byId = new Map(board.tasks.map((t) => [t.id, t]));
   const memo = new Map<string, Dependencies>();
   const active = new Set<string>();
@@ -43,7 +43,7 @@ export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts:
     for (const d of [...new Set(depsOf(t))].sort()) {
       const dep = byId.get(d);
       if (!dep) { result.missing.push(d); continue; }
-      if (CLOSED.has(dep.status)) continue;
+      if (isClosedStatus(dep.status)) continue;
       const next = inspect(d);
       result.missing.push(...next.missing);
       if (!result.cycle.length && next.cycle.length) result.cycle = next.cycle;
@@ -83,14 +83,14 @@ export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts:
   const reverse = new Map<string, Set<string>>();
   for (const t of open) for (const d of depsOf(t)) {
     const dep = byId.get(d);
-    if (!dep || CLOSED.has(dep.status)) continue;
+    if (!dep || isClosedStatus(dep.status)) continue;
     const dependants = reverse.get(d) ?? new Set<string>();
     dependants.add(t.id);
     reverse.set(d, dependants);
   }
   const unblockers = open.filter((t) => depsOf(t).every((d) => {
     const dep = byId.get(d);
-    return dep !== undefined && CLOSED.has(dep.status);
+    return dep !== undefined && isClosedStatus(dep.status);
   })).map((t) => {
     const seen = new Set([t.id]); const stack = [...(reverse.get(t.id) ?? [])];
     while (stack.length) { const id = stack.pop()!; if (seen.has(id)) continue; seen.add(id); stack.push(...(reverse.get(id) ?? [])); }

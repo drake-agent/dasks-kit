@@ -1,8 +1,8 @@
 // Project status (docs/api.md#project-status): where each project stands, read-only. Counts by status, what is in
 // progress, what is blocked and on whom, what finished lately, and the version's progress when version mode is on.
 // Pure: the server hands in the board, the stuck report and when each done card closed. No file read, no write.
-import type { Board, Goal, Task } from './schema.ts';
-import { CLOSED, depsOf, taskAgeHours } from './ready.ts';
+import { type Board, type Goal, isClosedStatus, type Task } from './schema.ts';
+import { depsOf, taskAgeHours } from './ready.ts';
 import type { StuckItem, StuckReason, StuckReport } from './stuck.ts';
 import { versionStatus } from './version-mode.ts';
 
@@ -69,7 +69,7 @@ export function projectStatus(app: string, inp: StatusInput): ProjectStatus {
   const counts = { todo: 0, doing: 0, review: 0, 'blocked-on-user': 0, done: 0, cancelled: 0, open: 0 };
   for (const t of tasks) {
     if (t.status in counts) counts[t.status as typeof COUNTED[number]]++;
-    if (!CLOSED.has(t.status)) counts.open++;
+    if (!isClosedStatus(t.status)) counts.open++;
   }
 
   const vs = versionStatus(g, inp.board.tasks);
@@ -91,14 +91,14 @@ export function projectStatus(app: string, inp: StatusInput): ProjectStatus {
   const rows: ProjectStatus['blocked'] = stuck.flatMap((i) => {
     const t = byId.get(i.id)!;
     if (ignored(i)) {
-      const open = depsOf(t).filter((d) => statusOf.has(d) && !CLOSED.has(statusOf.get(d)!));
+      const open = depsOf(t).filter((d) => statusOf.has(d) && !isClosedStatus(statusOf.get(d)!));
       return open.length ? [{ ...card(t), reason: 'dep-open' as const, on: open, age_hours: hours(i.age_hours) }] : [];
     }
     const ask = i.reason === 'blocked-user' ? firstLine(t.needs_user) : '';
     return [{ ...card(t), reason: i.reason, on: waitsOn(i, t), ...(ask ? { ask } : {}), age_hours: hours(i.age_hours) }];
   });
   for (const t of tasks) {
-    if (CLOSED.has(t.status) || listed.has(t.id)) continue;
+    if (isClosedStatus(t.status) || listed.has(t.id)) continue;
     const cancelled = depsOf(t).filter((d) => statusOf.get(d) === 'cancelled');
     if (!cancelled.length) continue;
     const row = { ...card(t), reason: 'dep-cancelled' as const, on: cancelled, age_hours: hours(taskAgeHours(t, inp.now)) };
