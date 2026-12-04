@@ -20,6 +20,8 @@ import { checkLine, doneLine, LIVE_CHECK_LANE } from './done-line.ts';
 import { lintNow, normNow } from './now-line.ts';
 import { type Activity, type Context, activityContent, activityRelPath, applyContext, contextErrors, contextExempt, holderOf, parseContext, readActivity } from './collab.ts';
 import { holderSeenAt } from './lease.ts';
+import { applyStage, normStage } from './stage.ts';
+import { claimHeldByAlarm } from './alarm-store.ts';
 import { normTouchesValue, SHA_RE } from './touches-actual.ts';
 import { cleanProfileInput } from './profile.ts';
 import { launchGateOf, versionTarget } from './version-mode.ts';
@@ -518,7 +520,7 @@ export function serializeTask(t: Partial<Task>): string {
   return `---\n${y}---\n${body}`;
 }
 
-const EDITABLE = ['title', 'title_ko', 'title_en', 'milestone', 'owner', 'lane', 'kind', 'status', 'priority', 'pr', 'pr_summary', 'result', 'needs_user', 'approvals', 'started_at', 'depends_on', 'next_owner', 'secrets', 'summary', 'now', 'touches_actual', 'touches_sha'] as const;
+const EDITABLE = ['title', 'title_ko', 'title_en', 'milestone', 'owner', 'lane', 'kind', 'status', 'priority', 'pr', 'pr_summary', 'result', 'needs_user', 'approvals', 'started_at', 'depends_on', 'next_owner', 'secrets', 'summary', 'now', 'touches_actual', 'touches_sha', 'stage'] as const;
 
 export interface TaskPatch { [k: string]: unknown }
 
@@ -559,6 +561,11 @@ export interface UpdateOpts {
   /** The user's push (lib/push.ts): record it for the card's lane as this write leaves it. Only the user; the card must
    *  stay todo, unclaimed, on a lane. */
   push?: boolean;
+  /** A sign of life of the claim holder without progress: claim_seen moves to now. Alone (no field, note, body or claim)
+   *  it is the holder's alive beat: the task file only, no activity row, `updated` and stage_at stay. */
+  beat?: boolean;
+  /** Was this PR seen merged (the PR status cache)? On a move to done the card stage becomes merged (lib/stage.ts). */
+  prMerged?: (pr: string) => boolean;
 }
 
 /** Milestone -> goal and the known goal ids, read from disk (callers hold the repo lock). */
@@ -695,6 +702,7 @@ function strPatch(patch: TaskPatch): Record<string, string> {
     if (k === 'title_ko' || k === 'title_en') out[k] = cleanTitle(out[k], k);
     if (k === 'summary') out[k] = normSummary(out[k]);
     if (k === 'now') out[k] = normNow(out[k]);
+    if (k === 'stage') out[k] = normStage(out[k]);
     capField(k, out[k]);
   }
   // A cleared file list clears its commit too: it no longer describes any head.
@@ -781,7 +789,8 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // actors' notes on the task do not keep a dead session's claim alive.
     const staleMs = (opts.staleHours ?? 6) * 3600_000;
     const holderSeen = holderSeenAt(cur, readActivity(root, id));
-    const staleClaim = !!cur.claimed_by && (opts.now ?? new Date()).getTime() - holderSeen > staleMs;
+    // A pending card alarm of the holder holds the claim (src/lib/alarm-store.ts): it is waiting on purpose.
+    const staleClaim = !!cur.claimed_by && (opts.now ?? new Date()).getTime() - holderSeen > staleMs && !claimHeldByAlarm(root, cur, (opts.now ?? new Date()).getTime());
     // finish / release by someone else while a live claim is held: refused unless forced (plain field updates by other
     // writers still land, with a warning).
     if (opts.holderOnly && cur.claimed_by && cur.claimed_by !== actor && !staleClaim && !opts.holderOnly.force)
@@ -824,7 +833,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     }
     // The holder's own write is its heartbeat (claim_seen), kept in the task itself: the activity log is capped.
     // A housekeeping rename is not a sign of life: it neither refreshes nor revives the claim lease.
-    if (next.claimed_by && actor === next.claimed_by && !opts.claim && !opts.housekeeping) next.claim_seen = isoLocal(opts.now);
+    if (next.claimed_by && (actor === next.claimed_by || opts.beat) && !opts.claim && !opts.housekeeping) next.claim_seen = isoLocal(opts.now);
     if (opts.claim) next.claim_seen = '';
     if ((next.status === 'todo' || isClosedStatus(next.status)) && next.status !== cur.status) { next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = ''; }
     // A run that parks the card on the user is over: it holds nothing.
@@ -852,6 +861,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       next.now_lint = next.now ? lintNow(next.now) : '';
       (next as any).__present = [...new Set([...(next as any).__present, 'now', 'now_by', 'now_at', 'now_lint'])];
     }
+    applyStage(cur, next, fields, actor, opts.now, opts.prMerged); // the card stage (src/lib/stage.ts), after claim and status settle
     applyPush(cur, next, actor, opts);
     const startsRun = next.status === 'doing' && cur.status !== 'doing'
       || opts.claim?.op === 'claim' && (holder !== opts.claim.who || !cur.run_id);
@@ -878,7 +888,10 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // So is a write of only the PR file list: it says nothing about progress.
     const filesOnly = Object.keys(fields).length > 0 && Object.keys(fields).every((k) => TOUCHES_FIELDS.includes(k)) && !opts.claim
       && opts.body === undefined && !opts.context && !opts.appendNote?.trim() && !opts.appendBlock;
-    if (!i18nOnly && !filesOnly && !opts.housekeeping) next.updated = isoLocal(opts.now);
+    // The holder's alive beat alone: not progress either, and no activity row (src/lib/stage.ts).
+    const beatOnly = !!opts.beat && !Object.keys(fields).length && !opts.claim && opts.body === undefined && !opts.context && !opts.appendNote?.trim()
+      && !opts.appendBlock && !opts.specFields && !opts.extraFiles && !opts.resetAttempts && !opts.push;
+    if (!i18nOnly && !filesOnly && !beatOnly && !opts.housekeeping) next.updated = isoLocal(opts.now);
     if (typeof opts.body === 'string') next.body = opts.body;
     if (opts.context) next.body = applyContext(next.body, opts.context, fields.pr_summary);
     // Keep the block's "PR summary" line in step with the pr_summary field.
@@ -906,7 +919,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       const ce = contextErrors(next);
       if (ce.length) throw new HttpError(400, ce.join('; '), { rule: 'context' });
     }
-    const changes = describeChanges(cur, next, fields, opts);
+    const changes = describeChanges(cur, next, fields, opts) || (beatOnly && next.claim_seen !== cur.claim_seen ? 'alive' : '');
     if (!changes && !opts.extraFiles && !opts.resetAttempts) return cur;
     next.version = String(curVersion + 1);
     const action = opts.housekeeping ? 'rename' : opts.action ?? (next.status !== cur.status ? 'status' : opts.appendNote?.trim() && Object.keys(fields).length === 0 ? 'note' : i18nOnly ? 'i18n' : changes === 'edit now' ? 'now' : 'edit');
@@ -917,7 +930,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     const extraFiles = typeof opts.extraFiles === 'function' ? opts.extraFiles(prepared) : opts.extraFiles ?? [];
     commitFiles(root, [
       { rel: cur.file, content: serialized },
-      { rel: activityRelPath(id), content: activityContent(root, id, entry) },
+      ...(beatOnly ? [] : [{ rel: activityRelPath(id), content: activityContent(root, id, entry) }]),
       ...(archive ? [archive] : []),
       ...(claimHistory ? [claimHistory] : []),
       ...extraFiles,

@@ -79,7 +79,18 @@ export interface Config {
   /** Hands-off mode (src/lib/hands-off.ts, docs/captain.md): build-stage stops never ask the person; merges land without a
    *  merge OK. Re-read on each request; `dasks hands-off on|off` flips it. */
   hands_off: HandsOffConfig;
+  /** Card alarms (src/lib/alarms.ts): a claim stays held while its holder has a pending alarm, and for grace_minutes after
+   *  the alarm's time. */
+  alarms: AlarmsConfig;
+  /** Card stage (src/lib/stage.ts): a claimed doing/review card in one stage longer than stall_min minutes shows
+   *  stage_stall_min. */
+  stage: StageConfig;
 }
+
+export interface AlarmsConfig { grace_minutes: number }
+export const DEFAULT_ALARMS: AlarmsConfig = { grace_minutes: 15 };
+export interface StageConfig { stall_min: number }
+export const DEFAULT_STAGE: StageConfig = { stall_min: 60 };
 
 export interface HandsOffConfig { enabled: boolean }
 export const DEFAULT_HANDS_OFF: HandsOffConfig = { enabled: false };
@@ -156,6 +167,8 @@ export const DEFAULT_CONFIG: Config = {
   summary: DEFAULT_SUMMARY,
   review: DEFAULT_REVIEW,
   hands_off: DEFAULT_HANDS_OFF,
+  alarms: DEFAULT_ALARMS,
+  stage: DEFAULT_STAGE,
 };
 
 export function expandHome(p: string): string {
@@ -188,6 +201,8 @@ export function loadConfig(root: string): Config {
     summary: { ...DEFAULT_SUMMARY, ...(user.summary ?? {}) },
     review: { ...DEFAULT_REVIEW, ...(user.review ?? {}) },
     hands_off: { ...DEFAULT_HANDS_OFF, ...(user.hands_off ?? {}) },
+    alarms: { ...DEFAULT_ALARMS, ...(user.alarms ?? {}) },
+    stage: { ...DEFAULT_STAGE, ...(user.stage ?? {}) },
   };
   for (const e of backupConfigErrors(user.backup)) throw new Error(`config: ${e}`);
   validateConfig(cfg);
@@ -228,6 +243,10 @@ function validateConfig(cfg: Config): void {
   if (typeof cfg.summary.at !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.summary.at)) throw new Error('config: summary.at must be HH:MM (24 h, this Mac\'s time zone)');
   if (typeof cfg.hands_off.enabled !== 'boolean') throw new Error('config: hands_off.enabled must be true or false');
   if (!(Number.isFinite(cfg.review.stale_days) && cfg.review.stale_days > 0)) throw new Error('config: review.stale_days must be a number > 0');
+  const grace = cfg.alarms.grace_minutes;
+  if (!(typeof grace === 'number' && Number.isFinite(grace) && grace >= 0 && grace <= 1440)) throw new Error('config: alarms.grace_minutes must be 0-1440');
+  const stall = cfg.stage.stall_min;
+  if (!(typeof stall === 'number' && Number.isFinite(stall) && stall >= 1 && stall <= 10080)) throw new Error('config: stage.stall_min must be 1-10080 minutes');
   if (!Number.isInteger(cfg.server.port) || cfg.server.port < 1024 || cfg.server.port > 65535) throw new Error('config: bad server.port');
   if (!Number.isSafeInteger(cfg.retry_cap) || cfg.retry_cap < 1) throw new Error('config: retry_cap must be a positive integer');
   if (!Number.isSafeInteger(cfg.quota_retry_cap) || cfg.quota_retry_cap < 1) throw new Error('config: quota_retry_cap must be a positive integer');

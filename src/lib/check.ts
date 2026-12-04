@@ -1,6 +1,6 @@
 // `dasks check`: schema, unknown ids, dangling links, one goal per app (plus any extra goals under the north star).
 import path from 'node:path';
-import { APPROVALS, type Board, DATE_RE, GOAL_ID_RE, REQUIRED_GOAL_IDS, type Issue, MAX_TITLE_LEN, KINDS, LINK_TYPES, ALL_STATUSES, MAX_RESULT_LINES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MAX_NOW_CHARS, MAX_TASK_BYTES, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, MAX_ID_LEN, ACTOR_RE, SECRET_LABEL_RE, MAX_SECRETS, SPEC_STATES, isFamily, VERDICTS, MAX_BLOCK_NOTE_BYTES } from './schema.ts';
+import { APPROVALS, type Board, DATE_RE, GOAL_ID_RE, REQUIRED_GOAL_IDS, type Issue, MAX_TITLE_LEN, KINDS, LINK_TYPES, ALL_STATUSES, MAX_RESULT_LINES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MAX_NOW_CHARS, STAGES, MAX_TASK_BYTES, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, MAX_ID_LEN, ACTOR_RE, SECRET_LABEL_RE, MAX_SECRETS, SPEC_STATES, isFamily, VERDICTS, MAX_BLOCK_NOTE_BYTES } from './schema.ts';
 import { isAllowedLane } from './lanes.ts';
 import { parsePush } from './push.ts';
 import { cleanStoredProfile } from './profile.ts';
@@ -85,6 +85,9 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
   if (t.now && t.now.length > MAX_NOW_CHARS) e.push(`now is over ${MAX_NOW_CHARS} characters`);
   if (t.now_by && !ACTOR_RE.test(t.now_by)) e.push(`bad now_by "${t.now_by}"`);
   if (t.now_at && !isValidTimestamp(t.now_at)) e.push(`bad now_at "${t.now_at}"`);
+  if (t.stage && !(STAGES as readonly string[]).includes(t.stage)) e.push(`bad stage "${String(t.stage).slice(0, 40)}"`);
+  if (t.stage_by && !ACTOR_RE.test(t.stage_by)) e.push(`bad stage_by "${t.stage_by}"`);
+  if (t.stage_at && !isValidTimestamp(t.stage_at)) e.push(`bad stage_at "${t.stage_at}"`);
   if (t.status === 'blocked-on-user' && !t.needs_user?.trim()) e.push('status blocked-on-user requires needs_user');
   for (const k of ['created', 'updated'] as const) if (!isValidTimestamp(t[k] ?? '')) e.push(`bad ${k} "${t[k]}"`);
   if (t.started_at && !isValidTimestamp(t.started_at)) e.push(`bad started_at "${t.started_at}"`);

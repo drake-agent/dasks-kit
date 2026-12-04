@@ -42,8 +42,8 @@ test('stage moves: a claim sets claimed, the holder moves it, others may only sa
     assert.equal(t.stage, 'pr-open');
     // any move to done clears a pre-merge stage (the PR was not seen merged)
     t = updateTask(root, CARD, { status: 'done', result: `merged ${PR}` }, 'user', {});
-    assert.equal(t.stage, '', JSON.stringify(t));
-    assert.equal(t.stage_at, '');
+    assert.equal(t.stage ?? '', '', JSON.stringify(t));
+    assert.equal(t.stage_at ?? '', '');
     // a move to done whose PR the board saw merged sets merged
     updateTask(root, CARD, { status: 'review' }, 'user', { reopen: true, context: CTX });
     t = updateTask(root, CARD, { status: 'done', result: `merged ${PR}` }, 'user', { prMerged: (pr) => pr === PR });
@@ -51,7 +51,7 @@ test('stage moves: a claim sets claimed, the holder moves it, others may only sa
     assert.equal(status(() => updateTask(root, CARD, { stage: 'building' }, ME, {})), 409, 'a done card takes only merged');
     // cancelled clears it
     t = updateTask(root, CARD, { status: 'cancelled' }, 'user', {});
-    assert.equal(t.stage, '');
+    assert.equal(t.stage ?? '', '');
   } finally { cleanup(); }
 });
 

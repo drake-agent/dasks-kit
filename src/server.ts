@@ -34,7 +34,7 @@ import { CaptainChat, CaptainLease } from './lib/captain.ts';
 import { intakeReport } from './lib/intake.ts';
 import { digestText } from './lib/digest.ts';
 import { capFile } from './lib/file-cap.ts';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { sameBytes } from './lib/same-bytes.ts';
 import { gzip, gzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
@@ -43,6 +43,10 @@ import { corruptJournalHelp, corruptJournals, createTaskOrIdea, type CreateOpts,
 import { localDate } from './lib/rollup.ts';
 import { pickContext, readActivity } from './lib/collab.ts';
 import { holderSeenAt } from './lib/lease.ts';
+import { alarmTickMs, cardAlarms, ringAlarms, startAlarmTick } from './lib/alarms.ts'; // card alarms (docs/cards.md "Alarms")
+import { claimHeldByAlarm } from './lib/alarm-store.ts';
+import { alarmRead, alarmWrite, type AlarmRouteCtx } from './lib/alarm-routes.ts';
+import { stageStall } from './lib/stage.ts'; // card stage (docs/cards.md "Stage")
 import { type Board, type Task, ACTOR_RE, goalIdsOf, isTaskId, cardOwner } from './lib/schema.ts';
 import { assertProject, projectIds, milestonesOf, readView, readViewActivity, viewSummaries, writeView } from './lib/views.ts';
 import { filterMessages, parseFilter, parseTimeout, participants, postMessage, readMessages, ROLES as MSG_ROLES, touch, waitMessages } from './lib/messages.ts'; // card messages (informational; no gate reads them)
@@ -291,6 +295,8 @@ function releaseDeadRunners() {
   if (changed) reloadAfterWrite();
 }
 setInterval(releaseDeadRunners, Math.max(1000, Math.min(60_000, cfg.fleet.dead_min * 60_000 / 3))).unref();
+// Card alarms' due tick (src/lib/alarms.ts): a due alarm becomes a card message to its holder.
+startAlarmTick(ROOT, () => reloadAfterWrite(), alarmTickMs(process.env.DASKS_ALARM_TICK_MS));
 
 /** This board's kit commit, and whether a runner's kit commit is behind it (an ancestor of it): true, false, or null
  *  when this kit does not know that commit (the runner is ahead, or not on a git clone). Read once per commit. */
@@ -404,8 +410,16 @@ function publicTask(t: Task) {
   // A card waiting on a user decision (an open ask) is answered only in the decision queue (/asks): no approve/reject.
   const live = liveAsk(t);
   const asks = live ? null : askOf(t);
-  return { ...rest, version: Number(t.version || 0), claimed_by: t.claimed_by || '', claimed_at: t.claimed_at || '', spec_state: facts?.spec_state ?? 'none', file, ...(asks ? { decision_request: asks } : {}), ...(live ? { user_ask: { id: live.id, kind: live.kind } } : {}) };
+  // The card stage held too long (src/lib/stage.ts), computed at read, with the holder's last sign of life.
+  const stall = stageStall(t, new Date(), cfg.stage.stall_min);
+  const stalled = stall === null ? {} : { stage_stall_min: stall, holder_seen: new Date(holderSeenAt(t, readActivity(ROOT, t.id)) || Date.parse(t.claimed_at || '') || 0).toISOString() };
+  return { ...rest, version: Number(t.version || 0), claimed_by: t.claimed_by || '', claimed_at: t.claimed_at || '', spec_state: facts?.spec_state ?? 'none', file, ...(asks ? { decision_request: asks } : {}), ...(live ? { user_ask: { id: live.id, kind: live.kind } } : {}), ...stalled };
 }
+/** Which cards show stage_stall_min now, and their minutes: part of the list and board cache keys, so a stall shows
+ *  without a write. '' while no card is stalled. */
+const stallTag = () => board.tasks.map((t) => { const m = stageStall(t, new Date(), cfg.stage.stall_min); return m === null ? '' : `${t.id}:${m}`; }).filter(Boolean).join(',');
+/** Card alarm routes (src/lib/alarm-routes.ts) read the live board. */
+const alarmCtx: AlarmRouteCtx = { root: ROOT, task: (id) => board.tasks.find((t) => t.id === id), reload: () => reloadAfterWrite() };
 
 // ---------- user decisions ----------
 let askCache: { key: number; map: Map<string, Ask> } | null = null;
@@ -497,6 +511,7 @@ async function answerAsk(req: http.IncomingMessage, res: http.ServerResponse, ca
     const e = appendDecision(ASKS_LEDGER, key, { who: 'user', session: human.sidHash, card, revision, choice, scope, comment }, new Date(), asksHead());
     return applyAnswer(ROOT, card, choice, comment, entryId(e));
   });
+  ringAlarms(ROOT, card, 'the user answered'); // the holder's pending alarms ring now (src/lib/alarms.ts)
   reloadAfterWrite();
   return send(res, 200, { effect: out.effect, auto_ok: out.auto_ok, ask: out.ask, task: publicTask(out.task) });
 }
@@ -527,7 +542,7 @@ function setWarningHeader(warnings: string[], res: http.ServerResponse) {
 /** Split the side-by-side options off a write body; what is left is the field patch. */
 function writeOpts(body: Body): { opts: UpdateOpts; rest: Body } {
   const { expected_version, what, why, do: doField, rec, after, ...rest } = body;
-  const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours };
+  const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(pr); return !!st?.ok && st.state === 'MERGED'; } };
   if (expected_version !== undefined && expected_version !== null && expected_version !== '') {
     const v = typeof expected_version === 'number' ? expected_version : /^\d+$/.test(String(expected_version)) ? Number(expected_version) : NaN;
     if (!Number.isInteger(v) || v < 0) throw new HttpError(400, 'expected_version must be a non-negative integer');
@@ -813,7 +828,8 @@ function originOk(req: http.IncomingMessage): boolean {
 function getTasks(req: http.IncomingMessage, res: http.ServerResponse, q: URLSearchParams) {
   const opts = parseTaskQuery(q);
   if ('error' in opts) return send(res, 400, { error: opts.error });
-  const etag = `W/"${BOOT}-${version}"`;
+  const stalls = stallTag();
+  const etag = `W/"${BOOT}-${version}${stalls ? `-${createHash('sha1').update(stalls).digest('hex').slice(0, 12)}` : ''}"`;
   if (etagMatches(req.headers['if-none-match'], etag)) {
     res.writeHead(304, { ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
     return res.end();
@@ -837,6 +853,7 @@ function deadClaims(res: http.ServerResponse, q: URLSearchParams) {
   const out = [];
   for (const t of board.tasks) {
     if ((t.status !== 'doing' && t.status !== 'review') || !t.claimed_by) continue;
+    if (claimHeldByAlarm(ROOT, t, now)) continue; // waiting on its own card alarm, on purpose
     const seen = holderSeenAt(t, readActivity(ROOT, t.id));
     if (!(now - seen > limit)) continue;
     out.push({ id: t.id, status: t.status, claimed_by: t.claimed_by, claimed_at: t.claimed_at ?? '', last_seen: seen ? new Date(seen).toISOString() : '',
@@ -897,6 +914,7 @@ async function decide(req: http.IncomingMessage, res: http.ServerResponse) {
   // leaves the witness one behind, which never raises a false alarm (it only ever vouches for fewer lines).
   try { withRepoLock(ROOT, () => commitFiles(ROOT, [{ rel: WITNESS_REL, content: witnessContent(e.seq, JSON.stringify(e), ROOT) }], `user: decision #${e.seq} ${card} ${choice}`)); }
   catch (err: any) { console.error(`decisions: witness not committed (${String(err.message).split('\n')[0]})`); }
+  ringAlarms(ROOT, card, `the user decided: ${choice}`); // the holder's pending alarms ring now (src/lib/alarms.ts)
   return send(res, 201, e);
 }
 
@@ -1052,7 +1070,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       // stringify and compress it again per tab on the main thread. `now` and `stuck` may be that old.
       const build = () => {
         const handsOff = handsOffOn(ROOT);
-        const key = `${version}|${localDate(new Date())}|${lanesKey()}|${handsOff}`;
+        const key = `${version}|${localDate(new Date())}|${lanesKey()}|${handsOff}|${stallTag()}`;
         if (boardCache?.key !== key) {
           const r = check(board);
           boardCache = { key, body: {
@@ -1150,6 +1168,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       if (!board.tasks.some((t) => t.id === id)) return send(res, 404, { error: 'not found' });
       return send(res, 200, itemsView(ROOT, id, { history: hq === '1' || hq === 'true' }));
     }
+    const ar = alarmRead(p, url.searchParams, alarmCtx);
+    if (ar) return send(res, ar.status, ar.body);
     // Card messages: list, long-poll wait, participants. Information only.
     const mr = /^\/api\/tasks\/([^/]+)\/(messages|messages\/wait|participants)$/.exec(p);
     if (mr) {
@@ -1212,7 +1232,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const n = logQ === null ? 50 : Math.min(Number(logQ), 50);
       const activity = n ? all.slice(-n) : [];
       const items_progress = itemsProgress(ROOT, id); // only when the card has items
-      return send(res, 200, { ...publicTask(t), activity, activity_total: all.length, activity_omitted: all.length - activity.length, outcomes: taskOutcomes(ROOT, id), routes: taskOutcomes(ROOT, id).flatMap((o) => o.route ? [o.route] : []), handoff, lessons: lessonsForTask(t.goal, handoff), ...(items_progress ? { items_progress } : {}) });
+      return send(res, 200, { ...publicTask(t), activity, activity_total: all.length, activity_omitted: all.length - activity.length, outcomes: taskOutcomes(ROOT, id), routes: taskOutcomes(ROOT, id).flatMap((o) => o.route ? [o.route] : []), handoff, lessons: lessonsForTask(t.goal, handoff), ...(items_progress ? { items_progress } : {}), alarms: (() => { try { return cardAlarms(ROOT, id); } catch { return []; } })() });
     }
     const jo = /^\/api\/jobs\/([^/]+)\/outcomes$/.exec(p);
     if (jo) return send(res, 200, jobOutcomes(ROOT, safeDecode(jo[1])));
@@ -1484,6 +1504,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       reloadAfterWrite();
       return send(res, 201, { ask: out.ask, text: out.text, section: conflictsSection([out.ask]), task: publicTask(out.task) });
     }
+    const aw = alarmWrite(req.method, p, body, actor, alarmCtx);
+    if (aw) return send(res, aw.status, aw.body);
     const mp = /^\/api\/tasks\/([^/]+)\/messages$/.exec(p);
     if (mp) {
       const id = safeDecode(mp[1]);
@@ -1617,6 +1639,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       return send(res, 200, { ok: true });
     }
     return send(res, 404, { error: 'not found' });
+  }
+  if (req.method === 'DELETE') {
+    if (!originOk(req)) return send(res, 403, { error: 'cross-origin write refused' });
+    const r = alarmWrite('DELETE', p, {}, actor, alarmCtx);
+    if (r) return send(res, r.status, r.body);
   }
   return send(res, 405, { error: 'method not allowed' });
 }

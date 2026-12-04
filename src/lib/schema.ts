@@ -84,7 +84,8 @@ export const MAX_BLOCK_NOTE_BYTES = 1024;
 // `claim_seen`: the claim holder's last own write (the claim lease heartbeat).
 // `now` + `now_by` / `now_at` / `now_lint`: the now line, what the agent is doing right now.
 // `touches_actual` + `touches_sha`: the files the card's PR head changes and that head's commit (lib/touches-actual.ts).
-const TASK_EXTRA_FIELDS = ['started_at', 'version', 'claimed_by', 'claimed_at', 'claim_seen', 'title_ko', 'title_en', 'idea', 'depends_on', 'next_owner', 'run_id', 'attempt', 'reset_epoch', 'pushed', 'secrets', 'summary', 'summary_by', 'summary_at', 'now', 'now_by', 'now_at', 'now_lint', 'touches_actual', 'touches_sha', ...SPEC_TASK_FIELDS] as const;
+// `stage` + `stage_at` / `stage_by`: where the card's work stands (lib/stage.ts); the server stamps who and when.
+const TASK_EXTRA_FIELDS = ['started_at', 'version', 'claimed_by', 'claimed_at', 'claim_seen', 'title_ko', 'title_en', 'idea', 'depends_on', 'next_owner', 'run_id', 'attempt', 'reset_epoch', 'pushed', 'secrets', 'summary', 'summary_by', 'summary_at', 'now', 'now_by', 'now_at', 'now_lint', 'touches_actual', 'touches_sha', 'stage', 'stage_at', 'stage_by', ...SPEC_TASK_FIELDS] as const;
 export const TASK_OPTIONAL_FIELDS = ['pr', ...TASK_EXTRA_FIELDS] as const;
 export const TASK_ALL_FIELDS = [...TASK_FIELDS, ...TASK_EXTRA_FIELDS] as const;
 /** Languages with their own display title (title_ko, title_en). */
@@ -99,6 +100,10 @@ export const MAX_SUMMARY_LINE = 200;
 export const MAX_SUMMARY_CHARS = 1000;
 /** Now line: one plain line, what the card's agent is doing right now (lib/now-line.ts normNow). */
 export const MAX_NOW_CHARS = 120;
+/** Card stage (lib/stage.ts): where the work stands. A claim sets claimed; the holder moves the work stages; the board
+ *  sets pr-open (a move to review with a PR) and merged (a move to done whose PR it saw merged). */
+export const STAGES = ['claimed', 'building', 'pr-open', 'reviewing', 'waiting-ci', 'merging', 'merged'] as const;
+export type Stage = typeof STAGES[number];
 
 // Ids: lowercase, global, stable. `<goal>` | `<goal>.m…` (milestone) | `<goal>.t-…` (task).
 export const GOAL_ID_RE = /^[a-z][a-z0-9]{0,23}$/;
@@ -167,6 +172,10 @@ export interface Task {
    *  the PR. The board's claim check holds a doing card on this list instead of its planned `touches:`. */
   touches_actual?: string;
   touches_sha?: string;
+  /** Card stage (lib/stage.ts) and who/when it last changed (server-stamped; the alive beat never moves stage_at). */
+  stage?: Stage | '';
+  stage_at?: string;
+  stage_by?: string;
   /** Spec state (stored when a spec write, review or block changed it; absent = derived on read, lib/spec-state.ts). */
   spec_state?: string;
   blocked_by?: string;
