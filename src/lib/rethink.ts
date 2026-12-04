@@ -93,6 +93,9 @@ function fitBytes(s: string, n: number): string {
 /** One line of reviewer text, safe to put in a card: secrets redacted, no control characters or line breaks (so it can
  *  never make a line of its own, a heading or a `rethink:` line), at most `n` characters. */
 const clean = (s: string, n: number) => oneLine(redact(String(s ?? '')).replace(/[\u0000-\u001f\u007f`]+/g, ' '), n);
+/** A claim: quoted spans (`…`, "…") are left out first, since a reviewer quotes config values and output there and the
+ *  redactor only knows secret shapes. */
+const claimText = (s: string) => clean(String(s ?? '').replace(/`[^`\n]*`?|"[^"\n]*"?/g, '[…]'), PRIOR_CLAIM);
 
 interface Prior { id: string; loc: string; claim: string; verdict: 'open' | 'fixed' | 'follow-up' }
 
@@ -118,7 +121,7 @@ export function priorFindings(card: string, passes: readonly { pass?: unknown; v
     for (const m of text.matchAll(/^\s*(?:[-*]\s*)?(?:\*\*)?(R\d+)(?:\*\*)?\s+resolved\b/gim)) { const hit = found.get(m[1]); if (hit) hit.verdict = 'fixed'; }
   }
   if (!found.size) return '';
-  const lines = [...found.values()].map((f) => ({ open: f.verdict === 'open', text: `- ${clean(f.id, 12)} ${f.loc ? `\`${clean(f.loc, 100)}\` ` : ''}${clean(f.claim, PRIOR_CLAIM)} — ${f.verdict}` }));
+  const lines = [...found.values()].map((f) => ({ open: f.verdict === 'open', text: `- ${clean(f.id, 12)} ${f.loc ? `\`${clean(f.loc, 100)}\` ` : ''}${claimText(f.claim)} — ${f.verdict}` }));
   const verdicts = rows.map((r) => `${r.pass} ${clean(String(r.verdict ?? '?'), 10)}${/^[0-9a-f]{7,40}$/.test(String(r.head ?? '')) ? ` (${String(r.head).slice(0, 7)})` : ''}`).join(', ');
   const sr = task?.spec_review;
   const tail = [`review passes: ${verdicts}`, ...(sr && sr.verdict ? [`spec review: v${Number(sr.spec_version) || '?'} ${clean(String(sr.verdict), 10)}${sr.family ? ` (${clean(String(sr.family), 20)})` : ''}`] : [])];
@@ -139,7 +142,7 @@ export function priorFindings(card: string, passes: readonly { pass?: unknown; v
  *  the whole old card is. */
 export function rethinkCard(old: any, text: string, pr: string, open: string[], gen: number, max: number, prior = ''): Record<string, unknown> {
   const id = rethinkId(old.id, gen);
-  const findings = fitBytes((open.length ? open.map((l) => `- ${oneLine(l.replace(/^\s*[-*]\s*/, ''), 400)}`) : ['- (none listed)']).join('\n'), FINDINGS_BYTES);
+  const findings = fitBytes((open.length ? open.map((l) => `- ${oneLine(redact(l.replace(/^\s*[-*]\s*/, '')), 400)}`) : ['- (none listed)']).join('\n'), FINDINGS_BYTES);
   const head = [
     `rethink: ${old.id}`, '',
     '## Why this card',

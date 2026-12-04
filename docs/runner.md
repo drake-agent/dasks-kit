@@ -102,17 +102,20 @@ flowchart LR
   pushed and bug fixes in the same order.
 - **A red main's fix card.** When a repo's default branch is red, whoever sees it files one card of kind `bug` whose
   title starts with `main is red:` (any case), for example `dasks new web "main is red: web 1a2b3c4" --kind bug`. That
-  title prefix on a bug card is the only marker. The runner starts such a card before every other ready card, and the
-  PR-first limit does not hold it, since landing it is what lets the repo's other PRs go green. The spec pass writes its
-  spec first. Every other rule still holds: a ready spec, its lane, touches of a card being built, the slots.
+  title prefix on a bug card is the only marker (its rethink card, `Rethink: main is red: …`, keeps it). The runner
+  starts such a card before every other ready card, and the PR-first limit does not hold it, since landing it is what
+  lets the repo's other PRs go green. The spec pass writes its spec first, also in a look that started builds, and the
+  PR-first limit does not hold that either. Every other rule still holds: a ready spec, its lane, touches of a card being built, the slots.
 - **Skipped runs park the card.** A build may end `RESULT: skipped <why>` with no commits when there is nothing to do
   for a reason outside the card (the change is already on the default branch, or it waits on something outside the
   repo). The card goes back with no attempt counted, and the runner parks it: later looks leave it alone, with the line
   `<card>: skipped: parked: its last run ended RESULT: skipped (<why>); it waits until the card changes`. Any change to
-  the card unparks it (`<card>: unparked: the card changed`): its status, body, a note from anyone, or a new spec
-  version. The runner compares the card's `version` and its spec version with what they were right after the release;
-  nothing new is stored on the board. A card someone changed while the run was going is not parked. The parks live in
-  the runner's state file (`parked`).
+  the card unparks it (`<card>: unparked: the card changed`): a write to it (status, body, a note) by anyone but a
+  runner, or a new spec version. Writes by runners and their tools (`runner@…`, `claude@…`, `codex@…`) do not count, so
+  two runners that both skip a card leave it parked. The runner reads the card's activity since the skipped run started
+  and its spec version; nothing new is stored on the board. A card someone changed while the run was going is not
+  parked. The parks live in the runner's state file (`parked`). When the wait was on something outside the repo, a note
+  on the card once it is done starts it again.
 - **An old PR is not reused.** The runner hands a card back with the open PR of its branch, or opens a new draft PR. A
   closed or merged PR of an earlier attempt never takes the card back to review.
 
@@ -166,7 +169,7 @@ the old card's stored review passes once, with its `file:line`, its claim and ho
 `follow-up`), then each pass's verdict and the card's spec review, so the new attempt starts from what failed. It is
 built from the board's review rows only, at most 12 findings and 900 bytes (open findings are kept first; the rest are
 counted with a pointer to `GET /api/tasks/<old card>/review-runs`), each line one line of plain text with secrets
-redacted. If the review rows cannot be read, the card is filed without it. Being a new card it gets
+redacted and quoted spans (`` `…` ``, `"…"`) left out of the claims. If the review rows cannot be read, the card is filed without it. Being a new card it gets
 its own 2 review passes, and it is built from the default branch; the old branch `dasks/<old card>` stays for reference.
 Like any card it needs a ready spec before it is built (the spec pass writes one when `spec` is on). The old card gets a
 note naming it, and your message on the old card says which card took over.

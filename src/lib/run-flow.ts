@@ -362,7 +362,7 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
 async function parkSkipped(env: FlowEnv, card: string, r: RunRecord, reason: string): Promise<void> {
   const settled = await settle(env, card, r, reason, false, 'skipped');
   const why = reason.replace(/^skipped:\s*/, '');
-  const key = settled ? await readParkKey(env.api, card, r.since, [env.actor, `claude@${env.machine}`, `codex@${env.machine}`]) : null;
+  const key = settled ? await readParkKey(env.api, card, r.since) : null;
   if (key === 'changed') { env.log(`${card}: not parked: the card changed during the run`); return; }
   env.update((s) => { (s.parked ??= {})[card] = { key: key ?? '', why, at: r.since }; });
   env.log(`${card}: parked until the card changes (${oneLine(why, 200)})`);

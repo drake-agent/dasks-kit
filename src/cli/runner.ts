@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardRoot, configFile } from '../lib/config.ts';
 import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.mjs';
-import { cardTouches, countAllOpenPrs, emptyState, isMainFix, parkKey, parkStatus, pickCards, readParkKey, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
+import { cardTouches, countAllOpenPrs, emptyState, isMainFix, parkStatus, pickCards, readParkKey, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, handBack, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
 import { familyOf } from '../lib/spec-state.ts';
@@ -266,10 +266,12 @@ async function look(): Promise<void> {
     working.set(p.card, job);
   }
   // The spec pass: only when no ready card started this look (docs/specs.md).
-  if (!cfg.spec || started > 0 || !specQueue.length) return;
+  // A red main's fix card gets its spec written even in a look that started builds, so a busy queue never holds it.
+  const specNow = started > 0 ? specQueue.filter((r) => isMainFix(r)) : specQueue;
+  if (!cfg.spec || !specNow.length) return;
   const families = familiesOf(doc);
   const specCands: SpecCandidate[] = [];
-  for (const r of specQueue) {
+  for (const r of specNow) {
     let reviewed = false, authorFamily: string | null = null, hash = '';
     try {
       const t = await env.api('GET', `/api/tasks/${r.id}?log=0`);
@@ -307,14 +309,7 @@ async function checkParks(env: FlowEnv, open: Set<string>): Promise<Map<string, 
   for (const [card, p] of Object.entries(parks)) {
     // A park never keyed (the board was down) of a card that never came back (done elsewhere) goes after a week.
     if (!open.has(card)) { if (p.key || !(Date.now() - Date.parse(p.at) < 7 * 86400_000)) update((s) => { delete s.parked?.[card]; }); else out.set(card, p.why); continue; }
-    let key: string | null;
-    if (!p.key) key = await readParkKey(env.api, card, p.at, [env.actor, `claude@${env.machine}`, `codex@${env.machine}`]);
-    else {
-      let task: any = null, spec: any = null;
-      try { task = await env.api('GET', `/api/tasks/${card}?log=0`); } catch { /* unread: stays parked */ }
-      try { spec = await env.api('GET', `/api/tasks/${card}/spec`); } catch (e: any) { if (e?.status !== 404) task = null; }
-      key = task ? parkKey(task, spec) : null;
-    }
+    const key = await readParkKey(env.api, card, p.at);
     const st = key === 'changed' ? 'changed' : parkStatus(p, key);
     if (st === 'changed') { update((s) => { delete s.parked?.[card]; }); lastSkip.delete(card); log(`${card}: unparked: the card changed`); continue; }
     if (st === 'pending' && key) update((s) => { if (s.parked?.[card]) s.parked[card].key = key!; });

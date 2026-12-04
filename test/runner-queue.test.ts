@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  attemptVerdict, isMainFix, parkKey, parkStatus, pickCards, pickSpecCards, runnerRules,
+  attemptVerdict, isMainFix, parkKey, parkStatus, pickCards, pickSpecCards, readParkKey, runnerRules,
   type Candidate, type PickInput, type SpecPickInput,
 } from '../src/lib/runner.ts';
 import { priorFindings, rethinkCard, fileRethink } from '../src/lib/rethink.ts';
@@ -26,6 +26,7 @@ test('main fix: kind bug with a title that starts "main is red:" is the marker; 
   assert.equal(isMainFix({ kind: 'bug', title: 'Fix it: main is red: web' }), false, 'a prefix, not anywhere in the title');
   assert.equal(isMainFix({ kind: 'bug', title: 'main is red' }), false, 'the colon is part of the marker');
   assert.equal(isMainFix({}), false);
+  assert.equal(isMainFix({ kind: 'bug', title: 'Rethink: main is red: web 1a2b3c4' }), true, 'its rethink card still fixes main');
 });
 
 test('main fix: starts before pushed, bug and p0 cards, also past the PR-first hold of its repo', () => {
@@ -53,6 +54,8 @@ test('main fix: the spec pass writes its spec first', () => {
   const sc = (id: string, over: any = {}) => ({ id, goal: 'web', lane: 'claude', priority: 'p2', spec_state: 'none', ...over });
   const x = pickSpecCards(sin({ cands: [sc('web.t-a', { priority: 'p0' }), sc('web.t-fix', { priority: 'p3', main_fix: true })] }));
   assert.deepEqual(ids(x), ['web.t-fix']);
+  const held = pickSpecCards(sin({ cands: [sc('web.t-a'), sc('web.t-fix', { main_fix: true })], cfg: { max_parallel: 2, daily_cap: 10 }, held: new Map([['/r/web', 'PR-first: 12 open PRs']]) }));
+  assert.deepEqual(ids(held), ['web.t-fix'], 'the PR-first hold does not stop its spec either');
 });
 
 // ---------- a skipped run parks the card ----------
@@ -65,17 +68,33 @@ test('skipped: a run that ends "RESULT: skipped <why>" with no commits is its ow
   assert.match(runnerRules('web.t-a', 'dasks/web.t-a', 'origin/main'), /RESULT: skipped <why>/);
 });
 
-test('skipped: the park key is the task version and spec version; any change unparks', () => {
-  const k = parkKey({ version: '7' }, { metadata: { version: 2 } });
-  assert.equal(k, '7:2');
-  assert.equal(parkKey({ version: '7' }, null), '7:0', 'no spec');
-  const park = { key: k, why: 'the change is already on main', at: NOW.toISOString() };
-  assert.equal(parkStatus(park, '7:2'), 'parked');
-  assert.equal(parkStatus(park, '8:2'), 'changed', 'a note, a body or status edit bumps the version');
-  assert.equal(parkStatus(park, '7:3'), 'changed', 'a new spec version');
+test('skipped: the park key is the spec version; a write by anyone but a runner since the run started unparks', async () => {
+  assert.equal(parkKey({ metadata: { version: 2 } }), 'v2');
+  assert.equal(parkKey(null), 'v0', 'no spec');
+  const park = { key: 'v2', why: 'the change is already on main', at: NOW.toISOString() };
+  assert.equal(parkStatus(park, 'v2'), 'parked');
+  assert.equal(parkStatus(park, 'v3'), 'changed', 'a new spec version');
   assert.equal(parkStatus(park, null), 'parked', 'an unreadable card stays parked');
-  assert.equal(parkStatus({ ...park, key: '' }, '7:2'), 'pending', 'parked while the board was down: the next look keys it');
-  assert.equal(parkStatus(undefined, '7:2'), 'none');
+  assert.equal(parkStatus({ ...park, key: '' }, 'v2'), 'pending', 'parked while the board was down: the next look keys it');
+  assert.equal(parkStatus(undefined, 'v2'), 'none');
+  const since = '2026-11-02T12:00:00.700Z';
+  const world = (activity: any[], spec: any = null) => async (_m: string, r: string) => {
+    if (r.endsWith('/spec')) { if (!spec) throw new BoardError(404, 'no spec'); return spec; }
+    return { version: '9', activity };
+  };
+  const runners = [{ at: '2026-11-02T12:00:00Z', actor: 'runner@mac-1', action: 'claim' }, { at: '2026-11-02T12:05:00Z', actor: 'claude@mac-2', action: 'release' }, { at: '2026-11-02T11:00:00Z', actor: 'web-lead', action: 'note' }];
+  assert.equal(await readParkKey(world(runners, { metadata: { version: 2, at: '2026-11-02T10:00:00Z' } }), 'web.t-a', since), 'v2',
+    "another runner's claim and release (it skipped the card too) are no change, nor a note from before the run");
+  assert.equal(await readParkKey(world([{ at: '2026-11-02T12:00:00Z', actor: 'web-lead', action: 'note' }]), 'web.t-a', since), 'changed',
+    'a note in the same second the run started counts');
+  assert.equal(await readParkKey(world([], { metadata: { version: 3, at: '2026-11-02T12:01:00Z' } }), 'web.t-a', since), 'changed', 'a spec written since');
+  assert.equal(await readParkKey(async () => { throw new BoardError(503, 'down'); }, 'web.t-a', since), null);
+});
+
+test('skipped: a skip reason that names a rate limit is still a skip, and a secret in it is redacted', () => {
+  const v = attemptVerdict({ code: 0, stopped: '', result: 'RESULT: skipped waiting for the upstream rate limit; token=ghp_abcdefghijklmnopqrstuvwxyz0123456789', newCommits: 0, raw: 'rate limit 429' }) as any;
+  assert.equal(v.kind, 'skipped');
+  assert.doesNotMatch(v.reason, /ghp_abcdef/);
 });
 
 test('skipped: a parked card is not picked, and the plan says why; the next card gets the slot', () => {
@@ -121,6 +140,9 @@ test('prior findings: bounded, open findings first past the cap, secrets redacte
   assert.match(s, /more on the board/);
   for (const l of s.split('\n').slice(1)) assert.ok(/^(- |Review findings|review passes|spec review)/.test(l), `every line is ours: ${l}`);
   assert.doesNotMatch(s, /^rethink:|^## Notes/m, 'reviewer text never makes a line of its own');
+  const quoted = priorFindings('web.t-a', [{ pass: 1, verdict: 'open', head: 'd'.repeat(40), answer: '- R1 [P1] [security] config/app.yml:4 the db password `Tr0ub4dor-and-3` is committed. Expected: none.\n- R2 [P1] [security] src/a.ts:1 logs "hunter2hunter2" on start.' }], null);
+  assert.doesNotMatch(quoted, /Tr0ub4dor|hunter2/, 'quoted values are left out of claims');
+  assert.match(quoted, /- R1 `config\/app\.yml:4` the db password \[…\] is committed — open/);
 });
 
 test('rethink card: the section sits in the body and the whole body stays under its byte cap', () => {

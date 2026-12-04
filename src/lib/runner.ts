@@ -8,6 +8,7 @@ import { parseTouches, touchesOverlap, touchesValue } from './touches.ts';
 import { toolIdentity } from './spec-state.ts';
 import { HUMAN_STEP_RULE } from './human-steps.ts';
 import { versionHold } from './version-mode.ts';
+import { redact } from './redact.ts';
 
 export type Tool = 'claude' | 'codex';
 
@@ -130,7 +131,8 @@ const PRIO = (p: string) => { const m = /^p(\d)$/.exec(p); return m ? Number(m[1
 /** The fix card for a red main (docs/runner.md "A red main's fix card"): kind `bug` and a title that starts with
  *  `main is red:` (any case), e.g. `main is red: web 1a2b3c4d5e6f`. Whoever sees the red main files it. */
 export function isMainFix(t: { kind?: string; title?: string }): boolean {
-  return t.kind === 'bug' && /^main is red:/i.test(String(t.title ?? '').trim());
+  // A rethink of a fix card (title `Rethink: main is red: …`) still fixes the red main.
+  return t.kind === 'bug' && /^(?:rethink:\s*)?main is red:/i.test(String(t.title ?? '').trim());
 }
 
 /** The cards to start now, and why the others wait. Order: a red main's fix card, the user's pushes, then bug fixes
@@ -232,7 +234,7 @@ export function pickSpecCards(x: SpecPickInput): { picked: SpecPicked[]; skipped
     const lane = c.lane as Tool;
     const repo = x.repos.get(c.goal);
     if (!repo) continue;
-    const held = x.held?.get(repo);
+    const held = c.main_fix ? undefined : x.held?.get(repo);
     if (held) { skipped.push({ card: c.id, why: `spec: ${held}` }); continue; }
     if ((c.failures ?? 0) >= SPEC_RETRIES) { skipped.push({ card: c.id, why: `spec: ${c.failures} spec runs on this card text failed; it waits until the card changes` }); continue; }
     let drafter: Tool | null, reviewer: Tool | null;
@@ -571,16 +573,19 @@ export interface RunnerState {
   /** Why the last self-update check held (src/lib/self-update.ts), for `--status`. */
   update?: { at: string; note: string };
   /** Cards parked after a run that ended `RESULT: skipped`: the card's parkKey right after the release ('' = not read
-   *  yet), the run's reason, and when its run started. */
+   *  yet), the run's reason, and when its run started (changes are looked for from then on). */
   parked?: Record<string, Park>;
 }
 export interface Park { key: string; why: string; at: string }
 
-/** What a parked card is compared by: the task's version (every task write bumps it: status, body, a note, its spec
- *  fields) and its spec version (a new spec version may leave the task file alone). */
-export function parkKey(task: { version?: unknown } | null | undefined, spec: { metadata?: { version?: unknown } } | null | undefined): string {
-  return `${Number(task?.version ?? 0)}:${Number(spec?.metadata?.version ?? 0)}`;
+/** What a parked card's spec is compared by: its spec version (a new version may leave the task file alone). Writes
+ *  to the task itself are read from its activity (readParkKey). */
+export function parkKey(spec: { metadata?: { version?: unknown } } | null | undefined): string {
+  return `v${Number(spec?.metadata?.version ?? 0)}`;
 }
+/** Runners and their build and review tools: their claims, releases and notes are no change to a parked card, so two
+ *  runners that both skip a card do not unpark it for each other. */
+export const RUNNER_ACTOR = /^(?:runner|claude|codex)@/;
 /** none: not parked; parked: unchanged (or unreadable: key null); changed: the card changed, start it again; pending: the
  *  park's key was never read (the board was down), the caller keys it now. */
 export function parkStatus(p: Park | undefined, key: string | null): 'none' | 'parked' | 'changed' | 'pending' {
@@ -606,17 +611,18 @@ export function countStart(s: RunnerState, now: Date, delta: 1 | -1): void {
   s.daily = { day, count: Math.max(0, n + delta) };
 }
 
-/** The card's parkKey now; 'changed' when someone other than this runner (`ours`) wrote the card or a spec version since
- *  `since` (the run's start: a change made during the run is what the park would wait for); null when unreadable. */
-export async function readParkKey(api: (method: string, route: string) => Promise<any>, card: string, since: string, ours: string[]): Promise<string | null> {
+/** The card's parkKey now; 'changed' when anyone but a runner (RUNNER_ACTOR) wrote the card, or a spec version was
+ *  written, since `since` (the skipped run's start: a change made during the run is what the park would wait for);
+ *  null when unreadable. Board times have whole seconds, so `since` is cut to its second (a same-second write counts). */
+export async function readParkKey(api: (method: string, route: string) => Promise<any>, card: string, since: string): Promise<string | null> {
   let task: any, spec: any = null;
   try { task = await api('GET', `/api/tasks/${card}?log=50`); } catch { return null; }
   try { spec = await api('GET', `/api/tasks/${card}/spec`); } catch (e: any) { if (e?.status !== 404) return null; }
-  const t0 = Date.parse(since);
-  const after = (at: unknown) => Number.isFinite(t0) && Date.parse(String(at ?? '')) >= t0;
-  if ((Array.isArray(task?.activity) ? task.activity : []).some((a: any) => after(a?.at) && !ours.includes(String(a?.actor)))) return 'changed';
+  const t0 = Math.floor(Date.parse(since) / 1000) * 1000;
+  const after = (at: unknown) => !Number.isFinite(t0) || Date.parse(String(at ?? '')) >= t0;
+  if ((Array.isArray(task?.activity) ? task.activity : []).some((a: any) => after(a?.at) && !RUNNER_ACTOR.test(String(a?.actor ?? '')))) return 'changed';
   if (spec && after(spec.metadata?.at)) return 'changed';
-  return parkKey(task, spec);
+  return parkKey(spec);
 }
 
 // ---------- one attempt ----------
@@ -629,10 +635,11 @@ export type Verdict =
  *  commits after start_sha did. Commits of a failed attempt are kept for the next one but do not make it a success. */
 export function attemptVerdict(a: { code: number | null; stopped: string; result: string; newCommits: number; raw: string }): Verdict {
   if (a.stopped) return { ok: false, kind: 'stopped', reason: `timeout: ${a.stopped}` };
+  // A builder that exited 0 and said skipped was not rate-limited, whatever its reason's words.
+  const skip = /^RESULT:\s*skipped\b\s*(.*)$/.exec(a.result);
+  if (skip && a.code === 0 && a.newCommits === 0) return { ok: false, kind: 'skipped', reason: `skipped: ${redact(skip[1].trim()) || 'no reason given'}` };
   if (a.newCommits === 0 && RATE_LIMITED.test(a.raw)) return { ok: false, kind: 'rate-limited', reason: 'usage or rate limit' };
   const said = a.result ? ` (${a.result})` : ' and no RESULT line';
-  const skip = /^RESULT:\s*skipped\b\s*(.*)$/.exec(a.result);
-  if (skip && a.code === 0 && a.newCommits === 0) return { ok: false, kind: 'skipped', reason: `skipped: ${skip[1].trim() || 'no reason given'}` };
   if (a.code !== 0) return { ok: false, kind: 'failed', reason: `the agent exited ${a.code} with ${a.newCommits} new commit(s)${said}` };
   if (a.newCommits === 0) return { ok: false, kind: 'failed', reason: `no commits${said}` };
   if (!/^RESULT:\s*built\b/.test(a.result)) return { ok: false, kind: 'failed', reason: `${a.newCommits} new commit(s) but no "RESULT: built" line${said}` };
