@@ -120,7 +120,42 @@ const gzipAsync = promisify(gzip);
 const BOARD_GZIP_DELAY_MS = Number(process.env.DASKS_TEST_BOARD_GZIP_DELAY_MS ?? 0) || 0;
 const boardGzip = (json: string): Promise<Buffer> => BOARD_GZIP_DELAY_MS > 0
   ? new Promise((r) => setTimeout(r, BOARD_GZIP_DELAY_MS)).then(() => gzipAsync(json)) : gzipAsync(json);
-let boardReply: { key: string; at: number; json: string; gz: Promise<Buffer> | null } | null = null;
+/** One built JSON reply and its gzip (made on first use, off the main thread). */
+interface Reply { key: string; at: number; json: string; gz: Promise<Buffer> | null }
+/** The one reply cache of the whole-board reads: GET /api/board and the whole-list GET /api/tasks (one slot per query).
+ *  A slot's reply is served again while its key is the same (and, with a max age, no older than that). The key names
+ *  every input of the reply (readKey: the board version, the hands-off switch, the spec index state, the store mode). */
+const replies = new Map<string, Reply>();
+/** Slots kept (a query string is the client's choice): past this the least recently built goes. */
+const REPLY_SLOTS = 16;
+function cachedReply(slot: string, key: () => string, maxAgeMs: number, build: () => string): Reply {
+  const k = key(), t0 = Date.now(), had = replies.get(slot);
+  if (had && had.key === k && t0 - had.at < maxAgeMs) return had;
+  const reply: Reply = { key: k, at: t0, json: build(), gz: null };
+  // Kept only when the key read again after the build is the same: key and reply are one moment.
+  if (key() === k) {
+    replies.delete(slot); replies.set(slot, reply);
+    while (replies.size > REPLY_SLOTS) replies.delete(replies.keys().next().value!);
+  }
+  return reply;
+}
+/** Send a cached reply. Gzip once per reply, off the main thread, for clients that accept it (the same accept rule as
+ *  send()). A write that finished while the gzip ran changed the key: the reply built after it is sent instead (its own
+ *  gzip, or plain after two tries), never one older than that write. Headers set before (ETag) are kept. */
+async function sendReply(req: http.IncomingMessage, res: http.ServerResponse, get: () => Reply) {
+  let reply = get();
+  if (!acceptsGzip(req.headers['accept-encoding'])) return send(res, 200, reply.json);
+  const head = { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Cache-Control': 'no-store', ...SECURITY_HEADERS };
+  if (req.method === 'HEAD') { res.writeHead(200, head); return res.end(); }
+  for (let tries = 0; ; tries++) {
+    const r0 = reply;
+    const body = await (r0.gz ??= boardGzip(r0.json).catch((e) => { r0.gz = null; throw e; }));
+    reply = get();
+    if (reply === r0 || reply.json === r0.json) { res.writeHead(200, head); return res.end(body); }
+    // the reply built just now, sent plain: another gzip could again be overtaken by a write
+    if (tries >= 2) { const { 'Content-Encoding': _gz, ...plain } = head; res.writeHead(200, plain); return res.end(reply.json); }
+  }
+}
 let digestCache: { key: string; text: string } | null = null;
 const headOf = () => { try { return git(ROOT, ['rev-parse', 'HEAD']).trim(); } catch { return ''; } };
 
@@ -463,19 +498,62 @@ function lessonsForTask(app: string, handoff: string) {
 
 
 const SPEC_FIELDS = ['spec_state', 'blocked_by', 'blocked_at', 'block_note', 'blocked_spec_version', 'spec_review'];
+/** Keys a served card leaves out: the file name and size, the loader's markers, the stored spec fields. */
+const PUBLIC_SKIP = new Set(['file', 'bytes', '__present', '__unknown', ...SPEC_FIELDS]);
 function publicTask(t: Task) {
-  const { file, bytes, ...rest } = t as any;
-  delete rest.__present; delete rest.__unknown;
-  // Spec fields as committed (specIndex), never a value another process wrote and may still roll back.
+  // The card's own fields in their order (one plain copy: a rest spread plus deletes made every served card a slow
+  // dictionary object), then the spec fields as committed (specIndex), never a value another process wrote and may still
+  // roll back.
+  const out: Record<string, any> = {};
+  for (const k of Object.keys(t)) if (!PUBLIC_SKIP.has(k)) out[k] = (t as any)[k];
   const facts = specIndex.facts.get(t.id);
-  for (const k of SPEC_FIELDS) delete rest[k];
-  Object.assign(rest, facts?.fields ?? {});
+  Object.assign(out, facts?.fields ?? {});
   // A card that asks the human carries its question (revision + exact scope text): the board UI signs this snapshot,
   // the one it displays, never a newer one fetched at tap time (the server then refuses a scope that moved on).
   // A card waiting on a user decision (an open ask) is answered only in the decision queue (/asks): no approve/reject.
   const live = liveAsk(t);
   const asks = live ? null : askOf(t);
-  return { ...rest, version: Number(t.version || 0), claimed_by: t.claimed_by || '', claimed_at: t.claimed_at || '', spec_state: facts?.spec_state ?? 'none', file, ...(asks ? { decision_request: asks } : {}), ...(live ? { user_ask: { id: live.id, kind: live.kind } } : {}) };
+  // Assigned in the order a spread would put them: a key the card already has keeps its place.
+  out.version = Number(t.version || 0); out.claimed_by = t.claimed_by || ''; out.claimed_at = t.claimed_at || '';
+  out.spec_state = facts?.spec_state ?? 'none'; out.file = t.file;
+  if (asks) out.decision_request = asks;
+  if (live) out.user_ask = { id: live.id, kind: live.kind };
+  return out;
+}
+
+/** What a served card depends on beyond the board, its spec index and its asks (all of which move `version`): the
+ *  hands-off switch (a quiet review card asks nothing) and a failed spec index (a replaced card asks again). */
+const readInputs = () => `${handsOffOn(ROOT) ? 'h' : '-'}${specIndexFailed ? 'f' : '-'}`;
+let seenInputs = '';
+/** Top of every request: a read input that changed without a board write moves `version` too (and tells the pages), so
+ *  the list ETag and every cache keyed on the version see it. */
+function noteReadInputs() {
+  const k = readInputs();
+  if (k === seenInputs) return;
+  if (seenInputs) { version++; announce(); }
+  seenInputs = k;
+}
+/** The key of everything built from served cards: the version, the read inputs (checked again, not only through the
+ *  version) and the store mode. */
+const readKey = () => `${BOOT}-${version}|${readInputs()}|${STORE_MODE}`;
+let servedCache: { key: string; cards: Map<Task, ReturnType<typeof publicTask>> } | null = null;
+/** publicTask of every card, built once per readKey: /api/board and the whole-list /api/tasks share it. Callers only read
+ *  the cards; one that adds a field copies first. */
+function servedCards(): Map<Task, ReturnType<typeof publicTask>> {
+  const key = readKey();
+  if (servedCache?.key === key) return servedCache.cards;
+  const cards = new Map(board.tasks.map((t) => [t, publicTask(t)]));
+  if (readKey() === key) servedCache = { key, cards }; // kept only when no input moved while it was built
+  return cards;
+}
+/** publicTask(t) from the shared build when t is a card of the current board. */
+const servedCard = (t: Task, cards = servedCards()) => cards.get(t) ?? publicTask(t);
+let doneAtCache: { version: number; at: Map<string, number | null> } | null = null;
+/** lastDone, read once per board version (an activity row is only ever written with a board write). */
+function lastDoneCached(id: string): number | null {
+  if (doneAtCache?.version !== version) doneAtCache = { version, at: new Map() };
+  if (!doneAtCache.at.has(id)) doneAtCache.at.set(id, lastDone(id));
+  return doneAtCache.at.get(id)!;
 }
 
 // ---------- user decisions ----------
@@ -828,9 +906,26 @@ function send(res: http.ServerResponse, status: number, body: unknown, type = 'a
   const data = typeof body === 'string' ? body : JSON.stringify(body);
   const isJson = /^application\/json/i.test(type);
   const gz = isJson && wantsGzip.get(res) === true && Buffer.byteLength(data) >= GZIP_MIN;
-  res.writeHead(status, { 'Content-Type': type, ...(gz ? { 'Content-Encoding': 'gzip' } : {}), ...(isJson ? { Vary: 'Accept-Encoding' } : {}), 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+  const head: Record<string, string> = { 'Content-Type': type, ...(gz ? { 'Content-Encoding': 'gzip' } : {}), ...(isJson ? { Vary: 'Accept-Encoding' } : {}), 'Cache-Control': 'no-store', ...SECURITY_HEADERS };
+  if (gz && data.length >= GZIP_ASYNC_MIN) {
+    // A large reply is gzipped off the main thread. The response counts as answered meanwhile (onRequest leaves it
+    // alone); a gzip that fails sends the reply plain.
+    sentLater.add(res);
+    gzipAsync(data).then((b: Buffer) => b, () => null).then((b) => {
+      if (res.headersSent || res.destroyed) return;
+      if (b) { res.writeHead(status, head); res.end(b); return; }
+      delete head['Content-Encoding'];
+      res.writeHead(status, head); res.end(data);
+    });
+    return;
+  }
+  res.writeHead(status, head);
   res.end(gz ? gzipSync(data) : data);
 }
+/** JSON replies of at least this many characters are gzipped asynchronously; smaller ones are quicker in place. */
+const GZIP_ASYNC_MIN = 64 * 1024;
+/** Responses whose gzip is still running: answered, as far as the request handler is concerned. */
+const sentLater = new WeakSet<http.ServerResponse>();
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -892,13 +987,20 @@ function getTasks(req: http.IncomingMessage, res: http.ServerResponse, q: URLSea
     return res.end();
   }
   res.setHeader('ETag', etag);
-  let list = filterTaskList(board.tasks, q);
-  if (opts.limit !== null) {
-    const { page, next } = pageTasks(list, opts.limit, opts.cursor);
-    if (next) res.setHeader('X-Next-Cursor', next);
-    list = page;
+  // A whole list (no limit) is built and gzipped once per read key and query, in the reply cache /api/board uses. Only
+  // the unfiltered list builds every served card; a filtered one uses that build when it is current, else only its own.
+  if (opts.limit === null) {
+    const all = !['lane', 'goal', 'milestone', 'kind', 'owner'].some((k) => q.get(k)) && (!q.get('status') || q.get('status')!.split(',').map((x) => x.trim()).includes('all'));
+    return sendReply(req, res, () => cachedReply(`tasks?${q.toString()}`, () => `${readKey()}|${q.toString()}`, Infinity, () => {
+      const cards = all ? servedCards() : servedCache?.key === readKey() ? servedCache.cards : null;
+      return JSON.stringify(filterTaskList(board.tasks, q).map((t) => projectTask(cards?.get(t) ?? publicTask(t), opts.fields)));
+    }));
   }
-  return send(res, 200, list.map((t) => projectTask(publicTask(t), opts.fields)));
+  const { page, next } = pageTasks(filterTaskList(board.tasks, q), opts.limit, opts.cursor);
+  if (next) res.setHeader('X-Next-Cursor', next);
+  // A page reads the shared build only when it is current: a page alone never pays for every card.
+  const warm = servedCache?.key === readKey() ? servedCache.cards : null;
+  return send(res, 200, page.map((t) => projectTask(warm?.get(t) ?? publicTask(t), opts.fields)));
 }
 
 /** GET /api/claims/dead?hours=<h>: claimed doing/review cards whose holder shows no sign of life (holderSeenAt, the
@@ -1031,6 +1133,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   const gate = remoteGate(req, p);
   if (gate) return send(res, gate.status, gate.body);
   if (refreshSpecIndex()) { version++; announce(); } // every route answers from the current HEAD's spec facts
+  noteReadInputs();
   let actor = sanitizeActor(req.headers['x-dasks-actor']);
   // Agent identity tokens (docs/auth.md), once, before any route: a valid token sets the actor; in
   // enforce a write without one is refused here. "user" is never a token identity: it keeps the login path below.
@@ -1123,44 +1226,24 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       // Every open page refetches the board on each change event:
       // the whole reply (and its gzip) is built once per key and reused for BOARD_REPLY_MS, so a burst of reloads does not
       // stringify and compress it again per tab on the main thread. `now` and `stuck` may be that old.
-      const build = () => {
-        const handsOff = handsOffOn(ROOT);
-        const key = `${version}|${localDate(new Date())}|${lanesKey()}|${handsOff}`;
-        if (boardCache?.key !== key) {
-          const r = check(board);
-          boardCache = { key, body: {
+      const key = () => `${readKey()}|${localDate(new Date())}|${lanesKey()}`;
+      return sendReply(req, res, () => cachedReply('board', key, BOARD_REPLY_MS, () => {
+        const k = key(), handsOff = handsOffOn(ROOT);
+        if (boardCache?.key !== k) {
+          const r = check(board), cards = servedCards(), recent = Date.now() - 7 * 86_400_000;
+          boardCache = { key: k, body: {
             version, northstar: board.northstar, goals: board.goals,
             // done_at: the move to done (activity), for "done in 24h"; `updated` moves with any note. Only recent cards are read.
-            tasks: board.tasks.map((t) => { const o = publicTask(t); if (t.status !== 'done' || !(Date.now() - Date.parse(t.updated) < 7 * 86_400_000)) return o; const ms = lastDone(t.id); return ms === null ? o : { ...o, done_at: new Date(ms).toISOString() }; }),
+            tasks: board.tasks.map((t) => { const o = servedCard(t, cards); if (t.status !== 'done' || !(Date.parse(t.updated) > recent)) return o; const ms = lastDoneCached(t.id); return ms === null ? o : { ...o, done_at: new Date(ms).toISOString() }; }),
             links: board.links, rollup: rollup(board),
             check: { errors: r.errors.length, warnings: r.warnings.length, issues: [...r.errors, ...r.warnings].slice(0, 20) },
             lanes: laneList(),
           } };
         }
-        const t0 = Date.now();
-        if (boardReply?.key !== key || t0 - boardReply.at >= BOARD_REPLY_MS) {
-          const { version: v0, ...rest } = boardCache.body;
-          const now = new Date(t0);
-          boardReply = { key, at: t0, json: JSON.stringify({ version: v0, now: now.toISOString(), ...rest, projects: cfg.projects, hands_off: handsOff, stuck: stuckReport(board, now, cfg.stuck, replaced) }), gz: null };
-        }
-        return boardReply;
-      };
-      let reply = build();
-      // gzip once per reply, off the main thread, for clients that accept it (browsers, fetch); the same accept rule as send().
-      if (acceptsGzip(req.headers['accept-encoding'])) {
-        const head = { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Cache-Control': 'no-store', ...SECURITY_HEADERS };
-        if (req.method === 'HEAD') { res.writeHead(200, head); return res.end(); }
-        for (let tries = 0; ; tries++) {
-          const r0 = reply;
-          const body = await (r0.gz ??= boardGzip(r0.json).catch((e) => { r0.gz = null; throw e; }));
-          // A write that finished while the gzip ran moved the version: a reply is never older than it. Send the reply
-          // built now (its own gzip, or plain after two tries).
-          reply = build();
-          if (reply === r0) { res.writeHead(200, head); return res.end(body); }
-          if (tries >= 2) return send(res, 200, reply.json);
-        }
-      }
-      return send(res, 200, reply.json);
+        const { version: v0, ...rest } = boardCache.body;
+        const now = new Date();
+        return JSON.stringify({ version: v0, now: now.toISOString(), ...rest, projects: cfg.projects, hands_off: handsOff, stuck: stuckReport(board, now, cfg.stuck, replaced) });
+      }));
     }
     if (p === '/api/decisions/today') return send(res, 200, decisionsToday(ROOT));
     if (p === '/api/tasks') return getTasks(req, res, url.searchParams);
@@ -1170,7 +1253,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (p === '/api/status' || p.startsWith('/api/status/')) {
       const now = new Date();
       // Only cards updated in the window can have closed in it, so the activity log is read for few cards.
-      const r = statusRoute(p, url.searchParams, { board, stuck: stuckReport(board, now, cfg.stuck, replaced), now, doneAt: (t) => { const ms = lastDone(t.id); return ms === null ? null : new Date(ms).toISOString(); } });
+      const r = statusRoute(p, url.searchParams, { board, stuck: stuckReport(board, now, cfg.stuck, replaced), now, doneAt: (t) => { const ms = lastDoneCached(t.id); return ms === null ? null : new Date(ms).toISOString(); } });
       if (r.status === 200 && !r.type && r.body && typeof r.body === 'object') Object.assign(r.body, { hands_off: handsOffOn(ROOT) });
       return send(res, r.status, r.body, r.type);
     }
@@ -1703,8 +1786,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   return send(res, 405, { error: 'method not allowed' });
 }
 
+/** API requests slower than this (ms, arrival to the last byte sent) are logged. DASKS_SLOW_REQUEST_MS sets another line. */
+const SLOW_REQUEST_MS = (() => { const v = Number(process.env.DASKS_SLOW_REQUEST_MS); return process.env.DASKS_SLOW_REQUEST_MS && Number.isFinite(v) && v >= 0 ? v : 3000; })();
+/** Requests that wait on purpose (the live event stream, a message long poll) are never slow. */
+const LONG_POLL = /^\/api\/(?:events$|tasks\/[^/]+\/messages\/wait$)/;
+/** One stderr line per slow API request: arrival (UTC), method, path (no query: its values can be anything; masked as
+ *  the auth log masks it), status and duration. No body is read or logged. */
+function watchSlow(req: http.IncomingMessage, res: http.ServerResponse) {
+  const p = (req.url || '/').split('?')[0];
+  if (!p.startsWith('/api/') || LONG_POLL.test(p)) return;
+  const at = new Date(), t0 = performance.now();
+  res.once('close', () => {
+    const ms = Math.round(performance.now() - t0);
+    if (ms >= SLOW_REQUEST_MS) console.error(`slow request: ${at.toISOString()} ${String(req.method).slice(0, 10)} ${logPath(p, '')} ${res.statusCode} ${ms} ms`);
+  });
+}
+
 function onRequest(req: http.IncomingMessage, res: http.ServerResponse) {
+  watchSlow(req, res);
   handle(req, res).catch((e) => {
+    if (sentLater.has(res)) return; // its reply is on the way (send: a large reply's gzip)
     if (res.headersSent) { res.end(); return; }
     if (e instanceof HttpError) {
       // 503 = nothing was written (repo busy, git failing): tell clients when to try again.

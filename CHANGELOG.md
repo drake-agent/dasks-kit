@@ -34,6 +34,22 @@
 - Backup: the sqlite export child that a backup tick starts now ends when the board stops, instead of running on and
   holding the export lock.
 
+**Speed** (a board of 2,000 cards, median ms, git store; `node scripts/board-read-bench.ts`)
+
+- `GET /api/board` and the whole-list `GET /api/tasks` share one reply cache and one build of the served cards, keyed
+  by the board version, the hands-off switch, the spec index state and the store mode. `/api/tasks`: 78 → 2 ms on an
+  unchanged board, 66 → 21 ms right after a write; `/api/board` right after a write: 94 → 31 ms. In the sqlite store:
+  `/api/tasks` 35 → 1.4 ms, and 35 → 18 ms after a write.
+- A hands-off flip moves the board version, so a cached reply or an old `ETag` is never served across it.
+- JSON replies of 64 KB or more are gzipped off the main thread.
+- API requests slower than 3 s are logged on stderr with method, path, status and ms (no query, no body). See
+  docs/api.md.
+- `/api/status`, `/api/stuck`, `/api/ready`, the board check and the roll-up read the board once instead of once per
+  project, milestone or card, and sort with one collator: `/api/status` 12 → 3 ms, `/api/ready` 2.8 → 1.6 ms.
+- Task files written by the board skip the full YAML parser (any other form still uses it): a full load of 2,000
+  cards 413 → 179 ms. The board does that load at start and every 10 minutes.
+- The runner edits a PR body only when its follow-ups changed.
+
 ## 1.2.0 — 2026-11-25
 
 - Optional SQLite board store: with `store.mode` `sqlite` in `config.json` the board keeps its `data/` files as rows of

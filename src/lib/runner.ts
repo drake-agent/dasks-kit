@@ -367,6 +367,13 @@ export function withFollowUps(body: string, lines: string[]): string {
   return `${body.slice(0, at)}${section}\n${next < 0 ? '' : `\n${rest.slice(next)}`}`;
 }
 
+/** The PR body with these follow-ups, or null when the body already says exactly that (trailing whitespace aside: `gh`
+ *  prints the body with a newline): an unchanged PR costs no edit call. */
+export function followUpsEdit(body: string, lines: string[]): string | null {
+  const next = withFollowUps(body, lines);
+  return next.trimEnd() === body.trimEnd() ? null : next;
+}
+
 /** A runner PR's body: open findings first when any are left, follow-ups in their own section. */
 export function prBody(o: { summary: string; card: string; note: string; open: string[]; blocked: boolean; followUps: string[]; skipped?: string[]; actor: string }): string {
   const open = o.open.length ? [o.blocked ? 'Not clean after the last review pass; this PR stays a draft. Open findings:' : 'Findings still to check:', ...o.open.map((l) => '  ' + l), ''] : [];

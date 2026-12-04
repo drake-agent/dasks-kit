@@ -29,6 +29,9 @@ export type ClosedStatus = 'done' | 'cancelled';
 /** The one closure rule: a card is closed when its status is done or cancelled. A closed-set test, so an unknown, empty
  *  or missing status is not closed. test/closed-status.test.ts fails when src/, bin/ or mcp/ spells the pair again. */
 export const isClosedStatus = (status: unknown): status is ClosedStatus => status === 'done' || status === 'cancelled';
+/** The order String#localeCompare gives (same locale, same options), from one collator built once: localeCompare builds
+ *  its own on every call, which made sorting a big board's cards slow. */
+export const localeOrder: (a: string, b: string) => number = new Intl.Collator().compare;
 export const ALLOWED_TRANSITIONS: Readonly<Record<Status, readonly Status[]>> = {
   todo: ['doing', 'review', 'cancelled', 'blocked-on-user', 'done'],
   doing: ['todo', 'review', 'done', 'blocked-on-user', 'cancelled'],

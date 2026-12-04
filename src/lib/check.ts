@@ -22,10 +22,10 @@ export function isHttpUrl(s: string): boolean {
 /** Validate one task in isolation (shape only). `idx` enables reference checks (milestone -> goal, known goal ids). */
 export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goals?: Set<string> }): string[] {
   const e: string[] = [];
-  const present: string[] = (t as any).__present ?? Object.keys(t);
+  const present = new Set<string>((t as any).__present ?? Object.keys(t));
   for (const k of TASK_FIELDS) {
     if (k === 'pr') continue;
-    if (!present.includes(k)) e.push(`missing field "${k}"`);
+    if (!present.has(k)) e.push(`missing field "${k}"`);
   }
   for (const k of ((t as any).__unknown ?? []) as string[]) e.push(`unknown field "${k}"`);
   if (!t.id || t.id.length > MAX_ID_LEN || !TASK_ID_RE.test(t.id)) e.push(`bad id "${t.id}" (want <goal>.t-<slug>)`);
@@ -112,10 +112,10 @@ export function blockNoteError(v: unknown): string | null {
   return null;
 }
 /** Spec state and block fields. The loader keeps spec_review / blocked_spec_version raw. */
-function specFieldErrors(t: Task, present: string[]): string[] {
+function specFieldErrors(t: Task, present: ReadonlySet<string>): string[] {
   const e: string[] = [];
   // Present means checked, null included; only spec_review may be null (= no review).
-  const has = (k: string) => present.includes(k) && (t as any)[k] !== undefined && !(k === 'spec_review' && (t as any)[k] === null);
+  const has = (k: string) => present.has(k) && (t as any)[k] !== undefined && !(k === 'spec_review' && (t as any)[k] === null);
   const s = (v: unknown) => String(typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 40);
   if (has('spec_state') && !(SPEC_STATES as readonly unknown[]).includes(t.spec_state)) e.push(`bad spec_state "${s(t.spec_state)}" (want ${SPEC_STATES.join('|')})`);
   if (has('blocked_by') && !(typeof t.blocked_by === 'string' && ACTOR_RE.test(t.blocked_by))) e.push(`bad blocked_by "${s(t.blocked_by)}"`);

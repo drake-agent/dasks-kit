@@ -45,7 +45,17 @@ export function launchGateOf(line: string): string {
   const value = text.slice(LAUNCH_KEY.length).trim();
   return /\s/.test(value) ? '' : value;
 }
-const closesAfterGate = (t: Pick<Task, 'body' | 'milestone'>) => (t.body ?? '').split('\n').some((l) => launchGateOf(l) === t.milestone);
+// What a card's body says about gates (the milestone it is the gate card of, the milestones it names as launch gates),
+// per card object while its body is the one read: the roll-up and the project status read every card per goal.
+const gateMemo = new WeakMap<object, { body: string | undefined; gate: string; launch: string[] }>();
+function gatesOf(t: Pick<Task, 'body'>): { gate: string; launch: string[] } {
+  const m = gateMemo.get(t);
+  if (m && m.body === t.body) return m;
+  const g = { body: t.body, gate: gateOf(t.body), launch: [...new Set((t.body ?? '').split('\n').map(launchGateOf))] };
+  gateMemo.set(t, g);
+  return g;
+}
+const closesAfterGate = (t: Pick<Task, 'body' | 'milestone'>) => gatesOf(t).launch.includes(t.milestone);
 
 export interface VersionStatus {
   goal: string;
@@ -66,10 +76,10 @@ export function versionStatus(g: Targeted, tasks: Pick<Task, 'id' | 'goal' | 'mi
   const milestone = versionTarget(g);
   if (!milestone) return null;
   const own = tasks.filter((t) => t.goal === g.id);
-  const cards = own.filter((t) => t.milestone === milestone && t.status !== 'cancelled' && gateOf(t.body) !== milestone && !closesAfterGate(t));
+  const cards = own.filter((t) => t.milestone === milestone && t.status !== 'cancelled' && gatesOf(t).gate !== milestone && !closesAfterGate(t));
   const open = cards.filter((t) => t.status !== 'done').length;
   const total = cards.length;
-  const gate_card = own.find((t) => gateOf(t.body) === milestone)?.id ?? null;
+  const gate_card = own.find((t) => gatesOf(t).gate === milestone)?.id ?? null;
   return { goal: g.id, milestone, total, done: total - open, open, ready: total > 0 && open === 0, gate_card };
 }
 
