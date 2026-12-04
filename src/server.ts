@@ -38,7 +38,10 @@ import { randomBytes } from 'node:crypto';
 import { sameBytes } from './lib/same-bytes.ts';
 import { gzip, gzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
-import { acceptsGzip, etagMatches, filterTaskList, pageTasks, parseTaskQuery, projectTask } from './lib/task-reads.ts';
+import { acceptsGzip, closeIds, etagMatches, filterTaskList, pageTasks, parseTaskQuery, projectTask, unknownGoals } from './lib/task-reads.ts';
+import { cardCriterionWarning, milestoneCriteriaCheck, milestonesView } from './lib/milestones.ts';
+import { addGoal, addMilestone } from './lib/node-add.ts';
+import { apiIndex } from './lib/api-index.ts';
 import { corruptJournalHelp, corruptJournals, createTaskOrIdea, type CreateOpts, git, HttpError, isOwnEcho, lastCommitted, committedSinceReload, readTask, recoverRepo, sanitizeActor, updateNode, updateTask, type UpdateOpts, commitFiles, withRepoLock } from './lib/write.ts';
 import { localDate } from './lib/rollup.ts';
 import { pickContext, readActivity } from './lib/collab.ts';
@@ -349,7 +352,8 @@ function summaryTick(now = new Date()) {
         done_at: t.status === 'done' && Date.parse(t.updated) >= since.getTime() ? (() => { const ms = lastDone(t.id); return ms === null ? null : new Date(ms).toISOString(); })() : null,
         live_ask: !!liveAsk(t), replaced: replaced(t), notes: canListSkips(t, since) ? readActivity(ROOT, t.id).filter((a) => a.note).map((a) => ({ at: a.at, note: a.note })) : [] })),
       machines: fleet.list(cfg.fleet.dead_min, now), stale: stuckReport(board, now, cfg.stuck, replaced).items.filter((i) => i.reason === 'doing-stale'),
-      outcomes: allOutcomes(ROOT), warnings: [backupNow().warning].filter((w): w is string => !!w) });
+      outcomes: allOutcomes(ROOT), warnings: [backupNow().warning].filter((w): w is string => !!w),
+      milestones: milestonesView(board, rollup(board, now), cfg.milestones.criteria, now) });
     saveSummary(ROOT, s);
     version++; announce();
   } catch (e: any) { console.error(`summary: not written (${e.message})`); }
@@ -813,6 +817,9 @@ function originOk(req: http.IncomingMessage): boolean {
 function getTasks(req: http.IncomingMessage, res: http.ServerResponse, q: URLSearchParams) {
   const opts = parseTaskQuery(q);
   if ('error' in opts) return send(res, 400, { error: opts.error });
+  const goals = goalIdsOf(board);
+  const bad = unknownGoals(q, goals);
+  if (bad.length) return send(res, 400, { error: `unknown goal ${bad.join(', ')}`, goals });
   const etag = `W/"${BOOT}-${version}"`;
   if (etagMatches(req.headers['if-none-match'], etag)) {
     res.writeHead(304, { ETag: etag, Vary: 'Accept-Encoding', 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
@@ -1044,6 +1051,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       return send(res, 200, readLedger(LEDGER).filter((e) => !card || e.card === card));
     }
     if (p === '/api/merge-ok') return mergeOkRead(res, url);
+    if (p === '/api' || p === '/api/') return send(res, 200, apiIndex());
+    if (p === '/api/milestones') {
+      const goals = goalIdsOf(board);
+      const bad = unknownGoals(url.searchParams, goals);
+      if (bad.length) return send(res, 400, { error: `unknown goal ${bad.join(', ')}`, goals });
+      const g = url.searchParams.get('goal');
+      const want = g ? g.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      return send(res, 200, milestonesView(board, rollup(board), cfg.milestones.criteria, new Date(), want?.length ? want : undefined));
+    }
     if (p === '/api/board') {
       // check() and the roll-up only change with the data (or the date, for "late"): computed once per version and day,
       // and with the config that decides which lanes are valid (and the hands-off switch, which hides review decisions).
@@ -1055,11 +1071,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         const key = `${version}|${localDate(new Date())}|${lanesKey()}|${handsOff}`;
         if (boardCache?.key !== key) {
           const r = check(board);
+          const roll = rollup(board);
           boardCache = { key, body: {
             version, northstar: board.northstar, goals: board.goals,
             // done_at: the move to done (activity), for "done in 24h"; `updated` moves with any note. Only recent cards are read.
             tasks: board.tasks.map((t) => { const o = publicTask(t); if (t.status !== 'done' || !(Date.now() - Date.parse(t.updated) < 7 * 86_400_000)) return o; const ms = lastDone(t.id); return ms === null ? o : { ...o, done_at: new Date(ms).toISOString() }; }),
-            links: board.links, rollup: rollup(board),
+            links: board.links, rollup: roll, milestones: milestonesView(board, roll, cfg.milestones.criteria).goals,
             check: { errors: r.errors.length, warnings: r.warnings.length, issues: [...r.errors, ...r.warnings].slice(0, 20) },
             lanes: laneList(),
           } };
@@ -1201,9 +1218,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const m = /^\/api\/tasks\/([^/]+)$/.exec(p);
     if (m) {
       const id = safeDecode(m[1]);
-      if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
+      if (!isTaskId(id)) return send(res, 400, { error: 'bad task id', expected: '<goal>.t-<slug>, e.g. demo.t-hello', hint: 'list ids with GET /api/tasks?fields=id' });
       const t = board.tasks.find((t) => t.id === id);
-      if (!t) return send(res, 404, { error: 'not found' });
+      if (!t) return send(res, 404, { error: 'not found', close: closeIds(id, board.tasks.map((x) => x.id)), hint: 'list ids with GET /api/tasks?fields=id' });
       const handoff = handoffOf(t.body);
       // ?log=N: only the newest N activity entries (agents read the summary plus these; MCP get_task asks for 8).
       const logQ = url.searchParams.get('log');
@@ -1444,6 +1461,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         return send(res, 202, made);
       }
       const t = made;
+      const cw = copts.replayed ? null : cardCriterionWarning(t, board.goals);
+      if (cw) opts.warnings!.push(cw);
       // A retry of a recent identical create: 200 with the first task.
       if (copts.replayed) res.setHeader('X-Dasks-Replayed', t.id);
       else reloadAfterWrite();
@@ -1609,12 +1628,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       setWarningHeader(opts.warnings!, res);
       return send(res, 200, opts.warnings!.length ? { ...publicTask(t), warnings: opts.warnings } : publicTask(t));
     }
+    // A new project (goal) with its first milestone, and a new milestone of a goal (docs/api.md).
+    if (p === '/api/nodes') {
+      const r = addGoal(ROOT, body, actor, cfg.milestones.criteria);
+      reloadAfterWrite();
+      return send(res, 201, { ok: true, ...r });
+    }
+    const nm = /^\/api\/nodes\/([^/]+)\/milestones$/.exec(p);
+    if (nm) {
+      const r = addMilestone(ROOT, safeDecode(nm[1]), body, actor, cfg.milestones.criteria);
+      reloadAfterWrite();
+      return send(res, 201, { ok: true, ...r });
+    }
     const n = /^\/api\/nodes\/([^/]+)$/.exec(p);
     if (n) {
+      const id = safeDecode(n[1]);
       const { expected_title, if_missing, expected, patch } = parseNodePatch(body);
-      updateNode(ROOT, safeDecode(n[1]), patch, actor, { expectedTitle: expected_title, ifMissing: bool(if_missing), expected });
+      let criteria_warnings: string[] = [];
+      updateNode(ROOT, id, patch, actor, { expectedTitle: expected_title, ifMissing: bool(if_missing), expected,
+        onMilestone: (before, after, sent) => { criteria_warnings = milestoneCriteriaCheck(cfg.milestones.criteria, id, before, after, sent); } });
       reloadAfterWrite();
-      return send(res, 200, { ok: true });
+      return send(res, 200, criteria_warnings.length ? { ok: true, criteria_warnings } : { ok: true });
     }
     return send(res, 404, { error: 'not found' });
   }

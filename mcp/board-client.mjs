@@ -11,7 +11,7 @@ export const STRUCTURES = ['kanban', 'threads', 'list', 'tree'];
 export const IDEA_STATUSES = ['open', 'promoted', 'dropped'];
 export const LESSON_STATUSES = ['proposed', 'confirmed', 'retired'];
 /** The keys tasks() reads from each card (its output plus i18n). */
-const TASK_LIST_FIELDS = ['id', 'title', 'title_ko', 'title_en', 'status', 'owner', 'claimed_by', 'lane', 'kind', 'priority', 'version', 'updated', 'pr', 'now', 'now_at'];
+const TASK_LIST_FIELDS = ['id', 'title', 'title_ko', 'title_en', 'status', 'owner', 'claimed_by', 'lane', 'kind', 'priority', 'version', 'updated', 'pr', 'now', 'now_at', 'project'];
 const i18n = (o) => ({ ...(o.title_ko ? { title_ko: o.title_ko } : {}), ...(o.title_en ? { title_en: o.title_en } : {}) });
 
 export const envActor = () => process.env.DASKS_ACTOR || '';
@@ -132,11 +132,11 @@ export function client({ url = boardUrl(), actor = envActor(), token = boardToke
     },
     async tasks(f = {}) {
       // fields=: only the keys mapped below (no bodies).
-      const list = await req('GET', '/api/tasks' + qs({ goal: f.app, status: f.status, owner: f.owner, lane: f.lane, kind: f.kind, milestone: f.milestone, fields: TASK_LIST_FIELDS }));
+      const list = await req('GET', '/api/tasks' + qs({ goal: f.app, status: f.status, owner: f.owner, lane: f.lane, kind: f.kind, milestone: f.milestone, project: f.project, fields: TASK_LIST_FIELDS }));
       let out = list;
       if (f.claimed_by) out = out.filter((t) => t.claimed_by === f.claimed_by);
       if (f.query) { const q = String(f.query).toLowerCase(); out = out.filter((t) => `${t.id} ${t.title}`.toLowerCase().includes(q)); }
-      return out.map((t) => ({ id: t.id, title: t.title, ...i18n(t), status: t.status, owner: t.owner, claimed_by: t.claimed_by || '', lane: t.lane, kind: t.kind, priority: t.priority, version: t.version ?? 0, updated: t.updated, ...(t.pr ? { pr: t.pr } : {}), ...(t.now ? { now: t.now, now_at: t.now_at || '' } : {}) }));
+      return out.map((t) => ({ id: t.id, title: t.title, ...i18n(t), status: t.status, owner: t.owner, claimed_by: t.claimed_by || '', lane: t.lane, kind: t.kind, priority: t.priority, version: t.version ?? 0, updated: t.updated, ...(t.pr ? { pr: t.pr } : {}), ...(t.project ? { project: t.project } : {}), ...(t.now ? { now: t.now, now_at: t.now_at || '' } : {}) }));
     },
     /** One task. f.log = how many newest activity entries (0..50; omitted = the server's 50). */
     task: (id, f = {}) => req('GET', `/api/tasks/${enc(id)}` + qs({ log: f.log })),
@@ -191,6 +191,12 @@ export function client({ url = boardUrl(), actor = envActor(), token = boardToke
     blockSpec: (id, o) => req('POST', `/api/tasks/${enc(id)}/spec/block`, o),
     unblockSpec: (id, o) => req('POST', `/api/tasks/${enc(id)}/spec/unblock`, o),
     board: () => req('GET', '/api/board'),
+    /** Milestone progress and done criteria (with criteria_warnings); f.app = goal id(s). */
+    milestones: (f = {}) => req('GET', '/api/milestones' + qs({ goal: f.app })),
+    /** Add a milestone {id, title, done_criteria, status?, due?, title_ko?, title_en?} to a goal. */
+    addMilestone: (app, fields) => req('POST', `/api/nodes/${enc(app)}/milestones`, clean(fields)),
+    /** Add a project (goal) {id, title, why?, owner?, repo?, milestone: {id, title, done_criteria}}. */
+    addGoal: (fields) => req('POST', '/api/nodes', clean(fields)),
     /** Goal / milestone / north star fields (title, title_ko, title_en, …). */
     updateNode: (id, fields) => req('POST', `/api/nodes/${enc(id)}`, clean(fields)),
     /** A project's why and profile: what works today, what is missing (null when never written). */

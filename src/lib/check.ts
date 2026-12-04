@@ -1,6 +1,6 @@
 // `dasks check`: schema, unknown ids, dangling links, one goal per app (plus any extra goals under the north star).
 import path from 'node:path';
-import { APPROVALS, type Board, DATE_RE, GOAL_ID_RE, REQUIRED_GOAL_IDS, type Issue, MAX_TITLE_LEN, KINDS, LINK_TYPES, ALL_STATUSES, MAX_RESULT_LINES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MAX_NOW_CHARS, MAX_TASK_BYTES, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, MAX_ID_LEN, ACTOR_RE, SECRET_LABEL_RE, MAX_SECRETS, SPEC_STATES, isFamily, VERDICTS, MAX_BLOCK_NOTE_BYTES } from './schema.ts';
+import { APPROVALS, type Board, DATE_RE, GOAL_ID_RE, REQUIRED_GOAL_IDS, type Issue, MAX_TITLE_LEN, KINDS, LINK_TYPES, ALL_STATUSES, MAX_RESULT_LINES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MAX_NOW_CHARS, MAX_TASK_BYTES, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, MAX_ID_LEN, ACTOR_RE, SECRET_LABEL_RE, MAX_SECRETS, SPEC_STATES, isFamily, VERDICTS, MAX_BLOCK_NOTE_BYTES, MAX_PROJECT_CHARS } from './schema.ts';
 import { isAllowedLane } from './lanes.ts';
 import { parsePush } from './push.ts';
 import { cleanStoredProfile } from './profile.ts';
@@ -70,6 +70,7 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
     ls.forEach((l, i) => { if (!SECRET_LABEL_RE.test(l)) e.push(`secrets: item ${i + 1} is not a secret label name`); });
     if (ls.length > MAX_SECRETS) e.push(`secrets: at most ${MAX_SECRETS} labels`);
   }
+  if (t.project !== undefined && t.project !== '' && (!t.project.trim() || t.project.length > MAX_PROJECT_CHARS || /[\r\n]/.test(t.project))) e.push(`project must be one line of 1-${MAX_PROJECT_CHARS} characters`);
   if (t.pr && !isHttpUrl(t.pr)) e.push(`pr must be a URL, got "${t.pr}"`);
   if (t.pr_summary && /\n\s*\n/.test(t.pr_summary.trim())) e.push('pr_summary must be one paragraph');
   if (t.result && t.result.trim().split('\n').length > MAX_RESULT_LINES) e.push(`result is over ${MAX_RESULT_LINES} lines`);

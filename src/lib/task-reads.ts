@@ -6,21 +6,45 @@ import { type Task, isTaskId } from './schema.ts';
 /** status=open: every status a card can still move from. */
 export const OPEN_STATUSES = ['todo', 'doing', 'review', 'blocked-on-user'];
 /** fields=slim: what a list view needs; never body. */
-export const SLIM_FIELDS = ['id', 'title', 'title_ko', 'title_en', 'goal', 'milestone', 'status', 'priority', 'owner', 'lane', 'kind', 'claimed_by', 'version', 'updated', 'pr', 'depends_on', 'spec_state'];
+export const SLIM_FIELDS = ['id', 'title', 'title_ko', 'title_en', 'goal', 'milestone', 'status', 'priority', 'owner', 'lane', 'kind', 'claimed_by', 'version', 'updated', 'pr', 'depends_on', 'spec_state', 'project'];
 export const MAX_LIMIT = 1000;
 
 /** A comma list: trimmed tokens, empty ones dropped. */
 const tokens = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
 
-/** The task filter (status, lane, goal, milestone, kind, owner; first value wins; `status=` = no filter, only empty
+/** The task filter (status, lane, goal, milestone, kind, owner, project; first value wins; `status=` = no filter, only empty
  *  tokens = nothing), plus the status keywords: open = OPEN_STATUSES, all = no status filter. */
 export function filterTaskList(tasks: Task[], q: URLSearchParams): Task[] {
   const multi = (k: string) => (q.get(k) ? q.get(k)!.split(',').map((s) => s.trim()).filter(Boolean) : null);
   let status = multi('status');
   if (status?.includes('all')) status = null;
   else if (status?.includes('open')) status = [...new Set(status.flatMap((s) => (s === 'open' ? OPEN_STATUSES : [s])))];
-  const f: Record<string, string[] | null> = { status, lane: multi('lane'), goal: multi('goal'), milestone: multi('milestone'), kind: multi('kind'), owner: multi('owner') };
-  return tasks.filter((t) => Object.entries(f).every(([k, v]) => !v || v.includes((t as any)[k])));
+  const f: Record<string, string[] | null> = { status, lane: multi('lane'), goal: multi('goal'), milestone: multi('milestone'), kind: multi('kind'), owner: multi('owner'), project: multi('project') };
+  return tasks.filter((t) => Object.entries(f).every(([k, v]) => !v || v.includes((t as any)[k] ?? '')));
+}
+
+/** `?goal=` values that name no goal of the board (an unknown value is a 400 that lists the goals, not an empty list). */
+export function unknownGoals(q: URLSearchParams, goals: readonly string[], key = 'goal'): string[] {
+  const v = q.get(key);
+  return v === null ? [] : tokens(v).filter((g) => !goals.includes(g));
+}
+
+/** Ids close to one that is not on the board, closest first (for a 404's hint): same goal first, then by edit distance
+ *  of the local part. At most `max`, only those within a third of the id's length. */
+export function closeIds(id: string, ids: readonly string[], max = 3): string[] {
+  const dist = (a: string, b: string) => {
+    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      const cur = [i];
+      for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = cur;
+    }
+    return prev[b.length];
+  };
+  const goal = id.split('.')[0];
+  const limit = Math.max(2, Math.ceil(id.length / 3));
+  return ids.filter((x) => Math.abs(x.length - id.length) <= limit).map((x) => ({ x, d: dist(id, x) + (x.split('.')[0] === goal ? 0 : 2) }))
+    .filter((c) => c.d <= limit || c.x.includes(id) || id.includes(c.x)).sort((a, b) => a.d - b.d || a.x.localeCompare(b.x)).slice(0, max).map((c) => c.x);
 }
 
 export interface TaskQuery { fields: Set<string> | null; limit: number | null; cursor: string | null }

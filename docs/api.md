@@ -3,15 +3,18 @@
 The board serves JSON on `http://127.0.0.1:<port>` (default 4747), and on `server.listen` for a fleet, where every
 request needs a machine token or the board login ([fleet.md](fleet.md)). Writes name their writer in `X-Dasks-Actor` and
 carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server and the CLIs are thin clients of this API.
+With `DASKS_MCP_READONLY=1` the MCP server lists and runs only its read tools (those marked `readOnlyHint`).
 
 ## Reads
 
 | Route | What |
 |---|---|
 | `GET /api/health` | 200 `{ok: true, ready: true, …}` when every part works; 503 with `ok`/`ready` false and the failing part (`spec_index`, `journal`, `schema`, `files`) otherwise. `warnings` lists problems that do not stop the board (a failing backup) |
-| `GET /api/board` | goals, milestones, cards and links in one reply |
-| `GET /api/tasks` | every card in full; `?status=open\|all`, `fields=a,b`, `limit=` and `cursor=` page and slim it; replies of 1 KB or more are gzipped for clients that accept it, with an `ETag` |
-| `GET /api/tasks/<id>` | one card with its activity, outcomes, handoff and lessons (`?log=0` leaves out the activity) |
+| `GET /api/` | the agent-facing routes, one line each: `{docs, routes: [{method, path, what}]}` |
+| `GET /api/board` | goals, milestones, cards and links in one reply; `milestones` is the milestones view below, per goal |
+| `GET /api/milestones` | every milestone with its progress (the roll-up's `pct`, `done`, `total`, `late`), `open` cards, its done criteria (each with `ok`, `problem`, `state` and the `cards` that name it) and `criteria_warnings`; `?goal=a,b` narrows it ([cards.md](cards.md#milestones)) |
+| `GET /api/tasks` | every card in full; `?status=open\|all`, `fields=a,b`, `limit=` and `cursor=` page and slim it; `goal`, `milestone`, `lane`, `kind`, `owner` and `project` filter it (comma lists); replies of 1 KB or more are gzipped for clients that accept it, with an `ETag` |
+| `GET /api/tasks/<id>` | one card with its activity, outcomes, handoff and lessons (`?log=0` leaves out the activity). A 404 carries `close` (ids that look alike) and a `hint`; a 400 for a malformed id carries `expected` |
 | `GET /api/tasks/<id>/spec` | the current spec (`?version=N` an older one) |
 | `GET /api/ready` | cards ready to build: open, unclaimed, deps done, spec ready (`?all=1`, `?goal=a,b`); your pushes first, then bug fixes (kind `bug`); a card whose goal has a version target also carries `version_target` |
 | `GET /api/start` | one-call agent start: rules, unread messages, your cards, ready cards, cards in review, as text lines. It marks the messages read once the reply is sent in full; never for `?peek=1` or `HEAD`, and under auth `enforce` only when the caller's token proves its name |
@@ -44,7 +47,9 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | `POST /api/tasks/<id>/messages` | send a card message |
 | `POST /api/tasks/<id>/review-runs` | record one cross-model review pass, 1 or 2 (`pass`, `head`, `reviewer`, `impl`, `verdict`, `open`, `answer`, …); the board adds the sender's family and the card's builders |
 | `POST /api/tasks/<id>/live` | the runner's live window update (`run_id`, `seq`, `phase`, `steps`, `files`, `diff`, `ended`); redacted and capped, kept in memory only; an update whose `seq` is not newer than the stored one arrived late and is ignored (`stale: true`); SSE `event: live` tells open pages |
-| `POST /api/nodes/<id>` | edit a goal, milestone or the north star (`title`, `title_ko`, `title_en`, `why`, …); a goal also takes `profile` ([cards.md](cards.md#project-profile)) and `version_target`, a milestone of that goal or empty ([versions.md](versions.md)) |
+| `POST /api/nodes/<id>` | edit a goal, milestone or the north star (`title`, `title_ko`, `title_en`, `why`, …); a goal also takes `profile` ([cards.md](cards.md#project-profile)) and `version_target`, a milestone of that goal or empty ([versions.md](versions.md)); a milestone edit answers `criteria_warnings` when its done criteria are not checkable ([cards.md](cards.md#milestones)) |
+| `POST /api/nodes/<goal>/milestones` | add a milestone `{id, title, done_criteria, status?, due?, title_ko?, title_en?}` (status defaults to `planned`) → 201 `{id, criteria_warnings}`; 409 if the id exists or the goal file cannot be extended safely |
+| `POST /api/nodes` | add a project: a goal `{id, title, why?, owner?, repo?, title_ko?, title_en?, milestone: {id, title, done_criteria, …}}` with its first milestone (status defaults to `active`) → 201 `{id, criteria_warnings}`; 409 if the goal exists |
 | `POST /api/fleet/heartbeat` | a runner's heartbeat |
 | `POST /api/backup/now` | push the data repo to `backup.remote` now; 200 with the status, 502 when the push failed, 409 when no remote is set |
 | `POST /api/captain/lease`, `/lease/release`, `/lease/check` | take, renew, release or check the captain lease (409 with the holder) |
@@ -52,6 +57,11 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 
 Optimistic locking: most writes take `expected_version` and answer 409 when the card moved on. Refusals carry
 `{error, rule?, reasons?}`.
+
+A filter that names a goal the board does not have (`GET /api/tasks?goal=`, `GET /api/milestones?goal=`) is a 400 that
+lists the `goals`, not an empty list. Adding a milestone or a project works the same on the git store and the sqlite store:
+the server writes the goal file only when reading it back gives the old milestones, unchanged, plus the new one, and a
+goal file changed meanwhile is refused with 409, never overwritten.
 
 ## Review triage
 
@@ -101,7 +111,9 @@ within a minute of starting) the board writes a summary to `run/summary.json`: c
 waiting on you (open decisions, approvals asked in `needs_user`, cards blocked on you), quiet machines and cards with no
 news, failed runs and board warnings, and any steps an unattended run skipped for you (`skipped`, the section is left out
 when there are none). It is shown at the top of the board until you press Got it (per browser), and read
-with `GET /api/summary`, MCP `get_summary` and `dasks summary`. It is never sent anywhere.
+with `GET /api/summary`, MCP `get_summary` and `dasks summary`. It is never sent anywhere. Its text starts with the active
+milestones: cards done of total, criteria met, open cards, and a `!` flag for a late milestone, criteria that are not
+checkable, or build cards that name no criterion (`milestones`, the same lines).
 
 A skipped step is any card note in the form `HUMAN-STEP: <step> -- <why>` ([runner.md](runner.md#what-one-run-does)). It stays
 on the list every day while its card is open. When the card is done the step closes: it is listed once more only if it was

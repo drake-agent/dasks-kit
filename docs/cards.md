@@ -12,6 +12,33 @@ A project can build one milestone at a time: set `version_target` on its goal an
 cards. `launch_gate: <milestone>` and `version_gate: <milestone>` lines mark cards that stay out of the version's count.
 See [versions.md](versions.md).
 
+## Milestones
+
+Each goal has milestones, and each milestone a list of `done_criteria`: one checkable sentence each, saying what is true
+when the milestone is done and how it is checked ("Login survives an app restart (e2e login-persist passes)"). A line
+that is empty, a placeholder (`TBD`), only a link or a path, a wish with nothing to check ("is better", "improve UX"), or
+too short (under 12 characters or 3 words) is weak.
+
+- By default (config `"milestones": {"criteria": "warn"}`) weak criteria are a warning, never a refusal: the Home
+  milestones list and the milestone panel show a red "Criteria not checkable" flag, and `GET /api/milestones` and the
+  reply of a milestone write carry `criteria_warnings`.
+- `"criteria": "enforce"` refuses (400, `rule: milestone-criteria`) a milestone that is added, turns `active`, or has its
+  criteria edited while not done, when its criteria are not checkable. Renaming an old milestone or marking it done
+  still works.
+- A build card (kind `impl`) names the criterion it serves with a body line `criterion: 2` (or `criteria: 1, 3`). The
+  milestones view links each criterion to its cards (`met` when they are all done) and lists open build cards that name
+  none (`unlinked`); creating such a card answers with a warning. A card whose body has a `fix:` line needs none.
+
+Add milestones and projects with `POST /api/nodes/<goal>/milestones` and `POST /api/nodes` ([api.md](api.md#writes)),
+MCP `add_milestone`, or `dasks milestone add` / `dasks project add`. `dasks milestones` and MCP `list_milestones` show the
+progress.
+
+## Project field
+
+A card may name the small project it belongs to inside its goal: `project`, one line of 1-60 characters (spaces are
+folded, `""` clears it). It is set on create and update, filtered with `GET /api/tasks?project=…` (MCP `list_tasks`,
+`dasks tasks --project`), listed in `fields=slim`, and shown in the card panel.
+
 ## Context block
 
 Moving a card to `review` or `blocked-on-user` needs a short context, so you can act without opening anything else.

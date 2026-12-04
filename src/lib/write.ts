@@ -14,7 +14,7 @@ import { depsOf } from './ready.ts';
 import { formatPush, parsePush } from './push.ts';
 import { loadBoard, loadGoals, parseFrontmatter, taskFromParsed } from './load.ts';
 import { checkTask, isValidDate } from './check.ts';
-import { ALL_STATUSES, goalIdsOf, isClosedStatus, isMilestoneId, MAX_TITLE_LEN, isTaskId, MAX_TASK_BYTES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MILESTONE_STATUSES, NORTHSTAR_ID, type Task, TASK_ALL_FIELDS, TASK_ID_RE, TASK_OPTIONAL_FIELDS, goalOf, ACTOR_RE, SPEC_TASK_FIELDS } from './schema.ts';
+import { ALL_STATUSES, goalIdsOf, isClosedStatus, normProject, isMilestoneId, MAX_TITLE_LEN, isTaskId, MAX_TASK_BYTES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MILESTONE_STATUSES, NORTHSTAR_ID, type Task, TASK_ALL_FIELDS, TASK_ID_RE, TASK_OPTIONAL_FIELDS, goalOf, ACTOR_RE, SPEC_TASK_FIELDS } from './schema.ts';
 import { assertClaimAllowed, currentSpec, historyAfterClaim, newClaimHistory, type SpecFields } from './spec-state.ts';
 import { checkLine, doneLine, LIVE_CHECK_LANE } from './done-line.ts';
 import { lintNow, normNow } from './now-line.ts';
@@ -457,7 +457,7 @@ function commitToStore(root: string, files: { rel: string; content: string }[], 
 }
 
 /** Resolve a repo-relative path and make sure it (and every existing ancestor, symlinks resolved) stays inside data/. */
-function safeAbs(root: string, rel: string): string {
+export function safeAbs(root: string, rel: string): string {
   const dataReal = fs.realpathSync(path.resolve(root, 'data')); // not-board: git store write
   const abs = path.resolve(root, rel);
   if (!abs.startsWith(path.resolve(root, 'data') + path.sep)) throw new HttpError(400, 'path outside data/');
@@ -518,7 +518,7 @@ export function serializeTask(t: Partial<Task>): string {
   return `---\n${y}---\n${body}`;
 }
 
-const EDITABLE = ['title', 'title_ko', 'title_en', 'milestone', 'owner', 'lane', 'kind', 'status', 'priority', 'pr', 'pr_summary', 'result', 'needs_user', 'approvals', 'started_at', 'depends_on', 'next_owner', 'secrets', 'summary', 'now', 'touches_actual', 'touches_sha'] as const;
+const EDITABLE = ['title', 'title_ko', 'title_en', 'milestone', 'owner', 'lane', 'kind', 'status', 'priority', 'pr', 'pr_summary', 'result', 'needs_user', 'approvals', 'started_at', 'depends_on', 'next_owner', 'secrets', 'summary', 'now', 'touches_actual', 'touches_sha', 'project'] as const;
 
 export interface TaskPatch { [k: string]: unknown }
 
@@ -562,7 +562,7 @@ export interface UpdateOpts {
 }
 
 /** Milestone -> goal and the known goal ids, read from disk (callers hold the repo lock). */
-function boardIndex(root: string): { milestones: Map<string, string>; goals: Set<string> } {
+export function boardIndex(root: string): { milestones: Map<string, string>; goals: Set<string> } {
   const b = loadGoals(root);
   const milestones = new Map<string, string>();
   for (const g of b.goals) for (const m of g.milestones) milestones.set(m.id, g.id);
@@ -688,6 +688,7 @@ function strPatch(patch: TaskPatch): Record<string, string> {
     if (!(EDITABLE as readonly string[]).includes(k)) throw new HttpError(400, `field "${k}" is not editable`);
     if (k === 'depends_on') v = normDeps(v);
     if (k === 'secrets') v = normDeps(v);
+    if (k === 'project') { try { v = normProject(v); } catch (e: any) { throw new HttpError(400, e.message, { rule: 'project' }); } }
     if (k === 'touches_actual') { const n = normTouchesValue(v); if (n === null) throw new HttpError(400, 'touches_actual must be a string or a list of paths'); v = n; }
     if (k === 'touches_sha' && typeof v === 'string') { v = v.trim().toLowerCase(); if (v && !SHA_RE.test(v as string)) throw new HttpError(400, 'touches_sha must be a 40-hex commit or empty'); }
     if (v !== null && typeof v !== 'string') throw new HttpError(400, `field "${k}" must be a string`);
@@ -1117,7 +1118,7 @@ const bodyKey = (b: string) => b.replace(/^[\r\n]+|[\r\n]+$/g, '');
 
 /** Under the repo lock: the task this create repeats, if any. Explicit id: that id
  *  only; else the base id and each existing `<base>-N`, lowest first. */
-function findReplay(root: string, base: string, explicit: boolean, goal: string, title: string, body: string, now: Date): Task | null {
+function findReplay(root: string, base: string, explicit: boolean, goal: string, title: string, body: string, now: Date, project = ''): Task | null {
   const key = bodyKey(body);
   for (let n = 1; ; n++) {
     const id = n === 1 ? base : `${base}-${n}`;
@@ -1125,7 +1126,7 @@ function findReplay(root: string, base: string, explicit: boolean, goal: string,
     let t: Task | null = null;
     try { t = readTask(root, id); } catch { /* unparseable: never a replay target */ }
     // A finished card is not the create the client is retrying: cancelling a card and filing it again makes a new one.
-    if (t && !isClosedStatus(t.status) && t.goal === goal && t.title === title && bodyKey(t.body ?? '') === key) {
+    if (t && !isClosedStatus(t.status) && t.goal === goal && t.title === title && bodyKey(t.body ?? '') === key && (t.project ?? '') === project) {
       const age = now.getTime() - Date.parse(t.created);
       if (age >= 0 && age <= CREATE_REPLAY_MS) return t;
     }
@@ -1153,6 +1154,8 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
   if (!title) throw new HttpError(400, 'title is required');
   for (const k of Object.keys(FIELD_CAPS)) if (typeof input[k] === 'string') capField(k, k === 'title' ? title : input[k] as string);
   copts.warnings?.push(...titleWarnings(input));
+  let project: string;
+  try { project = normProject(input.project); } catch (e: any) { throw new HttpError(400, e.message, { rule: 'project' }); }
   const serverOnly = (SPEC_TASK_FIELDS as readonly string[]).filter((k) => Object.hasOwn(input, k));
   if (serverOnly.length) throw new HttpError(400, `field(s) ${serverOnly.join(', ')} are set by the board (spec routes), not on create`);
   return withRepoLock(root, () => {
@@ -1165,7 +1168,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
     if (!copts.idea && !copts.extraFiles) {
       let body = typeof input.body === 'string' ? input.body : '';
       if (copts.context) body = applyContext(body, copts.context, str(input.pr_summary));
-      const hit = findReplay(root, id, !!explicit, goal, title, body, now);
+      const hit = findReplay(root, id, !!explicit, goal, title, body, now, project);
       if (hit) { copts.replayed = true; return hit; }
     }
     if (!explicit) { let n = 2; const base = id; while (boardFiles.existsSync(path.join(root, taskRelPath(id)))) id = `${base}-${n++}`; }
@@ -1177,7 +1180,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
       kind: str(input.kind) || 'impl', status: str(input.status) || 'todo', priority: str(input.priority) || 'p2',
       pr: str(input.pr), pr_summary: str(input.pr_summary), result: str(input.result), needs_user: str(input.needs_user),
       approvals: str(input.approvals) || 'none', created: ts, updated: ts,
-      title_ko: cleanTitle(str(input.title_ko), 'title_ko'), title_en: cleanTitle(str(input.title_en), 'title_en'), idea: copts.idea ?? '', depends_on: normDeps(input.depends_on), secrets: normDeps(input.secrets),
+      title_ko: cleanTitle(str(input.title_ko), 'title_ko'), title_en: cleanTitle(str(input.title_en), 'title_en'), idea: copts.idea ?? '', depends_on: normDeps(input.depends_on), secrets: normDeps(input.secrets), project,
       started_by: str(input.started_by) || (actor === 'user' ? 'user' : 'bot'),
       body: typeof input.body === 'string' ? input.body : '',
       file: taskRelPath(id),
@@ -1241,6 +1244,9 @@ export interface NodeOpts {
   ifMissing?: boolean;
   /** field -> the value the writer last saw (done_criteria: lines joined by "\n"); 409 if any changed meanwhile. */
   expected?: Record<string, string>;
+  /** A milestone edit, before it is committed: the milestone as stored and as it will be, and whether done_criteria was
+   *  sent. Throwing refuses the write (the server's milestone criteria check, src/lib/milestones.ts). */
+  onMilestone?: (before: { status: string; done_criteria: unknown[] }, after: { status: string; done_criteria: unknown[] }, criteriaSent: boolean) => void;
 }
 
 export function updateNode(root: string, id: string, patch: Record<string, unknown>, actor: string, nopts: NodeOpts = {}): void {
@@ -1269,6 +1275,7 @@ export function updateNode(root: string, id: string, patch: Record<string, unkno
       const now = v === undefined || v === null ? '' : YAML.isSeq(v) ? (v as YAML.YAMLSeq).toJSON().map(String).join('\n') : String(v);
       if (now !== String(want)) throw new HttpError(409, `${id}: ${k} changed since you read it`, { field: k, current: now });
     }
+    const was = kind === 'milestone' ? target.toJSON() as Record<string, any> : null;
     if (nopts.ifMissing) for (const k of ['title_ko', 'title_en']) if (patch[k] !== undefined && target.get(k)) throw new HttpError(409, `${id} already has ${k}`, { [k]: String(target.get(k)) });
     for (const [k, v] of Object.entries(patch)) {
       if (!NODE_EDITABLE[kind].includes(k)) throw new HttpError(400, `field "${k}" is not editable on a ${kind}`);
@@ -1322,6 +1329,8 @@ export function updateNode(root: string, id: string, patch: Record<string, unkno
       if (strOf('due') && !isValidDate(strOf('due'))) bad(`bad due "${strOf('due')}" (a real date YYYY-MM-DD, or empty)`);
       if (o.done_criteria !== undefined && o.done_criteria !== null && !Array.isArray(o.done_criteria)) bad('done_criteria must be a list');
     }
+    if (was && nopts.onMilestone) nopts.onMilestone({ status: String(was.status ?? ''), done_criteria: Array.isArray(was.done_criteria) ? was.done_criteria : [] },
+      { status: strOf('status'), done_criteria: Array.isArray(o.done_criteria) ? o.done_criteria : [] }, Object.hasOwn(patch, 'done_criteria'));
     const content = doc.toString({ lineWidth: 0 });
     // Nothing really changed (same values sent again): no empty commit.
     if (!changed.length || content === boardFiles.readFileSync(abs, 'utf8')) return;
