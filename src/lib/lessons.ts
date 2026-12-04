@@ -8,6 +8,7 @@ import { loadGoals } from './load.ts';
 import { HttpError, commitFiles, isoLocal, slugify, withRepoLock } from './write.ts';
 import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
+import { hasKeyShape } from './secret-shapes.ts';
 
 export const LESSON_STATUSES = ['proposed', 'confirmed', 'retired'] as const;
 export type LessonStatus = typeof LESSON_STATUSES[number];
@@ -39,14 +40,12 @@ export const lessonsRelPath = (app: string): string => {
 export const lessonsArchiveRelPath = (app: string) => path.join('data', 'lessons', 'archive', `${app}.jsonl`);
 
 // A lesson is read by other agents and lands in their prompts: never let a credential ride along.
+// The shared vendor shapes (secret-shapes.ts), plus lessons' own looser rules.
 const SECRET_RES = [
-  /-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}/,
-  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/, /\bsk-ant-[A-Za-z0-9_-]{8,}/, /\bgh[pousr]_[A-Za-z0-9]{20,}/, /\bgithub_pat_[A-Za-z0-9_]{20,}/,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/, /\bAKIA[0-9A-Z]{16}\b/, /\bAIza[0-9A-Za-z_-]{30,}/, /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/, /\bsk-ant-[A-Za-z0-9_-]{8,}/,
   /\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{6,}/i,
-  /dsk_[0-9a-f]{8}_[A-Za-z0-9_-]{20,}/i, // Dasks agent identity token, anywhere in the text (also inside _..._ or glued to a word)
 ];
-export const looksSecret = (s: string): boolean => SECRET_RES.some((r) => r.test(s));
+export const looksSecret = (s: string): boolean => hasKeyShape(s) || SECRET_RES.some((r) => r.test(s));
 
 function lessonText(v: unknown): string {
   if (typeof v !== 'string') throw new HttpError(400, 'text must be a string');

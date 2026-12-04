@@ -185,6 +185,15 @@ export function commit(files: { rel: string; content: string | Buffer }[], messa
       const r = row(f.rel); const want = expect[f.rel];
       if (want === null ? !!r : !r || !Buffer.from(r.content).equals(Buffer.from(want))) throw new StoreConflict(`${f.rel} changed while this write was prepared; re-read it and retry`);
     }
+    // As in git, a path is a file or a folder, never both: `data/a` and `data/a/b` cannot both be files.
+    const writing = new Set(files.map((f) => f.rel));
+    for (const rel of writing) {
+      for (let i = rel.lastIndexOf('/'); i > 0; i = rel.lastIndexOf('/', i - 1)) {
+        const up = rel.slice(0, i);
+        if (row(up) || writing.has(up)) throw new StoreConflict(`${rel}: ${up} is a file, so it cannot hold one; nothing was written`);
+      }
+      if (isDirRel(rel)) throw new StoreConflict(`${rel} is a folder, so it cannot be written as a file; nothing was written`);
+    }
     const now = Date.now();
     const seq = Number(q.change.run(new Date(now).toISOString(), message).lastInsertRowid);
     // the last content of a rel named twice wins, as on disk

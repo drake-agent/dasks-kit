@@ -278,6 +278,22 @@ function inStore<T>(root: string, cfg: string, fn: () => T): T {
   finally { closeSqliteBoard(); setBoardBackend('git'); if (env === undefined) delete process.env.DASKS_CONFIG; else process.env.DASKS_CONFIG = env; }
 }
 
+test('the store refuses a file under a file, and a file where a folder is, as git does; nothing is written', () => {
+  const { root, cleanup } = tempRepo([task()]);
+  try {
+    const db = path.join(tmpDir(), 'board.db');
+    const cfg = config({ mode: 'sqlite', sqlite_path: db });
+    assert.equal(cli(root, cfg, 'import').status, 0);
+    inStore(root, cfg, () => {
+      assert.throws(() => commitFiles(root, [{ rel: 'data/links.yaml/x', content: 'x\n' }], 'test: under a file'), (e: any) => e.status === 409 && /is a file/.test(e.message));
+      assert.throws(() => commitFiles(root, [{ rel: 'data/goals', content: 'x\n' }], 'test: over a folder'), (e: any) => e.status === 409 && /is a folder/.test(e.message));
+      assert.throws(() => commitFiles(root, [{ rel: 'data/new', content: 'a\n' }, { rel: 'data/new/b', content: 'b\n' }], 'test: both in one write'), (e: any) => e.status === 409);
+      commitFiles(root, [{ rel: 'data/links.yaml', content: '[]\n' }], 'test: a plain write still lands');
+    });
+    assert.match(cli(root, cfg, 'status').stdout, /pending changes: 1/);
+  } finally { cleanup(); }
+});
+
 test('a ref lock left in the export repo by a killed git is cleared by the next export', () => {
   const { root, cleanup } = tempRepo([task()]);
   try {

@@ -36,7 +36,7 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 | `POST /api/tasks` | create a card (`goal`, `title`, `milestone`, optional `id`, `body`, `lane`, `priority`, …) → 201 |
 | `POST /api/tasks/<id>` | update fields, add a `note`, set `now`; the context fields `what`/`why`/`do`/`rec`/`after`; `sweep: true` marks a board-tidying write (it never parks a card on the user); `job_end: <run_id>` is a job runner's close of that run (if the run's outcome already moved the card, the status is kept; a close for an older run never moves it); `touches_actual` / `touches_sha`, the PR's real files ([cards.md](cards.md#touches)) |
 | `POST /api/tasks/<id>/claim` | take the card (`who`, `force`, `exclusive_touches`); the reply carries `run_id` and `attempt`, and with `exclusive_touches` also `beside`: the other claimed doing cards in the same repo with their touches |
-| `POST /api/tasks/<id>/release` | give it back (`run_id`: only while the card is still on that run, else 409) |
+| `POST /api/tasks/<id>/release` | give it back (`run_id`: only while the card is still on that run, else 409). A doing card goes back to `todo`, or to `review` with its PR when the card links a GitHub PR that is open and not a draft ([cards.md](cards.md#release)) |
 | `POST /api/tasks/<id>/finish` | `result`, `status` (`done`, `review`, `blocked-on-user`), `pr`, `pr_summary` |
 | `POST /api/tasks/<id>/outcome` | a run's outcome (`state`, `note`, `evidence`, `job`, `run_id`, `attempt`); a failed one counts toward the retry cap |
 | `PUT /api/tasks/<id>/spec` | store the next spec version (`text`, `expected_spec_version`) |
@@ -53,9 +53,32 @@ carry `Authorization: Bearer <token>` (see [auth.md](auth.md)). The MCP server a
 Optimistic locking: most writes take `expected_version` and answer 409 when the card moved on. Refusals carry
 `{error, rule?, reasons?}`.
 
+`append_block` on `POST /api/tasks/<id>` (`{heading, lines}`) adds a fenced block at the end of the card. When the card
+is full, older notes move to the notes archive first, then the block's oldest lines go. A write that is only the block
+and has no room for one line answers 413 (`rule: block-fit`) with the reason; any other write lands without the block,
+with a warning.
+
+### Run fencing
+
+A writer can name its run in the `X-Dasks-Run: <run_id>` header (the `run_id` its claim returned). Every card write
+route takes it: `POST /api/tasks/<id>` and everything under it (claim, release, finish, outcome, messages, live, spec,
+review-runs, items) and `POST /api/asks/<id>`.
+
+- The header names a run other than the card's `run_id`: 409 `{rule: "stale-run"}`. Nothing is written and the claim's
+  lease is not renewed. This holds for done and cancelled cards too, and for a card with no run now (an attempt reset
+  ended the run the header names).
+- No header, or an empty one: as before (interactive sessions, bots, older clients).
+- A claim (or a move to `doing`) that names the card's current run continues it: same `run_id` and `attempt`. Without
+  the header a new holder's claim starts a new run, so the old run's writes are refused from then on.
+
+The runner sends the header on its own writes for a card, gives the agent `DASKS_RUN_ID` and `DASKS_RUN_CARD`, and
+`dask`, the MCP client and `dasks-outcome` send the header on writes to that card only. When the board answers
+`stale-run`, the runner stops the run: nothing more is pushed or handed back ([runner.md](runner.md)).
+
 ## Review triage
 
-`GET /api/review-triage` (the board page More → Review) puts every card in review that has a GitHub PR into one bucket,
+`GET /api/review-triage` (the board page More → Review) puts every card in review that has a GitHub PR (a link to a PR
+sub page such as `/files` counts) into one bucket,
 in the order to clear them (a card an open rethink card replaces is left out: [runner.md](runner.md#rethink-at-the-review-limit));
 the first rule that matches wins:
 

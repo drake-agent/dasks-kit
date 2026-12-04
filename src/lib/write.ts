@@ -20,6 +20,8 @@ import { checkLine, doneLine, LIVE_CHECK_LANE } from './done-line.ts';
 import { lintNow, normNow } from './now-line.ts';
 import { type Activity, type Context, activityContent, activityRelPath, applyContext, contextErrors, contextExempt, holderOf, parseContext, readActivity } from './collab.ts';
 import { holderSeenAt } from './lease.ts';
+import { assertRunCurrent } from './run-fence.ts';
+import { cardPr } from './pr-status.ts';
 import { normTouchesValue, SHA_RE } from './touches-actual.ts';
 import { cleanProfileInput } from './profile.ts';
 import { launchGateOf, versionTarget } from './version-mode.ts';
@@ -532,8 +534,15 @@ export interface UpdateOpts {
   expectedVersion?: number;
   /** Context fields what/why/do/rec/after, written into the body's ## Context block. */
   context?: Context;
+  /** The run the writer names (X-Dasks-Run, lib/run-fence.ts): refused (409 stale-run, nothing written) when the card's
+   *  run_id is another one. A claim or a move to doing that names the card's current run continues it (same run_id
+   *  and attempt). Unset = not fenced. */
+  run?: string;
   /** claim: take the lock (409 if someone else holds it, unless force). release: drop it. */
-  claim?: { op: 'claim' | 'release'; who: string; force?: boolean; /** release: only while the card is still on this run. */ runId?: string };
+  claim?: { op: 'claim' | 'release'; who: string; force?: boolean; /** release: only while the card is still on this run. */ runId?: string;
+    /** release: the card's PR (its plain URL, cardPr) read as open and not a draft just before this write. A doing card
+     *  whose PR link is still that PR goes to review, PR kept, instead of todo (docs/cards.md "Release"). */
+    prReady?: string };
   /** Activity action name (default derived: create/status/note/edit). */
   action?: string;
   /** Extra actors exempt from the context rule (config). */
@@ -645,6 +654,8 @@ function validateOrThrow(t: Task, root: string, prevSize = 0, bodyReplace = true
   if (size > limit && size > prevSize) throw new HttpError(413, `task would be ${size} B; keep files small (<${MAX_TASK_BYTES} B)`);
 }
 
+const CLAIM_LOCK = /claim: #[\w.-]+ (open|closed)/;
+
 /** Notes that no longer fit in a task file move here (oldest first), in the same commit: data/notes/<app>/<t-…>.md. */
 export function notesArchiveRelPath(id: string): string {
   const m = TASK_ID_RE.exec(id);
@@ -654,19 +665,24 @@ export function notesArchiveRelPath(id: string): string {
 
 /** If the task would pass the write limit, move its oldest "## Notes" lines to the archive file (keeping the newest 3).
  *  Returns the archive file to commit with the task, or null when nothing had to move. */
-function compactNotes(root: string, t: Task): { rel: string; content: string } | null {
+function compactNotes(root: string, t: Task, keepTail = 0): { rel: string; content: string } | null {
   const size = () => sizeOf(t);
   if (size() <= WRITE_LIMIT) return null;
-  const m = /(^|\n)## Notes[ \t]*\n([\s\S]*?)(?=\n## |$)/.exec(t.body);
+  // keepTail: the last characters of the body (an appended block) are never read as notes, nor changed.
+  const cut = t.body.length - keepTail, region = t.body.slice(0, cut), kept = t.body.slice(cut);
+  const m = /(^|\r?\n)## Notes[ \t]*\r?\n([\s\S]*?)(?=\r?\n## |$)/.exec(region); // CRLF bodies too
   if (!m) return null;
   const rel = notesArchiveRelPath(t.id);
   const marker = /^- \((\d+) older notes: /;
   const lines = m[2].split('\n');
   const earlier = Number(lines.map((l) => marker.exec(l)?.[1]).find(Boolean) ?? 0);
-  // A launch_gate note stays: it is read from the card's body (docs/versions.md).
-  const notes = lines.map((l, i) => (/^- /.test(l) && !marker.test(l) && !launchGateOf(l) ? i : -1)).filter((i) => i >= 0);
+  // A launch_gate note stays: it is read from the card's body (docs/versions.md). So does the newest claim lock line
+  // (`claim: #<job> open|closed`): the last one says who holds the card (outcome.ts, `dask`), and an older one moved
+  // with it gone would not say the same.
+  const lock = lines.findLastIndex((l) => /^- /.test(l) && CLAIM_LOCK.test(l));
+  const notes = lines.map((l, i) => (/^- /.test(l) && !marker.test(l) && !launchGateOf(l) && i !== lock ? i : -1)).filter((i) => i >= 0);
   const head = t.body.slice(0, m.index + m[1].length);
-  const tail = t.body.slice(m.index + m[0].length);
+  const tail = region.slice(m.index + m[0].length) + kept;
   const orig = t.body;
   const build = (k: number) => {
     const gone = new Set(notes.slice(0, k));
@@ -731,6 +747,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
   opts.warnings?.push(...titleWarns);
   return withRepoLock(root, () => {
     const { task: cur, raw: curRaw } = readTaskRaw(root, id);
+    assertRunCurrent(cur, opts.run); // first: a fenced run writes nothing and renews no lease
     if (opts.specGate && (opts.claim?.op === 'claim' || fields.status === 'doing' && cur.status !== 'doing')) opts.specGate();
     if (fields.lane === 'failed-terminal' && cur.lane !== 'failed-terminal' && opts.outcome !== 'failed')
       throw new HttpError(409, 'only the retry cap moves a card to the failed-terminal lane', { rule: 'retry-cap' });
@@ -787,6 +804,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     if (opts.holderOnly && cur.claimed_by && cur.claimed_by !== actor && !staleClaim && !opts.holderOnly.force)
       throw new HttpError(409, `task is claimed by ${cur.claimed_by} since ${cur.claimed_at}; pass force=true to ${opts.action ?? 'finish'} it anyway`, { claimed_by: cur.claimed_by, claimed_at: cur.claimed_at ?? '', current_version: curVersion, status: cur.status });
     let claimHistory: { rel: string; content: string } | null = null;
+    let releasedToReview = false;
     // A write that starts the work without the claim route (status → doing) takes the card too: same rules, same history.
     if (!opts.claim && fields.status === 'doing' && cur.status !== 'doing') { assertClaimAllowed(root, cur, actor, actor); claimHistory = historyAfterClaim(root, cur, actor); }
     if (opts.claim?.op === 'claim') {
@@ -817,8 +835,12 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       if (holder && holder !== actor && !opts.claim.force)
         throw new HttpError(409, `task is held by ${holder}; pass force=true to release it`, { claimed_by: holder, claimed_at: cur.claimed_at ?? '', current_version: curVersion });
       next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = '';
-      // A released claim goes back to the pool (otherwise its owner would still "hold" a doing task).
-      if (fields.status === undefined && cur.status === 'doing' && cur.claimed_by) next.status = 'todo';
+      // A released claim goes back to the pool (otherwise its owner would still "hold" a doing task); a card whose PR is
+      // open and ready for review goes to review with it, where the PR is already waiting.
+      if (fields.status === undefined && cur.status === 'doing' && cur.claimed_by) {
+        releasedToReview = !!opts.claim.prReady && cardPr(cur.pr) === opts.claim.prReady;
+        next.status = releasedToReview ? 'review' : 'todo';
+      }
     } else if (holder && holder !== actor && cur.claimed_by) {
       opts.warnings?.push(`task is claimed by ${cur.claimed_by} since ${cur.claimed_at}`);
     }
@@ -853,8 +875,10 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       (next as any).__present = [...new Set([...(next as any).__present, 'now', 'now_by', 'now_at', 'now_lint'])];
     }
     applyPush(cur, next, actor, opts);
-    const startsRun = next.status === 'doing' && cur.status !== 'doing'
-      || opts.claim?.op === 'claim' && (holder !== opts.claim.who || !cur.run_id);
+    // A claim (or move to doing) naming the card's current run continues that run: the runner taking its card back.
+    const continuesRun = !!opts.run && opts.run === cur.run_id;
+    const startsRun = !continuesRun && (next.status === 'doing' && cur.status !== 'doing'
+      || opts.claim?.op === 'claim' && (holder !== opts.claim.who || !cur.run_id));
     if (startsRun) {
       next.run_id = randomUUID();
       next.attempt = String(Number(cur.attempt || 0) + 1);
@@ -885,7 +909,9 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     else if (fields.pr_summary !== undefined && fields.pr_summary !== cur.pr_summary && parseContext(next.body)) next.body = applyContext(next.body, {}, fields.pr_summary);
     if (next.status === 'blocked-on-user' && !next.needs_user?.trim() && opts.context?.do) next.needs_user = opts.context.do;
     if (opts.appendNote?.trim()) next.body = appendNote(next.body, `${isoLocal(opts.now).slice(0, 16).replace('T', ' ')} ${actor}: ${opts.appendNote.trim()}`);
-    if (opts.appendBlock) next.body = fitBlock(next, opts.appendBlock);
+    // The block goes in whole first; older notes move to the archive before any of its lines is dropped (fitBlock).
+    const block = opts.appendBlock ? blockOf(opts.appendBlock) : null;
+    if (block) next.body = withBlock(next.body, block, block.lines);
     // A client renaming the task without new translations: drop the stale ones, so the new title shows everywhere.
     if (fields.title !== undefined && fields.title !== cur.title)
       for (const k of I18N_ONLY) if (fields[k] === undefined && (next as any)[k]) { (next as any)[k] = ''; (next as any).__present = [...(next as any).__present, k]; }
@@ -897,12 +923,17 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // Notes that would push the file past the limit move to the notes archive, so status, claim, result and note writes
     // never get stuck on a long-lived task. Only a whole-body replace can still be refused as too big.
     assertNoForgedUserNote(actor, cur.body, next.body); // before notes move to the archive: judge what this write adds
-    const archive = opts.specFields ? null : compactNotes(root, next); // a spec-field write leaves the body as it is
+    const archive = opts.specFields ? null : compactNotes(root, next, block ? blockText(block, block.lines).length : 0); // a spec-field write leaves the body as it is
+    if (block) {
+      const blockOnly = !Object.keys(fields).length && !opts.claim && opts.body === undefined && !opts.context && !opts.appendNote?.trim();
+      fitBlock(next, block, blockOnly, opts.warnings);
+    }
     validateOrThrow(next, root, cur.touches_actual || cur.touches_sha ? sizeOf(cur) : cur.bytes, typeof opts.body === 'string');
     // Entering review/blocked-on-user (or writing a new context) needs the context block; exempt writers skip the check.
     // Same-status edits that replace the body or change the PR fields are re-checked too.
     const touchesCtx = typeof opts.body === 'string' || fields.pr !== undefined || fields.pr_summary !== undefined;
-    if (((next.status !== cur.status || touchesCtx) && !contextExempt(actor, opts.exempt)) || opts.context) {
+    // A release that returns its card to review skips the context rule: a release must always clear the claim.
+    if (((next.status !== cur.status || touchesCtx) && !contextExempt(actor, opts.exempt) && !releasedToReview) || opts.context) {
       const ce = contextErrors(next);
       if (ce.length) throw new HttpError(400, ce.join('; '), { rule: 'context' });
     }
@@ -973,13 +1004,27 @@ function describeChanges(cur: Task, next: Task, fields: Record<string, string>, 
 const WRITE_LIMIT = MAX_TASK_BYTES * 2;
 
 /** Append a fenced diagnostic block to the CURRENT body, dropping oldest lines so the task stays writable. */
-function fitBlock(t: Task, block: { heading: string; lines: string[] }): string {
-  const heading = String(block.heading).replace(/[\r\n]+/g, ' ').slice(0, 120);
-  let lines = (Array.isArray(block.lines) ? block.lines : []).map((l) => String(l).replace(/```/g, "'''").slice(0, 300)).slice(-40);
-  const build = (ls: string[]) => `${t.body.replace(/\s+$/, '')}\n\n## ${heading}\n\`\`\`\n${ls.join('\n') || '(no log output)'}\n\`\`\`\n`;
-  while (lines.length && sizeOf({ ...t, body: build(lines) }) > WRITE_LIMIT) lines = lines.slice(1);
-  const out = build(lines);
-  return sizeOf({ ...t, body: out }) > WRITE_LIMIT ? t.body : out;
+interface Block { heading: string; lines: string[] }
+function blockOf(block: Block): Block {
+  return { heading: String(block.heading).replace(/[\r\n]+/g, ' ').slice(0, 120),
+    lines: (Array.isArray(block.lines) ? block.lines : []).map((l) => String(l).replace(/```/g, "'''").slice(0, 300)).slice(-40) };
+}
+const blockText = (b: Block, lines: string[]) => `\n\n## ${b.heading}\n\`\`\`\n${lines.join('\n') || '(no log output)'}\n\`\`\`\n`;
+const withBlock = (body: string, b: Block, lines: string[]) => `${body.replace(/\s+$/, '')}${blockText(b, lines)}`;
+/** Fit an appended block (already in t.body, whole, at its end) into the write limit, after older notes moved to the
+ *  archive: its oldest lines go first. When not one line fits, a write that is only the block is refused (413, with the
+ *  reason); any other write lands without the block, with a warning. */
+function fitBlock(t: Task, b: Block, blockOnly: boolean, warnings?: string[]): void {
+  if (sizeOf(t) <= WRITE_LIMIT) return;
+  const base = t.body.slice(0, t.body.length - blockText(b, b.lines).length);
+  let lines = b.lines;
+  while (lines.length && sizeOf({ ...t, body: withBlock(base, b, lines) }) > WRITE_LIMIT) lines = lines.slice(1);
+  const fits = sizeOf({ ...t, body: withBlock(base, b, lines) }) <= WRITE_LIMIT;
+  if (fits && (lines.length || !b.lines.length)) { t.body = withBlock(base, b, lines); return; }
+  const why = `the card is ${sizeOf({ ...t, body: base })} bytes with its older notes archived; the limit is ${WRITE_LIMIT}`;
+  if (blockOnly) throw new HttpError(413, `no room for the block "${b.heading}" on the card: ${why}`, { rule: 'block-fit' });
+  t.body = base;
+  warnings?.push(`block "${b.heading}" not added: ${why}`);
 }
 
 /** Note lines written as the human ("- YYYY-MM-DD HH:MM user: …"): a reader takes them as the user's own words, so only
@@ -1006,12 +1051,13 @@ function assertNoForgedUserNote(actor: string, before: string, after: string): v
 export function appendNote(body: string, line: string): string {
   const b = body.replace(/\s+$/, '');
   const clean = line.replace(/\r?\n/g, ' ').slice(0, 500);
-  const m = /(^|\n)## Notes[ \t]*\n([\s\S]*?)(?=\n## |$)/.exec(b);
+  // A CRLF body (a whole-body write may bring one) has the same one Notes section: never a second one at the end.
+  const m = /(^|\r?\n)## Notes[ \t]*\r?\n([\s\S]*?)(?=\r?\n## |$)/.exec(b);
   if (!m) return `${b}\n\n## Notes\n- ${clean}\n`;
   const end = m.index + m[0].length;
   const section = b.slice(0, end).replace(/\s+$/, '');
   const rest = b.slice(end);
-  return `${section}\n- ${clean}${rest ? `\n${rest.replace(/^\n+/, '\n')}` : ''}\n`;
+  return `${section}\n- ${clean}${rest ? `\n${rest.replace(/^[\r\n]+/, '\n')}` : ''}\n`;
 }
 
 /** The title's own slug (cut to 40 characters; cut=false: whole), '' when it has no a-z0-9 (a title in another script). */

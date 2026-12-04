@@ -131,3 +131,16 @@ test('CLI flags and environment carry server-issued identity to outcomes and fal
     const got = await (await fetch(s.url + card)).json(); assert.equal(got.outcomes.length, 2); assert.equal(got.outcomes.at(-1).run_id, run.run_id); assert.equal(got.outcomes.at(-1).attempt, 2);
   } finally { await s.stop(); cleanup(); }
 });
+
+test('CLI: the runner run id in the environment belongs to its own card only; an outcome for another card does not carry it', async () => {
+  const { root, cleanup } = tempRepo([task()]); const s = await serve(root);
+  const cli = (env: Record<string, string>, ...args: string[]) => execFileSync(process.execPath, [path.resolve('bin/dasks-outcome'), ...args], { encoding: 'utf8', env: { ...process.env, DASKS_URL: s.url, DASKS_RUN_ID: '', DASKS_RUN_CARD: '', DASKS_ATTEMPT: '', ...env } });
+  try {
+    const run = await (await s.post(card + '/claim', { who: 'sync' })).json(); assert.ok(run.run_id);
+    // The agent works for beta.t-other's run and reports on beta.t-smpl: that run id is not this card's.
+    cli({ DASKS_RUN_ID: 'run-of-another-card', DASKS_RUN_CARD: 'beta.t-other' }, 'outcome', 'beta.t-smpl', 'needs-review', '--note', 'other card', '--evidence', 'RESULT.md');
+    const got = await (await fetch(s.url + card)).json();
+    assert.equal(got.outcomes.length, 1);
+    assert.notEqual(got.outcomes[0].run_id, 'run-of-another-card');
+  } finally { await s.stop(); cleanup(); }
+});

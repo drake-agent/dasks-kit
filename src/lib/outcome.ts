@@ -7,6 +7,7 @@ import { cardOwner, isClosedStatus, type Task, type Status } from './schema.ts';
 import { parseContext } from './collab.ts';
 import { askLive, planAsk, readAsks } from './asks.ts';
 import { parkNote, parkRoute } from './park.ts';
+import { hasKeyShape } from './secret-shapes.ts';
 import { buildStage, handsOffNote, handsOffOn, personOnly } from './hands-off.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
@@ -32,14 +33,14 @@ interface Route { kind: 'reviewer' | 'fix' | 'retry' | 'failed-terminal' | 'need
 // credential: they are stored on the board and shown to other agents.
 const LINES_MAX = 12, LINE_MAX = 240;
 const TOKEN_LIKE: RegExp[] = [
-  /\bgh[pousr]_[A-Za-z0-9]{20,}/, /\bgithub_pat_[A-Za-z0-9_]{20,}/, /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/, /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, /\bAIza[0-9A-Za-z_-]{30,}/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  // the shared vendor shapes (secret-shapes.ts) are checked first; these are outcome lines' own looser rules
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
   /\b(?:bearer|token|secret|password|passwd|api[_-]?key|access[_-]?key)\s*[:=]\s*\S{8,}/i, /\bbearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
   // Opaque runs with upper, lower and digits (base64-ish keys, `+` included). Slashes, dots and hyphens split a run, so paths such as
   // data/job-outcomes/2026-10-18/RESULT.md and hyphenated ids pass; lowercase hex such as a git SHA is not one either.
   /(?=[A-Za-z0-9_+]*[A-Z])(?=[A-Za-z0-9_+]*[a-z])(?=[A-Za-z0-9_+]*\d)[A-Za-z0-9_+]{32,}/,
 ];
-export function looksLikeToken(text: string): boolean { return TOKEN_LIKE.some((re) => re.test(text)); }
+export function looksLikeToken(text: string): boolean { return hasKeyShape(text) || TOKEN_LIKE.some((re) => re.test(text)); }
 export function parseLines(value: unknown, field: string): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > LINES_MAX) throw new HttpError(400, `${field} must be an array of at most ${LINES_MAX} lines`);

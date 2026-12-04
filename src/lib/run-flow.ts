@@ -16,7 +16,7 @@ import { REVIEW_PASSES } from './review-runs.ts';
 import { supervise, worktreeStamp, type Supervised } from './supervise.ts';
 import { humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { closeRepoView, openRepoView, repoSource, specLoop, TOOL_NAME as SPEC_TOOL_NAME, type AgentRun } from './spec-flow.ts';
-import { originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
+import { keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
 import { SPEC_RETRIES, type SpecPicked } from './runner.ts';
 import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
@@ -57,7 +57,45 @@ export interface FlowEnv {
   codemap?: (repo: string) => MapView | null;
   /** How often a build, review or fix phase posts the card's live window (ms; unset or 0 = never). */
   liveMs?: number;
+  /** True once the board refused a write of this run (`runId`) as stale (409 stale-run): another run owns the card. */
+  fenced?: (card: string, runId: string) => boolean;
 }
+
+/** The card a board route writes to (/api/tasks/<id>, or anything under it), '' for none. */
+export function routeCard(route: string): string {
+  const m = /^\/api\/tasks\/([^/?#]+)(?:[/?#]|$)/.exec(route);
+  try { return m ? decodeURIComponent(m[1]) : ''; } catch { return ''; }
+}
+
+/** The environment that tells an agent (and `dask`, the MCP client) which run it works for: its card writes send
+ *  X-Dasks-Run with it (docs/api.md "Run fencing"). Empty when the claim named no run. */
+export const runEnv = (card: string, runId: string): Record<string, string> => (runId ? { DASKS_RUN_ID: runId, DASKS_RUN_CARD: card } : {});
+
+export const FENCED = 'fenced: another run claimed the card';
+/** A run the board fenced off stops here: nothing more is pushed or handed back, and the attempt does not count. */
+async function fencedStop(env: FlowEnv, card: string, r: RunRecord): Promise<boolean> {
+  if (!r.run_id || !env.fenced?.(card, r.run_id)) return false;
+  await settle(env, card, r, FENCED, false);
+  return true;
+}
+
+/** Whether this run still owns the card: 'lost' when it is fenced off already, or the board names another run (or none:
+ *  an attempt reset ended it); with `holder`, also when the card is no longer claimed by this runner (a release keeps the
+ *  run_id). 'unknown' when the board cannot be reached. */
+async function runOwner(env: FlowEnv, card: string, r: RunRecord, holder = false): Promise<'held' | 'lost' | 'unknown'> {
+  if (!r.run_id) return 'held';
+  if (env.fenced?.(card, r.run_id)) return 'lost';
+  const now = await env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`).catch(() => null);
+  if (!now) return 'unknown';
+  if ((now.run_id ?? '') !== r.run_id) return 'lost';
+  return holder && env.actor && (now.claimed_by ?? '') !== env.actor ? 'lost' : 'held';
+}
+/** Runs whose work must stay on this Mac whatever settle's own board read says: the pre-push check found the card lost,
+ *  or could not ask. */
+const keepLocalOnly = new WeakSet<RunRecord>();
+
+/** Runs whose changed worktree could not be set aside: settle leaves it in place rather than delete the files. */
+const keepWorktree = new WeakSet<RunRecord>();
 
 const TOOL_NAME: Record<Tool, string> = { claude: 'Claude', codex: 'Codex' };
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
@@ -104,9 +142,13 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'releasing', pending: { reason, count } }); });
   if (r.saved === undefined && r.kind !== 'spec' && r.repo && r.base) {
     // A run that lost the card (a runner back from the dead, say) leaves the branch to the run that holds it now.
-    const now = await env.api('GET', `/api/tasks/${card}?log=0`).catch(() => null);
-    const lost = now?.run_id && r.run_id && now.run_id !== r.run_id;
-    r.saved = lost ? '' : await saveWork({ repo: r.repo, dir: r.dir, branch: r.branch, base: r.base, card, machine: r.machine, reason, gitleaks: env.which('gitleaks') });
+    const lost = keepLocalOnly.has(r) || await runOwner(env, card, r) === 'lost';
+    // Its uncommitted files still stay on this Mac, set aside, so removing the worktree below cannot delete them; a
+    // worktree that could not be set aside is left where it is.
+    let kept = { note: '', safe: true };
+    if (lost) kept = await keepLocal(r.repo, r.dir, r.machine);
+    if (!kept.safe) keepWorktree.add(r);
+    r.saved = lost ? kept.note : await saveWork({ repo: r.repo, dir: r.dir, branch: r.branch, base: r.base, card, machine: r.machine, reason, gitleaks: env.which('gitleaks') });
     const saved = r.saved;
     env.update((s) => { if (s.running[card]) s.running[card].saved = saved; });
     if (saved) env.log(`${card}: ${saved}`);
@@ -129,7 +171,7 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   }
   // Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
   if (r.kind === 'spec') { if (r.dir) closeRepoView(r.repo, r.dir); }
-  else if (r.repo && r.dir) {
+  else if (r.repo && r.dir && !keepWorktree.has(r)) {
     removeWorktree(r.repo, r.dir);
     if (r.base && commitsAfter(r.repo, r.base, r.branch) === 0) gitOk(r.repo, 'branch', '-D', r.branch);
   }
@@ -266,7 +308,7 @@ export async function recordReview(env: FlowEnv, card: string, r: RunRecord, pas
 async function phase(env: FlowEnv, card: string, r: RunRecord, cfg: RunnerConfig, tool: Tool, cmd: { cmd: string; args: string[] }, logFile: string) {
   const agent = supervise({
     cmd: cmd.cmd, args: cmd.args, cwd: r.dir, logFile, cardStart: Date.parse(r.since), limits: cfg, tickMs: env.tickMs, graceMs: env.graceMs,
-    env: { ...process.env, ...env.agentEnv, DASK_TOOL: tool, DASK_SESSION: 'runner' },
+    env: { ...process.env, ...env.agentEnv, ...runEnv(card, r.run_id), DASK_TOOL: tool, DASK_SESSION: 'runner' },
     onStart: (pid) => env.update((s) => { if (s.running[card]) s.running[card].pid = pid; }),
     activity: () => worktreeStamp(r.dir), activityMs: env.activityMs,
     onKept: (idle) => env.log(`${card}: past ${cfg.timeout_min} min and still writing (last change ${Math.floor(idle)} min ago): kept until ${cfg.idle_min} min without a change or ${cfg.max_min} min in all`),
@@ -323,6 +365,7 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
     const prompt = pass === 1 ? reviewPrompt(card, r.base, tool) : recheckPrompt(card, r.base, tool, previous, since);
     const rlog = logFile.replace(/\.log$/, `.review-${pass}.log`);
     const run = await phase(env, card, r, cfg, reviewer, agentCommand(reviewer, 'review', { model: cfg.model, prompt, dir: r.dir, session: randomUUID() }), rlog);
+    if (await fencedStop(env, card, r)) return null;
     if (run.stopped) { await settle(env, card, r, env.stopping() ? 'the runner was stopped' : `timeout during the review: ${run.stopped}`, !env.stopping()); return null; }
     const read = readCodeReview(run.text);
     if (run.code !== 0 && !read.findings.length && !read.verdict) {
@@ -339,6 +382,7 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
     out.note = notes.join('; ');
     env.log(`${card}: ${out.note}`);
     await recordReview(env, card, r, pass, tool, reviewer, cfg.model, run.text, bad.length, read.followUps.length, read.clean);
+    if (await fencedStop(env, card, r)) return null; // the review write was fenced: no fix agent for a card we lost
     if (read.clean) return { ...out, open: [] };
     const left = bad.length ? bad : ['the reviewer did not say clean and listed nothing that blocks'];
     if (pass === REVIEW_PASSES) return { ...out, open: left, blocked: true };
@@ -348,6 +392,7 @@ async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: Runner
     save({ phase: 'fixing' });
     const before = commitsAfter(r.repo, r.start_sha, r.branch);
     const fx = await phase(env, card, r, cfg, tool, agentCommand(tool, 'fix', { model: cfg.model, prompt: fixPrompt(card, r.branch, bad), dir: r.dir, session, resume: true }), logFile.replace(/\.log$/, '.fix.log'));
+    if (await fencedStop(env, card, r)) return null;
     if (fx.stopped) { await settle(env, card, r, env.stopping() ? 'the runner was stopped' : `timeout during the fix pass: ${fx.stopped}`, !env.stopping()); return null; }
     out.fixTexts.push(fx.text);
     notes.push(`fix by ${TOOL_NAME[tool]} (exit ${fx.code}, ${commitsAfter(r.repo, r.start_sha, r.branch) - before} new commit(s))`);
@@ -407,7 +452,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
     await settle(env, card, r, `could not set up the worktree: ${e.message}`, false); return;
   }
 
-  const ds = spawnSync('python3', [path.join(env.kit, 'bin/dask'), 'start', card, '--no-copy', '--tool', tool], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env.agentEnv, DASK_SESSION: 'runner' } });
+  const ds = spawnSync('python3', [path.join(env.kit, 'bin/dask'), 'start', card, '--no-copy', '--tool', tool], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env.agentEnv, ...runEnv(card, r.run_id), DASK_SESSION: 'runner' } });
   if (ds.status !== 0) {
     const why = `dask start failed: ${oneLine(ds.stderr || String(ds.error), 300)}`;
     fs.appendFileSync(logFile, why + '\n');
@@ -433,6 +478,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   const newCommits = commitsAfter(repo, r.start_sha, branch);
   env.log(`${card}: ${tool} ended (exit ${build.code}${build.stopped ? `, stopped: ${build.stopped}` : ''}); ${newCommits} new commit(s); ${result || 'no RESULT line'}`);
 
+  if (await fencedStop(env, card, r)) return;
   if (env.stopping() && build.stopped) { await settle(env, card, r, 'the runner was stopped', false); return; }
   const verdict = attemptVerdict({ code: build.code, stopped: build.stopped, result, newCommits, raw: build.raw });
   if (!verdict.ok) {
@@ -450,6 +496,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
 
   const rv = await reviewStage(env, card, r, cfg, tool, session, logFile, save);
   if (!rv) return;
+  if (await fencedStop(env, card, r)) return;
   humanSteps = mergeHumanSteps([...humanSteps, ...rv.fixTexts.flatMap(humanStepsOf)]);
   if (env.stopping()) { await settle(env, card, r, 'the runner was stopped', false); return; }
 
@@ -462,6 +509,13 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
   const scan = spawnSync(gl, ['git', '--no-banner', '--redact', '--log-opts', `${r.base}..${branch} ${MERGE_DIFFS}`, dir], { encoding: 'utf8', timeout: 180_000 });
   // An exit 0 counts only with a scan that read the commits (scannedClean): gitleaks also exits 0 when its git log fails.
   if (scan.status !== 0 || !scannedClean(`${scan.stdout ?? ''}\n${scan.stderr ?? ''}`)) { await settle(env, card, r, 'gitleaks flagged the new commits (or failed); nothing was pushed', true); return; }
+  // The scan made no board request: another run may have claimed the card meanwhile. Ask before the branch or PR moves.
+  const owner = await runOwner(env, card, r, true);
+  if (owner !== 'held') {
+    keepLocalOnly.add(r);
+    await settle(env, card, r, owner === 'lost' ? FENCED : 'could not confirm with the board that this run still holds the card; nothing was pushed', false); return;
+  }
+  if (env.stopping()) { await settle(env, card, r, 'the runner was stopped', false); return; }
   let pr = '';
   try {
     git(dir, 'push', '-u', 'origin', `refs/heads/${branch}:refs/heads/${branch}`);

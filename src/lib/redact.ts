@@ -1,5 +1,6 @@
 // The credential redactor: every case in contract/secret-redaction/vectors.json must pass (test/redact.test.ts). The
 // comments below explain the rules that are less obvious than a plain line-by-line regex pass.
+import { keyShapesGlobal } from './secret-shapes.ts';
 
 const PEM_LABEL = String.raw`[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`;
 const PEM = new RegExp(String.raw`-----BEGIN ${PEM_LABEL}.*?(?:-----END ${PEM_LABEL}|$)`, 'gs');
@@ -19,16 +20,8 @@ const KV = new RegExp(String.raw`(?<![\w-])(["']?[\w-]*?${KEYWORD}\b(?:\\?["'])?
 // quadratic; the kept group is the same text either way.
 const URL_CRED = /([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/)[^/\s:@]*:[^/\s@]+@/g;
 const URL_PCT = /([a-z][a-z0-9+.-]{0,31}%3a%2f%2f)(?:%(?!3a|40|2f)[0-9a-f]{2}|[^\s/@%&?=#])*%3a(?:%(?!40|2f)[0-9a-f]{2}|[^\s/@%&?=#])+(?=%40)/gi;
-const SHAPES = [
-  // Vendor key shapes: GitHub, OpenAI / Anthropic (sk-), xAI, Stripe, GitLab, npm, Hugging Face, Groq, Slack, AWS, JWT,
-  // Google, Dasks agent tokens, PEM private keys.
-  /gh[pousr]_[A-Za-z0-9_]{20,}/g, /github_pat_[A-Za-z0-9_]{20,}/g, /(?<![A-Za-z0-9.-])sk-[A-Za-z0-9_-]{20,}/g,
-  /(?<![A-Za-z0-9.-])xai-[A-Za-z0-9_-]{16,}/g, /(?<![A-Za-z0-9])[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/g,
-  /(?<![A-Za-z0-9.-])glpat-[A-Za-z0-9_-]{20,}/g, /(?<![A-Za-z0-9])npm_[A-Za-z0-9]{36}/g, /(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}/g,
-  /(?<![A-Za-z0-9])gsk_[A-Za-z0-9]{40,}/g,
-  /xox[abpr]-[A-Za-z0-9-]{10,}/g, /AKIA[0-9A-Z]{16}/g, /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,
-  /AIza[0-9A-Za-z_-]{30,}/g, /dsk_[0-9a-f]{8}_[A-Za-z0-9_-]{20,}/gi, new RegExp(`-----BEGIN ${PEM_LABEL}`, 'g'),
-];
+// Vendor key shapes: the shared list (secret-shapes.ts).
+const SHAPES = keyShapesGlobal();
 // A plain `\b(?=[…]*\d)(?=[…]*[A-Z])[…]{32,}={0,2}` re-scans the run from every word start inside it
 // (quadratic on `a-a-a-…`). Same matches: take the run from its first word start, then test digit and uppercase on it
 // (a later start inside the run is a suffix, which cannot hold a digit or uppercase letter the whole run lacks).
