@@ -1,5 +1,5 @@
 // Board read bench: builds a throwaway board (scripts/bench-board.ts), starts a server on it, and times the read routes.
-// One JSON line per route, over --n samples each: warm (the same board again) and right after a write (a note on one card
+// One JSON line per route (bytes: the reply as decoded JSON), over --n samples each: warm (the same board again) and right after a write (a note on one card
 // before each sample), as min, median and max ms. Then the write itself.
 // Usage: node scripts/board-read-bench.ts [--cards 2000] [--n 7] [--store git|sqlite] [--code <checkout>] [paths...]
 //   --code  run another checkout's server (an older release, for a before/after) on the same board; default this one.
@@ -55,7 +55,7 @@ try {
     await get(p);
     for (let i = 0; i < n; i++) { const a = performance.now(); bytes = await get(p); warm.push(performance.now() - a); }
     for (let i = 0; i < n; i++) { await write(w++); const a = performance.now(); await get(p); after.push(performance.now() - a); }
-    console.log(JSON.stringify({ store, cards, path: p, warm: stats(warm), after_write: stats(after), gz_bytes: bytes }));
+    console.log(JSON.stringify({ store, cards, path: p, warm: stats(warm), after_write: stats(after), bytes }));
   }
   const wt: number[] = [];
   for (let i = 0; i < n; i++) { const a = performance.now(); await write(w++); wt.push(performance.now() - a); }

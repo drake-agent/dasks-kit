@@ -150,7 +150,8 @@ async function sendReply(req: http.IncomingMessage, res: http.ServerResponse, ge
     const body = await (r0.gz ??= boardGzip(r0.json).catch((e) => { r0.gz = null; throw e; }));
     reply = get();
     if (reply === r0 || reply.json === r0.json) { res.writeHead(200, head); return res.end(body); }
-    if (tries >= 2) return send(res, 200, reply.json);
+    // the reply built just now, sent plain: another gzip could again be overtaken by a write
+    if (tries >= 2) { const { 'Content-Encoding': _gz, ...plain } = head; res.writeHead(200, plain); return res.end(reply.json); }
   }
 }
 let digestCache: { key: string; text: string } | null = null;
@@ -913,11 +914,13 @@ function getTasks(req: http.IncomingMessage, res: http.ServerResponse, q: URLSea
     return res.end();
   }
   res.setHeader('ETag', etag);
-  // A whole list (no limit) is built and gzipped once per read key and query, in the reply cache /api/board uses.
+  // A whole list (no limit) is built and gzipped once per read key and query, in the reply cache /api/board uses. Only
+  // the unfiltered list builds every served card; a filtered one uses that build when it is current, else only its own.
   if (opts.limit === null) {
+    const all = !['status', 'lane', 'goal', 'milestone', 'kind', 'owner'].some((k) => q.get(k));
     return sendReply(req, res, () => cachedReply(`tasks?${q.toString()}`, () => `${readKey()}|${q.toString()}`, Infinity, () => {
-      const cards = servedCards();
-      return JSON.stringify(filterTaskList(board.tasks, q).map((t) => projectTask(servedCard(t, cards), opts.fields)));
+      const cards = all ? servedCards() : servedCache?.key === readKey() ? servedCache.cards : null;
+      return JSON.stringify(filterTaskList(board.tasks, q).map((t) => projectTask(cards?.get(t) ?? publicTask(t), opts.fields)));
     }));
   }
   const { page, next } = pageTasks(filterTaskList(board.tasks, q), opts.limit, opts.cursor);

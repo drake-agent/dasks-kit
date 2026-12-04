@@ -91,6 +91,44 @@ test('/api/tasks: a gzip held past a write is never sent older than that write',
   } finally { await s.stop(); cleanup(); }
 });
 
+test('/api/tasks under a stream of writes during its gzip: the reply sent is never older than a write finished before it', async () => {
+  const { root, cleanup } = tempRepo([task({ id: 'beta.t-one', title: 'v0' })]);
+  const s = await serve(root, { DASKS_TEST_BOARD_GZIP_DELAY_MS: '600' });
+  try {
+    await get(`${s.url}/api/tasks`);
+    const done: { title: string; at: number }[] = [];
+    let heldAt = 0;
+    const held = get(`${s.url}/api/tasks`, { 'Accept-Encoding': 'gzip' }).then((r) => { heldAt = Date.now(); return r; });
+    // writes keep landing while each gzip runs, until the reply is out (retries, then the plain fallback)
+    for (let i = 1; !heldAt && i < 60; i++) {
+      const w = await s.post('/api/tasks/beta.t-one', { title: `v${i}` });
+      assert.equal(w.status, 200, await w.text());
+      done.push({ title: `v${i}`, at: Date.now() });
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const late = await held;
+    const sent = Number(String((json(late) as any[])[0].title).slice(1));
+    const newestBefore = Math.max(0, ...done.filter((d) => d.at < heldAt).map((d) => Number(d.title.slice(1))));
+    assert.ok(sent >= newestBefore, `the reply carries v${sent}, but v${newestBefore} was written before it was sent`);
+  } finally { await s.stop(); cleanup(); }
+});
+
+test('a filtered whole list after a write builds only its own cards (review pass 1)', async () => {
+  const { root, cleanup } = tempRepo([task({ id: 'beta.t-one' }), task({ id: 'gamma.t-two', status: 'review', pr: PR } as any)]);
+  const s = await serve(root);
+  try {
+    const w = await s.post('/api/tasks/beta.t-one', { title: 'renamed' });
+    assert.equal(w.status, 200, await w.text());
+    const parses = async () => (await (await fetch(`${s.url}/api/health`)).json()).reload.task_parses;
+    const before = await parses();
+    const list = json(await get(`${s.url}/api/tasks?goal=gamma`)) as any[];
+    assert.deepEqual(list.map((t) => t.id), ['gamma.t-two']);
+    assert.ok(list[0].decision_request, 'the served card as before');
+    assert.equal(await parses(), before, 'a read parses no card');
+    assert.equal((json(await get(`${s.url}/api/tasks?goal=beta`)) as any[])[0].title, 'renamed');
+  } finally { await s.stop(); cleanup(); }
+});
+
 test('large replies (gzipped off the main thread) unzip to the plain reply; small ones stay in place', async () => {
   const { root, cleanup } = tempRepo(benchTasks(150, new Date()).map((t) => ({ ...t, goal: 'beta', id: t.id.replace(/^[a-z]+\./, 'beta.'), milestone: 'beta.m1', file: t.file.replace(/tasks\/[a-z]+\//, 'tasks/beta/'), depends_on: '' })));
   const s = await serve(root);
@@ -158,9 +196,15 @@ test('parseFlatYaml answers only what YAML.parse answers (or leaves the text to 
       let want: unknown; try { want = YAML.parse(text); } catch { want = 'throws'; }
       if (flat !== null) assert.deepEqual(flat, want, JSON.stringify(text));
     }
+  // whitespace other than ASCII spaces at either end is part of the value (review pass 1): never trimmed away
+  for (const v of ['\u3000"quoted"', 'a\u3000', '\u00a0a', 'a\u2003', '\u205fx']) {
+    const fm = /^---\n([\s\S]*?)\n---\n/.exec(serializeTask(task({ result: v })))![1];
+    assert.equal(YAML.parse(fm).result, v, JSON.stringify(v));
+    assert.equal((parseFlatYaml(fm) ?? YAML.parse(fm)).result, v, JSON.stringify(v));
+  }
   for (const text of ['k: 1\nk: 2', 'null: x', '1: x', '__proto__: x', 'k: v\n  more', 'k:\n  - a', 'k: v\r', '# c\nk: v', 'k: v\n\nj: w', 'k:v']) assert.equal(parseFlatYaml(text), null, JSON.stringify(text));
   // a deterministic sweep of short tricky values in every form a value line takes
-  const atoms = ['a', '0', '1', '.', '-', '+', ':', ' ', '#', '"', "'", '\\', '[', '{', ',', '&', '*', '!', '|', '>', '%', '@', '?', 'e', 'x', 'o', 'true', 'null', '~', 'inf', '한'];
+  const atoms = ['a', '0', '1', '.', '-', '+', ':', ' ', '#', '"', "'", '\\', '[', '{', ',', '&', '*', '!', '|', '>', '%', '@', '?', 'e', 'x', 'o', 'true', 'null', '~', 'inf', 'ü', '\u4e2d'];
   let seed = 7; const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
   for (let i = 0; i < 20000; i++) {
     let v = ''; for (let j = Math.floor(rnd() * 5); j > 0; j--) v += atoms[Math.floor(rnd() * atoms.length)];
