@@ -9,6 +9,7 @@ import { gitCommonDir, GIT_BOUND, gitTimeoutNamed, HttpError, readTask, updateTa
 import { parseFrontmatter, taskFromParsed } from './load.ts';
 import { familyFor, TASK_ID_RE, type Family, type SpecReview, type SpecState, type Task } from './schema.ts';
 import { readActivity } from './collab.ts';
+import { retryAllowed } from './outcome.ts';
 import { checkCard } from './contract.ts';
 import { blockNoteError } from './check.ts';
 import { currentSpecVersion, isoNow, readSpecUnlocked, sectionOf, SECTIONS, specPaths, type SpecView } from './specs.ts';
@@ -345,8 +346,16 @@ export function reworkDone(t: Task, specState: unknown): { lane: 'none'; next_ow
 }
 /** One task write of server-only spec fields (body untouched; the activity entry says what changed), plus the
  *  spec-rework lane exit when the state turns ready. */
-const write = (root: string, id: string, t: Task, f: SpecFields, actor: string, action: string, now?: Date) =>
-  updateTask(root, id, reworkDone(t, f.spec_state) ?? {}, actor, { specFields: f, action, now, warnings: [] });
+const write = (root: string, id: string, t: Task, f: SpecFields, actor: string, action: string, now?: Date) => {
+  const lane = reworkDone(t, f.spec_state);
+  return updateTask(root, id, lane ?? {}, actor, { specFields: f, action, now, warnings: [], ...(lane ? reworkReset(root, t) : {}) });
+};
+/** The reset of a capped card that leaves spec-rework on a ready spec: its retry caps held it, and the rewritten spec is
+ *  the fix they waited for, so a new reset epoch starts (attempts and failed runs count from 0). A live claim (a spec run
+ *  holding the card) is kept. {} for a card that is not capped. */
+export function reworkReset(root: string, t: Task): { resetAttempts?: { reason: string; keepClaim: boolean } } {
+  return retryAllowed(root, t) ? {} : { resetAttempts: { reason: 'the spec was rewritten ready after the retry cap: a new reset epoch', keepClaim: !!t.claimed_by } };
+}
 
 /** POST /spec/review {spec_version, verdict}: the text review of the current version, any size. */
 export function reviewSpec(root: string, id: string, body: Record<string, unknown>, actor: string, families: Record<string, string>, now = new Date(), gate: () => void = () => {}): Task {

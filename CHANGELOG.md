@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+**Runner**
+
+- A red main's fix card starts first: a card of kind `bug` whose title starts with `main is red:` goes before every
+  other ready card, past the PR-first limit, and the spec pass writes its spec first. See docs/runner.md.
+- Skipped runs park the card: a build that ends `RESULT: skipped <why>` with no commits gives the card back with no
+  attempt counted, and the runner leaves it alone until the card changes (status, body, a note, a new spec version).
+  Parks live in the runner state file; nothing new is stored on the board.
+- Rethink cards carry a `## Prior findings` section: every finding of the old card's stored review passes with its
+  file and line, claim and how it ended, the pass verdicts and the spec review. At most 12 findings and 900 bytes,
+  open findings first, secrets redacted.
+- The goal's todo limit no longer turns a rethink card into an idea when its first body line names a card of the goal.
+- A capped card sent back to its spec stage (lane `spec-rework`) starts a new reset epoch when its rewritten spec turns
+  ready, so it can be claimed again; before, it sat in the ready queue and every claim was refused (`409 retry-cap`).
+- A closed or merged PR of an earlier attempt is never used for the hand-back: the runner opens a new draft PR.
+
 ## 1.2.0 — 2026-11-25
 
 - Optional SQLite board store: with `store.mode` `sqlite` in `config.json` the board keeps its `data/` files as rows of

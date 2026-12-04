@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardRoot, configFile } from '../lib/config.ts';
 import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.mjs';
-import { cardTouches, countAllOpenPrs, emptyState, pickCards, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
+import { cardTouches, countAllOpenPrs, emptyState, isMainFix, parkKey, parkStatus, pickCards, readParkKey, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, handBack, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
 import { familyOf } from '../lib/spec-state.ts';
@@ -234,6 +234,7 @@ async function look(): Promise<void> {
   // The whole queue (open, unclaimed, deps done): ready specs are built, the rest may get a spec (runner.spec).
   const queue: any[] = (await env.api('GET', '/api/ready?all=1')).ready ?? [];
   const ready = queue.filter((r) => r.spec_state === 'ready');
+  const parked = await checkParks(env, new Set(queue.map((r) => String(r.id))));
   const tools = new Set<Tool>((['claude', 'codex'] as Tool[]).filter((t) => which(t)));
   const cands: Candidate[] = [];
   const titles = new Map<string, string>();
@@ -241,7 +242,8 @@ async function look(): Promise<void> {
     titles.set(r.id, r.title ?? '');
     const eligible = (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal);
     const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [] };
-    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches: eligible ? cardTouches(info.text) : [] });
+    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches: eligible ? cardTouches(info.text) : [],
+      ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}) });
   }
   const specQueue = cfg.spec ? queue.filter((r) => (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal)) : [];
   const held = await prFirst(cfg, [...cands, ...specQueue.map((r) => ({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, touches: [] }))], repos);
@@ -281,7 +283,7 @@ async function look(): Promise<void> {
     } catch { continue; }
     const failed = state.spec_failures?.[r.id];
     titles.set(r.id, r.title ?? '');
-    specCands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, reviewed, authorFamily, hash, failures: failed && failed.hash === hash ? failed.count : 0, milestone: r.milestone, version_target: r.version_target });
+    specCands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, reviewed, authorFamily, hash, failures: failed && failed.hash === hash ? failed.count : 0, milestone: r.milestone, version_target: r.version_target, ...(isMainFix(r) ? { main_fix: true } : {}) });
   }
   const after = loadState();
   const toolFamily = { claude: familyOf(`claude@${env.machine}`, families), codex: familyOf(`codex@${env.machine}`, families) };
@@ -293,6 +295,32 @@ async function look(): Promise<void> {
     const job = runSpecCard(senv, p, cfg, titles.get(p.card) ?? '').catch((e) => log(`${p.card}: spec run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
     working.set(p.card, job);
   }
+}
+
+/** Parked cards (a run that ended `RESULT: skipped`, src/lib/run-flow.ts parkSkipped) that are still unchanged, with
+ *  why. A card that changed is unparked and logged; a park the board could not key yet is keyed now; a keyed park whose
+ *  card left the open queue is dropped (it can only come back through a write, which is a change), and so is an unkeyed
+ *  one after a week. */
+async function checkParks(env: FlowEnv, open: Set<string>): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const parks = loadState().parked ?? {};
+  for (const [card, p] of Object.entries(parks)) {
+    // A park never keyed (the board was down) of a card that never came back (done elsewhere) goes after a week.
+    if (!open.has(card)) { if (p.key || !(Date.now() - Date.parse(p.at) < 7 * 86400_000)) update((s) => { delete s.parked?.[card]; }); else out.set(card, p.why); continue; }
+    let key: string | null;
+    if (!p.key) key = await readParkKey(env.api, card, p.at, [env.actor, `claude@${env.machine}`, `codex@${env.machine}`]);
+    else {
+      let task: any = null, spec: any = null;
+      try { task = await env.api('GET', `/api/tasks/${card}?log=0`); } catch { /* unread: stays parked */ }
+      try { spec = await env.api('GET', `/api/tasks/${card}/spec`); } catch (e: any) { if (e?.status !== 404) task = null; }
+      key = task ? parkKey(task, spec) : null;
+    }
+    const st = key === 'changed' ? 'changed' : parkStatus(p, key);
+    if (st === 'changed') { update((s) => { delete s.parked?.[card]; }); lastSkip.delete(card); log(`${card}: unparked: the card changed`); continue; }
+    if (st === 'pending' && key) update((s) => { if (s.parked?.[card]) s.parked[card].key = key!; });
+    out.set(card, p.why);
+  }
+  return out;
 }
 
 /** config.json `families` (actor or prefix* → model family), {} when absent or malformed (the board checks it). */

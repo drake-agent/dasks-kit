@@ -1,7 +1,8 @@
 // Rethink at the review limit (docs/runner.md "Rethink at the review limit"). A card whose code review is not clean
 // after its 2 passes is blocked with its draft PR; its passes stay used, so it can never be reviewed again. The runner
 // then files a rethink card: a new card id (so a fresh review budget) whose body carries `rethink: <old card>`, the open
-// findings and the old card's text, and asks to re-check the design and change the approach. A rethink card stopped at
+// findings, a `## Prior findings` section (every stored review finding of the old card and how it ended) and the old
+// card's text, and asks to re-check the design and change the approach. A rethink card stopped at
 // the limit gets its own rethink, up to `runner.rethinks` in one line of cards; past that the line waits for a human.
 // When a rethink card is done, a later look closes the old card's open PR with a comment (the branch is kept), cancels
 // the old card as superseded and points its dependents at the rethink card.
@@ -9,11 +10,17 @@ import { BoardError, type FlowEnv } from './run-flow.ts';
 import { depsOf } from './ready.ts';
 import { runBounded, why } from './proc.ts';
 import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
+import { readCodeReview } from './runner.ts';
+import { redact } from './redact.ts';
 
 const LINE = /^rethink:[ \t]*([a-z][a-z0-9]*\.t-[a-z0-9-]+)[ \t]*$/m;
 const SUFFIX = /-rethink-(\d+)$/;
 const BODY_BYTES = 2800;      // the rethink card's body: task files are kept small (MAX_TASK_BYTES)
+const PRIOR_EXTRA = 400;      // more body bytes when it has a ## Prior findings section (the old text gives up the rest)
 const FINDINGS_BYTES = 900;
+const PRIOR_BYTES = 900;      // the ## Prior findings section
+const PRIOR_LINES = 12;       // finding lines in it
+const PRIOR_CLAIM = 160;      // characters per claim
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
 /** The old card a card's `rethink: <id>` line names (a line of its own), or null. */
@@ -83,10 +90,54 @@ function fitBytes(s: string, n: number): string {
   return out + '…';
 }
 
+/** One line of reviewer text, safe to put in a card: secrets redacted, no control characters or line breaks (so it can
+ *  never make a line of its own, a heading or a `rethink:` line), at most `n` characters. */
+const clean = (s: string, n: number) => oneLine(redact(String(s ?? '')).replace(/[\u0000-\u001f\u007f`]+/g, ' '), n);
+
+interface Prior { id: string; loc: string; claim: string; verdict: 'open' | 'fixed' | 'follow-up' }
+
+/** The `## Prior findings` section of a rethink of `card`: every finding of its stored review rows (GET /review-runs
+ *  `passes`, oldest first) once, with its file:line, its claim and how it ended (fixed: a later pass said `Rn resolved`;
+ *  open: it still blocked at its last mention; follow-up: it never blocked), then each pass's verdict and the card's spec
+ *  review. At most PRIOR_BYTES: open findings are kept first, lines stay in board order. '' when no row has a finding. */
+export function priorFindings(card: string, passes: readonly { pass?: unknown; verdict?: unknown; head?: unknown; answer?: unknown }[],
+  task: { spec_review?: { spec_version?: unknown; verdict?: unknown; family?: unknown } | null } | null | undefined): string {
+  const found = new Map<string, Prior>();
+  const rows = passes.filter((r) => typeof r?.pass === 'number').slice().sort((a, b) => (a.pass as number) - (b.pass as number));
+  for (const r of rows) {
+    const text = String(r.answer ?? '');
+    for (const f of readCodeReview(text).findings) {
+      const line = f.line.split('\n')[0];
+      const id = /^(?:[-*]\s*)?(?:\*\*)?(R\d+)\b/.exec(line)?.[1] ?? `#${found.size + 1}`;
+      const rest = line.replace(/^(?:[-*]\s*)?(?:\*\*)?(?:R\d+\s+)?\[?P[0-3]\]?(?:\*\*)?(?:\s*\[[A-Za-z -]+\])*\s*[:\-–]?\s*/, '');
+      const loc = /^`?([^\s`]+:\d+)`?\s*/.exec(rest);
+      const claim = (loc ? rest.slice(loc[0].length) : rest).split(/\s+Expected:/)[0].replace(/[.\s]+$/, '');
+      const prev = found.get(id);
+      found.set(id, { id, loc: prev?.loc || (loc?.[1] ?? ''), claim: prev?.claim || claim, verdict: f.blocks ? 'open' : 'follow-up' });
+    }
+    for (const m of text.matchAll(/^\s*(?:[-*]\s*)?(?:\*\*)?(R\d+)(?:\*\*)?\s+resolved\b/gim)) { const hit = found.get(m[1]); if (hit) hit.verdict = 'fixed'; }
+  }
+  if (!found.size) return '';
+  const lines = [...found.values()].map((f) => ({ open: f.verdict === 'open', text: `- ${clean(f.id, 12)} ${f.loc ? `\`${clean(f.loc, 100)}\` ` : ''}${clean(f.claim, PRIOR_CLAIM)} — ${f.verdict}` }));
+  const verdicts = rows.map((r) => `${r.pass} ${clean(String(r.verdict ?? '?'), 10)}${/^[0-9a-f]{7,40}$/.test(String(r.head ?? '')) ? ` (${String(r.head).slice(0, 7)})` : ''}`).join(', ');
+  const sr = task?.spec_review;
+  const tail = [`review passes: ${verdicts}`, ...(sr && sr.verdict ? [`spec review: v${Number(sr.spec_version) || '?'} ${clean(String(sr.verdict), 10)}${sr.family ? ` (${clean(String(sr.family), 20)})` : ''}`] : [])];
+  const head = ['## Prior findings', `Review findings of ${card} and how each ended. Already answered: do not raise them again; do not repeat a fix that left one open.`];
+  let room = PRIOR_BYTES - Buffer.byteLength([...head, ...tail].join('\n')) - 80;
+  const keep = new Set<string>();
+  let n = 0;
+  for (const l of [...lines.filter((x) => x.open), ...lines.filter((x) => !x.open)]) {
+    const b = Buffer.byteLength(l.text) + 1;
+    if (n < PRIOR_LINES && b <= room) { keep.add(l.text); room -= b; n++; }
+  }
+  const left = lines.length - keep.size;
+  return [...head, ...lines.map((l) => l.text).filter((t) => keep.has(t)), ...(left ? [`- … ${left} more on the board (GET /api/tasks/${card}/review-runs)`] : []), ...tail].join('\n');
+}
+
 /** The new card's fields for POST /api/tasks. `old`: the board's task; `text`: its spec text, else its body. The body
  *  stays under BODY_BYTES (task files are kept small): the findings and the old text are cut to fit, and it says where
  *  the whole old card is. */
-export function rethinkCard(old: any, text: string, pr: string, open: string[], gen: number, max: number): Record<string, unknown> {
+export function rethinkCard(old: any, text: string, pr: string, open: string[], gen: number, max: number, prior = ''): Record<string, unknown> {
   const id = rethinkId(old.id, gen);
   const findings = fitBytes((open.length ? open.map((l) => `- ${oneLine(l.replace(/^\s*[-*]\s*/, ''), 400)}`) : ['- (none listed)']).join('\n'), FINDINGS_BYTES);
   const head = [
@@ -94,6 +145,7 @@ export function rethinkCard(old: any, text: string, pr: string, open: string[], 
     '## Why this card',
     `${old.id} stopped at the code review limit: 2 review passes, and blocking findings are still open. Its draft PR ${pr || '(none)'} stays open and its branch dasks/${old.id} is kept. This card does the same job with a changed approach and gets its own 2 review passes. It is rethink ${gen} of at most ${max} in this line of cards.`, '',
     '## Open findings', findings, '',
+    ...(prior ? [fitBytes(prior, PRIOR_BYTES), ''] : []),
     '## What to do',
     `1. Read the findings above, the old PR${pr ? ` (gh pr view ${pr}, gh pr diff ${pr})` : ''} and the old card (dask card ${old.id}).`,
     '2. Work out why two review passes did not end it: a wrong spec, a wrong design, or a case nobody decided (a security or data-loss case the spec does not cover fails closed). Change the design so these findings cannot come back; do not repeat the same fix.',
@@ -101,7 +153,7 @@ export function rethinkCard(old: any, text: string, pr: string, open: string[], 
     `When this card is done, the runner cancels ${old.id} as superseded, closes ${pr || 'its open PR'} with a comment (the branch is kept) and moves the cards waiting on it to this one.`, '',
     `## The old card: ${oneLine(old.title ?? '', 200)} (its start; all of it: dask card ${old.id})`,
   ].join('\n');
-  const body = `${head}\n${fitBytes(text.trim() || '(empty)', Math.max(0, BODY_BYTES - Buffer.byteLength(head) - 1))}`;
+  const body = `${head}\n${fitBytes(text.trim() || '(empty)', Math.max(0, BODY_BYTES + (prior ? PRIOR_EXTRA : 0) - Buffer.byteLength(head) - 1))}`;
   const title = oneLine(`Rethink: ${old.title ?? old.id}`, MAX_TITLE_LEN);
   const copy = Object.fromEntries(['lane', 'priority', 'kind', 'milestone', 'depends_on', 'secrets'].filter((k) => typeof old[k] === 'string' && old[k]).map((k) => [k, old[k]]));
   return { id, goal: old.goal, title, ...copy, body, force: true };
@@ -119,7 +171,10 @@ export async function fileRethink(env: Pick<FlowEnv, 'api'>, card: string, pr: s
   let text = '';
   try { text = (await env.api('GET', `/api/tasks/${card}/spec`))?.text ?? ''; } catch (e: any) { if (!(e instanceof BoardError) || e.status >= 500) throw e; }
   const body = String(old?.body ?? '').replace(/(^|\n)## Notes[ \t]*(\n[\s\S]*?)?(?=\n## |$)/, '$1');   // its notes are the old run's log
-  const fields = rethinkCard(old, text || body, pr, open, gen, max);
+  // The stored review rows: an unreadable list files the card without the section (the old card still names them).
+  let prior = '';
+  try { prior = priorFindings(card, (await env.api('GET', `/api/tasks/${card}/review-runs`))?.passes ?? [], old); } catch { prior = ''; }
+  const fields = rethinkCard(old, text || body, pr, open, gen, max, prior);
   const id = String(fields.id);
   try {
     const made = await env.api('POST', '/api/tasks', fields);
