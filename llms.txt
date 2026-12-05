@@ -1,0 +1,57 @@
+# Dasks
+
+> Dasks is a local macOS task board shared by a developer and their coding agents (Claude Code and Codex). Its database is a plain git repository of YAML and Markdown files (with an optional SQLite store), accessed through one HTTP API, a 39-tool MCP server, and thin CLIs.
+
+Key operational facts:
+- Platform: macOS (`Darwin`), Node.js `22.23.4+` / `24.22.1+` / `26.12.1+`, `git`, `python3`, `gitleaks`, `gh`.
+- Default board URL: `http://127.0.0.1:4747` (connection and bearer token stored in `~/.dasks/client.json`, mode `600`).
+- Data directory: `~/.dasks/data` (`config.json`, `data/`, untracked `run/`).
+- MCP server: `mcp/dasks-mcp.mjs` (`bin/dasks-mcp`) exposes 39 tools (15 read-only with `DASKS_MCP_READONLY=1`).
+- Primary CLIs: `dask` (card workflow inside repos) and `dasks` / `gb` (board queries and admin).
+- Core guardrails: claim before working, `gitleaks` scan before push, draft PRs only, never merge without user approval or `dask captain-merge`, cross-model spec and PR review (max 2 PR review passes), never write passphrases or tokens into chat or commits.
+
+## Agent Entrypoints & Skills
+
+- [FOR_AGENTS.md](FOR_AGENTS.md): Step-by-step agent instructions to check the Mac, guide `./install.sh`, verify `/api/health` and MCP `tools/list`, and complete `demo.t-hello`.
+- [skills/dasks/SKILL.md](skills/dasks/SKILL.md): Card execution protocol (`dask ready`, `dask begin`, evidence logs, `dask submit`, `## Context` fields, alarms, lessons, and `dasks-secret`).
+- [skills/spec-writer/SKILL.md](skills/spec-writer/SKILL.md): Read-only spec authoring against `origin/<default>`, card contract headers (`done_when`, `done_at`, `pass_checks`), 1,500-word cap, and `often x bad` question scoring.
+- [skills/review-loop/SKILL.md](skills/review-loop/SKILL.md): Cross-model PR review format (`R1`, `[repro]`, `[security]`/`[data-loss]`/`[approval]`/`[money]`), finding ledger, 2-pass cap, and `dask review-record`.
+- [skills/captain/SKILL.md](skills/captain/SKILL.md): Single-lease captain loop, `dasks-captain-watch` event handling, `dask captain-merge` checks, and captain chat rules.
+
+## Tutorials
+
+- [Getting Started](docs/tutorials/getting-started.md): Install Dasks, inspect the web UI, finish `demo.t-hello`, add a project, and run a card-runner pass.
+
+## How-to Guides
+
+- [Author Cards & Specs](docs/how-to/author-cards-and-specs.md): Create cards with `touches:` and `criterion:`, draft and review specs with `dask spec`, verify `done_at: live` cards, use `version_target`, and record reviews.
+- [Run an Autonomous Fleet](docs/how-to/run-autonomous-fleet.md): Turn on `dasks-runner`, expose the board over HTTPS TLS, join extra Macs, launch `dasks-captain`, add `dasks-ci` runners, and configure git backups.
+- [Manage Secrets & Auth](docs/how-to/manage-secrets-and-auth.md): Rotate the board passphrase, issue/revoke agent and machine tokens, isolate agents in a separate macOS account, and inject Keychain keys via `dasks-secret`.
+- [Upgrade, Backup, and Restore](docs/upgrade.md): Schema migrations, backup bundles, automatic remote git backups, and rollback procedures.
+- [CI Runners on Your Macs](docs/ci-runners.md): Plan slot capacity, register `actions/runner` LaunchAgents locally or over SSH, and enforce `~/.dasks/ci-slots/` job caps.
+
+## Reference
+
+- [Documentation Hub](docs/README.md): Diátaxis index mapping every human and agent document in the repository.
+- [Reference Index](docs/reference/index.md): Quick lookup for `./install.sh` flags, `dask` and `dasks` CLIs, companion binaries, all 39 MCP tools, HTTP route groups, and environment variables.
+- [HTTP API](docs/api.md): Complete read/write JSON routes, `X-Dasks-Run` run fencing, reply cache, review triage, project status, and daily summary.
+- [Cards & Board Objects](docs/cards.md): Card statuses, release rules, `## Context`, `spec_state`, `touches` / `touches_actual`, check items, messages, alarms, stages, project profiles, ideas, lessons, and decisions.
+- [Writing Specs](docs/specs.md): Spec review loop, model-family separation, 1,500-word cap, `often x bad` rule, `done_when` / `done_at: live`, and `dask verify`.
+- [Card Runner](docs/runner.md): Build/review/fix pipeline, recovery records, WIP branch saving, rethink cards, code map import warnings, live window redaction, settings, and self-updates.
+- [Captain](docs/captain.md): Captain lease API, `dasks-captain-watch`, `dask captain-merge`, `risk-paths.txt`, hands-off mode, and captain chat.
+- [Fleet](docs/fleet.md): Multi-Mac network mode, TLS certificates, machine tokens, `~/.dasks/runner.json`, and heartbeats.
+- [Auth](docs/auth.md): Passphrase login, `user` vs `system` token stores, `auth.mode`, and threat boundaries.
+- [Secrets (`dasks-secret`)](docs/secrets.md): Keychain commands, label rules, refused commands, audit log, and threat model.
+- [Versions](docs/versions.md): `version_target`, `launch_gate`, `version_gate`, and automated version judge cards.
+- [Board Storage](docs/storage.md): Git store file watcher, optional SQLite WAL store (`bin/board-store.ts`), bare `export.git` replay, and pre-migration copies.
+
+## Explanation
+
+- [Architecture & Mental Model](docs/explanation/architecture.md): System boundaries, architecture flowchart, card lifecycle state machine, cross-model build/review/merge sequence, security trust model, and storage design.
+
+## Optional
+
+- [README.md](README.md): Product overview, quick start, screenshots, and test runner details.
+- [README.ko.md](README.ko.md): Korean version of the README.
+- [CHANGELOG.md](CHANGELOG.md): Release history.
+- [llms-full.txt](llms-full.txt): Single-file Markdown bundle of `README.md`, `FOR_AGENTS.md`, core Diátaxis docs, and all four agent skills.
