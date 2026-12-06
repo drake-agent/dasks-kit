@@ -88,11 +88,26 @@ function readHead(headFile: string): { seq: number; hash: string } | null {
   }
 }
 
+function atomicWriteFile(file: string, content: string, mode = 0o600): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmp, 'w', mode); // not-board: decisions ledger
+    fs.writeSync(fd, content, null, 'utf8'); // not-board: decisions ledger
+    fs.fsyncSync(fd); // not-board: decisions ledger
+    fs.closeSync(fd); // not-board: decisions ledger
+    fd = null;
+    fs.renameSync(tmp, file); // not-board: decisions ledger
+  } catch (e) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } } // not-board: decisions ledger
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ } // not-board: decisions ledger
+    throw e;
+  }
+}
+
 function writeHead(headFile: string, seq: number, hash: string): void {
-  fs.mkdirSync(path.dirname(headFile), { recursive: true, mode: 0o700 }); // not-board: secrets dir
-  const tmp = `${headFile}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify({ seq, hash }) + '\n', { mode: 0o600 }); // not-board: secrets head
-  fs.renameSync(tmp, headFile); // not-board: secrets head
+  atomicWriteFile(headFile, JSON.stringify({ seq, hash }) + '\n', 0o600);
 }
 
 export function verifyApprovalsLedger(file: string, key: Buffer, headFile?: string): TeamApproval[] {
@@ -214,11 +229,15 @@ export function prepareTeamApproval(
   return { entry, duplicate: false, line: JSON.stringify(entry) };
 }
 
-/** Flush a previously prepared entry to disk (caller must hold withLedgerLock). No-op when `duplicate` is true. */
+/** Flush a previously prepared entry atomically via temp+fsync+rename (caller must hold withLedgerLock). */
 export function commitPreparedApproval(file: string, prepared: PreparedApproval, headFile?: string): void {
   if (prepared.duplicate) return;
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
-  fs.appendFileSync(file, prepared.line + '\n', { mode: 0o600 }); // not-board: decisions ledger
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch (e: any) { // not-board: decisions ledger
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
+  atomicWriteFile(file, `${prefix}${prepared.line}\n`, 0o600);
   if (headFile) writeHead(headFile, prepared.entry.seq, hashHex(prepared.line));
 }
 

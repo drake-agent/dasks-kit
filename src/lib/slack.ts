@@ -298,12 +298,12 @@ export class SlackBridge {
     }
     const info = await this.api('conversations.info', this.secrets.bot_token, { channel: targetCh });
     const chObj = info?.channel && typeof info.channel === 'object' ? info.channel : null;
-    if (!chObj || String(chObj.id || '') !== targetCh) {
+    if (!chObj || typeof chObj.id !== 'string' || chObj.id !== targetCh) {
       throw new Error(`Slack API did not confirm channel ID ${targetCh}`);
     }
     const isExtShared = Boolean(chObj.is_ext_shared || chObj.is_shared);
-    if (cur.slack_channel.startsWith('#') && chObj.name && `#${String(chObj.name).toLowerCase()}` !== cur.slack_channel.toLowerCase()) {
-      throw new Error(`channel mismatch: requested ${cur.slack_channel}, got #${chObj.name}`);
+    if (cur.slack_channel.startsWith('#') && (typeof chObj.name !== 'string' || `#${chObj.name.toLowerCase()}` !== cur.slack_channel.toLowerCase())) {
+      throw new Error(`channel mismatch: requested ${cur.slack_channel}, got #${typeof chObj.name === 'string' ? chObj.name : ''}`);
     }
     return acceptChannelSync(this.root, syncId, member, { isExtShared, resolvedChannelId: targetCh });
   }
