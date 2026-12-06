@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "paths": [
+    {
+      "id": "card-lifecycle-and-lease",
+      "name": "Card lifecycle transitions, exclusive SQLite leases, and fencing",
+      "ownerFiles": [
+        "src/lib/transitions.ts",
+        "src/lib/lease.ts",
+        "src/lib/leases-store.ts",
+        "src/lib/claim-guard.ts"
+      ],
+      "specTest": "test/formal-state-machines.test.ts",
+      "invariants": [
+        "At most one active holder owns a (kind, key) lease; renew/release/assertLeaseHeld require matching holder and lease_id",
+        "Non-human transitions into review or done require valid evidence",
+        "Terminal states (done, cancelled) cannot reopen without explicit reopen=true or forcedClaim"
+      ]
+    },
+    {
+      "id": "team-identity-and-tokens",
+      "name": "Team mode principal mapping, self-service agent tokens, revocation, and scope enforcement",
+      "ownerFiles": [
+        "src/lib/team.ts",
+        "src/lib/team-tokens.ts",
+        "src/lib/auth.ts"
+      ],
+      "specTest": "test/formal-state-machines.test.ts",
+      "invariants": [
+        "Agent tokens can never impersonate another member or escalate to human approval privileges",
+        "Revoked or expired team tokens always fail closed in checkTeamToken",
+        "Non-owners can only revoke their own agent tokens (403 on another member's token)",
+        "Card-scoped and project-scoped tokens fail closed on out-of-scope targets"
+      ]
+    },
+    {
+      "id": "team-and-personal-approvals",
+      "name": "Signed personal decision ledger and multi-member team approval ledger",
+      "ownerFiles": [
+        "src/lib/decisions.ts",
+        "src/lib/ledger-head.ts",
+        "src/lib/team-approvals.ts",
+        "src/lib/merge-ok.ts"
+      ],
+      "specTest": "test/formal-state-machines.test.ts",
+      "invariants": [
+        "Team approvals are idempotent per (target_type, target_id, revision, scope_hash, who) while permitting distinct peer signers",
+        "Any edit, truncation, or replay across scope/revision breaks ledger verification"
+      ]
+    },
+    {
+      "id": "sqlite-store-and-slack-sync",
+      "name": "SQLite board store seam and Slack sync inbox/outbox/receipt store",
+      "ownerFiles": [
+        "src/lib/board-files.ts",
+        "src/lib/board-sqlite.ts",
+        "src/lib/sync-store.ts",
+        "src/lib/slack.ts"
+      ],
+      "specTest": "test/formal-state-machines.test.ts",
+      "invariants": [
+        "Board data/ I/O goes exclusively through board-files.ts / board-sqlite.ts",
+        "Slack sync inbox dedupes events idempotently and never loops on its own receipts"
+      ]
+    }
+  ],
+  "ownerHashes": {
+    "src/lib/auth.ts": "4b6896b423e402b555fa2ea22138a6ad94f8ac7493872dabc6b041a71310906c",
+    "src/lib/board-files.ts": "4d3687d24e0174e91be45cb8200592af8923c97d24dd043ad6569305662fccec",
+    "src/lib/board-sqlite.ts": "d42d39c4a84f9c44061c2daaddd33a8a856cc4af890e20532876bbd6996f967e",
+    "src/lib/claim-guard.ts": "554d2c2d594dfe3fc5eb28c209129b63bd2c68a630f08b101ba2f449c34f7f2f",
+    "src/lib/decisions.ts": "5d9e4c91b7f57810abc91cda22add159968f72d01fee2fceaf3d6c756a5c1efb",
+    "src/lib/lease.ts": "3edd36c9b09198ac546beff5e46916cae96bba193fe9cc935b7a0f60358741c1",
+    "src/lib/leases-store.ts": "46a61a55a50d27d3c33ae56e906a4116d1df33170b0a7027335af9044975c1f8",
+    "src/lib/ledger-head.ts": "fb4a94afcf7c72c3e5f5f0855ffd0115b138ac8ad49ead409eb339642400c3b5",
+    "src/lib/merge-ok.ts": "83f13eb464f8edbd46ea54526dd799899030f354073c78d7e47f4897c623a2e9",
+    "src/lib/slack.ts": "e1cca1f765b3d3f8a3f1ed612fb94d462ebd5b157f7eb8450c6b5139cb9d1f39",
+    "src/lib/sync-store.ts": "9380000a52d6942407230aa7718da8fcef33bb9ed092f9a3708bec6d77dc88c8",
+    "src/lib/team-approvals.ts": "17d0995389c93a891130e60b68fbc78763b95057a12caa3618c495c591a5b432",
+    "src/lib/team-tokens.ts": "2be9b10eac1cf8973e8b8abdde6f03a3a340f5e2f117326a15b9f9c34adc0ce7",
+    "src/lib/team.ts": "db92031d2f4a3b56eb632e720475104ec53127e289bf4599d85c816497f96b53",
+    "src/lib/transitions.ts": "d0a99e1b3b83d534aa927f33ba5f743f04ba823d060b9de8d61ef649fb6288cb"
+  }
+}
