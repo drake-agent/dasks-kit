@@ -1948,7 +1948,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const out = readyQueue(board, { missing_hours: cfg.stuck.missing_hours, goal: goalFilter, limit: lim > 0 ? lim : undefined,
         spec: (t) => ({ spec_state: specIndex.facts.get(t.id)?.spec_state ?? 'none', spec_by: specIndex.facts.get(t.id)?.spec_by ?? null }), requireSpecReady: !(all === true || strict === false), versionTargets: versionTargets(board.goals) });
       if (scopedProj) {
-        out.cycles = out.cycles.filter((cyc) => cyc.split(' -> ').every((id) => id.startsWith(`${scopedProj}.`)));
+        const pref = `${scopedProj}.`;
+        const mask = (ids: string[]) => ids.map((id) => (id.startsWith(pref) ? id : '(external)'));
+        out.cycles = out.cycles.filter((cyc) => cyc.split(' -> ').every((id) => id.startsWith(pref)));
+        out.blocked = out.blocked.map((b) => ({ ...b, waiting_on: mask(b.waiting_on), missing: mask(b.missing), cancelled: mask(b.cancelled) }));
+        out.ready = out.ready.map((r) => ({ ...r, depends_on: mask(r.depends_on), ...(r.missing_ignored ? { missing_ignored: mask(r.missing_ignored) } : {}) }));
       }
       return send(res, 200, out);
     }
