@@ -39,7 +39,7 @@ export interface IssuedTeamToken {
 }
 
 export type TeamTokenCheck =
-  | { ok: true; id: string; actor: string; ownerMember: string; agentName: string; scopes: string[]; cardScope: string; projectScope: string }
+  | { ok: true; id: string; actor: string; ownerMember: string; agentName: string; scopes: string[]; cardScope: string; projectScope: string; expiresMs: number | null }
   | { ok: false; reason: 'no-token' | 'bad-token' | 'revoked' | 'expired' | 'mismatch' | 'scope-denied' };
 
 const SCHEMA = `
@@ -270,5 +270,6 @@ export function checkTeamToken(
     scopes,
     cardScope,
     projectScope,
+    expiresMs: row.expires_ms ? Number(row.expires_ms) : null,
   };
 }

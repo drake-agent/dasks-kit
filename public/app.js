@@ -488,19 +488,39 @@ function teamToolPanelHtml() {
     if (!AUTH.in) {
       return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div><p class="empty">${esc(t('team.tokens.login'))}</p></section>`;
     }
+    const promptPreview = S.teamMintedPrompt
+      ? `<details class="team-prompt-preview"><summary>${esc(t('team.tokens.prompt_preview'))}</summary><pre>${esc(S.teamMintedPrompt)}</pre></details>` : '';
     const minted = S.teamMintedToken
-      ? `<div class="team-token-secret"><span>${esc(t('team.tokens.once'))}</span><code>${esc(S.teamMintedToken)}</code><button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="team-token-copy">${esc(t('team.tokens.copy'))}</button></div>` : '';
+      ? `<div class="team-token-secret"><span>${esc(t('team.tokens.once'))}</span><code>${esc(S.teamMintedToken)}</code>${S.teamMintedPrompt ? `<button type="button" class="ds-button" data-variant="primary" data-size="sm" data-action="team-prompt-copy">${esc(t('team.tokens.copy_prompt'))}</button>` : ''}<button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="team-token-copy">${esc(t('team.tokens.copy'))}</button>${promptPreview}</div>` : '';
     const rows = (S.teamTokens || []).filter((tok) => !tok.revoked_at);
-    const list = rows.length ? rows.map((tok) => `<div class="team-list-row">
-      <div><strong>${esc(tok.display_actor)}</strong> <span class="mono">${esc(tok.id)}</span>${tok.note ? ` · <span class="muted">${esc(tok.note)}</span>` : ''}</div>
-      <button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-token-revoke" data-id="${esc(tok.id)}">${esc(t('team.tokens.revoke'))}</button>
-    </div>`).join('') : `<p class="empty">${esc(t('team.tokens.empty'))}</p>`;
+    const list = rows.length ? rows.map((tok) => {
+      const liveBadge = tok.listening ? ` <span class="chip tok-live"><span class="tok-dot"></span>${esc(t('team.tokens.listening'))}</span>` : '';
+      const scopeChip = tok.project_scope ? ` <span class="chip">${esc(tok.project_scope)}</span>` : '';
+      const expText = tok.expires_at ? ` · <span class="muted">${esc(t('team.tokens.exp', { d: String(tok.expires_at).slice(0, 10) }))}</span>` : '';
+      const btnLabel = tok.listening ? t('team.tokens.disconnect') : t('team.tokens.revoke');
+      return `<div class="team-list-row">
+      <div><strong>${esc(tok.display_actor)}</strong> <span class="mono">${esc(tok.id)}</span>${liveBadge}${scopeChip}${expText}${tok.note ? ` · <span class="muted">${esc(tok.note)}</span>` : ''}</div>
+      <button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-token-revoke" data-id="${esc(tok.id)}">${esc(btnLabel)}</button>
+    </div>`;
+    }).join('') : `<p class="empty">${esc(t('team.tokens.empty'))}</p>`;
     const agentOpts = ['claude', 'codex', 'grok', 't3'].map((a) => `<option value="${a}">${a}</option>`).join('');
+    const activeProjs = (S.data.projects || []).filter((p) => p.lifecycle !== 'archived');
+    const projOpts = `<option value="">${esc(t('team.tokens.project_all'))}</option>${activeProjs.map((p) => `<option value="${esc(p.id)}">${esc(p.title)} (${esc(p.id)})</option>`).join('')}`;
+    const ttlOpts = [
+      ['604800', t('team.tokens.ttl_7d'), true],
+      ['86400', t('team.tokens.ttl_1d'), false],
+      ['2592000', t('team.tokens.ttl_30d'), false],
+      ['', t('team.tokens.ttl_none'), false],
+    ].map(([v, lbl, sel]) => `<option value="${v}"${sel ? ' selected' : ''}>${esc(lbl)}</option>`).join('');
     return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div>
       ${minted}
       <form class="team-tool-form" data-form="team-token">
         <div class="grid2">
           <label>${esc(t('team.tokens.agent'))}<select class="ds-select" name="agent">${agentOpts}</select></label>
+          <label>${esc(t('team.tokens.project'))}<select class="ds-select" name="project_scope">${projOpts}</select></label>
+        </div>
+        <div class="grid2">
+          <label>${esc(t('team.tokens.ttl'))}<select class="ds-select" name="ttl_sec">${ttlOpts}</select></label>
           <label>${esc(t('team.tokens.note'))}<input class="ds-input" name="note" placeholder="${esc(t('team.tokens.note_ph'))}"></label>
         </div>
         <div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.tokens.mint'))}</button></div>
@@ -1782,10 +1802,15 @@ document.addEventListener('click', async (e) => {
   } else if (a === 'team-tool') {
     const k = el.dataset.key || null;
     S.teamTool = S.teamTool === k ? null : k;
-    if (S.teamTool !== 'tokens') S.teamMintedToken = '';
+    if (S.teamTool !== 'tokens') { S.teamMintedToken = ''; S.teamMintedPrompt = ''; }
     if (S.teamTool !== 'slack') S.teamSyncCmd = '';
     if (S.teamTool) await loadTeamToolData(S.teamTool);
     render();
+  } else if (a === 'team-prompt-copy') {
+    if (S.teamMintedPrompt && navigator.clipboard) {
+      await navigator.clipboard.writeText(S.teamMintedPrompt).catch(() => {});
+      toast(t('team.tokens.prompt_copied'));
+    }
   } else if (a === 'team-token-copy') {
     if (S.teamMintedToken && navigator.clipboard) {
       await navigator.clipboard.writeText(S.teamMintedToken).catch(() => {});
@@ -1793,8 +1818,11 @@ document.addEventListener('click', async (e) => {
     }
   } else if (a === 'team-token-revoke') {
     el.disabled = true;
-    try { await api(`/api/team/tokens/${encodeURIComponent(id)}/revoke`, {}); toast(t('team.tokens.revoked')); await loadTeamToolData('tokens'); render(); }
-    catch (err) { toast(err.message, true); el.disabled = false; }
+    try {
+      const r = await api(`/api/team/tokens/${encodeURIComponent(id)}/revoke`, {});
+      toast(r?.disconnected > 0 ? t('team.tokens.disconnected') : t('team.tokens.revoked'));
+      await loadTeamToolData('tokens'); render();
+    } catch (err) { toast(err.message, true); el.disabled = false; }
   } else if (a === 'team-slack-stop') {
     el.disabled = true;
     try { await api(`/api/slack/syncs/${encodeURIComponent(id)}/stop`, {}); toast(t('team.slack.stopped')); await loadTeamToolData('slack'); render(); }
@@ -1818,6 +1846,16 @@ async function boardTick() {
   return true;
 }
 setInterval(boardTick, 60_000);
+// Refresh live Listening status while the Agent tokens panel is open (only redraw when state changes, never while editing).
+setInterval(async () => {
+  if (S.teamTool !== 'tokens' || !AUTH.in || document.hidden) return;
+  const activeEl = document.activeElement;
+  if (activeEl && activeEl.closest?.('.team-tool-form')) return;
+  const prev = JSON.stringify((S.teamTokens || []).map((x) => [x.id, !!x.listening, x.revoked_at || '']));
+  await loadTeamToolData('tokens');
+  const next = JSON.stringify((S.teamTokens || []).map((x) => [x.id, !!x.listening, x.revoked_at || '']));
+  if (prev !== next) render();
+}, 5_000);
 // Folded <details> sections remember open/closed across live re-renders (toggle does not bubble: listen in capture).
 document.addEventListener('toggle', (e) => {
   const d = e.target;
@@ -1885,9 +1923,17 @@ document.addEventListener('submit', async (e) => {
       const r = await api('/api/projects', payload);
       S.teamTool = null; toast(t('team.propose.ok', { id: r.project.id })); await load();
     } else if (f.dataset.form === 'team-token') {
-      const payload = { agent: String(fd.get('agent') || 'claude').trim(), note: String(fd.get('note') || '').trim() };
+      const ttlRaw = String(fd.get('ttl_sec') || '').trim();
+      const projRaw = String(fd.get('project_scope') || '').trim();
+      const payload = {
+        agent: String(fd.get('agent') || 'claude').trim(),
+        note: String(fd.get('note') || '').trim(),
+        ...(projRaw ? { project_scope: projRaw } : {}),
+        ...(ttlRaw ? { ttl_sec: Number(ttlRaw) } : {}),
+      };
       const r = await api('/api/team/tokens', payload);
-      S.teamMintedToken = r.token || ''; await loadTeamToolData('tokens'); render();
+      S.teamMintedToken = r.token || ''; S.teamMintedPrompt = r.connect_prompt || '';
+      await loadTeamToolData('tokens'); render();
     } else if (f.dataset.form === 'team-slack-sync') {
       const payload = { project_id: String(fd.get('project_id') || '').trim(), slack_channel: String(fd.get('slack_channel') || '').trim() };
       const r = await api('/api/slack/syncs', payload);

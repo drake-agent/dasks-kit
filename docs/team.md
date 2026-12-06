@@ -88,6 +88,8 @@ Once logged in, each teammate mints personal tokens for their own coding agents 
 - Stored in `<root>/run/team-tokens.db` (SQLite, mode `0600`), separate from root-owned `agent-tokens.json`.
 - Internal actor ID: `claude--mina` (displayed in UI and Slack as **`claude via mina`**).
 - Agent tokens can never approve projects, alter policies, or impersonate another member.
+- **One-paste connect (`Copy prompt`):** `POST /api/team/tokens` returns a ready-to-paste `connect_prompt` (carrying the scoped token, board URL, `/api/start` catch-up, `/api/wait` long-poll command, and prompt-injection boundary). Paste it directly into Claude Code, Codex, or any shell-capable agent.
+- **Live `Listening` & instant `Disconnect`:** Agents polling `GET /api/wait` or streaming `GET /api/events` show a live **`Listening`** badge in the Agent Tokens panel. Clicking **`Disconnect` / `Revoke`** (`POST /api/team/tokens/:id/revoke`) revokes the token and immediately terminates every open `/api/wait` and `/api/events` connection (`401 revoked`).
 
 ---
 

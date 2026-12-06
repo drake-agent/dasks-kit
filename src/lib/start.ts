@@ -64,6 +64,7 @@ export interface StartInput {
   version: number | string;
   now?: Date;
   app?: string[] | null;
+  strictApp?: boolean;
   repo?: string;
   rules?: boolean;
   ready?: number;
@@ -112,7 +113,7 @@ export function startText(inp: StartInput): { text: string; read: Record<string,
   const unread: Message[] = [];
   for (const [card, list] of inp.messages) {
     const t = byId.get(card);
-    if (!t) continue;
+    if (!t || (inp.strictApp && !appOk(t))) continue;
     const holds = mine(t.claimed_by) || mine(t.owner);
     let after = inp.cursor?.[card] ?? 0;
     for (const m of list) if (mine(m.from)) after = Math.max(after, m.seq);
@@ -124,7 +125,7 @@ export function startText(inp: StartInput): { text: string; read: Record<string,
   unread.sort((a, b) => a.ts.localeCompare(b.ts) || a.card.localeCompare(b.card) || a.seq - b.seq);
   // Mine: open cards either of my names holds, whatever their repo; work under way before work waiting on others.
   const order: Record<string, number> = { doing: 0, 'blocked-on-user': 1, todo: 2, review: 3 };
-  const held = inp.board.tasks.filter((t) => mine(t.claimed_by) && !isClosedStatus(t.status))
+  const held = inp.board.tasks.filter((t) => mine(t.claimed_by) && !isClosedStatus(t.status) && (!inp.strictApp || appOk(t)))
     .sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.id.localeCompare(b.id));
   const n = Math.min(Math.max(1, inp.ready ?? START_CAPS.ready), START_CAPS.maxReady);
   const q = readyQueue(inp.board, { goal: inp.app ?? null, now, missing_hours: inp.missingHours, spec: inp.spec, requireSpecReady: inp.requireSpecReady }).ready;
