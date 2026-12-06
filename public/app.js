@@ -476,11 +476,11 @@ function teamToolPanelHtml() {
     return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.propose.title'))}</h3>${closeBtn}</div>
       <form class="team-tool-form" data-form="team-propose">
         <div class="grid2">
-          <label>${esc(t('team.propose.id'))}<input class="ds-input" name="id" pattern="[a-z][a-z0-9]{0,23}" placeholder="atlas" required></label>
-          <label>${esc(t('team.propose.name'))}<input class="ds-input" name="title" placeholder="Atlas Auth Engine" required></label>
+          <label>${esc(t('team.propose.id'))}<input class="ds-input" name="id" pattern="[a-z][a-z0-9]{0,23}" placeholder="${esc(t('team.propose.id_ph'))}" required></label>
+          <label>${esc(t('team.propose.name'))}<input class="ds-input" name="title" placeholder="${esc(t('team.propose.name_ph'))}" required></label>
         </div>
         <label>${esc(t('team.propose.why'))}<input class="ds-input" name="why" required></label>
-        <label>${esc(t('team.propose.repo'))}<input class="ds-input" name="repo" type="url" placeholder="https://github.com/org/repo"></label>
+        <label>${esc(t('team.propose.repo'))}<input class="ds-input" name="repo" type="url" placeholder="${esc(t('team.propose.repo_ph'))}"></label>
         <div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.propose.submit'))}</button></div>
       </form></section>`;
   }
@@ -495,12 +495,13 @@ function teamToolPanelHtml() {
       <div><strong>${esc(tok.display_actor)}</strong> <span class="mono">${esc(tok.id)}</span>${tok.note ? ` · <span class="muted">${esc(tok.note)}</span>` : ''}</div>
       <button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-token-revoke" data-id="${esc(tok.id)}">${esc(t('team.tokens.revoke'))}</button>
     </div>`).join('') : `<p class="empty">${esc(t('team.tokens.empty'))}</p>`;
+    const agentOpts = ['claude', 'codex', 'grok', 't3'].map((a) => `<option value="${a}">${a}</option>`).join('');
     return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div>
       ${minted}
       <form class="team-tool-form" data-form="team-token">
         <div class="grid2">
-          <label>${esc(t('team.tokens.agent'))}<select class="ds-select" name="agent"><option value="claude">claude</option><option value="codex">codex</option><option value="grok">grok</option><option value="t3">t3</option></select></label>
-          <label>${esc(t('team.tokens.note'))}<input class="ds-input" name="note" placeholder="MacBook Pro"></label>
+          <label>${esc(t('team.tokens.agent'))}<select class="ds-select" name="agent">${agentOpts}</select></label>
+          <label>${esc(t('team.tokens.note'))}<input class="ds-input" name="note" placeholder="${esc(t('team.tokens.note_ph'))}"></label>
         </div>
         <div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.tokens.mint'))}</button></div>
       </form>${list}</section>`;
@@ -511,7 +512,7 @@ function teamToolPanelHtml() {
     const form = officials.length
       ? `<form class="team-tool-form" data-form="team-slack-sync"><div class="grid2">
           <label>${esc(t('team.slack.project'))}<select class="ds-select" name="project_id">${officials.map((p) => `<option value="${esc(p.id)}">${esc(p.title)} (${esc(p.id)})</option>`).join('')}</select></label>
-          <label>${esc(t('team.slack.channel'))}<input class="ds-input" name="slack_channel" placeholder="C0123ATLAS or #team-atlas" required></label>
+          <label>${esc(t('team.slack.channel'))}<input class="ds-input" name="slack_channel" placeholder="${esc(t('team.slack.channel_ph'))}" required></label>
         </div><div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.slack.request'))}</button></div></form>`
       : `<p class="empty">${esc(t('team.slack.need_official'))}</p>`;
     const syncs = S.teamSyncs || [];
@@ -1274,7 +1275,7 @@ async function fillDelegate(id) {
     const runs = r.runs || [];
     const active = runs.find((x) => x.status === 'queued' || x.status === 'running');
     const runsHtml = runs.slice(0, 3).map((run) => `<div class="del-run">
-      <div><strong>${esc(run.provider_label || run.provider)}</strong> · <span class="chip">${esc(run.status)}</span> · ${esc(run.display_actor)}${run.pr_url && safeUrl(run.pr_url) ? ` · <a href="${esc(safeUrl(run.pr_url))}" target="_blank" rel="noopener noreferrer">PR</a>` : ''}${run.summary ? `<div class="muted">${esc(run.summary)}</div>` : ''}</div>
+      <div><strong>${esc(run.provider_label || run.provider)}</strong> · <span class="chip">${esc(run.status)}</span> · ${esc(run.display_actor)}${run.pr_url && safeUrl(run.pr_url) ? ` · <a href="${esc(safeUrl(run.pr_url))}" target="_blank" rel="noopener noreferrer">${esc(t('kv.pr'))}</a>` : ''}${run.summary ? `<div class="muted">${esc(run.summary)}</div>` : ''}</div>
       ${(run.status === 'queued' || run.status === 'running') ? `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-delegate-cancel" data-id="${esc(run.id)}" data-card="${esc(id)}">${esc(t('team.del.cancel'))}</button>` : ''}
     </div>`).join('');
     let formHtml = '';
