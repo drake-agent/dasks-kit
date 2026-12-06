@@ -1,7 +1,7 @@
 // Spec writing (docs/specs.md): the review reader and the often x bad rule, the spec pass picks, the finish line
 // (done_when / done_at, the live check), then whole runs against a temp board with fake claude, codex, gh and gitleaks
 // on PATH: the runner's spec pass, `dask spec` and `dask verify`. Nothing outside temp dirs.
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -286,7 +286,8 @@ async function world(o: { env?: Record<string, string>; tools?: string[]; famili
   try { await until(async () => (await fetch(url + '/api/health')).ok, 15000); } catch { srv.kill(); throw new Error(`board did not start: ${srvLog}`); }
   const token = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(ROOT, 'bin/dasks-tokens.ts'), 'issue', '*'], { env: { ...clean, HOME: home, DASKS_ROOT: board.root }, encoding: 'utf8' }).trim();
   fs.writeFileSync(path.join(home, '.dasks/client.json'), JSON.stringify({ url, token, machine: 'testbox' }), { mode: 0o600 });
-  const runEnv = { ...clean, HOME: home, PATH: `${fake}:${path.dirname(process.execPath)}:/usr/bin:/bin`, DASKS_ROOT: board.root, DASKS_RUNNER_TICK_MS: '200', FAKE_DIR: fake, FAKE_BARE: bare, FAKE_FIXTURES: path.join(ROOT, 'test/fixtures/spec-writer'), ...o.env };
+  const fastGit = process.env.DASKS_FAST_GIT_BIN ? `${process.env.DASKS_FAST_GIT_BIN}:` : '';
+  const runEnv = { ...clean, HOME: home, PATH: `${fake}:${fastGit}${path.dirname(process.execPath)}:/usr/bin:/bin`, DASKS_ROOT: board.root, DASKS_RUNNER_TICK_MS: '200', FAKE_DIR: fake, FAKE_BARE: bare, FAKE_FIXTURES: path.join(ROOT, 'test/fixtures/spec-writer'), ...o.env };
   const proc = (cmd: string, args: string[], extra: Record<string, string> = {}) => new Promise<{ status: number | null; out: string }>((resolve) => {
     const p = spawn(cmd, args, { env: { ...runEnv, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; p.stdout!.on('data', (d) => { out += d; }); p.stderr!.on('data', (d) => { out += d; });
@@ -310,6 +311,7 @@ async function world(o: { env?: Record<string, string>; tools?: string[]; famili
   };
 }
 
+describe('spec-writer-e2e', { concurrency: 2 }, () => {
 test('e2e spec pass: a spec-less card is drafted by the tool that will not build it, from a read-only view of origin/main; a clean review makes it ready; the next look builds it with the other tool', async () => {
   const w = await world();
   try {
@@ -575,4 +577,5 @@ test('install.sh: the spec-writer skill is installed for Claude Code and Codex (
     assert.match(skill, /^name: spec-writer$/m);
     assert.match(skill, /done_when/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
 });

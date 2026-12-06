@@ -24,10 +24,11 @@ export function task(over: Partial<Task> = {}): Task {
   return t as Task;
 }
 
-/** Create a throwaway git repo with a minimal valid board. Caller must call cleanup(). */
-export function tempRepo(tasks: Task[] = []): { root: string; cleanup: () => void } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-test-'));
-  const w = (rel: string, s: string) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), s); };
+let cachedBaseRepo: string | null = null;
+function baseTemplateRepo(): string {
+  if (cachedBaseRepo && fs.existsSync(cachedBaseRepo)) return cachedBaseRepo;
+  const tpl = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-tpl-'));
+  const w = (rel: string, s: string) => { fs.mkdirSync(path.dirname(path.join(tpl, rel)), { recursive: true }); fs.writeFileSync(path.join(tpl, rel), s); };
   w('data/northstar.yaml', YAML.stringify({ id: 'north', title: 'North Star', why: 'w', horizon: 'h' }));
   for (const g of ['alpha', 'beta', 'gamma', 'delta', 'shared']) {
     w(`data/goals/${g}.yaml`, YAML.stringify({ id: g, parent: 'north', title: g, why: '', owner: `${g}-lead`,
@@ -35,11 +36,31 @@ export function tempRepo(tasks: Task[] = []): { root: string; cleanup: () => voi
   }
   w('data/links.yaml', YAML.stringify([{ from: 'beta.m1', to: 'alpha.m1', type: 'feeds', note: 'n' }]));
   w(SCHEMA_REL, schemaContent(SCHEMA_VERSION)); // a current board: a server start migrates nothing
-  for (const t of tasks) w(t.file, serializeTask(t));
-  const g = (...a: string[]) => execFileSync('git', ['-C', root, ...a], { stdio: 'pipe' });
+  const g = (...a: string[]) => execFileSync('git', ['-C', tpl, ...a], { stdio: 'pipe' });
   g('init', '-q', '-b', 'main');
-  g('config', 'user.name', 'test'); g('config', 'user.email', 'test@example.invalid');
-  g('add', '-A'); g('commit', '-qm', 'init');
+  fs.appendFileSync(path.join(tpl, '.git', 'config'),
+    '\n[user]\n\tname = test\n\temail = test@example.invalid\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[core]\n\tfsmonitor = false\n\tfsync = none\n');
+  g('add', '-A');
+  g('commit', '-qm', 'init');
+  cachedBaseRepo = tpl;
+  process.once('exit', () => { try { fs.rmSync(tpl, { recursive: true, force: true }); } catch { /* best effort */ } });
+  return tpl;
+}
+
+/** Create a throwaway git repo with a minimal valid board. Caller must call cleanup(). */
+export function tempRepo(tasks: Task[] = []): { root: string; cleanup: () => void } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-test-'));
+  fs.cpSync(baseTemplateRepo(), root, { recursive: true });
+  if (tasks.length > 0) {
+    for (const t of tasks) {
+      const abs = path.join(root, t.file);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, serializeTask(t));
+    }
+    const g = (...a: string[]) => execFileSync('git', ['-C', root, ...a], { stdio: 'pipe' });
+    g('add', '-A');
+    g('commit', '-q', '--amend', '--no-edit');
+  }
   // A server killed a moment ago may still be writing into .git, so removal retries.
   return { root, cleanup: () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) };
 }
