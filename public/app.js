@@ -541,7 +541,7 @@ function turnList(items, key, select, top = TURN_TOP) {
 /** Running cards as mission cards: project initial, title, how long; stale ones dimmed with "stalled?". */
 function missionCard(x, select) {
   const stale = isStale(x);
-  const who = x.claimed_by || (x.lane === 'none' ? x.owner : enumLabel('lane', x.lane));
+  const who = x.claimed_by ? actorLabel(x.claimed_by) : (x.lane === 'none' ? x.owner : enumLabel('lane', x.lane));
   const status = isRunnerCard(x) ? `<span class="ds-mission-status" data-state="running">${esc(t('runner.running'))}</span>` : stale ? `<span class="ds-mission-status" data-state="attention">${esc(t('stalled'))}</span>` : `<span class="ds-mission-status" data-state="running">${esc(t('doing.for', { t: doingFor(x) }))}</span>`;
   const head = `<span class="ds-agent-icon" aria-hidden="true">${esc(appName(x.goal).slice(0, 1))}</span><span class="mtitle">${esc(tt(x))}${newMark(x)}</span>${status}`;
   const sub = `<span class="msub">${esc(appName(x.goal))} · ${esc(who)}${stale ? ` · ${esc(t('stalled.since', { t: ago(doingAt(x)) }))}` : ''}</span>`;
@@ -1125,7 +1125,7 @@ function taskPanel(x) {
     ${pr ? dt('kv.pr', `<a href="${esc(pr)}" target="_blank" rel="noopener noreferrer">${esc(pr.replace(/^https?:\/\//, ''))}</a>`) : ''}
     ${x.pr_summary ? dt('kv.prsum', esc(x.pr_summary)) : ''}
     ${x.result ? `<dt>${esc(t('kv.result'))}</dt><dd style="white-space:pre-wrap">${foldedText(x.result, `${x.id}|result`)}</dd>` : ''}
-    ${x.claimed_by ? dt('kv.claimed', `${esc(x.claimed_by)} · ${stamp(x.claimed_at)} (${esc(agoText(x.claimed_at))})`) : ''}
+    ${x.claimed_by ? dt('kv.claimed', `${esc(actorLabel(x.claimed_by))} · ${stamp(x.claimed_at)} (${esc(agoText(x.claimed_at))})`) : ''}
     ${x.stage ? dt('kv.stage', `${esc(x.stage)}${x.stage_at ? ` · ${esc(agoText(x.stage_at))}` : ''}${x.stage_stall_min ? ` <span class="stage-stall">${esc(t('stage.stall', { m: x.stage_stall_min, t: x.holder_seen ? agoText(x.holder_seen) : '-' }))}</span>` : ''}`) : ''}
     <dt data-alarm-dt="${esc(x.id)}" hidden>${esc(t('kv.alarm'))}</dt><dd class="alarm-row" data-alarm="${esc(x.id)}" hidden></dd>
     ${dt('kv.version', esc(x.version ?? 0))}
