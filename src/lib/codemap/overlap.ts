@@ -2,11 +2,23 @@
 // card changes imports (or is imported by) a file the other changes. Only a warning: it never holds a claim or a start.
 // The touch lists can be the planned `touches:` or any other list of repo paths. Pure.
 import { normPath, touchesOverlap } from '../touches.ts';
+import { segmentHasGlob } from '../overlap-gate.ts';
 import type { CodeMap, MapView } from './map.ts';
 
-/** File entries only: a directory (`src/lib/`) or glob (`**`, `*.ts`) entry never makes an import warning. */
-// A literal entry (holds `\`, a real file name from a PR) is a file even with `[` in its name.
-const fileEntries = (t: string[]) => [...new Set(t.filter((raw) => !raw.trim().endsWith('/') && (raw.includes('\\') || !/[*?[{]/.test(raw))).map(normPath).filter(Boolean))];
+function literalFilePath(raw: string): string {
+  const t = raw.trim();
+  if (!t || t.endsWith('/')) return '';
+  if (t.includes('\\')) return normPath(t);
+  const segs = t.split('/');
+  if (segs.some((seg) => seg === '**' || segmentHasGlob(seg))) return '';
+  const out: string[] = [];
+  for (const seg of segs) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') out.pop(); else out.push(seg);
+  }
+  return out.join('/');
+}
+const fileEntries = (t: string[]) => [...new Set(t.map(literalFilePath).filter(Boolean))];
 
 const index = new WeakMap<CodeMap, { edges: Set<string>; dirs: Map<string, string[]>; files: Set<string> }>();
 function indexOf(m: CodeMap) {
