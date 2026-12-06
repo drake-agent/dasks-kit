@@ -72,15 +72,16 @@ test('channel consent, bidirectional Inbox+Outbox+Receipt, echo suppression, ret
     const syn2 = requestChannelSync(root, 'atlas', 'C0123ATLAS', 'mina');
     const posted: Array<{ method: string; body: Record<string, unknown> }> = [];
     const replies: Array<{ cardId: string; member: string; text: string }> = [];
-    const approvedProjects: Array<{ projectId: string; owner: string }> = [];
+    const approvedProjects: Array<{ projectId: string; owner: string; version?: number }> = [];
     let failNext = false;
+    let mockExtShared = false;
 
     const bridge = new SlackBridge(
       root,
       TEAM,
       {
-        onProjectApprove: async (projectId, owner) => {
-          approvedProjects.push({ projectId, owner });
+        onProjectApprove: async (projectId, owner, version) => {
+          approvedProjects.push({ projectId, owner, version });
           return { ok: true, message: 'approved' };
         },
         onThreadReply: async (cardId, member, text) => {
@@ -91,6 +92,9 @@ test('channel consent, bidirectional Inbox+Outbox+Receipt, echo suppression, ret
       {
         secrets: { bot_token: 'xoxb-test', app_token: 'xapp-test', signing_secret: 'sec' },
         api: async (method, _token, body) => {
+          if (method === 'conversations.info') {
+            return { ok: true, channel: { id: String(body.channel), name: 'atlas', is_ext_shared: mockExtShared, is_shared: mockExtShared } };
+          }
           if (failNext) throw new Error('channel_not_found');
           posted.push({ method, body });
           return { ok: true, channel: String(body.channel), ts: `1727000000.00000${posted.length}` };
@@ -98,10 +102,34 @@ test('channel consent, bidirectional Inbox+Outbox+Receipt, echo suppression, ret
       },
     );
 
-    // Accept via Slack /dask slash command
-    const accRes = await bridge.handleInboundEnvelope({
+    // Missing team_id rejected when workspace_id is pinned
+    const missingWs = await bridge.handleInboundEnvelope({
+      type: 'slash_commands',
+      payload: { command: '/dask', user_id: 'U_MINA', channel_id: 'C0123ATLAS', text: `sync accept ${syn2.id}` },
+    });
+    assert.equal(missingWs.ok, false);
+
+    // Wrong channel rejected on /dask sync accept
+    const wrongCh = await bridge.handleInboundEnvelope({
+      type: 'slash_commands',
+      payload: { team_id: 'T01ACME', command: '/dask', user_id: 'U_MINA', channel_id: 'C9999OTHER', text: `sync accept ${syn2.id}` },
+    });
+    assert.match(String(wrongCh.text), /실패|mismatch/);
+
+    // Slack Connect channel detected via conversations.info -> refused!
+    mockExtShared = true;
+    const extRefused = await bridge.handleInboundEnvelope({
       type: 'slash_commands',
       payload: { team_id: 'T01ACME', command: '/dask', user_id: 'U_MINA', channel_id: 'C0123ATLAS', text: `sync accept ${syn2.id}` },
+    });
+    assert.match(String(extRefused.text), /Slack Connect/);
+    mockExtShared = false;
+
+    // Re-request & accept cleanly inside matching internal channel
+    const syn3 = requestChannelSync(root, 'atlas', 'C0123ATLAS', 'mina');
+    const accRes = await bridge.handleInboundEnvelope({
+      type: 'slash_commands',
+      payload: { team_id: 'T01ACME', command: '/dask', user_id: 'U_MINA', channel_id: 'C0123ATLAS', text: `sync accept ${syn3.id}` },
     });
     assert.match(String(accRes.text), /동기화 시작됨/);
     assert.equal(listChannelSyncs(root, 'atlas')[0].state, 'active');
@@ -156,9 +184,29 @@ test('channel consent, bidirectional Inbox+Outbox+Receipt, echo suppression, ret
       },
     });
     assert.equal((alexClick.results as any[])[0].ok, true);
-    assert.deepEqual(approvedProjects, [{ projectId: 'atlas', owner: 'alex' }]);
+    assert.deepEqual(approvedProjects, [{ projectId: 'atlas', owner: 'alex', version: 1 }]);
 
-    // 5. Partial delivery failure marks undelivered after 5 retries without throwing
+    // 5. Pausing channel sync stops BOTH inbound thread replies AND queued outbound card replies!
+    const stopRes = await bridge.handleInboundEnvelope({
+      type: 'slash_commands',
+      payload: { team_id: 'T01ACME', command: '/dask', user_id: 'U_MINA', channel_id: 'C0123ATLAS', text: `sync stop ${syn3.id}` },
+    });
+    assert.match(String(stopRes.text), /중지됨/);
+    const pausedInbound = await bridge.handleInboundEnvelope({
+      type: 'events_api',
+      payload: { team_id: 'T01ACME', event_id: 'EvAfterStop', event: { type: 'message', user: 'U_ALEX', channel: 'C0123ATLAS', thread_ts: rootTs, ts: '1727000002.000100', text: 'after stop' } },
+    });
+    assert.equal(pausedInbound.skipped, 'sync_inactive');
+    assert.equal(replies.length, 1);
+
+    // Re-activate to test partial delivery failure -> undelivered after 5 retries
+    const syn4 = requestChannelSync(root, 'atlas', 'C0123ATLAS', 'mina');
+    await bridge.handleInboundEnvelope({
+      type: 'slash_commands',
+      payload: { team_id: 'T01ACME', command: '/dask', user_id: 'U_MINA', channel_id: 'C0123ATLAS', text: `sync accept ${syn4.id}` },
+    });
+
+    // 6. Partial delivery failure marks undelivered after 5 retries without throwing
     failNext = true;
     bridge.enqueueCardReply('atlas.t-1', 'atlas', 'claude--mina', 'Retry test');
     let t = Date.now();

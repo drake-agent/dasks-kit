@@ -329,3 +329,11 @@ export function releaseLease(root: string, input: ReleaseLeaseInput, nowMs = Dat
     return { released: true, kind, key };
   });
 }
+
+/** Read the active non-expired lease for (kind, key), or null when none exists (never creates leases.db). */
+export function activeLeaseFor(root: string, kind: LeaseKind, key: string, nowMs = Date.now()): LeaseRow | null {
+  const db = openLeasesDb(root, false);
+  if (!db) return null;
+  const cur = db.prepare('SELECT kind, key, holder, lease_id, acquired_ms, expires_ms, meta_json FROM leases WHERE kind = ? AND key = ? AND expires_ms > ?').get(kind, key, nowMs) as Record<string, unknown> | undefined;
+  return cur ? rowToLease(cur) : null;
+}

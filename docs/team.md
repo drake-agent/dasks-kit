@@ -19,7 +19,7 @@ DASKS_HOME=~/.dasks-team \
 DASKS_ROOT=~/.dasks-team/data \
 DASKS_SECRETS_DIR=~/.dasks-team/secrets \
 DASKS_PORT=4748 \
-node bin/dasks-server
+bin/dasks-server
 ```
 
 In any team git repository, drop a `.dasks-board` file at the repo root so `dask` CLI and Node clients automatically route to `~/.dasks-team/client.json` instead of your personal `~/.dasks/client.json`:

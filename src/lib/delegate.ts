@@ -5,10 +5,16 @@
 //   - Official projects only (`assertOfficialForSharedResource` -> 403 `project_not_official` on proposed/archived).
 //   - Each delegated run gets a dedicated single-use, card-scoped, TTL-bounded team token (`<provider>--<member>@<short>`)
 //     plus a SQLite runtime lease (`lease_id`) so stale/cancelled cloud runners are fenced off with 409.
-//   - Webhook payloads are HMAC-SHA256 signed (`X-Dasks-Signature: sha256=<hex>`) and SSRF-checked (metadata IPs blocked).
-//   - Terminal callback states (`completed`/`failed`) and manual `cancel` immediately revoke the run's token and release its lease.
-//   - Zero external runtime dependencies: Node 22 built-in `node:sqlite`, `fetch`, `node:crypto`, and `node:child_process`.
+//   - Outbound webhook calls disable HTTP redirects (`redirect: 'error'`), resolve DNS and verify every target IP
+//     against metadata/link-local/wildcard ranges, and sign payloads with HMAC-SHA256 (`X-Dasks-Signature: sha256=<hex>`).
+//   - Admin-configured `command` providers await `'spawn'`/`'error'` (never crashing the server) and receive only an
+//     explicit minimal environment allowlist (never inheriting server Slack/delegate secrets).
+//   - Terminal callback states (`completed`/`failed`) and manual `cancel` immediately revoke the run's token and release
+//     only that run's exact lease (`force: false`).
+//   - Zero external runtime dependencies: Node 22 built-in `node:sqlite`, `fetch`, `node:dns`, `node:crypto`, `node:child_process`.
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -44,6 +50,7 @@ export interface DelegateRunRecord {
   error: string;
   created_at: string;
   updated_at: string;
+  expires_at: string | null;
   finished_at: string | null;
 }
 
@@ -76,6 +83,7 @@ CREATE TABLE IF NOT EXISTS delegate_runs (
   error TEXT NOT NULL DEFAULT '',
   created_ms INTEGER NOT NULL,
   updated_ms INTEGER NOT NULL,
+  expires_ms INTEGER,
   finished_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS delegate_runs_card ON delegate_runs (card_id, created_ms DESC);
@@ -101,6 +109,11 @@ function openDb(root: string, create: boolean): DatabaseSync | null {
   const { DatabaseSync: Db } = sqliteModule();
   const db = new Db(file);
   db.exec(SCHEMA);
+  // Migrate pre-existing delegates.db without expires_ms cleanly.
+  const cols = (db.prepare('PRAGMA table_info(delegate_runs)').all() as Array<{ name: string }>).map((c) => c.name);
+  if (!cols.includes('expires_ms')) {
+    db.exec('ALTER TABLE delegate_runs ADD COLUMN expires_ms INTEGER');
+  }
   try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
   dbs.set(file, db);
   return db;
@@ -142,6 +155,7 @@ function toRecord(row: any): DelegateRunRecord {
     error: String(row.error || ''),
     created_at: new Date(Number(row.created_ms)).toISOString(),
     updated_at: new Date(Number(row.updated_ms)).toISOString(),
+    expires_at: row.expires_ms ? new Date(Number(row.expires_ms)).toISOString() : null,
     finished_at: row.finished_ms ? new Date(Number(row.finished_ms)).toISOString() : null,
   };
 }
@@ -154,6 +168,21 @@ export function listDelegateProviders(team: TeamConfig): DelegateProviderSummary
     type: p.type,
     ttl_s: p.ttl_s ?? 1800,
   }));
+}
+
+/** Expire any queued/running delegate runs past their TTL so concurrency slots always recover cleanly. */
+export function sweepExpiredDelegateRuns(root: string, nowMs = Date.now()): DelegateRunRecord[] {
+  const db = openDb(root, false);
+  if (!db) return [];
+  const stale = db.prepare(
+    "SELECT * FROM delegate_runs WHERE status IN ('queued','running') AND expires_ms IS NOT NULL AND expires_ms <= ?",
+  ).all(nowMs).map(toRecord);
+  if (stale.length) {
+    db.prepare(
+      "UPDATE delegate_runs SET status = 'failed', error = CASE WHEN error = '' THEN 'delegate run expired' ELSE error END, updated_ms = ?, finished_ms = COALESCE(finished_ms, ?) WHERE status IN ('queued','running') AND expires_ms IS NOT NULL AND expires_ms <= ?",
+    ).run(nowMs, nowMs, nowMs);
+  }
+  return stale;
 }
 
 export function listDelegateRuns(root: string, opts: { cardId?: string; member?: string; limit?: number } = {}): DelegateRunRecord[] {
@@ -209,6 +238,7 @@ export function createDelegateRun(
     leaseId: string;
     tokenId: string;
     prompt: string;
+    expiresMs?: number;
   },
   nowMs = Date.now(),
 ): DelegateRunRecord {
@@ -216,12 +246,12 @@ export function createDelegateRun(
   const id = input.id || `del_${randomBytes(6).toString('hex')}`;
   db.prepare(`
     INSERT INTO delegate_runs
-      (id, card_id, goal, provider, provider_label, requested_by, actor, lease_id, token_id, prompt, status, created_ms, updated_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+      (id, card_id, goal, provider, provider_label, requested_by, actor, lease_id, token_id, prompt, status, created_ms, updated_ms, expires_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
   `).run(
     id, input.cardId, input.goal, input.provider, input.providerLabel,
     input.requestedBy, input.actor, input.leaseId, input.tokenId,
-    redact(input.prompt).slice(0, 4000), nowMs, nowMs,
+    redact(input.prompt).slice(0, 4000), nowMs, nowMs, input.expiresMs ?? null,
   );
   return readDelegateRun(root, id)!;
 }
@@ -231,17 +261,22 @@ export function updateDelegateRun(
   runId: string,
   patch: { status?: DelegateRunStatus; external_ref?: string; summary?: string; pr_url?: string; error?: string },
   nowMs = Date.now(),
+  onlyIfStatus?: readonly DelegateRunStatus[],
 ): DelegateRunRecord | null {
   const db = openDb(root, false);
   if (!db) return null;
   const cur = readDelegateRun(root, runId);
   if (!cur) return null;
+  if (onlyIfStatus && !onlyIfStatus.includes(cur.status)) return cur;
   const status = patch.status ?? cur.status;
   const terminal = status === 'completed' || status === 'failed' || status === 'cancelled';
+  const whereExtra = onlyIfStatus?.length
+    ? ` AND status IN (${onlyIfStatus.map(() => '?').join(', ')})`
+    : '';
   db.prepare(`
     UPDATE delegate_runs
     SET status = ?, external_ref = ?, summary = ?, pr_url = ?, error = ?, updated_ms = ?, finished_ms = COALESCE(finished_ms, ?)
-    WHERE id = ?
+    WHERE id = ?${whereExtra}
   `).run(
     status,
     patch.external_ref !== undefined ? String(patch.external_ref).slice(0, 200) : cur.external_ref,
@@ -251,6 +286,7 @@ export function updateDelegateRun(
     nowMs,
     terminal ? nowMs : null,
     runId,
+    ...(onlyIfStatus ?? []),
   );
   return readDelegateRun(root, runId);
 }
@@ -280,6 +316,45 @@ export function loadDelegateSecret(providerId: string, provider: DelegateProvide
   return '';
 }
 
+function isBlockedResolvedIp(ip: string, protocol: string): boolean {
+  const clean = ip.toLowerCase().replace(/^::ffff:/, '');
+  if (!clean || clean === '0.0.0.0' || clean === '::') return true;
+  if (/^169\.254\./.test(clean) || /^fe80:/i.test(clean)) return true;
+  if (protocol === 'http:') {
+    const loopback = clean === '::1' || /^127\.\d+\.\d+\.\d+$/.test(clean);
+    const tailnet = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(clean);
+    if (!loopback && !tailnet) return true;
+  }
+  return false;
+}
+
+/** Resolve hostname via DNS and verify every resolved IP before sending a delegate token over HTTP(S). */
+export async function verifyResolvedDelegateUrl(rawUrl: string): Promise<void> {
+  if (!isSafeDelegateUrl(rawUrl)) {
+    throw new HttpError(400, 'delegate webhook URL failed safety validation');
+  }
+  const u = new URL(rawUrl);
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    if (isBlockedResolvedIp(host, u.protocol)) {
+      throw new HttpError(400, `delegate webhook IP "${host}" is not allowed`);
+    }
+    return;
+  }
+  let addrs: Array<{ address: string }>;
+  try {
+    addrs = await dns.lookup(host, { all: true, verbatim: true });
+  } catch (e: any) {
+    throw new HttpError(502, `delegate webhook DNS lookup failed for "${host}": ${e?.message || e}`);
+  }
+  if (!addrs.length) throw new HttpError(502, `delegate webhook host "${host}" resolved to no addresses`);
+  for (const a of addrs) {
+    if (isBlockedResolvedIp(a.address, u.protocol)) {
+      throw new HttpError(403, `delegate webhook host "${host}" resolved to blocked address ${a.address}`);
+    }
+  }
+}
+
 export interface DispatchPayload {
   event: 'delegate.start';
   run_id: string;
@@ -298,17 +373,28 @@ export interface DispatchPayload {
   expires_at: string;
 }
 
-/** Dispatch a cloud delegate run via signed webhook POST or admin-configured command. */
+const SAFE_CHILD_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'TMPDIR', 'TERM'] as const;
+
+function safeChildEnv(extra: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const k of SAFE_CHILD_ENV_KEYS) {
+    if (process.env[k] !== undefined) out[k] = String(process.env[k]);
+  }
+  return { ...out, ...extra };
+}
+
+/** Dispatch a cloud delegate run via signed webhook POST (no redirects + DNS IP check) or admin-configured command. */
 export async function dispatchDelegateRun(
   providerId: string,
   provider: DelegateProviderConfig,
   payload: DispatchPayload,
-  opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  opts: { fetchImpl?: typeof fetch; timeoutMs?: number; skipDnsCheck?: boolean } = {},
 ): Promise<{ external_ref: string }> {
   if (provider.type === 'webhook') {
     if (!provider.url || !isSafeDelegateUrl(provider.url)) {
       throw new HttpError(400, `delegate provider "${providerId}" has an invalid webhook URL`);
     }
+    if (!opts.skipDnsCheck) await verifyResolvedDelegateUrl(provider.url);
     const rawBody = JSON.stringify(payload);
     const secret = loadDelegateSecret(providerId, provider);
     const headers: Record<string, string> = {
@@ -321,7 +407,7 @@ export async function dispatchDelegateRun(
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? 15_000);
     try {
-      const res = await f(provider.url, { method: 'POST', headers, body: rawBody, signal: ac.signal });
+      const res = await f(provider.url, { method: 'POST', headers, body: rawBody, redirect: 'error', signal: ac.signal });
       const text = await res.text();
       if (!res.ok) {
         throw new HttpError(502, `delegate provider "${providerId}" returned HTTP ${res.status}: ${redact(text).slice(0, 200)}`);
@@ -341,25 +427,38 @@ export async function dispatchDelegateRun(
     }
   }
 
-  // type === 'command': spawn admin-configured executable (never shell: true), pass JSON payload on stdin
+  // type === 'command': spawn admin-configured executable (never shell: true), wait for spawn/error, minimal env allowlist.
   const argv = provider.command || [];
   if (!argv.length) throw new HttpError(400, `delegate provider "${providerId}" command is empty`);
-  const child = spawn(argv[0], argv.slice(1), {
-    stdio: ['pipe', 'ignore', 'ignore'],
-    detached: true,
-    env: {
-      ...process.env,
-      DASKS_DELEGATE_RUN_ID: payload.run_id,
-      DASKS_CARD_ID: payload.card_id,
-      DASKS_LEASE_ID: payload.lease_id,
-      DASKS_ACTOR: payload.actor,
-      DASKS_TOKEN: payload.token,
-      DASKS_CALLBACK_URL: payload.callback_url,
-    },
+  const env = safeChildEnv({
+    DASKS_DELEGATE_RUN_ID: payload.run_id,
+    DASKS_CARD_ID: payload.card_id,
+    DASKS_LEASE_ID: payload.lease_id,
+    DASKS_ACTOR: payload.actor,
+    DASKS_TOKEN: payload.token,
+    DASKS_CALLBACK_URL: payload.callback_url,
   });
-  child.stdin?.end(JSON.stringify(payload) + '\n');
-  child.unref();
-  return { external_ref: child.pid ? `pid:${child.pid}` : '' };
+  return new Promise<{ external_ref: string }>((resolve, reject) => {
+    const child = spawn(argv[0], argv.slice(1), {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      detached: true,
+      env,
+    });
+    let settled = false;
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(new HttpError(502, `delegate command "${providerId}" failed to spawn: ${err.message}`));
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      child.stdin?.on('error', () => { /* child may exit before reading stdin */ });
+      child.stdin?.end(JSON.stringify(payload) + '\n');
+      child.unref();
+      resolve({ external_ref: child.pid ? `pid:${child.pid}` : '' });
+    });
+  });
 }
 
 /** Best-effort cancel webhook notification when a human cancels an active cloud delegate run. */
@@ -368,29 +467,30 @@ export async function notifyDelegateCancel(
   provider: DelegateProviderConfig,
   run: DelegateRunRecord,
   cancelledBy: string,
-  opts: { fetchImpl?: typeof fetch } = {},
+  opts: { fetchImpl?: typeof fetch; skipDnsCheck?: boolean } = {},
 ): Promise<void> {
   if (provider.type !== 'webhook') return;
   const target = provider.cancel_url || provider.url;
   if (!target || !isSafeDelegateUrl(target)) return;
-  const rawBody = JSON.stringify({
-    event: 'delegate.cancel',
-    run_id: run.id,
-    card_id: run.card_id,
-    lease_id: run.lease_id,
-    external_ref: run.external_ref,
-    cancelled_by: cancelledBy,
-  });
-  const secret = loadDelegateSecret(providerId, provider);
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'X-Dasks-Run-Id': run.id,
-  };
-  if (secret) headers['X-Dasks-Signature'] = signDelegatePayload(rawBody, secret);
   try {
+    if (!opts.skipDnsCheck) await verifyResolvedDelegateUrl(target);
+    const rawBody = JSON.stringify({
+      event: 'delegate.cancel',
+      run_id: run.id,
+      card_id: run.card_id,
+      lease_id: run.lease_id,
+      external_ref: run.external_ref,
+      cancelled_by: cancelledBy,
+    });
+    const secret = loadDelegateSecret(providerId, provider);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Dasks-Run-Id': run.id,
+    };
+    if (secret) headers['X-Dasks-Signature'] = signDelegatePayload(rawBody, secret);
     const f = opts.fetchImpl ?? fetch;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 5_000);
-    await f(target, { method: 'POST', headers, body: rawBody, signal: ac.signal }).finally(() => clearTimeout(timer));
+    await f(target, { method: 'POST', headers, body: rawBody, redirect: 'error', signal: ac.signal }).finally(() => clearTimeout(timer));
   } catch { /* best effort: token is already revoked & lease released locally */ }
 }

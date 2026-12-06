@@ -17,15 +17,49 @@ only; a new push needs a new OK. The PR's card is its `human/<card>` or `dasks/<
 prefix. Board URL: $DASKS_URL, else ~/.dasks/client.json."""
 import json, os, re, shlex, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
+def _discover_home():
+    if os.environ.get("DASKS_HOME"):
+        return os.path.expanduser(os.environ["DASKS_HOME"]), False
+    prof = os.environ.get("DASKS_PROFILE", "").strip()
+    if prof and re.match(r"^[a-z0-9][a-z0-9_-]{0,23}$", prof, re.I):
+        return os.path.expanduser(f"~/.dasks-{prof}"), True
+    cur = os.getcwd()
+    while True:
+        marker = os.path.join(cur, ".dasks-board")
+        if os.path.isfile(marker):
+            try:
+                with open(marker) as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        k, v = k.strip(), v.strip()
+                        if k == "home" and v:
+                            return os.path.expanduser(v), True
+                        if k == "profile" and re.match(r"^[a-z0-9][a-z0-9_-]{0,23}$", v, re.I):
+                            return os.path.expanduser(f"~/.dasks-{v}"), True
+            except Exception:
+                pass
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.expanduser("~/.dasks"), False
+
 def _client():
-    home = os.environ.get("DASKS_HOME") or os.path.expanduser("~/.dasks")
+    home, named_profile = _discover_home()
     try:
         with open(os.path.join(home, "client.json")) as f: j = json.load(f)
-        return j if isinstance(j, dict) else {}
-    except Exception: return {}
+        return (j if isinstance(j, dict) else {}), home, named_profile
+    except Exception: return {}, home, named_profile
 
-CLIENT = _client()
-BOARD = (os.environ.get("DASKS_URL") or CLIENT.get("url") or "http://127.0.0.1:4747").rstrip("/")
+CLIENT, CLIENT_HOME, NAMED_PROFILE = _client()
+if not os.environ.get("DASKS_URL") and not CLIENT.get("url") and NAMED_PROFILE:
+    BOARD = ""
+else:
+    BOARD = (os.environ.get("DASKS_URL") or CLIENT.get("url") or "http://127.0.0.1:4747").rstrip("/")
 # An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file).
 CA = os.environ.get("DASKS_CA_FILE") or CLIENT.get("ca") or ""
 if CA:
@@ -98,6 +132,8 @@ def main():
     m = re.fullmatch(r"(?:human|dasks)/(%s)" % CARD_RE.pattern, branch) or re.match(r"(%s):" % CARD_RE.pattern, title)
     if not m: refuse("%s has no Dasks card (branch human/<card> or dasks/<card>, or a `<card>:` title); the human merges it" % info.get("url", "this PR"))
     card = m.group(1)
+    if not BOARD:
+        refuse("no board URL configured in %s/client.json (refusing to fall back to personal board)" % CLIENT_HOME)
     q = urllib.parse.urlencode({"card": card, "sha": sha})
     try:
         with urllib.request.urlopen(BOARD + "/api/merge-ok?" + q, timeout=15) as r: ok = json.loads(r.read() or b"{}").get("ok") is True

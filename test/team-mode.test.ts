@@ -210,6 +210,7 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
 
     const alexHeaders = {
       Host: tsHost,
+      'Tailscale-User-Login': 'alex@acme.com',
       Origin: `https://${tsHost}`,
       'Sec-Fetch-Site': 'same-origin',
       Cookie: alexCookie,
@@ -218,12 +219,28 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
     };
     const minaHeaders = {
       Host: tsHost,
+      'Tailscale-User-Login': 'mina@acme.com',
       Origin: `https://${tsHost}`,
       'Sec-Fetch-Site': 'same-origin',
       Cookie: minaCookie,
       'X-Dasks-CSRF': minaCsrf,
       'X-Dasks-Actor': 'mina',
     };
+
+    // Funnel request carrying an existing cookie MUST still be refused (401), and direct loopback passphrase login
+    // is disabled when Tailscale SSO is configured (403)!
+    const funnelWithCookie = await unixRequest(tsSock, 'POST', '/api/team/tokens', {
+      ...minaHeaders,
+      'Tailscale-Funnel-Request': '?1',
+    }, { agent: 'claude' });
+    assert.equal(funnelWithCookie.status, 401);
+
+    const loopbackPass = await fetch(`${tSrv.url}/api/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: tSrv.url, 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ method: 'passphrase', passphrase: 'correct-horse-battery', member: 'alex' }),
+    });
+    assert.equal(loopbackPass.status, 403, 'passphrase login must be disabled when Tailscale proxy is configured');
 
     // Cross-origin write over Tailscale proxy MUST be refused (403)
     const badOrigin = await unixRequest(tsSock, 'POST', '/api/team/tokens', {
@@ -302,13 +319,40 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
     });
     assert.ok(botApprove.status === 401 || botApprove.status === 403, `agent token must not approve projects (got ${botApprove.status})`);
 
+    // Stale expected_version on approve returns 409 and MUST NOT write an orphan row to approvals.jsonl!
+    const staleApprove = await unixRequest(tsSock, 'POST', '/api/projects/atlas/approve', alexHeaders, { expected_version: 99 });
+    assert.equal(staleApprove.status, 409);
+    const ledgerBefore = await unixRequest(tsSock, 'GET', '/api/approvals?target_id=atlas', alexHeaders);
+    assert.equal(ledgerBefore.json.entries.length, 0, 'failed approval must never append to approvals.jsonl');
+
     // Owner Alex approves project -> lifecycle = official + signed in approvals.jsonl!
-    const alexApprove = await unixRequest(tsSock, 'POST', '/api/projects/atlas/approve', alexHeaders, {});
+    const alexApprove = await unixRequest(tsSock, 'POST', '/api/projects/atlas/approve', alexHeaders, { expected_version: 1 });
     assert.equal(alexApprove.status, 200);
     assert.equal(alexApprove.json.project.lifecycle, 'official');
     assert.equal(alexApprove.json.project.approved_by, 'alex');
     assert.equal(alexApprove.json.approval.target_type, 'project_promote');
     assert.equal(alexApprove.json.approval.who, 'alex');
+
+    // Editing `repo` on an official project via /api/nodes bumps version and demotes back to proposed!
+    const repoEdit = await unixRequest(tsSock, 'POST', '/api/nodes/atlas', minaHeaders, { repo: 'https://github.com/acme/atlas-v2' });
+    assert.equal(repoEdit.status, 200);
+    const afterRepoEdit = (await unixRequest(tsSock, 'GET', '/api/projects', alexHeaders)).json.projects.find((p: any) => p.id === 'atlas');
+    assert.equal(afterRepoEdit.lifecycle, 'proposed', 'changing repo must require Owner re-approval');
+    assert.equal(afterRepoEdit.version, 3);
+    const reApprove = await unixRequest(tsSock, 'POST', '/api/projects/atlas/approve', alexHeaders, { expected_version: 3 });
+    assert.equal(reApprove.status, 200);
+    assert.equal(reApprove.json.project.lifecycle, 'official');
+
+    // Project-scoped token can write to `atlas` and is refused (403) on other projects!
+    const projScopedRes = await unixRequest(tsSock, 'POST', '/api/team/tokens', minaHeaders, { agent: 'claude', project_scope: 'atlas' });
+    assert.equal(projScopedRes.status, 201);
+    const projScopedTok = String(projScopedRes.json.token);
+    const wrongProjTask = await fetch(`${tSrv.url}/api/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${projScopedTok}`, 'X-Dasks-Actor': 'claude--mina' },
+      body: JSON.stringify({ goal: 'beta', title: 'Should fail outside project scope' }),
+    });
+    assert.equal(wrongProjTask.status, 403);
 
     // Now Slack channel sync on official `atlas` succeeds with pending consent!
     const okSync = await unixRequest(tsSock, 'POST', '/api/slack/syncs', minaHeaders, {
@@ -357,7 +401,24 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
       body: JSON.stringify({ kind: 'card', key: cardA.id, ttl_s: 120 }),
     });
     assert.equal(leaseRes.status, 200);
-    const lease = await leaseRes.json();
+    const lease = (await leaseRes.json()).lease;
+    assert.ok(typeof lease?.lease_id === 'string' && lease.lease_id.length > 0);
+
+    // Omitting lease_id while card has an active lease is ALSO fenced with 409!
+    const missingLeaseEv = await fetch(`${tSrv.url}/api/tasks/${cardA.id}/evidence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${minaToken}`, 'X-Dasks-Actor': 'claude--mina' },
+      body: JSON.stringify({ ci_sha: 'a91f3c2', summary: 'missing lease' }),
+    });
+    assert.equal(missingLeaseEv.status, 409);
+
+    // Evidence with embedded password / URL credentials is refused with 400!
+    const secretEv = await fetch(`${tSrv.url}/api/tasks/${cardA.id}/evidence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${minaToken}`, 'X-Dasks-Actor': 'claude--mina' },
+      body: JSON.stringify({ ci_sha: 'a91f3c2', lease_id: lease.lease_id, summary: 'DB_PASSWORD=super-secret-value-123' }),
+    });
+    assert.equal(secretEv.status, 400);
 
     // Wrong lease_id rejected with 409
     const badEv = await fetch(`${tSrv.url}/api/tasks/${cardA.id}/evidence`, {
@@ -384,11 +445,11 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
     assert.equal(evRead.evidence.checks.length, 2);
 
     // Non-owner Mina cannot force-release Alex's lease (403); Owner Alex can!
-    const alexLease = await (await fetch(`${tSrv.url}/api/leases/acquire`, {
+    const alexLease = (await (await fetch(`${tSrv.url}/api/leases/acquire`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alexToken}`, 'X-Dasks-Actor': 'codex--alex' },
       body: JSON.stringify({ kind: 'card', key: cardB.id, ttl_s: 120 }),
-    })).json();
+    })).json()).lease;
     const minaForce = await unixRequest(tsSock, 'POST', '/api/leases/release', minaHeaders, {
       kind: 'card', key: cardB.id, holder: 'codex--alex', force: true,
     });
@@ -418,6 +479,16 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
       body: JSON.stringify({ goal: 'atlas', title: 'Should fail after revoke' }),
     });
     assert.equal(afterRev.status, 401);
+    // Tailnet logout sets dasks_logged_out=1 so immediate GET /api/session stays 401 instead of auto-logging back in!
+    const logoutRes = await unixRequest(tsSock, 'POST', '/api/session/logout', minaHeaders, {});
+    assert.equal(logoutRes.status, 200);
+    const outCookies = (logoutRes.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+    const afterLogout = await unixRequest(tsSock, 'GET', '/api/session', {
+      Host: tsHost,
+      'Tailscale-User-Login': 'mina@acme.com',
+      Cookie: outCookies,
+    });
+    assert.equal(afterLogout.status, 401);
   } finally {
     pSrv.stop();
     tSrv.stop();

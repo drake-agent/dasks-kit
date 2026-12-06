@@ -36,8 +36,9 @@ export function projectPromoteScope(g: Pick<Goal, 'id' | 'title' | 'why' | 'repo
   ].join('\n');
 }
 
-/** Resolve the human proposer handle from an actor (human handle directly, or `via` from `claude--mina`). */
-export function proposerMemberOf(actor: string): string {
+/** Resolve the human proposer handle from an actor (human handle directly, or `via` from `claude--mina` / `claude--mina@ab12`). */
+export function proposerMemberOf(actor: string, ownerMemberOverride?: string): string {
+  if (ownerMemberOverride && ownerMemberOverride.trim()) return ownerMemberOverride.trim().toLowerCase();
   const p = parseAgentActor(actor);
   return p ? p.via : actor;
 }
@@ -120,7 +121,7 @@ export function assertOfficialForSharedResource(root: string, projectId: string,
 }
 
 /** Propose a new project (writes data/goals/<id>.yaml as `lifecycle: "proposed"` in team mode, or `"official"` in personal mode). */
-export function proposeProject(root: string, input: ProposeProjectInput, actor: string, team: TeamConfig, now = new Date()): ProjectSummary {
+export function proposeProject(root: string, input: ProposeProjectInput, actor: string, team: TeamConfig, now = new Date(), ownerMemberOverride?: string): ProjectSummary {
   const id = String(input.id || '').trim();
   if (!GOAL_ID_RE.test(id) || id === NORTHSTAR_ID) {
     throw new HttpError(400, `bad project id "${id}" (lowercase letters and digits, starting with a letter, ≤24)`);
@@ -133,7 +134,7 @@ export function proposeProject(root: string, input: ProposeProjectInput, actor: 
   const slackChannel = String(input.slack_channel || '').trim();
   if (slackChannel && !SLACK_CH_RE.test(slackChannel)) throw new HttpError(400, 'slack_channel must be a Slack channel ID (C…) or #name');
 
-  const proposer = proposerMemberOf(actor);
+  const proposer = proposerMemberOf(actor, ownerMemberOverride);
   const rel = `data/goals/${id}.yaml`;
   const at = isoLocal(now);
 
@@ -181,7 +182,14 @@ export function approveProject(
   id: string,
   ownerHandle: string,
   team: TeamConfig,
-  opts: { approvalId?: string; expectedVersion?: number; slackChannel?: string; now?: Date } = {},
+  opts: {
+    approvalId?: string;
+    expectedVersion?: number;
+    slackChannel?: string;
+    now?: Date;
+    /** Runs inside withRepoLock ONLY after all preconditions pass, right before commitFiles. Returns approvalId to stamp. */
+    beforeCommit?: (current: ProjectSummary) => string | undefined;
+  } = {},
 ): ProjectSummary {
   if (!isOwner(ownerHandle, team)) {
     throw new HttpError(403, 'only an Owner of Dasks may approve a proposed project');
@@ -209,10 +217,11 @@ export function approveProject(
       if (ch && !SLACK_CH_RE.test(ch)) throw new HttpError(400, 'slack_channel must be a Slack channel ID (C…) or #name');
       if (ch) doc.slack_channel = ch; else delete doc.slack_channel;
     }
+    const stampedId = opts.beforeCommit ? opts.beforeCommit(summarizeProject(doc as Goal, team)) : opts.approvalId;
     doc.lifecycle = 'official';
     doc.approved_by = ownerHandle;
     doc.approved_at = isoLocal(opts.now);
-    if (opts.approvalId) doc.approval_id = opts.approvalId;
+    if (stampedId) doc.approval_id = stampedId;
     doc.version = curVer + 1;
     commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${ownerHandle}: project ${id} approved`, { [rel]: raw });
     return readProject(root, id, team)!;
@@ -225,7 +234,13 @@ export function archiveProject(
   id: string,
   callerHandle: string,
   team: TeamConfig,
-  opts: { reason?: string; expectedVersion?: number; now?: Date } = {},
+  opts: {
+    reason?: string;
+    expectedVersion?: number;
+    now?: Date;
+    /** Runs inside withRepoLock ONLY after permission & version preconditions pass, right before commitFiles. */
+    beforeCommit?: (current: ProjectSummary) => void;
+  } = {},
 ): { project: ProjectSummary; released_cards: string[] } {
   if (!GOAL_ID_RE.test(id)) throw new HttpError(400, `bad project id "${id}"`);
   const rel = `data/goals/${id}.yaml`;
@@ -244,6 +259,7 @@ export function archiveProject(
     if (opts.expectedVersion !== undefined && opts.expectedVersion !== curVer) {
       throw new HttpError(409, `project "${id}" version conflict: at ${curVer}, expected ${opts.expectedVersion}`, { current_version: curVer });
     }
+    opts.beforeCommit?.(summarizeProject(doc as Goal, team));
     const reason = String(opts.reason || '').replace(/\s+/g, ' ').trim().slice(0, 300);
     doc.lifecycle = 'archived';
     if (reason) doc.archive_reason = reason;

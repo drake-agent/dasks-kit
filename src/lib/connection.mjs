@@ -86,10 +86,20 @@ export function trustBoardCa() {
   tls.setDefaultCACertificates([...tls.getCACertificates('default'), pem]);
 }
 
-/** Board base URL without a trailing slash (http:// on this Mac, https:// for a board with TLS). */
+/** Board base URL without a trailing slash (http:// on this Mac, https:// for a board with TLS).
+ *  When a named profile (DASKS_PROFILE or .dasks-board) is active without DASKS_URL or client.json, refuse to fall
+ *  back silently to the personal board on :4747. */
 export function boardUrl() {
   trustBoardCa();
-  const u = process.env.DASKS_URL || readClient().url || DEFAULT_URL;
+  const explicit = process.env.DASKS_URL || readClient().url;
+  if (!explicit && !process.env.DASKS_HOME) {
+    const prof = (process.env.DASKS_PROFILE || '').trim();
+    const marker = !prof ? findBoardMarker(process.cwd()) : null;
+    if (prof || marker) {
+      throw new Error(`no board URL configured in ${clientFile()} (refusing to fall back to personal board ${DEFAULT_URL})`);
+    }
+  }
+  const u = explicit || DEFAULT_URL;
   return String(u).replace(/\/+$/, '');
 }
 

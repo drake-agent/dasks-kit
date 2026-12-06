@@ -133,6 +133,37 @@ export function verifyApprovalsLedger(file: string, key: Buffer, headFile?: stri
   return out;
 }
 
+/** Cross-process exclusive lock for approvals.jsonl + approvals.head so concurrent writers never collide on seq/prev. */
+function withLedgerLock<T>(file: string, fn: () => T): T {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + 5_000;
+  let fd: number | null = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600); // not-board: decisions ledger lock
+      fs.writeSync(fd, `${process.pid}\n`);
+    } catch (e: any) {
+      if (e?.code !== 'EEXIST') throw e;
+      try {
+        const st = fs.statSync(lock); // not-board: decisions ledger lock
+        if (Date.now() - st.mtimeMs > 30_000) {
+          fs.unlinkSync(lock); // not-board: stale ledger lock
+          continue;
+        }
+      } catch { continue; }
+      if (Date.now() >= deadline) throw new Error('approvals ledger busy (lock timeout)');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lock); } catch { /* ignore */ } // not-board: decisions ledger lock
+  }
+}
+
 /** Append an approval entry idempotently per (target_type, target_id, revision, scope_hash, who).
  *  If the same member already signed this exact target/revision/scope, returns `{ entry, duplicate: true }` without
  *  writing a second row. A different member signing the same target succeeds (supports multi-approver Tier 2). */
@@ -143,44 +174,46 @@ export function recordTeamApproval(
   headFile?: string,
   now = new Date(),
 ): { entry: TeamApproval; duplicate: boolean } {
-  const existing = verifyApprovalsLedger(file, key, headFile);
-  const scopeHash = hashHex(input.scope);
-  const dup = existing.find(
-    (e) => e.target_type === input.target_type
-      && e.target_id === input.target_id
-      && e.revision === input.revision
-      && e.scope_hash === scopeHash
-      && e.who === input.who,
-  );
-  if (dup) return { entry: dup, duplicate: true };
+  return withLedgerLock(file, () => {
+    const existing = verifyApprovalsLedger(file, key, headFile);
+    const scopeHash = hashHex(input.scope);
+    const dup = existing.find(
+      (e) => e.target_type === input.target_type
+        && e.target_id === input.target_id
+        && e.revision === input.revision
+        && e.scope_hash === scopeHash
+        && e.who === input.who,
+    );
+    if (dup) return { entry: dup, duplicate: true };
 
-  let prev = GENESIS;
-  if (existing.length > 0) {
-    const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim()); // not-board: decisions ledger
-    prev = hashHex(lines[lines.length - 1]);
-  }
-  const base: Omit<TeamApproval, 'sig'> = {
-    v: 1,
-    seq: existing.length + 1,
-    at: now.toISOString(),
-    who: input.who,
-    source: input.source,
-    session: input.session,
-    target_type: input.target_type,
-    target_id: input.target_id,
-    revision: input.revision,
-    choice: input.choice,
-    scope: input.scope,
-    scope_hash: scopeHash,
-    comment: String(input.comment || '').replace(/\s+/g, ' ').trim().slice(0, 400),
-    prev,
-  };
-  const entry: TeamApproval = { ...base, sig: hmacHex(key, canonicalPayload(base)) };
-  const line = JSON.stringify(entry);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
-  fs.appendFileSync(file, line + '\n', { mode: 0o600 }); // not-board: decisions ledger
-  if (headFile) writeHead(headFile, entry.seq, hashHex(line));
-  return { entry, duplicate: false };
+    let prev = GENESIS;
+    if (existing.length > 0) {
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim()); // not-board: decisions ledger
+      prev = hashHex(lines[lines.length - 1]);
+    }
+    const base: Omit<TeamApproval, 'sig'> = {
+      v: 1,
+      seq: existing.length + 1,
+      at: now.toISOString(),
+      who: input.who,
+      source: input.source,
+      session: input.session,
+      target_type: input.target_type,
+      target_id: input.target_id,
+      revision: input.revision,
+      choice: input.choice,
+      scope: input.scope,
+      scope_hash: scopeHash,
+      comment: String(input.comment || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+      prev,
+    };
+    const entry: TeamApproval = { ...base, sig: hmacHex(key, canonicalPayload(base)) };
+    const line = JSON.stringify(entry);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
+    fs.appendFileSync(file, line + '\n', { mode: 0o600 }); // not-board: decisions ledger
+    if (headFile) writeHead(headFile, entry.seq, hashHex(line));
+    return { entry, duplicate: false };
+  });
 }
 
 /** Find all verified approvals for one exact target/revision/scope. */

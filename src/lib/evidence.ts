@@ -5,8 +5,15 @@ import path from 'node:path';
 import { TASK_ID_RE } from './schema.ts';
 import { commitFiles, HttpError, isoLocal, readTask, safeAbs, withRepoLock } from './write.ts';
 import { hasKeyShape } from './secret-shapes.ts';
-import { assertLeaseHeld } from './leases-store.ts';
+import { redact } from './redact.ts';
+import { activeLeaseFor, assertLeaseHeld } from './leases-store.ts';
+import { isHumanActor } from './team.ts';
 import * as boardFiles from './board-files.ts';
+
+function looksLikeSecret(text: string): boolean {
+  if (!text) return false;
+  return hasKeyShape(text) || redact(text) !== text;
+}
 
 export const CHECK_STATUSES = ['pass', 'fail', 'skip'] as const;
 export type CheckStatus = typeof CHECK_STATUSES[number];
@@ -79,7 +86,7 @@ function normChecks(raw: unknown): EvidenceCheck[] {
     const detail = (item as any).detail !== undefined ? String((item as any).detail).replace(/\s+/g, ' ').trim().slice(0, 200) : '';
     if (!name) throw new HttpError(400, 'check name is required');
     if (!(CHECK_STATUSES as readonly string[]).includes(status)) throw new HttpError(400, `check status must be ${CHECK_STATUSES.join('|')}`);
-    if (hasKeyShape(name) || hasKeyShape(detail)) throw new HttpError(400, 'evidence text looks like a secret');
+    if (looksLikeSecret(name) || looksLikeSecret(detail)) throw new HttpError(400, 'evidence text looks like a secret');
     out.push({ name, status: status as CheckStatus, ...(detail ? { detail } : {}) });
   }
   return out;
@@ -100,7 +107,7 @@ function normArtifacts(raw: unknown): EvidenceArtifact[] {
     if (!url || /[\r\n\0]/.test(url) || !/^(?:https?:\/\/|\/|data\/|artifacts\/)/i.test(url)) {
       throw new HttpError(400, 'artifact url must be an http(s) URL or safe relative path');
     }
-    if (hasKeyShape(label) || hasKeyShape(url)) throw new HttpError(400, 'artifact looks like a secret');
+    if (looksLikeSecret(label) || looksLikeSecret(url)) throw new HttpError(400, 'artifact looks like a secret');
     out.push({ kind: kind as ArtifactKind, label, url });
   }
   return out;
@@ -119,7 +126,7 @@ export function writeEvidence(
   const checks = normChecks(input.checks);
   const artifacts = normArtifacts(input.artifacts);
   const summary = String(input.summary ?? '').replace(/\r/g, '').trim().slice(0, 1000);
-  if (hasKeyShape(summary)) throw new HttpError(400, 'evidence summary looks like a secret');
+  if (looksLikeSecret(summary)) throw new HttpError(400, 'evidence summary looks like a secret');
   if (!checks.length && !artifacts.length && !summary && !ciSha) {
     throw new HttpError(400, 'provide at least one of ci_sha, checks, artifacts, or summary');
   }
@@ -130,7 +137,8 @@ export function writeEvidence(
     if (input.expected_version !== undefined && input.expected_version !== curVer) {
       throw new HttpError(409, `version conflict: card is at version ${curVer}, sent ${input.expected_version}`, { current_version: curVer });
     }
-    if (opts.requireLease || input.lease_id) {
+    const existingLease = !isHumanActor(actor) ? activeLeaseFor(root, 'card', cardId) : null;
+    if (opts.requireLease || input.lease_id || existingLease) {
       assertLeaseHeld(root, 'card', cardId, actor, String(input.lease_id || ''));
     }
     const bundle: EvidenceBundle = {

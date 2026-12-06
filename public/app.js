@@ -244,7 +244,7 @@ function login() {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: form.passphrase.value }) });
         data = await r.json().catch(() => ({}));
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok) { CSRF = data.csrf || ''; AUTH = { known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', team_mode: !!data.team_mode }; renderAuth(); return done(true); }
+      if (r.ok) { CSRF = data.csrf || ''; AUTH = { known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', teamMode: !!data.team_mode }; renderAuth(); return done(true); }
       err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : (data.error || t('login.failed'));
       err.hidden = false; form.passphrase.value = ''; form.passphrase.focus();
     });
@@ -549,7 +549,7 @@ function teamBannersHtml() {
     out.push(`<section class="team-proposed-box"><h2>${esc(t('team.pending_projects'))} <span class="n">${proposed.length}</span></h2><div class="team-proposed-list">${proposed.map((p) => `
       <div class="card team-proposed-row">
         <div><strong>${esc(p.title)}</strong> <span class="chip proj-badge-proposed">${esc(t('team.proposed'))}</span><div class="sub">${esc(t('team.proposed_by', { who: p.proposed_by }))}${p.why ? ` · ${esc(p.why)}` : ''}</div></div>
-        <div class="actions"><button type="button" class="ds-button" data-variant="primary" data-size="sm" data-action="project-approve" data-id="${esc(p.id)}">${esc(t('team.approve'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="project-archive" data-id="${esc(p.id)}">${esc(t('team.archive'))}</button></div>
+        <div class="actions"><button type="button" class="ds-button" data-variant="primary" data-size="sm" data-action="project-approve" data-id="${esc(p.id)}" data-version="${esc(p.version ?? 1)}">${esc(t('team.approve'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="project-archive" data-id="${esc(p.id)}" data-version="${esc(p.version ?? 1)}">${esc(t('team.archive'))}</button></div>
       </div>`).join('')}</div></section>`);
   }
   return out.join('');
@@ -1771,11 +1771,13 @@ document.addEventListener('click', async (e) => {
   else if (a === 'scope-chip') { S.scope = el.dataset.scope; store('dasks.scope', S.scope); render(); }
   else if (a === 'project-approve') {
     el.disabled = true;
-    try { await api(`/api/projects/${encodeURIComponent(id)}/approve`, {}); toast(t('team.approved', { id })); await load(); }
+    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
+    try { await api(`/api/projects/${encodeURIComponent(id)}/approve`, expected_version ? { expected_version } : {}); toast(t('team.approved', { id })); await load(); }
     catch (err) { toast(err.message, true); el.disabled = false; }
   } else if (a === 'project-archive') {
     el.disabled = true;
-    try { await api(`/api/projects/${encodeURIComponent(id)}/archive`, {}); toast(t('team.archived_ok', { id })); await load(); }
+    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
+    try { await api(`/api/projects/${encodeURIComponent(id)}/archive`, expected_version ? { expected_version } : {}); toast(t('team.archived_ok', { id })); await load(); }
     catch (err) { toast(err.message, true); el.disabled = false; }
   } else if (a === 'team-tool') {
     const k = el.dataset.key || null;

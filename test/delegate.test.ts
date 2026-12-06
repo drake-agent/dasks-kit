@@ -11,7 +11,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { hashPassphrase } from '../src/lib/auth.ts';
-import { signDelegatePayload, verifyDelegateSignature } from '../src/lib/delegate.ts';
+import {
+  closeDelegatesDb, createDelegateRun, dispatchDelegateRun, signDelegatePayload,
+  sweepExpiredDelegateRuns, updateDelegateRun, verifyDelegateSignature,
+} from '../src/lib/delegate.ts';
 import { isSafeDelegateUrl } from '../src/lib/team.ts';
 import { tempRepo } from './helpers.ts';
 
@@ -53,6 +56,83 @@ test('signDelegatePayload and verifyDelegateSignature round-trip HMAC-SHA256', (
   assert.equal(verifyDelegateSignature(raw, sig, secret), true);
   assert.equal(verifyDelegateSignature(raw + ' ', sig, secret), false);
   assert.equal(verifyDelegateSignature(raw, sig, 'wrong-secret'), false);
+});
+
+test('delegate hardening: redirect refused, missing command rejects cleanly without crash, conditional state & expiry sweep', async () => {
+  const { root, cleanup } = tempRepo();
+  const redirPort = await freePort();
+  const redirSrv = http.createServer((_req, res) => {
+    res.writeHead(307, { Location: 'https://evil.example/steal' });
+    res.end();
+  });
+  await new Promise<void>((r) => redirSrv.listen(redirPort, '127.0.0.1', () => r()));
+  try {
+    const basePayload = {
+      event: 'delegate.start' as const,
+      run_id: 'del_0123456789ab',
+      card_id: 'atlas.t-1',
+      goal: 'atlas',
+      title: 'Test',
+      repo: '',
+      prompt: '',
+      requested_by: 'mina',
+      actor: 'cloud_codex--mina@01234567',
+      display_actor: 'cloud_codex via mina',
+      lease_id: '11111111-1111-4111-8111-111111111111',
+      token: 'dsk_01234567_fake',
+      callback_url: 'http://127.0.0.1:4748/api/delegates/del_0123456789ab/callback',
+      board_url: 'http://127.0.0.1:4748',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    };
+    // 1. 307 redirect MUST be refused (never forward single-use token!)
+    await assert.rejects(
+      () => dispatchDelegateRun('redir', { type: 'webhook', url: `http://127.0.0.1:${redirPort}/start` }, basePayload),
+      /unreachable|redirect/i,
+    );
+    // 2. Missing command executable rejects cleanly (502) without crashing the process!
+    await assert.rejects(
+      () => dispatchDelegateRun('missing', { type: 'command', command: ['/nonexistent-dasks-delegate-bin'] }, basePayload),
+      /failed to spawn/i,
+    );
+    // 3. Conditional state transition never resurrects a completed run back to running
+    const r = createDelegateRun(root, {
+      id: 'del_aaaaaaaaaaaa',
+      cardId: 'atlas.t-1',
+      goal: 'atlas',
+      provider: 'cloud_codex',
+      providerLabel: 'Codex Cloud',
+      requestedBy: 'mina',
+      actor: 'cloud_codex--mina@aaaaaaaa',
+      leaseId: basePayload.lease_id,
+      tokenId: '01234567',
+      prompt: 'test',
+      expiresMs: Date.now() - 1000,
+    });
+    updateDelegateRun(root, r.id, { status: 'completed', summary: 'done' }, Date.now(), ['queued', 'running']);
+    const afterLate = updateDelegateRun(root, r.id, { status: 'running', external_ref: 'late' }, Date.now(), ['queued']);
+    assert.equal(afterLate?.status, 'completed');
+    // 4. sweepExpiredDelegateRuns marks expired active runs failed so quotas recover
+    const r2 = createDelegateRun(root, {
+      id: 'del_bbbbbbbbbbbb',
+      cardId: 'atlas.t-2',
+      goal: 'atlas',
+      provider: 'cloud_codex',
+      providerLabel: 'Codex Cloud',
+      requestedBy: 'mina',
+      actor: 'cloud_codex--mina@bbbbbbbb',
+      leaseId: basePayload.lease_id,
+      tokenId: '89abcdef',
+      prompt: 'test',
+      expiresMs: Date.now() - 1000,
+    });
+    const swept = sweepExpiredDelegateRuns(root);
+    assert.equal(swept.length, 1);
+    assert.equal(swept[0].id, r2.id);
+  } finally {
+    closeDelegatesDb(root);
+    redirSrv.close();
+    cleanup();
+  }
 });
 
 test('end-to-end cloud delegate: official gate, HMAC dispatch, card-scoped token, lease fencing, completion & cancel', async () => {

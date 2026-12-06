@@ -7,18 +7,18 @@
 //     redaction of all outbound and inbound text.
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { sameBytes } from './same-bytes.ts';
 import { secretsDir } from './auth.ts';
 import { redact } from './redact.ts';
 import { displayActor, isOwner, parseAgentActor, resolveMemberBySlackId, type TeamConfig } from './team.ts';
-import type { ProjectSummary } from './projects.ts';
+import { projectPromoteScope, type ProjectSummary } from './projects.ts';
 import type { TouchesCollision } from './claim-guard.ts';
 import type { EvidenceBundle } from './evidence.ts';
 import type { Task } from './schema.ts';
 import {
   acceptChannelSync, activeSyncForChannel, activeSyncForProject, bindThreadLink, cardForThread,
-  dueOutbox, enqueueOutbox, hasReceipt, markInboxDone, markInboxFailed, markOutboxRetry, markOutboxSent,
+  dueOutbox, enqueueOutbox, getChannelSync, hasReceipt, linkForCard, markInboxDone, markInboxFailed, markOutboxRetry, markOutboxSent,
   pauseChannelSync, recordInboxEvent, recordReceipt,
 } from './sync-store.ts';
 
@@ -103,8 +103,8 @@ export const defaultSlackFetch: SlackFetch = async (method, token, body) => {
 
 export interface SlackBridgeHooks {
   /** Called when a Slack teammate clicks an interactive approval button (uses the exact same server approval path as Web). */
-  onProjectApprove?: (projectId: string, ownerHandle: string) => Promise<{ ok: boolean; message: string }>;
-  onProjectArchive?: (projectId: string, callerHandle: string) => Promise<{ ok: boolean; message: string }>;
+  onProjectApprove?: (projectId: string, ownerHandle: string, expectedVersion?: number, expectedScopeHash?: string) => Promise<{ ok: boolean; message: string }>;
+  onProjectArchive?: (projectId: string, callerHandle: string, expectedVersion?: number) => Promise<{ ok: boolean; message: string }>;
   onCardApprove?: (cardId: string, memberHandle: string, revision: number, scopeHash: string) => Promise<{ ok: boolean; message: string }>;
   /** Called when a teammate replies inside a bound Slack thread -> appends redacted note onto the card. */
   onThreadReply?: (cardId: string, memberHandle: string, text: string, externalId: string) => Promise<void>;
@@ -125,6 +125,7 @@ export class SlackBridge {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private stopped = false;
+  private flushing = false;
 
   constructor(root: string, team: TeamConfig, hooks: SlackBridgeHooks = {}, opts: { secrets?: SlackSecrets; api?: SlackFetch } = {}) {
     this.root = root;
@@ -152,6 +153,7 @@ export class SlackBridge {
     if (!ch) return null;
     const link = this.boardLink(`/#/today`);
     const text = redact(`[Dasks] 새 프로젝트 제안: ${proj.title} (${proj.id}) — 제안자: ${proj.proposed_by}${proj.why ? `\n이유: ${proj.why}` : ''}\n승인: ${link}`);
+    const scopeHash = createHash('sha256').update(projectPromoteScope(proj)).digest('hex');
     const payload: Record<string, unknown> = {
       channel: ch,
       text,
@@ -160,7 +162,7 @@ export class SlackBridge {
         {
           type: 'actions',
           elements: [
-            { type: 'button', style: 'primary', text: { type: 'plain_text', text: '정식 승인' }, action_id: 'dasks_project_approve', value: JSON.stringify({ project_id: proj.id, version: proj.version }) },
+            { type: 'button', style: 'primary', text: { type: 'plain_text', text: '정식 승인' }, action_id: 'dasks_project_approve', value: JSON.stringify({ project_id: proj.id, version: proj.version, scope_hash: scopeHash }) },
             { type: 'button', text: { type: 'plain_text', text: '보류' }, action_id: 'dasks_project_archive', value: JSON.stringify({ project_id: proj.id, version: proj.version }) },
             ...(link.startsWith('http') ? [{ type: 'button', text: { type: 'plain_text', text: '보드에서 보기' }, url: link }] : []),
           ],
@@ -223,54 +225,95 @@ export class SlackBridge {
     });
   }
 
-  /** Flush due outbox rows with retry backoff. */
+  /** Flush due outbox rows with retry backoff (serialized via in-flight mutex to prevent duplicate sends). */
   async flushOutbox(nowMs = Date.now()): Promise<{ sent: number; failed: number }> {
-    if (!this.active) return { sent: 0, failed: 0 };
-    const rows = dueOutbox(this.root, 20, nowMs);
-    let sent = 0, failed = 0;
-    for (const row of rows) {
-      try {
-        const p = { ...row.payload } as Record<string, any>;
-        const projId = typeof p._project_id === 'string' ? p._project_id : '';
-        const actor = typeof p._actor === 'string' ? p._actor : 'dasks';
-        delete p._project_id;
-        delete p._actor;
-        // Re-check official status right before sending project-bound sync posts.
-        if (projId && this.hooks.isProjectOfficial && !this.hooks.isProjectOfficial(projId)) {
-          markOutboxRetry(this.root, row.id, 'project is no longer official', 1, nowMs);
-          failed++;
-          continue;
-        }
-        if (row.card_id && !p.thread_ts) {
-          const existingThread = await import('./sync-store.ts').then((m) => m.linkForCard(this.root, row.card_id));
-          if (existingThread && existingThread.slack_channel === row.target_channel) {
-            p.thread_ts = existingThread.thread_ts;
+    if (!this.active || this.flushing) return { sent: 0, failed: 0 };
+    this.flushing = true;
+    try {
+      const rows = dueOutbox(this.root, 20, nowMs);
+      let sent = 0, failed = 0;
+      for (const row of rows) {
+        try {
+          const p = { ...row.payload } as Record<string, any>;
+          const projId = typeof p._project_id === 'string' ? p._project_id : '';
+          const actor = typeof p._actor === 'string' ? p._actor : 'dasks';
+          delete p._project_id;
+          delete p._actor;
+          // Re-check official status and active channel consent right before sending project-bound sync posts.
+          if (projId && this.hooks.isProjectOfficial && !this.hooks.isProjectOfficial(projId)) {
+            markOutboxRetry(this.root, row.id, 'project is no longer official', 1, nowMs);
+            failed++;
+            continue;
           }
+          if (row.kind === 'card_reply' && projId) {
+            const curSync = activeSyncForProject(this.root, projId);
+            if (!curSync || curSync.slack_channel !== row.target_channel) {
+              markOutboxRetry(this.root, row.id, 'channel sync is paused or changed', 1, nowMs);
+              failed++;
+              continue;
+            }
+          }
+          if (row.card_id && !p.thread_ts) {
+            const existingThread = linkForCard(this.root, row.card_id);
+            if (existingThread && existingThread.slack_channel === row.target_channel) {
+              p.thread_ts = existingThread.thread_ts;
+            }
+          }
+          const resp = await this.api('chat.postMessage', this.secrets.bot_token, p);
+          const ts = String(resp.ts || '');
+          const ch = String(resp.channel || row.target_channel);
+          markOutboxSent(this.root, row.id, ts, nowMs);
+          if (row.card_id && ts) {
+            if (!p.thread_ts) bindThreadLink(this.root, row.card_id, ch, ts, this.team.slack.workspace_id, nowMs);
+            recordReceipt(this.root, `slack:${ch}:${ts}`, row.card_id, 'board', actor, nowMs);
+          }
+          sent++;
+        } catch (e: any) {
+          markOutboxRetry(this.root, row.id, String(e?.message || e), 5, nowMs);
+          failed++;
         }
-        const resp = await this.api('chat.postMessage', this.secrets.bot_token, p);
-        const ts = String(resp.ts || '');
-        const ch = String(resp.channel || row.target_channel);
-        markOutboxSent(this.root, row.id, ts, nowMs);
-        if (row.card_id && ts) {
-          if (!p.thread_ts) bindThreadLink(this.root, row.card_id, ch, ts, this.team.slack.workspace_id, nowMs);
-          recordReceipt(this.root, `slack:${ch}:${ts}`, row.card_id, 'board', actor, nowMs);
+      }
+      return { sent, failed };
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  /** Verify a Slack channel via Slack's own conversations.info API (never trusting client claims) and accept sync. */
+  async verifyAndAcceptChannelSync(syncId: string, member: string, observedChannelId?: string): Promise<ReturnType<typeof acceptChannelSync>> {
+    const cur = getChannelSync(this.root, syncId);
+    if (!cur) throw new Error(`sync "${syncId}" not found`);
+    if (this.hooks.isProjectOfficial && !this.hooks.isProjectOfficial(cur.project_id)) {
+      throw new Error(`project "${cur.project_id}" is not official`);
+    }
+    const targetCh = observedChannelId || (/^[CG][A-Z0-9]{8,}$/.test(cur.slack_channel) ? cur.slack_channel : '');
+    if (!targetCh) {
+      throw new Error('channel consent must be verified from Slack (/dask sync accept <syn_id> inside the target channel)');
+    }
+    if (/^[CG][A-Z0-9]{8,}$/.test(cur.slack_channel) && observedChannelId && observedChannelId !== cur.slack_channel) {
+      throw new Error(`channel mismatch: requested ${cur.slack_channel}, command ran in ${observedChannelId}`);
+    }
+    let isExtShared = false;
+    if (this.secrets.bot_token) {
+      const info = await this.api('conversations.info', this.secrets.bot_token, { channel: targetCh });
+      const chObj = info?.channel && typeof info.channel === 'object' ? info.channel : null;
+      if (chObj) {
+        isExtShared = Boolean(chObj.is_ext_shared || chObj.is_shared);
+        if (cur.slack_channel.startsWith('#') && chObj.name && `#${String(chObj.name).toLowerCase()}` !== cur.slack_channel.toLowerCase()) {
+          throw new Error(`channel mismatch: requested ${cur.slack_channel}, got #${chObj.name}`);
         }
-        sent++;
-      } catch (e: any) {
-        markOutboxRetry(this.root, row.id, String(e?.message || e), 5, nowMs);
-        failed++;
       }
     }
-    return { sent, failed };
+    return acceptChannelSync(this.root, syncId, member, { isExtShared, resolvedChannelId: targetCh });
   }
 
   // ---------- Stage 2: Inbound Event / Command / Action Handlers ----------
 
   async handleInboundEnvelope(envelope: { type: string; payload: any; envelope_id?: string }): Promise<Record<string, unknown>> {
     const payload = envelope.payload ?? {};
-    const teamId = String(payload.team_id || payload.team?.id || '');
-    if (this.team.slack.workspace_id && teamId && teamId !== this.team.slack.workspace_id) {
-      return { ok: false, error: 'workspace_id mismatch' };
+    const teamId = String(payload.team_id || payload.team?.id || '').trim();
+    if (this.team.slack.workspace_id && teamId !== this.team.slack.workspace_id) {
+      return { ok: false, error: 'workspace_id mismatch or missing' };
     }
 
     // 1. Slash command: /dask sync accept <id> | /dask sync stop <id> | /dask <title>
@@ -287,7 +330,10 @@ export class SlackBridge {
     const ev = payload.event;
     if (ev && ev.type === 'message' && !ev.bot_id && !ev.subtype && ev.channel && ev.ts) {
       const inboxId = `ev:${teamId}:${payload.event_id || `${ev.channel}:${ev.ts}`}`;
-      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: ev.type, channelId: ev.channel, threadTs: ev.thread_ts || ev.ts, payload: ev })) {
+      // Never store raw unredacted Slack message text in SQLite sync_inbox.
+      const redactedText = redact(String(ev.text || ''));
+      const minimalPayload = { event_id: payload.event_id || '', channel: String(ev.channel), user: String(ev.user || ''), ts: String(ev.ts), thread_ts: String(ev.thread_ts || ''), text: redactedText.slice(0, 500) };
+      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: ev.type, channelId: ev.channel, threadTs: ev.thread_ts || ev.ts, payload: minimalPayload })) {
         return { ok: true, duplicate: true };
       }
       try {
@@ -298,8 +344,14 @@ export class SlackBridge {
         const threadRoot = String(ev.thread_ts || ev.ts);
         const linked = cardForThread(this.root, String(ev.channel), threadRoot);
         if (linked && this.hooks.onThreadReply) {
+          const projId = linked.card_id.split('.')[0];
+          const activeSync = activeSyncForChannel(this.root, String(ev.channel));
+          if (!activeSync || activeSync.project_id !== projId || (this.hooks.isProjectOfficial && !this.hooks.isProjectOfficial(projId))) {
+            markInboxDone(this.root, inboxId);
+            return { ok: true, skipped: 'sync_inactive' };
+          }
           recordReceipt(this.root, extId, linked.card_id, 'slack', member);
-          await this.hooks.onThreadReply(linked.card_id, member, redact(String(ev.text || '')), extId);
+          await this.hooks.onThreadReply(linked.card_id, member, redactedText, extId);
         }
         markInboxDone(this.root, inboxId);
         return { ok: true, card_id: linked?.card_id ?? null };
@@ -318,8 +370,12 @@ export class SlackBridge {
     const channelId = String(payload.channel_id || '');
     const acceptM = /^sync\s+accept\s+(syn_[0-9a-f]{8})$/.exec(text);
     if (acceptM) {
-      const row = acceptChannelSync(this.root, acceptM[1], member, { resolvedChannelId: channelId || undefined });
-      return { response_type: 'in_channel', text: `Dasks 동기화 시작됨: \`${row.id}\` (프로젝트 \`${row.project_id}\`, 승인자 \`${member}\`). 중지: \`/dask sync stop ${row.id}\`` };
+      try {
+        const row = await this.verifyAndAcceptChannelSync(acceptM[1], member, channelId);
+        return { response_type: 'in_channel', text: `Dasks 동기화 시작됨: \`${row.id}\` (프로젝트 \`${row.project_id}\`, 승인자 \`${member}\`). 중지: \`/dask sync stop ${row.id}\`` };
+      } catch (e: any) {
+        return { response_type: 'ephemeral', text: `동기화 승인 실패: ${e?.message || e}` };
+      }
     }
     const stopM = /^sync\s+stop\s+(syn_[0-9a-f]{8})$/.exec(text);
     if (stopM) {
@@ -328,7 +384,9 @@ export class SlackBridge {
     }
     if (text && this.hooks.onSlashCreateCard) {
       const active = activeSyncForChannel(this.root, channelId);
-      if (!active) return { response_type: 'ephemeral', text: '이 채널에 활성화된 정식 프로젝트 동기화가 없습니다. 먼저 `/dask sync accept <id>`로 연결하세요.' };
+      if (!active || (this.hooks.isProjectOfficial && !this.hooks.isProjectOfficial(active.project_id))) {
+        return { response_type: 'ephemeral', text: '이 채널에 활성화된 정식 프로젝트 동기화가 없습니다. 먼저 `/dask sync accept <id>`로 연결하세요.' };
+      }
       const card = await this.hooks.onSlashCreateCard(active.project_id, member, redact(text));
       return { response_type: 'in_channel', text: `카드 생성됨: \`${card.id}\` — ${card.title} (담당자: \`${member}\`)` };
     }
@@ -347,17 +405,20 @@ export class SlackBridge {
       const actionId = String(a.action_id || '');
       const actionTs = String(a.action_ts || payload.container?.message_ts || Date.now());
       const inboxId = `act:${teamId}:${actionId}:${userId}:${actionTs}`;
-      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: actionId, channelId: payload.channel?.id || '', threadTs: payload.message?.ts || '', payload: a })) {
+      const minimalAction = { action_id: actionId, action_ts: actionTs, user: userId };
+      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: actionId, channelId: payload.channel?.id || '', threadTs: payload.message?.ts || '', payload: minimalAction })) {
         results.push({ actionId, duplicate: true });
         continue;
       }
       try {
         const val = JSON.parse(String(a.value || '{}'));
+        const ver = Number.isInteger(Number(val.version)) && Number(val.version) >= 1 ? Number(val.version) : undefined;
+        const scopeHash = typeof val.scope_hash === 'string' && val.scope_hash.trim() ? val.scope_hash.trim() : undefined;
         if (actionId === 'dasks_project_approve') {
           if (!isOwner(member, this.team)) throw new Error('only an Owner of Dasks may approve a project');
-          if (this.hooks.onProjectApprove) results.push(await this.hooks.onProjectApprove(String(val.project_id || ''), member));
+          if (this.hooks.onProjectApprove) results.push(await this.hooks.onProjectApprove(String(val.project_id || ''), member, ver, scopeHash));
         } else if (actionId === 'dasks_project_archive') {
-          if (this.hooks.onProjectArchive) results.push(await this.hooks.onProjectArchive(String(val.project_id || ''), member));
+          if (this.hooks.onProjectArchive) results.push(await this.hooks.onProjectArchive(String(val.project_id || ''), member, ver));
         } else if (actionId === 'dasks_card_approve') {
           if (this.hooks.onCardApprove) results.push(await this.hooks.onCardApprove(String(val.card_id || ''), member, Number(val.revision || 0), String(val.scope_hash || '')));
         }
