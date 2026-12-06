@@ -2,6 +2,7 @@
 // review/blocked-on-user context rule, claim holders and the activity log.
 import path from 'node:path';
 import { isClosedStatus, type Task, TASK_ID_RE } from './schema.ts';
+import { isHumanActor } from './team.ts';
 import * as boardFiles from './board-files.ts';
 
 // ---------- context block ----------
@@ -85,7 +86,7 @@ export function contextErrors(t: Pick<Task, 'status' | 'body' | 'pr' | 'pr_summa
 
 /** Writers the context rule does not apply to: the human in the UI, plus config `context_exempt_actors`. */
 export function contextExempt(actor: string, extra: string[] = []): boolean {
-  return ['user', ...extra].includes(actor);
+  return isHumanActor(actor) || ['user', ...extra].includes(actor);
 }
 
 // ---------- claims ----------

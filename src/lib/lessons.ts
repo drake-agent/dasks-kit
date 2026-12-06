@@ -5,10 +5,11 @@
 import path from 'node:path';
 import { ACTOR_RE, GOAL_ID_RE, isTaskId, type Board, type Issue } from './schema.ts';
 import { loadGoals } from './load.ts';
-import { HttpError, commitFiles, isoLocal, slugify, withRepoLock } from './write.ts';
+import { HttpError, commitFiles, createTask, isoLocal, slugify, withRepoLock } from './write.ts';
 import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
 import { hasKeyShape } from './secret-shapes.ts';
+import { isHumanActor } from './team.ts';
 
 export const LESSON_STATUSES = ['proposed', 'confirmed', 'retired'] as const;
 export type LessonStatus = typeof LESSON_STATUSES[number];
@@ -222,7 +223,7 @@ export function addLesson(root: string, app: string, input: Record<string, unkno
     const taken = new Set([...f.lessons.map((l) => l.id), ...archivedIds(root, app)]);
     for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
     const at = isoLocal(opts.now);
-    const lesson: Lesson = { id, text, files, task, added_by: actor, added_at: at, status: actor === 'user' ? 'confirmed' : 'proposed', version: 1, updated: at, updated_by: actor };
+    const lesson: Lesson = { id, text, files, task, added_by: actor, added_at: at, status: isHumanActor(actor) ? 'confirmed' : 'proposed', version: 1, updated: at, updated_by: actor };
     const next: LessonFile = { app, version: f.version + 1, updated: at, updated_by: actor, lessons: [...f.lessons, lesson] };
     commitLessons(root, filesFor(root, app, next, { id, at, actor }), `${actor}: lesson ${id} add${task ? ` (from ${task})` : ''}`);
     return lesson;
@@ -235,7 +236,7 @@ export function updateLesson(root: string, app: string, id: string, patch: Recor
   const bad = Object.keys(patch).filter((k) => !['text', 'files', 'status'].includes(k));
   if (bad.length) throw new HttpError(400, `unknown field(s): ${bad.join(', ')} (editable: text, files, status)`);
   if (patch.status !== undefined && (typeof patch.status !== 'string' || !(LESSON_STATUSES as readonly string[]).includes(patch.status))) throw new HttpError(400, `status must be ${LESSON_STATUSES.join('|')}`);
-  if (patch.status === 'confirmed' && actor !== 'user') throw new HttpError(403, 'only the user confirms a lesson (agents propose; retire one that no longer holds)');
+  if (patch.status === 'confirmed' && !isHumanActor(actor)) throw new HttpError(403, 'only the user confirms a lesson (agents propose; retire one that no longer holds)');
   const text = patch.text !== undefined ? lessonText(patch.text) : undefined;
   const files = patch.files !== undefined ? lessonFiles(patch.files) : undefined;
   return locked(root, app, actor, (f) => {
@@ -249,13 +250,40 @@ export function updateLesson(root: string, app: string, id: string, patch: Recor
     if (files !== undefined && JSON.stringify(files) !== JSON.stringify(cur.files)) { next.files = files; changed.push('files'); }
     if (patch.status !== undefined && patch.status !== cur.status) { next.status = patch.status as LessonStatus; changed.push(`status ${cur.status} -> ${patch.status}`); }
     if (!changed.length) return cur;
-    if (changed.includes('text') && next.status === 'confirmed' && actor !== 'user') { next.status = 'proposed'; changed.push('back to proposed'); }
+    if (changed.includes('text') && next.status === 'confirmed' && !isHumanActor(actor)) { next.status = 'proposed'; changed.push('back to proposed'); }
     const at = isoLocal(opts.now);
     Object.assign(next, { version: cur.version + 1, updated: at, updated_by: actor });
     const file: LessonFile = { app, version: f.version + 1, updated: at, updated_by: actor, lessons: f.lessons.map((l) => (l.id === id ? next : l)) };
     commitLessons(root, filesFor(root, app, file, { id, at, actor }), `${actor}: lesson ${id} ${changed.join(', ')}`);
     return next;
   });
+}
+
+/** Promote a lesson into an actionable deterministic guardrail card (lint rule, type check, or CI test). */
+export function promoteLessonToGuardrail(root: string, app: string, id: string, actor: string, opts: { owner?: string; now?: Date } = {}) {
+  const f = readLessons(root, app);
+  const lesson = f.lessons.find((l) => l.id === id);
+  if (!lesson) throw new HttpError(404, `no lesson "${id}"`);
+  if (lesson.status === 'retired') throw new HttpError(409, `lesson "${id}" is retired`);
+  const summary = lesson.text.replace(/\s+/g, ' ').trim();
+  const title = `Guardrail: ${summary}`.slice(0, 120);
+  const touchesLine = lesson.files.length ? `touches: ${lesson.files.join(', ')}\n` : '';
+  const body = [
+    '## Guardrail',
+    touchesLine ? touchesLine.trim() : '',
+    `Source lesson: ${lesson.id}${lesson.task ? ` (from ${lesson.task})` : ''}`,
+    '',
+    `Mistake to block permanently: ${summary}`,
+    '',
+    'Encode this as a deterministic lint rule, type constraint, or CI test so future agents cannot repeat it — do not just add text to AGENTS.md.',
+  ].filter((l, i, arr) => l !== '' || (i > 0 && arr[i - 1] !== '')).join('\n');
+  return createTask(root, {
+    goal: app,
+    title,
+    kind: 'impl',
+    owner: opts.owner || actor,
+    body,
+  }, actor, opts.now);
 }
 
 /** For `dasks check`: lesson problems are warnings (only the API writes these files). */

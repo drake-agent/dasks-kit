@@ -142,8 +142,14 @@ const prioLegend = (items) => {
   const used = Object.keys(PRIO).filter((p) => items.some((x) => (PRIO[x.priority] ? x.priority : 'p3') === p));
   return used.length ? `<p class="prio-legend">${used.map((p) => `<span>${prioIcon(p)}${esc(t(`prio.${PRIO[p][0]}`))}</span>`).join('')}</p>` : '';
 };
+/** Render internal agent ID `claude--alex` as "claude via alex" in UI chips and panels. */
+const actorLabel = (a) => {
+  const s = String(a || '');
+  const i = s.indexOf('--');
+  return i > 0 ? `${s.slice(0, i)} via ${s.slice(i + 2)}` : s;
+};
 const claimChip = (x) => (x.claimed_by && x.status !== 'done' && x.status !== 'cancelled'
-  ? `<span class="chip claim" title="${esc(x.claimed_by)} · ${esc((x.claimed_at || '').slice(0, 16).replace('T', ' '))}">● ${esc(x.claimed_by)}${x.claimed_at ? ` · ${ago(x.claimed_at)}` : ''}</span>` : '');
+  ? `<span class="chip claim" title="${esc(actorLabel(x.claimed_by))} · ${esc((x.claimed_at || '').slice(0, 16).replace('T', ' '))}">● ${esc(actorLabel(x.claimed_by))}${x.claimed_at ? ` · ${ago(x.claimed_at)}` : ''}</span>` : '');
 const stamp = (iso) => esc(String(iso || '').slice(0, 16).replace('T', ' '));
 function ago(iso) {
   const ms = Date.now() - Date.parse(iso);
@@ -169,7 +175,8 @@ async function csrfToken() {
   return CSRF;
 }
 async function api(path, body, retried = false) {
-  const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': await csrfToken() }, body: JSON.stringify(body) };
+  const actorHdr = AUTH.teamMode && AUTH.member ? AUTH.member : 'user';
+  const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actorHdr, 'X-Dasks-CSRF': await csrfToken() }, body: JSON.stringify(body) };
   const r = await fetch(path, opts);
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json() : await r.text();
@@ -183,12 +190,12 @@ async function api(path, body, retried = false) {
 // ---------- header login button ----------
 // The board asks for the passphrase when something is first changed; the header button lets the human log in (or out)
 // up front. Its state comes from GET /api/session (cookie only; 401 = not logged in).
-let AUTH = { known: false, in: false, until: '' };
+let AUTH = { known: false, in: false, until: '', member: '', role: '', teamMode: false };
 async function refreshAuth() {
   try {
     const r = await fetch('/api/session', { credentials: 'same-origin' });
     const d = await r.json().catch(() => ({}));
-    AUTH = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '' };
+    AUTH = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '', member: d.member || '', role: d.role || '', teamMode: d.team_mode === true };
     if (AUTH.in && d.csrf) CSRF = d.csrf;
   } catch { AUTH = { ...AUTH, known: false }; }
   renderAuth();
@@ -457,8 +464,28 @@ const hasOpenUserPr = (x) => {
   if (/\b\[draft\]|\bdraft\s+pr\b/i.test(blob)) return false;
   return true;
 };
-const isTurn = (x) => x.status === 'blocked-on-user'
-  || (x.status === 'review' && hasOpenUserPr(x) && waitsOnUser(x));
+const isTurn = (x) => (x.status === 'blocked-on-user'
+  || (x.status === 'review' && hasOpenUserPr(x) && waitsOnUser(x)))
+  && !(typeof S !== 'undefined' && S.data && S.data.team_mode && AUTH.in && AUTH.member && AUTH.member !== 'user' && x.owner && x.owner !== AUTH.member && x.next_owner !== AUTH.member);
+
+/** Live team collision radar banner + proposed projects awaiting Owner approval. */
+function teamBannersHtml() {
+  if (!S.data?.team_mode) return '';
+  const out = [];
+  const cols = S.data.collisions || [];
+  if (cols.length) {
+    out.push(`<div class="ds-banner team-collision-banner" data-tone="warning"><div class="ds-banner-body">${cols.map((c) => `<div>${esc(t('team.collision', { a: c.a.display_actor, ac: c.a.id, b: c.b.display_actor, bc: c.b.id }))}</div>`).join('')}</div></div>`);
+  }
+  const proposed = (S.data.projects || []).filter((p) => p.lifecycle === 'proposed');
+  if (proposed.length && (!AUTH.in || AUTH.role === 'owner')) {
+    out.push(`<section class="team-proposed-box"><h2>${esc(t('team.pending_projects'))} <span class="n">${proposed.length}</span></h2><div class="team-proposed-list">${proposed.map((p) => `
+      <div class="card team-proposed-row">
+        <div><strong>${esc(p.title)}</strong> <span class="chip proj-badge-proposed">${esc(t('team.proposed'))}</span><div class="sub">${esc(t('team.proposed_by', { who: p.proposed_by }))}${p.why ? ` · ${esc(p.why)}` : ''}</div></div>
+        <div class="actions"><button type="button" class="ds-button" data-variant="primary" data-size="sm" data-action="project-approve" data-id="${esc(p.id)}">${esc(t('team.approve'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="project-archive" data-id="${esc(p.id)}">${esc(t('team.archive'))}</button></div>
+      </div>`).join('')}</div></section>`);
+  }
+  return out.join('');
+}
 /** What the user does with a turn: decide (an open ask, or a choice), approve (a PR or a yes), run (do it yourself).
  *  The words are matched in the card's own text, which may be Korean or English. */
 const askKind = (s) => (/승인|허락|허용|확인\s*받|\bapprov|\bOK\b|\ballow\b/i.test(s) ? 'approve'
@@ -676,7 +703,7 @@ function viewHome() {
   // The records folder sits in a left column on wide screens and in a drawer behind the records button on a phone.
   const rec = `<button type="button" class="ds-button home-rec" data-variant="secondary" data-size="sm" data-action="drawer-open" aria-expanded="${S.drawer}" aria-controls="home-side">${esc(t('fold.title'))}</button>`;
   const scrim = S.drawer ? '<div class="home-scrim" data-action="drawer-close"></div>' : '';
-  return `<div class="home-wrap">${folderColumn()}${scrim}<div class="home">${rec}${banner}
+  return `<div class="home-wrap">${folderColumn()}${scrim}<div class="home">${rec}${teamBannersHtml()}${banner}
     <div class="home-row">
       <section><h2 class="sec-title">${esc(t('home.turn.first'))}</h2>${turnList(turn, 'home-turn', true)}</section>
       <section><h2 class="sec-title">${esc(t('home.running'))} <span class="n">${running.length}</span></h2><p class="turn-split">${esc(t('today.recent', { n: running.filter((x) => Date.now() - (Date.parse(x.updated) || 0) < STUCK_MS()).length, h: 6 }))}</p>${missionList(running, 'home-run', true)}</section>
@@ -1235,7 +1262,7 @@ function viewToday() {
       <div class="top"><span class="chip app">${esc(appName(x.goal))}</span><span class="t" data-action="select" data-id="${esc(x.id)}" tabindex="0" role="button">${esc(tt(x))}</span></div>
       <div class="sub">${sub}</div></div>`;
   // Today leads with the work (your turn, running, finished); the per-project tiles (the same as Goals) come folded after it.
-  return `<div class="view-head"><h1>${esc(t('today'))}</h1></div><div class="today">
+  return `<div class="view-head"><h1>${esc(t('today'))}</h1></div>${teamBannersHtml()}<div class="today">
   <section><h2><span class="dot st-blocked-on-user"></span>${esc(t('today.needs'))} <span class="n">${needs.length}</span></h2>
     ${needs.length ? `<p class="turn-split">${turnSplitHtml(needs)}</p>` : ''}
     ${answeredLines()}<div class="items">${needs.length ? needs.map(needItem).join('') : `<p class="empty">${esc(t('today.noneeds'))}</p>`}</div>
@@ -1619,7 +1646,15 @@ document.addEventListener('click', async (e) => {
   } else if (a === 'drawer-open') { S.drawer = true; render(); refocus('#home-side [data-action="drawer-close"]'); }
   else if (a === 'drawer-close') closeDrawer();
   else if (a === 'scope-chip') { S.scope = el.dataset.scope; store('dasks.scope', S.scope); render(); }
-  else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
+  else if (a === 'project-approve') {
+    el.disabled = true;
+    try { await api(`/api/projects/${encodeURIComponent(id)}/approve`, {}); toast(t('team.approved', { id })); await load(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'project-archive') {
+    el.disabled = true;
+    try { await api(`/api/projects/${encodeURIComponent(id)}/archive`, {}); toast(t('team.archived_ok', { id })); await load(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
   else if (a === 'board-stuck') { S.boardStuck = !S.boardStuck; render(); }
   else if (a === 'link') { S.link = Number(el.dataset.i); S.selected = null; if (!el.closest('#panel')) S.opener = { link: S.link }; render(); }
 });

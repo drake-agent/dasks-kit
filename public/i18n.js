@@ -194,6 +194,10 @@ const DICT = {
     'fleet.chat': 'Captain chat', 'fleet.chat.note': 'Questions and notes for the captain. Chat never approves anything: approve on the card or in Quick picks while logged in.',
     'fleet.chat.none': 'No messages yet.', 'fleet.chat.ph': 'Message to the captain', 'fleet.chat.send': 'Send',
     'fleet.chat.login': 'Log in to write', 'fleet.chat.pass': 'Board passphrase', 'fleet.chat.err': 'Not sent: {e}', 'fleet.loadfail': 'Could not load the fleet.',
+    'team.proposed': 'Proposed', 'team.official': 'Official', 'team.archived': 'Archived',
+    'team.pending_projects': 'Proposed projects awaiting approval', 'team.proposed_by': 'Proposed by {who}',
+    'team.approve': 'Approve project', 'team.archive': 'Archive', 'team.approved': 'Project {id} is now official', 'team.archived_ok': 'Project {id} archived',
+    'team.collision': 'Touches overlap: {a} ({ac}) and {b} ({bc})',
   },
   ko: {
     'stuck.note': '오래된 카드는 마지막 갱신 기준이에요. 실행 중인 작업은 확인하지 않아요.', 'stuck.dep-open': '선행 카드 대기',
@@ -365,5 +369,9 @@ const DICT = {
     'fleet.chat': '캡틴 채팅', 'fleet.chat.note': '캡틴에게 묻거나 알릴 말을 적어요. 채팅은 아무것도 승인하지 않아요. 승인은 로그인한 상태로 카드나 빠른 선택에서 해요.',
     'fleet.chat.none': '아직 메시지가 없어요.', 'fleet.chat.ph': '캡틴에게 보낼 메시지', 'fleet.chat.send': '보내기',
     'fleet.chat.login': '로그인하고 쓰기', 'fleet.chat.pass': '보드 암호', 'fleet.chat.err': '보내지 못했어요: {e}', 'fleet.loadfail': '플릿을 불러오지 못했어요.',
+    'team.proposed': '제안됨', 'team.official': '정식', 'team.archived': '보관됨',
+    'team.pending_projects': '승인 대기 중인 제안 프로젝트', 'team.proposed_by': '제안: {who}',
+    'team.approve': '정식 승인', 'team.archive': '보류', 'team.approved': '프로젝트 {id} 정식 승인됨', 'team.archived_ok': '프로젝트 {id} 보관됨',
+    'team.collision': '충돌 주의: {a} ({ac}) · {b} ({bc})',
   },
 };

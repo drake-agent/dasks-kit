@@ -11,6 +11,7 @@ import { hasKeyShape } from './secret-shapes.ts';
 import { buildStage, handsOffNote, handsOffOn, personOnly } from './hands-off.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
+import { isHumanActor } from './team.ts';
 
 function isLogPath(value: string): boolean { return !!value.trim() && value.length <= 2000 && !/[\r\n\0]/.test(value); }
 
@@ -121,7 +122,7 @@ export function assertRetryAllowed(root: string, t: Task): void {
 export function resetAttempts(root: string, id: string, reason: unknown, actor: string, opts: UpdateOpts = {}): Task {
   return withRepoLock(root, () => {
     const cur = readTask(root, id);
-    if (!['user', cardOwner(cur)].includes(actor)) throw new HttpError(403, 'only the user or the card\'s owner can reset attempts');
+    if (!isHumanActor(actor) && actor !== cardOwner(cur)) throw new HttpError(403, 'only the user or the card\'s owner can reset attempts');
     if (typeof reason !== 'string' || !reason.trim() || reason.length > 1500 || /[\r\n]/.test(reason)) throw new HttpError(400, 'reason must be one line');
     return updateTask(root, id, { status: 'todo', lane: cur.lane === 'failed-terminal' || cur.lane === 'spec-rework' ? 'none' : cur.lane, next_owner: '', needs_user: '' }, actor,
       { ...opts, reopen: true, resetAttempts: { reason }, action: 'reset-attempts', appendNote: reason.trim() });
@@ -202,7 +203,7 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
     let state: OutcomeKind = input.state, cause = input.cause, rerouted: 'retry' | 'rework' | undefined;
     // Hands-off mode (src/lib/hands-off.ts): a build-stage run puts the card on the person only for a taste pick or a
     // person-only matter; anything else goes back to the card's spec stage, and a retry cap does too.
-    const handsOff = handsOffOn(root) && buildStage(cur) && actor !== 'user';
+    const handsOff = handsOffOn(root) && buildStage(cur) && !isHumanActor(actor);
     let handsOffSaid = '';
     if (input.state === 'needs-user' && !terminal) {
       const open = readAsks(root, id)?.open;

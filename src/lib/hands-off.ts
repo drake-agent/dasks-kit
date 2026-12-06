@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import { configFile } from './config.ts';
 import type { Task } from './schema.ts';
+import { isHumanActor } from './team.ts';
 
 let cache: { key: string; on: boolean } | null = null;
 /** Is hands-off mode on? Read from config.json when the file changed (mtime and size); an unreadable or broken file keeps
@@ -58,7 +59,7 @@ export function handsOffMove(cur: Pick<Task, 'status'>, owner: string): Record<s
  *  note to add. null = let the write through as sent. `text`: everything else the write says (note, result, context
  *  block); a person-only word anywhere in it keeps the ask with the person. */
 export function handsOffWrite(cur: Task, fields: Record<string, unknown>, text: string, o: { actor: string; hasAsk: boolean; owner: string; statusKept?: boolean }): { fields: Record<string, string | undefined>; note: string } | null {
-  if (o.actor === 'user' || o.hasAsk || !buildStage(cur)) return null;
+  if (isHumanActor(o.actor) || o.hasAsk || !buildStage(cur)) return null;
   const standing = (cur.needs_user ?? '').trim();
   const asked = typeof fields.needs_user === 'string' ? fields.needs_user.trim() : '';
   const fresh = !!asked && asked !== standing;

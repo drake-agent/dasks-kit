@@ -15,6 +15,7 @@ import { activityContent, activityRelPath } from './collab.ts';
 import { readTaskFile } from './load.ts';
 import { isClosedStatus, type Task } from './schema.ts';
 import { writesAsHolder } from './lease.ts';
+import { isHumanActor } from './team.ts';
 import { ALARM_ID_RE, alarmsFile, readAlarms, type Alarm } from './alarm-store.ts';
 
 export { ALARM_ID_RE, readAlarms, type Alarm };
@@ -108,7 +109,7 @@ export function cancelAlarm(root: string, card: string, id: string, actor: strin
   const a = all.find((x) => x.id === id && x.card === card);
   if (!a) throw new HttpError(404, `no alarm ${id} on ${card}`);
   const t = cardNow(root, card);
-  if (actor !== 'user' && !writesAsHolder(t?.claimed_by, actor)) throw new HttpError(403, "only the card's holder or the user cancels an alarm");
+  if (!isHumanActor(actor) && !writesAsHolder(t?.claimed_by, actor)) throw new HttpError(403, "only the card's holder or the user cancels an alarm");
   if (a.state !== 'pending') throw new HttpError(409, `alarm ${id} already fired`);
   saveAlarms(root, all.filter((x) => x !== a));
   return a;
@@ -128,7 +129,7 @@ export function ackAlarm(root: string, card: string, id: string, actor: string):
   const all = readAlarms(root);
   const a = all.find((x) => x.id === id && x.card === card);
   if (!a) throw new HttpError(404, `no alarm ${id} on ${card}`);
-  if (actor !== 'user' && !writesAsHolder(a.by, actor)) throw new HttpError(403, `only ${a.by} or the user acks this alarm`);
+  if (!isHumanActor(actor) && !writesAsHolder(a.by, actor)) throw new HttpError(403, `only ${a.by} or the user acks this alarm`);
   if (a.state !== 'fired') throw new HttpError(409, `alarm ${id} has not fired yet`);
   const t = cardNow(root, card);
   if (!t || t.claimed_by !== a.by) throw new HttpError(409, `card ${card} is no longer held by ${a.by}`);

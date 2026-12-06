@@ -112,7 +112,7 @@ export function askRequest(root: string, t: Task, a: Ask) {
 
 /** Everything the answer would write, computed and checked without writing (the caller holds the repo lock). Called once
  *  before the answer is signed, so an answer that cannot be applied is refused instead of recorded. */
-function planAnswer(root: string, id: string, choice: string, comment: string, entry: string, now: Date) {
+function planAnswer(root: string, id: string, choice: string, comment: string, entry: string, now: Date, actor = 'user') {
   const t = readTask(root, id);
   const file = readAsks(root, id);
   const a = file?.open;
@@ -124,10 +124,11 @@ function planAnswer(root: string, id: string, choice: string, comment: string, e
   let specFields: Record<string, unknown> | undefined;
   let autoOk = false;
   let carried = '';
+  const whoLabel = actor === 'user' ? 'the user' : actor;
   if (opt.effect === 'proceed' && sp) {
     if (!hasHeader(sp.text)) throw new HttpError(409, `the spec of ${id} has no header block for auto-ok: fix the spec, then ask again`);
-    const note = `the user ${isoNow(now).slice(0, 10)}: decision ${a.id} chose ${choice}${entry ? ` (${entry})` : ''}`;
-    const w = prepareSpecWrite(root, id, { text: setAutoOk(sp.text, note), expected: sp.metadata.version, note: `user answer ${a.id}: ${choice}` }, 'user', now);
+    const note = `${whoLabel} ${isoNow(now).slice(0, 10)}: decision ${a.id} chose ${choice}${entry ? ` (${entry})` : ''}`;
+    const w = prepareSpecWrite(root, id, { text: setAutoOk(sp.text, note), expected: sp.metadata.version, note: `${actor} answer ${a.id}: ${choice}` }, actor, now);
     extra.push(...w.files);
     const prev = (t.spec_review && typeof t.spec_review === 'object' ? t.spec_review : null) as SpecReview | null;
     const spec = { text: w.text, version: w.rec.version };
@@ -138,28 +139,28 @@ function planAnswer(root: string, id: string, choice: string, comment: string, e
     } else specFields = fieldsAfterSpecWrite(t, spec);
     autoOk = true;
   } else if (opt.effect === 'respec') {
-    // Back to Spec, spec or not: nobody but the user claims it until a newer spec version than this one exists.
-    specFields = { spec_state: 'blocked', blocked_by: 'user', blocked_at: isoNow(now), block_note: `the user: ${opt.text} — write it again`.slice(0, 300), blocked_spec_version: sp?.metadata.version ?? 0 };
+    // Back to Spec, spec or not: nobody but the human claims it until a newer spec version than this one exists.
+    specFields = { spec_state: 'blocked', blocked_by: actor, blocked_at: isoNow(now), block_note: `${whoLabel}: ${opt.text} — write it again`.slice(0, 300), blocked_spec_version: sp?.metadata.version ?? 0 };
   }
   const answered: Ask = { ...a, answer: { choice, text: opt.text, effect: opt.effect, comment, at: isoNow(now), entry, auto_ok: autoOk } };
   extra.push({ rel: asksRelPath(id), content: content({ ...file, open: null, answered: [...file.answered, answered] }) });
   const status = opt.effect === 'cancel' ? 'cancelled' : 'todo';
-  const note = `user answer: ${choice} — ${opt.text}${comment ? ` (${comment})` : ''}${entry ? ` · ${entry}` : ''}${carried}`.slice(0, 400);
+  const note = `${actor} answer: ${choice} — ${opt.text}${comment ? ` (${comment})` : ''}${entry ? ` · ${entry}` : ''}${carried}`.slice(0, 400);
   return { patch: { status, needs_user: '' }, opts: { ...(specFields ? { specFields } : {}), appendNote: note, action: 'answer', extraFiles: extra, now, warnings: [] as string[] }, effect: opt.effect, autoOk, answered };
 }
 
 /** Refuses (409) an answer that could not be applied, before anything is signed. */
-export function checkAnswer(root: string, id: string, choice: string, comment: string, now = new Date()): void {
-  withRepoLock(root, () => { planAnswer(root, id, choice, comment, '', now); });
+export function checkAnswer(root: string, id: string, choice: string, comment: string, now = new Date(), actor = 'user'): void {
+  withRepoLock(root, () => { planAnswer(root, id, choice, comment, '', now, actor); });
 }
 
 /** Apply the answer's effect (the signed entry is already in the ledger). One commit: task, ask file, and for proceed the
  *  new spec version with `auto-ok: true`. The card's text review (any size) moves to that version when the auto-ok line
  *  is the only change (the reviewed text is the same). Respec blocks the card for Spec, with or without a spec. */
-export function applyAnswer(root: string, id: string, choice: string, comment: string, entry: string, now = new Date()) {
+export function applyAnswer(root: string, id: string, choice: string, comment: string, entry: string, now = new Date(), actor = 'user') {
   return withRepoLock(root, () => {
-    const p = planAnswer(root, id, choice, comment, entry, now);
-    const task = updateTask(root, id, p.patch, 'user', p.opts);
+    const p = planAnswer(root, id, choice, comment, entry, now, actor);
+    const task = updateTask(root, id, p.patch, actor, p.opts);
     return { task, effect: p.effect, auto_ok: p.autoOk, ask: p.answered };
   });
 }

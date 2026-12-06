@@ -7,6 +7,7 @@
 import { HttpError, isoLocal } from './write.ts';
 import { isClosedStatus, STAGES, type Stage, type Task } from './schema.ts';
 import { writesAsHolder } from './lease.ts';
+import { isHumanActor } from './team.ts';
 
 /** Stages someone other than the holder may write, also on a done card. */
 export const AFTER_PR_STAGES: readonly Stage[] = ['merged'];
@@ -31,7 +32,7 @@ export function applyStage(cur: Task, next: Task, fields: Record<string, unknown
     const late = AFTER_PR_STAGES.includes(sent);
     if (isClosedStatus(next.status) && (next.status === 'cancelled' || !late))
       throw new HttpError(409, `card is ${next.status}; it takes only ${AFTER_PR_STAGES.join(', ')}`, { rule: 'stage', status: next.status });
-    if (cur.claimed_by && actor !== 'user' && !late && !writesAsHolder(cur.claimed_by, actor))
+    if (cur.claimed_by && !isHumanActor(actor) && !late && !writesAsHolder(cur.claimed_by, actor))
       throw new HttpError(409, `${sent} is the holder's (${cur.claimed_by}) to set; others set only ${AFTER_PR_STAGES.join(', ')}`, { rule: 'stage', claimed_by: cur.claimed_by });
   } else if (next.claimed_by && next.claimed_by !== cur.claimed_by) next.stage = 'claimed';
   else if (moved && next.status === 'review' && next.pr && next.stage !== 'merged') next.stage = 'pr-open';
