@@ -58,6 +58,8 @@ import { addLesson, DEFAULT_RELEVANT, LESSON_STATUSES, lessonFiles, MAX_TASK_FIL
 import { addIdea, ideaSummaries, IDEA_STATUSES, promoteIdea, readIdeaActivity, readIdeas, updateIdea } from './lib/ideas.ts';
 import { type Authenticator, cookieHeader, LoginLimiter, loadKey, PassphraseAuth, passphraseFile, requireHuman, sameOrigin, secretsDir, sessionCookie, Sessions, sessionTtlMs, UNSAFE_OWN_PASSPHRASE } from './lib/auth.ts';
 import { type AuthReason, bearerOf, checkToken, TokenStore, tokenStoreConfig, tokenStoreReport } from './lib/auth.ts';
+import { acquireLease, closeLeasesDb, listLeases, releaseLease, renewLease, sweepExpiredLeases } from './lib/leases-store.ts';
+import { resolveRunnerConfig } from './lib/runner-config.ts';
 import { appendDecision, CHOICES, type Decision, decisionRequest, entryId, findDecision, ledgerPath, readLedger, sha256, verifiedEntries, WITNESS_REL, witnessContent, witnessProblem } from './lib/decisions.ts';
 import { mergeOkAt, SHA40_RE } from './lib/merge-ok.ts';
 import { assertSpecSize, parseSpecPut, parseVersionParam, readSpec, SPEC_MAX_BODY, writeSpec } from './lib/specs.ts';
@@ -368,6 +370,11 @@ setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000).u
 const fleet = new Fleet(ROOT);
 const lease = new CaptainLease(ROOT);
 const chat = new CaptainChat(ROOT);
+const leaseSweepTimer = setInterval(() => {
+  if (stopping) return;
+  try { sweepExpiredLeases(ROOT); } catch (e: any) { console.error(`leases: sweep failed (${e?.message ?? e})`); }
+}, 60_000);
+leaseSweepTimer.unref();
 /** The PR to send a released doing card to review with: its plain URL when gh reads it open and not a draft, else
  *  undefined (no PR link, a draft, closed, or unreadable: the card goes to todo as before). */
 async function releasePr(t: Task | undefined): Promise<string | undefined> {
@@ -1239,6 +1246,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       return send(res, 200, { last_seq: chat.lastSeq, messages: chat.since(Number(q)) });
     }
     if (p === '/api/health') return health(res);
+    if (p === '/api/runner-config') return send(res, 200, resolveRunnerConfig(ROOT, url.searchParams.get('host')));
+    if (p === '/api/leases') return send(res, 200, { leases: listLeases(ROOT, url.searchParams.get('kind') ?? undefined) });
     if (p === '/api/session') {
       const sid = sessionCookie(req);
       const sessions = sid ? sessionsOrNull() : null;
@@ -1521,13 +1530,44 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       reloadAfterWrite(); // the task's spec fields may have changed in the same commit
       return send(res, 200, out);
     }
+    const leaseOp = req.method === 'POST' ? /^\/api\/leases\/(acquire|renew|release)$/.exec(p) : null;
+    if (leaseOp) {
+      let leaseActor = '';
+      let isHuman = false;
+      if (actor === 'user') {
+        leaseActor = 'user';
+        isHuman = true;
+      } else {
+        const proved = tokenActor.get(req);
+        if (proved !== undefined) {
+          leaseActor = proved;
+        } else {
+          const raw = req.headers['x-dasks-actor'];
+          const header = typeof raw === 'string' && raw.trim() ? raw.trim() : Array.isArray(raw) ? raw.join(', ') : undefined;
+          const r = checkToken(bearerOf(req), header, tokenStore);
+          if (!r.ok) return send(res, AUTH_STATUS[r.reason], { error: AUTH_ERROR[r.reason], rule: 'auth', reason: r.reason });
+          if (remoteReq.has(req) && !r.machine) return send(res, 403, { error: AUTH_ERROR['not-machine'], rule: 'auth', reason: 'not-machine' });
+          noteTokenUse(r.id);
+          leaseActor = r.actor;
+        }
+      }
+      const holder = body.holder !== undefined && body.holder !== null && body.holder !== '' ? body.holder : leaseActor;
+      if (!isHuman && holder !== leaseActor) return send(res, 403, { error: 'holder must match authenticated actor' });
+      const op = leaseOp[1];
+      if (op === 'acquire') return send(res, 200, acquireLease(ROOT, { kind: body.kind, key: body.key, holder, ttl_s: body.ttl_s, meta: body.meta }));
+      if (op === 'renew') return send(res, 200, renewLease(ROOT, { kind: body.kind, key: body.key, holder, lease_id: body.lease_id, ttl_s: body.ttl_s }));
+      const force = body.force === true;
+      if (force && !isHuman) return send(res, 403, { error: 'force release requires human session' });
+      return send(res, 200, releaseLease(ROOT, { kind: body.kind, key: body.key, holder, lease_id: body.lease_id, force }));
+    }
     // POST /api/tasks/:id/review-runs: id/actor 400 → shape 400/413 → task 404 → pass rules 409 (under the lock) → one
     // commit appending the row. No claim check: the reviewing session may not be the claimant.
     if (rr) {
       const id = safeDecode(rr[1]);
       if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
       if (!rawActor(req)) return send(res, 400, { error: 'a review run must name its writer (X-Dasks-Actor)' });
-      const row = parseReviewRun(body);
+      const provenMode = resolveRunnerConfig(ROOT).proven_review_mode;
+      const row = parseReviewRun(body, { provenMode });
       if (!board.tasks.some((t) => t.id === id)) return send(res, 404, { error: 'not found' });
       return send(res, 201, { card: id, row: appendReviewRun(ROOT, id, row, actor, new Date(), { families: cfg.families, claimedBy: board.tasks.find((t) => t.id === id)?.claimed_by, machine: tokenMachine.get(req) ?? '' }) });
     }
@@ -1899,13 +1939,18 @@ let stopping = false;
 function shutdown(sig: string) {
   if (stopping) return;
   stopping = true;
+  clearInterval(leaseSweepTimer);
   console.log(`${sig}: draining`);
   for (const c of clients) c.end();
+  const finish = () => {
+    try { closeLeasesDb(ROOT); } catch { /* ignore */ }
+    process.exit(0);
+  };
   let open = servers.length;
-  const done = () => { if (--open <= 0) process.exit(0); };
+  const done = () => { if (--open <= 0) finish(); };
   for (const s of servers) { s.close(done); s.closeIdleConnections(); }
-  if (!servers.length) process.exit(0);
-  setTimeout(() => process.exit(0), 5000).unref();
+  if (!servers.length) finish();
+  setTimeout(finish, 5000).unref();
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));

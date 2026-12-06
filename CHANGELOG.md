@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+**Reliability & Throughput**
+
+- Repeat-failure circuit breaker (`src/lib/circuit-breaker.ts`): tracks consecutive counted build failures per card keyed
+  on a stable content fingerprint (spec text or runner-note-stripped body). After `threshold` consecutive failures on
+  unchanged text, parks the card locally until the card or spec changes (with a 2-hour cooldown for cancel-guard stops
+  and automatic exclusion of transient/rate-limit/infra stops).
+- Hardened overlap gate & 1-hop import holds (`src/lib/overlap-gate.ts`, `src/lib/codemap/overlap.ts`): exact glob and
+  framework dynamic-route (`app/[id]/page.tsx`, `app/[team-id]/page.tsx`) matching for open-PR overlap checks, plus
+  intra-batch 1-hop import holds in `pickCards` that defer conflicting cards without wasting slots.
+- Unified SQLite runtime leases (`src/lib/leases-store.ts`, `GET /api/leases`, `POST /api/leases/{acquire,renew,release}`):
+  WAL-backed runtime leases in `run/leases.db` with UUID `lease_id` fencing tokens, per-kind TTL caps, global and
+  per-holder cardinality caps, lazy DB creation on idle boards, and mandatory token/session authentication on writes.
+- Proven review findings (`src/lib/proven-findings.ts`, `POST /api/tasks/:id/review-runs`): optional structured
+  `findings[]` payload with strict validation, prototype-safe proof-rate summaries, and configurable `proven_review_mode`
+  (`shadow` | `enforce`).
+- Split heavy/light build queue (`src/lib/build-queue.ts`): optional `split_heavy_queue` caps heavy native/UI/`needs:`
+  builds (`max_heavy_parallel`, default 1) so light cards backfill remaining slots.
+- Runner configuration endpoint (`GET /api/runner-config[?host=<machine>]`, `src/lib/runner-config.ts`) and symlink-safe
+  Spotlight exclusion (`ensureNoIndex`, `src/lib/worktree-hygiene.ts`) for runner worktrees and run directories.
+
 ## 1.3.0 — 2026-12-04
 
 **Stability**

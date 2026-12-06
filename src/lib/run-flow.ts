@@ -63,6 +63,8 @@ export interface FlowEnv {
   fenced?: (card: string, runId: string) => boolean;
   /** Card alarms (src/lib/alarm-park.ts): park a Claude build that ended with `RESULT: alarm <id>`; true = parked. */
   park?: (run: { card: string; session: string; record: RunRecord; title: string; resumes?: number }, result: string) => Promise<boolean>;
+  onFailure?: (card: string, reason: string, elapsedMs: number) => Promise<void>;
+  onSuccess?: (card: string) => Promise<void>;
 }
 
 /** A parked run woken by its card alarm (src/lib/alarm-park.ts): the same session, worktree and claim. */
@@ -183,6 +185,10 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
     if (r.base && commitsAfter(r.repo, r.base, r.branch) === 0) gitOk(r.repo, 'branch', '-D', r.branch);
   }
   env.log(`${card}: released (${reason})${count ? '; attempt counted' : ''}`);
+  if (count && r.kind !== 'spec') {
+    const elapsedMs = Math.max(0, Date.now() - (Date.parse(r.since) || Date.now()));
+    await env.onFailure?.(card, reason, elapsedMs).catch((e: any) => env.log(`${card}: breaker update skipped (${oneLine(e?.message ?? e, 160)})`));
+  }
   history(env, card, r, outcome, `${oneLine(reason, 150)}${where}`);
   return true;
 }
@@ -255,6 +261,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
   }
   if (r.repo && r.dir) removeWorktree(r.repo, r.dir);
   env.log(`${card}: draft PR ${pr}; card moved to review`);
+  await env.onSuccess?.(card).catch(() => {});
   history(env, card, r, 'review', summary, pr);
   return true;
 }
@@ -441,6 +448,7 @@ export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title:
     tool, run_id: String(claimed?.run_id ?? ''), attempt: Number(claimed?.attempt ?? 0), job, machine: env.machine,
     since: t0.toISOString(), deadline: new Date(t0.getTime() + cfg.max_min * 60000).toISOString(), log: logFile,
     touches: p.touches, repo, dir, branch, base: '', start_sha: '', pid: 0, phase: 'claimed',
+    ...(p.heavy ? { heavy: true } : {}),
   };
   // Saved before anything else can fail: a runner that dies from here on leaves a record to give the card back.
   env.update((s) => { s.running[card] = r; countStart(s, t0, 1); });
