@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.1 — 2026-12-06
+
+**One-Paste Agent Connect (Team Mode)**
+
+- Zero-install agent onboarding (`src/lib/agent-connect.ts`, `POST /api/team/tokens`): minting an agent token returns a
+  ready-to-paste `connect_prompt` with `DASKS_URL`, `DASKS_TOKEN`, `DASKS_ACTOR`, scoped `/api/start` + `/api/wait`
+  commands, expiry date, and a prompt-injection boundary.
+- Live `Listening` status & scoped long-poll (`GET /api/wait`, `GET /api/events`, `GET /api/team/tokens`): tracks active
+  agent listeners per token with per-token (`8`, HTTP `429`) and total agent (`64`, HTTP `503`) connection caps, live
+  token expiry timers, and strict project/card scope isolation across `/api/wait`, `/api/ready`, and `/api/start`.
+- Instant disconnect on revoke (`POST /api/team/tokens/:id/revoke` and delegate cleanup paths): revoking a token
+  immediately terminates every active `/api/wait` (`401 revoked`) and `/api/events` (`event: revoked`) connection.
+- Team UI (`public/app.js`, `public/i18n.js`, `public/style.css`): project scope & expiry selector (default 7 days),
+  primary **Copy prompt** CTA with collapsible preview, live green **Listening** badge, and **Disconnect** / **Revoke**
+  action in EN and KO.
+
 ## 1.4.0 — 2026-12-06
 
 **Team Mode (opt-in, personal mode 100% unchanged, zero new runtime dependencies)**
