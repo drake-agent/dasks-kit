@@ -106,6 +106,7 @@ const TEAM_PUBLIC_ORIGIN = TEAM_MODE && cfg.team.tailscale_host ? `https://${cfg
 const tailscaleProxyReq = new WeakSet<http.IncomingMessage>();
 const tokenOwnerMember = new WeakMap<http.IncomingMessage, string>();
 const tokenIdOf = new WeakMap<http.IncomingMessage, string>();
+const tokenExpiresMs = new WeakMap<http.IncomingMessage, number | null>();
 const APPROVALS_LEDGER = approvalsLedgerPath(ROOT);
 const approvalsHead = () => path.join(secretsDir(), 'approvals.head');
 const STORE_MODE = openBoardStore(ROOT, cfg); // git or sqlite (docs/storage.md)
@@ -269,28 +270,52 @@ const clients = new Set<http.ServerResponse>();
 /** Live windows of running cards (src/lib/live-window.ts): memory only. */
 const liveWindows = new LiveStore();
 const MAX_LISTENERS = 128;
+const MAX_TOKEN_LISTENERS = 64;
+const MAX_LISTENERS_PER_TOKEN = 8;
+const MAX_TIMEOUT_MS = 20 * 24 * 3600 * 1000;
 
+interface SseEntry {
+  res: http.ServerResponse;
+  tokenId: string;
+  expiresMs: number | null;
+  expireTimer: NodeJS.Timeout | null;
+  markCut: () => void;
+  expire: () => void;
+}
 interface WaitHandle {
   res: http.ServerResponse;
   tokenId: string | null;
+  expiresMs: number | null;
   project: string;
   card: string;
   timer: NodeJS.Timeout;
+  expireTimer: NodeJS.Timeout | null;
   done: boolean;
   wake: () => void;
   revoke: () => void;
+  expire: () => void;
 }
 const waitHandles = new Set<WaitHandle>();
-const tokenSseMap = new Map<string, Set<{ res: http.ServerResponse; markRevoked: () => void }>>();
+const sseEntryByRes = new WeakMap<http.ServerResponse, SseEntry>();
+const tokenSseMap = new Map<string, Set<SseEntry>>();
 const tokenWaitMap = new Map<string, Set<WaitHandle>>();
 const tokenLastHeard = new Map<string, number>();
 const LISTENING_GRACE_MS = 15_000;
 
+function tokenOpenCount(id: string): number {
+  return (tokenSseMap.get(id)?.size ?? 0) + (tokenWaitMap.get(id)?.size ?? 0);
+}
+function totalTokenListeners(): number {
+  let n = 0;
+  for (const s of tokenSseMap.values()) n += s.size;
+  for (const s of tokenWaitMap.values()) n += s.size;
+  return n;
+}
 function markTokenHeard(id: string | undefined, nowMs = Date.now()) {
   if (id) tokenLastHeard.set(id, nowMs);
 }
 function tokenListeningInfo(id: string, nowMs = Date.now()): { listening: boolean; open_connections: number; last_heard_at: string | null } {
-  const open = (tokenSseMap.get(id)?.size ?? 0) + (tokenWaitMap.get(id)?.size ?? 0);
+  const open = tokenOpenCount(id);
   const heard = tokenLastHeard.get(id) ?? 0;
   return {
     listening: open > 0 || (heard > 0 && nowMs - heard < LISTENING_GRACE_MS),
@@ -304,7 +329,8 @@ function disconnectTokenListeners(id: string): number {
   if (sseSet) {
     tokenSseMap.delete(id);
     for (const entry of [...sseSet]) {
-      entry.markRevoked();
+      entry.markCut();
+      if (entry.expireTimer) clearTimeout(entry.expireTimer);
       clients.delete(entry.res);
       try { entry.res.write(`event: revoked\ndata: ${JSON.stringify({ revoked: true })}\n\n`); } catch { /* ignore */ }
       try { entry.res.end(); } catch { /* ignore */ }
@@ -322,10 +348,15 @@ function disconnectTokenListeners(id: string): number {
   tokenLastHeard.delete(id);
   return cut;
 }
+function revokeTokenAndDisconnect(id: string, callerMember: string, callerIsOwner: boolean) {
+  const rec = revokeTeamToken(ROOT, id, callerMember, callerIsOwner);
+  const disconnected = disconnectTokenListeners(id);
+  return { rec, disconnected };
+}
 function waitTasksPayload(project: string, card: string) {
   let list = board.tasks;
+  if (project) list = list.filter((t) => t.goal === project);
   if (card) list = list.filter((t) => t.id === card);
-  else if (project) list = list.filter((t) => t.goal === project);
   return list.filter((t) => !isClosedStatus(t.status)).slice(0, 50).map((t) => ({
     id: t.id,
     goal: t.goal,
@@ -338,7 +369,11 @@ function waitTasksPayload(project: string, card: string) {
   }));
 }
 function wakeWaiters() {
-  for (const h of [...waitHandles]) h.wake();
+  const now = Date.now();
+  for (const h of [...waitHandles]) {
+    if (h.expiresMs && now >= h.expiresMs) h.expire();
+    else h.wake();
+  }
 }
 
 /** Full and incremental reloads since start (the startup load is not counted); reported on /api/health. */
@@ -366,8 +401,13 @@ function reloadFiles(rels: string[]): boolean {
 }
 /** Tell the open pages something changed (a reload, or a commit that moved HEAD: the spec facts changed). */
 function announce() {
+  const now = Date.now();
   const msg = `event: change\ndata: ${JSON.stringify({ version, boot: BOOT })}\n\n`;
-  for (const c of clients) c.write(msg);
+  for (const c of [...clients]) {
+    const entry = sseEntryByRes.get(c);
+    if (entry?.expiresMs && now >= entry.expiresMs) { entry.expire(); continue; }
+    try { c.write(msg); } catch { clients.delete(c); }
+  }
   wakeWaiters();
 }
 let reloadTimer: NodeJS.Timeout | null = null;
@@ -952,7 +992,7 @@ function archiveProjectUnified(
 /** Shared cleanup for cancelled or expired cloud delegate runs: revokes token, releases only this run's lease
  *  (`force: false`), and releases the card claim ONLY if still held by this run's actor. */
 function cleanupDelegateRun(run: { id: string; card_id: string; actor: string; lease_id: string; token_id: string; requested_by: string }, note: string): void {
-  try { revokeTeamToken(ROOT, run.token_id, run.requested_by, true); } catch { /* already revoked */ }
+  try { revokeTokenAndDisconnect(run.token_id, run.requested_by, true); } catch { disconnectTokenListeners(run.token_id); }
   try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: run.lease_id, force: false }); } catch { /* expired or replaced */ }
   try {
     const cur = readTask(ROOT, run.card_id);
@@ -1071,9 +1111,10 @@ function extractTokenTarget(p: string, url?: URL): { cardId?: string; projectId?
     const cards = url.searchParams.getAll('card');
     const projs = url.searchParams.getAll('project');
     const cardId = cards.length === 1 && isTaskId(cards[0]) ? cards[0] : undefined;
-    const projectId = projs.length === 1 && /^[a-z][a-z0-9]{0,23}$/.test(projs[0])
-      ? projs[0]
-      : (cardId ? cardId.split('.')[0] : undefined);
+    const rawProj = projs.length === 1 && /^[a-z][a-z0-9]{0,23}$/.test(projs[0]) ? projs[0] : undefined;
+    // When a card is named, its actual goal MUST govern project-scope authorization (never an attacker-supplied ?project=).
+    const cardGoal = cardId ? cardId.split('.')[0] : undefined;
+    const projectId = cardGoal ? (rawProj && rawProj !== cardGoal ? undefined : cardGoal) : rawProj;
     return { cardId, projectId };
   }
   if (url && (p === '/api/tasks' || p === '/api/ready')) {
@@ -1118,7 +1159,7 @@ function remoteGate(req: http.IncomingMessage, p: string, url?: URL): { status: 
     const reqScope = isWhoami ? undefined : (isRead ? 'read' : 'write');
     const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: reqScope });
     if (tr.ok) {
-      tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id);
+      tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id); tokenExpiresMs.set(req, tr.expiresMs);
       if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
       if (tr.projectScope) tokenProjectScope.set(req, tr.projectScope);
       return null;
@@ -1209,6 +1250,7 @@ function resolveToken(req: http.IncomingMessage, p: string, actor: string): { st
       tokenActor.set(req, tr.actor);
       tokenOwnerMember.set(req, tr.ownerMember);
       tokenIdOf.set(req, tr.id);
+      tokenExpiresMs.set(req, tr.expiresMs);
       if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
       if (tr.projectScope) tokenProjectScope.set(req, tr.projectScope);
       return null;
@@ -1662,7 +1704,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         const target = extractTokenTarget(p, url);
         const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, requiredScope: 'read' });
         if (tr.ok) {
-          tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id);
+          tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id); tokenExpiresMs.set(req, tr.expiresMs);
           if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
           if (tr.projectScope) tokenProjectScope.set(req, tr.projectScope);
         } else if (tr.reason === 'scope-denied' || tr.reason === 'mismatch') {
@@ -1685,7 +1727,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         // /api/whoami only returns the caller's own identity, so scoped tokens may inspect themselves.
         const tr = TEAM_MODE ? checkTeamToken(ROOT, bearer, { requestedActor: header }) : null;
         if (tr?.ok) {
-          tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id);
+          tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id); tokenExpiresMs.set(req, tr.expiresMs);
           if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
           if (tr.projectScope) tokenProjectScope.set(req, tr.projectScope);
         } else if (tr && TEAM_TOKEN_RE.test(bearer)) {
@@ -1769,7 +1811,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const rawTokens = isOwner(member, cfg.team) ? listTeamTokens(ROOT) : listTeamTokens(ROOT, member);
       const nowMs = Date.now();
       const tokens = rawTokens.map((tok) => {
-        const live = tok.revoked_at
+        const isExpired = Boolean(tok.expires_at && Date.parse(tok.expires_at) <= nowMs);
+        const live = tok.revoked_at || isExpired
           ? { listening: false, open_connections: 0, last_heard_at: null }
           : tokenListeningInfo(tok.id, nowMs);
         const last_seen_at = live.last_heard_at && (!tok.last_used_at || live.last_heard_at > tok.last_used_at)
@@ -1900,8 +1943,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       // full queue. all=1 wins over require_spec_ready.
       const flag = (k: string) => { const v = url.searchParams.get(k); if (v !== null && !['0', '1', 'true', 'false'].includes(v)) throw new HttpError(400, `${k} must be 1 or 0`); return v === null ? null : v === '1' || v === 'true'; };
       const all = flag('all'), strict = flag('require_spec_ready');
-      return send(res, 200, readyQueue(board, { missing_hours: cfg.stuck.missing_hours, goal: g ? g.split(',').map((s) => s.trim()).filter(Boolean) : null, limit: lim > 0 ? lim : undefined,
-        spec: (t) => ({ spec_state: specIndex.facts.get(t.id)?.spec_state ?? 'none', spec_by: specIndex.facts.get(t.id)?.spec_by ?? null }), requireSpecReady: !(all === true || strict === false), versionTargets: versionTargets(board.goals) }));
+      const scopedProj = tokenProjectScope.get(req);
+      const viewBoard = scopedProj
+        ? { ...board, tasks: board.tasks.filter((t) => t.goal === scopedProj), goals: board.goals.filter((g0) => g0.id === scopedProj || g0.parent === scopedProj) }
+        : board;
+      const goalFilter = scopedProj ? [scopedProj] : (g ? g.split(',').map((s) => s.trim()).filter(Boolean) : null);
+      return send(res, 200, readyQueue(viewBoard, { missing_hours: cfg.stuck.missing_hours, goal: goalFilter, limit: lim > 0 ? lim : undefined,
+        spec: (t) => ({ spec_state: specIndex.facts.get(t.id)?.spec_state ?? 'none', spec_by: specIndex.facts.get(t.id)?.spec_by ?? null }), requireSpecReady: !(all === true || strict === false), versionTargets: versionTargets(viewBoard.goals) }));
     }
     if (p === '/api/intake') {
       // Todo intake report: counts by goal, creator, id family, spec state; ?goal=a,b.
@@ -2071,8 +2119,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (p === '/api/wait') {
       if (req.method === 'HEAD') return send(res, 200, {});
       const tokId = tokenIdOf.get(req) ?? null;
-      const effCard = tokenCardScope.get(req) || (url.searchParams.get('card') ?? '').trim();
-      const effProject = tokenProjectScope.get(req) || (url.searchParams.get('project') ?? '').trim();
+      const tokExp = tokenExpiresMs.get(req) ?? null;
+      if (tokExp && Date.now() >= tokExp) {
+        return send(res, 401, { error: AUTH_ERROR['revoked'], rule: 'auth', reason: 'expired' });
+      }
+      const rawCard = (url.searchParams.get('card') ?? '').trim();
+      const rawProj = (url.searchParams.get('project') ?? '').trim();
+      if (rawCard && !isTaskId(rawCard)) return send(res, 400, { error: 'bad card id' });
+      if (rawProj && !/^[a-z][a-z0-9]{0,23}$/.test(rawProj)) return send(res, 400, { error: 'bad project id' });
+      if (rawCard && rawProj && rawCard.split('.')[0] !== rawProj) return send(res, 400, { error: 'card does not belong to project' });
+      const scopedCard = tokenCardScope.get(req) || '';
+      const scopedProj = tokenProjectScope.get(req) || '';
+      if (scopedProj && rawCard && rawCard.split('.')[0] !== scopedProj) {
+        return send(res, 403, { error: AUTH_ERROR['mismatch'], rule: 'auth', reason: 'scope-denied' });
+      }
+      const effCard = scopedCard || rawCard;
+      const effProject = scopedProj || rawProj;
       const sinceRaw = url.searchParams.get('since');
       if (sinceRaw !== null && !/^\d{1,9}$/.test(sinceRaw)) return send(res, 400, { error: 'since must be a non-negative integer' });
       const since = sinceRaw !== null ? Number(sinceRaw) : version;
@@ -2083,11 +2145,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       if (since < version) {
         return send(res, 200, { ok: true, version, boot: BOOT, changed: true, tasks: waitTasksPayload(effProject, effCard) });
       }
+      if (tokId && tokenOpenCount(tokId) >= MAX_LISTENERS_PER_TOKEN) {
+        return send(res, 429, { error: 'too many live connections for this token', max_per_token: MAX_LISTENERS_PER_TOKEN });
+      }
+      if (tokId && totalTokenListeners() >= MAX_TOKEN_LISTENERS) {
+        return send(res, 503, { error: 'too many agent listeners' });
+      }
       if (clients.size + waitHandles.size >= MAX_LISTENERS) return send(res, 503, { error: 'too many listeners' });
       const cleanup = (h: WaitHandle, keepHeard: boolean) => {
         if (h.done) return false;
         h.done = true;
         clearTimeout(h.timer);
+        if (h.expireTimer) clearTimeout(h.expireTimer);
         waitHandles.delete(h);
         if (h.tokenId) {
           const s = tokenWaitMap.get(h.tokenId);
@@ -2099,14 +2168,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const handleObj: WaitHandle = {
         res,
         tokenId: tokId,
+        expiresMs: tokExp,
         project: effProject,
         card: effCard,
         done: false,
+        expireTimer: null,
         timer: setTimeout(() => {
+          if (handleObj.expiresMs && Date.now() >= handleObj.expiresMs) { handleObj.expire(); return; }
           if (!cleanup(handleObj, true)) return;
           send(res, 200, { ok: true, version, boot: BOOT, changed: false, timeout: true });
         }, timeoutSec * 1000),
         wake: () => {
+          if (handleObj.expiresMs && Date.now() >= handleObj.expiresMs) { handleObj.expire(); return; }
           if (!cleanup(handleObj, true)) return;
           send(res, 200, { ok: true, version, boot: BOOT, changed: true, tasks: waitTasksPayload(effProject, effCard) });
         },
@@ -2114,8 +2187,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
           if (!cleanup(handleObj, false)) return;
           send(res, 401, { error: 'token revoked', rule: 'auth', reason: 'revoked', revoked: true });
         },
+        expire: () => {
+          if (!cleanup(handleObj, false)) return;
+          if (handleObj.tokenId) tokenLastHeard.delete(handleObj.tokenId);
+          send(res, 401, { error: 'token expired', rule: 'auth', reason: 'expired', expired: true });
+        },
       };
       handleObj.timer.unref?.();
+      if (tokExp) {
+        const rem = tokExp - Date.now();
+        if (rem <= timeoutSec * 1000) {
+          handleObj.expireTimer = setTimeout(() => handleObj.expire(), Math.max(0, rem));
+          handleObj.expireTimer.unref?.();
+        }
+      }
       waitHandles.add(handleObj);
       if (tokId) {
         let s = tokenWaitMap.get(tokId);
@@ -2126,16 +2211,60 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       return;
     }
     if (p === '/api/events') {
-      if (clients.size + waitHandles.size >= MAX_LISTENERS) return send(res, 503, { error: 'too many listeners' });
       const tokId = tokenIdOf.get(req) ?? null;
-      let wasRevoked = false;
+      const tokExp = tokenExpiresMs.get(req) ?? null;
+      if (tokExp && Date.now() >= tokExp) {
+        return send(res, 401, { error: AUTH_ERROR['revoked'], rule: 'auth', reason: 'expired' });
+      }
+      if (tokId && tokenOpenCount(tokId) >= MAX_LISTENERS_PER_TOKEN) {
+        return send(res, 429, { error: 'too many live connections for this token', max_per_token: MAX_LISTENERS_PER_TOKEN });
+      }
+      if (tokId && totalTokenListeners() >= MAX_TOKEN_LISTENERS) {
+        return send(res, 503, { error: 'too many agent listeners' });
+      }
+      if (clients.size + waitHandles.size >= MAX_LISTENERS) return send(res, 503, { error: 'too many listeners' });
+      let wasCut = false;
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', ...SECURITY_HEADERS });
       res.write(`retry: 3000\nevent: hello\ndata: ${JSON.stringify({ version, boot: BOOT })}\n\n`);
       clients.add(res);
-      let sseEntry: { res: http.ServerResponse; markRevoked: () => void } | null = null;
+      let sseEntry: SseEntry | null = null;
       if (tokId) {
         markTokenHeard(tokId);
-        sseEntry = { res, markRevoked: () => { wasRevoked = true; } };
+        const removeSse = () => {
+          clients.delete(res);
+          if (sseEntry?.expireTimer) { clearTimeout(sseEntry.expireTimer); sseEntry.expireTimer = null; }
+          const s = tokenSseMap.get(tokId);
+          if (s && sseEntry) { s.delete(sseEntry); if (!s.size) tokenSseMap.delete(tokId); }
+        };
+        sseEntry = {
+          res,
+          tokenId: tokId,
+          expiresMs: tokExp,
+          expireTimer: null,
+          markCut: () => { wasCut = true; },
+          expire: () => {
+            if (wasCut) return;
+            wasCut = true;
+            removeSse();
+            tokenLastHeard.delete(tokId);
+            try { res.write(`event: expired\ndata: ${JSON.stringify({ expired: true })}\n\n`); } catch { /* ignore */ }
+            try { res.end(); } catch { /* ignore */ }
+          },
+        };
+        if (tokExp) {
+          const armExpire = () => {
+            if (!sseEntry || wasCut) return;
+            const rem = tokExp - Date.now();
+            if (rem <= 0) { sseEntry.expire(); return; }
+            sseEntry.expireTimer = setTimeout(() => {
+              if (Date.now() >= tokExp) sseEntry?.expire();
+              else armExpire();
+            }, Math.min(rem, MAX_TIMEOUT_MS));
+            sseEntry.expireTimer.unref?.();
+          };
+          armExpire();
+        }
+        sseEntryByRes.set(res, sseEntry);
         let s = tokenSseMap.get(tokId);
         if (!s) { s = new Set(); tokenSseMap.set(tokId, s); }
         s.add(sseEntry);
@@ -2143,9 +2272,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       req.on('close', () => {
         clients.delete(res);
         if (tokId && sseEntry) {
+          if (sseEntry.expireTimer) { clearTimeout(sseEntry.expireTimer); sseEntry.expireTimer = null; }
           const s = tokenSseMap.get(tokId);
           if (s) { s.delete(sseEntry); if (!s.size) tokenSseMap.delete(tokId); }
-          if (!wasRevoked) markTokenHeard(tokId);
+          if (!wasCut) markTokenHeard(tokId);
         }
       });
       return;
@@ -2269,7 +2399,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       });
       reloadAfterWrite();
       try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: leaseId, force: false }); } catch { /* ignore */ }
-      try { revokeTeamToken(ROOT, run.token_id, run.requested_by, true); } catch { /* ignore */ }
+      try { revokeTokenAndDisconnect(run.token_id, run.requested_by, true); } catch { disconnectTokenListeners(run.token_id); }
       const updated = updateDelegateRun(ROOT, run.id, { status: 'completed', summary: summaryText, pr_url: prUrl }, Date.now(), ['queued', 'running']) ?? run;
       const cardNow = readTask(ROOT, run.card_id);
       if (cardNow.status === 'review' || cardNow.status === 'blocked-on-user') {
@@ -2287,7 +2417,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       reloadAfterWrite();
     } catch { /* ignore */ }
     try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: leaseId, force: false }); } catch { /* ignore */ }
-    try { revokeTeamToken(ROOT, run.token_id, run.requested_by, true); } catch { /* ignore */ }
+    try { revokeTokenAndDisconnect(run.token_id, run.requested_by, true); } catch { disconnectTokenListeners(run.token_id); }
     const updated = updateDelegateRun(ROOT, run.id, { status: 'failed', error: errText }, Date.now(), ['queued', 'running']) ?? run;
     return send(res, 200, { run: updated });
   }
@@ -2384,8 +2514,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (trv) {
       if (!TEAM_MODE) return send(res, 404, { error: 'team tokens are only available in team mode' });
       const human = requireBoardHuman(req);
-      const rec = revokeTeamToken(ROOT, trv[1], human.member, isOwner(human.member, cfg.team));
-      const disconnected = disconnectTokenListeners(trv[1]);
+      const { rec, disconnected } = revokeTokenAndDisconnect(trv[1], human.member, isOwner(human.member, cfg.team));
       return send(res, 200, { ...rec, disconnected });
     }
 
@@ -2513,7 +2642,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         const leaseRes = acquireLease(ROOT, { kind: 'card', key: id, holder: delActor, ttl_s: ttlS });
         leaseId = leaseRes.lease.lease_id;
       } catch (e: any) {
-        try { revokeTeamToken(ROOT, issued.record.id, human.member, true); } catch { /* ignore */ }
+        try { revokeTokenAndDisconnect(issued.record.id, human.member, true); } catch { disconnectTokenListeners(issued.record.id); }
         throw e;
       }
       const promptText = String(body.prompt ?? '').trim();
@@ -2537,7 +2666,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         });
         reloadAfterWrite();
       } catch (e) {
-        try { revokeTeamToken(ROOT, issued.record.id, human.member, true); } catch { /* ignore */ }
+        try { revokeTokenAndDisconnect(issued.record.id, human.member, true); } catch { disconnectTokenListeners(issued.record.id); }
         try { releaseLease(ROOT, { kind: 'card', key: id, holder: delActor, lease_id: leaseId, force: false }); } catch { /* ignore */ }
         updateDelegateRun(ROOT, runId, { status: 'failed', error: (e as Error).message }, Date.now(), ['queued']);
         throw e;
@@ -2565,7 +2694,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         const updated = updateDelegateRun(ROOT, runId, { status: 'running', external_ref: ack.external_ref }, Date.now(), ['queued']) ?? run;
         return send(res, 201, { run: updated });
       } catch (e: any) {
-        try { revokeTeamToken(ROOT, issued.record.id, human.member, true); } catch { /* ignore */ }
+        try { revokeTokenAndDisconnect(issued.record.id, human.member, true); } catch { disconnectTokenListeners(issued.record.id); }
         try { releaseLease(ROOT, { kind: 'card', key: id, holder: delActor, lease_id: leaseId, force: false }); } catch { /* ignore */ }
         try { updateTask(ROOT, id, {}, delActor, { claim: { op: 'release', who: delActor }, appendNote: `cloud delegate ${runId} dispatch failed` }); reloadAfterWrite(); } catch { /* ignore */ }
         updateDelegateRun(ROOT, runId, { status: 'failed', error: e?.message || 'dispatch failed' }, Date.now(), ['queued', 'running']);

@@ -232,11 +232,19 @@ test('end-to-end one-paste connect: mint prompt, scoped /api/start, live Listeni
     const startAll = await httpReq(srv.url, 'GET', '/api/start?peek=1', tokH);
     assert.equal(startAll.status, 403);
 
-    // 4. Scoped /api/wait refuses wrong project or unscoped wait
+    // 4. Scoped /api/wait refuses wrong project, unscoped wait, AND project+cross-project card bypass!
     const waitBad = await httpReq(srv.url, 'GET', '/api/wait?project=beta&timeout=5', tokH);
     assert.equal(waitBad.status, 403);
     const waitUnscoped = await httpReq(srv.url, 'GET', '/api/wait?timeout=5', tokH);
     assert.equal(waitUnscoped.status, 403);
+    const betaId: string = betaCard.json.id;
+    const waitBypass = await httpReq(srv.url, 'GET', `/api/wait?project=alpha&card=${encodeURIComponent(betaId)}&timeout=5`, tokH);
+    assert.ok(waitBypass.status === 400 || waitBypass.status === 403, `cross-project card bypass must be refused (got ${waitBypass.status})`);
+
+    // /api/ready with alpha-scoped token succeeds and never leaks beta cards in ready/waiting/cycles
+    const readyOk = await httpReq(srv.url, 'GET', '/api/ready?goal=alpha', tokH);
+    assert.equal(readyOk.status, 200);
+    assert.ok(!readyOk.text.includes(betaId), '/api/ready must never leak out-of-scope beta card IDs');
 
     // 5. Open a live /api/wait long-poll -> verify token shows listening=true, then write an alpha card to wake it!
     const waitPromise = httpReq(srv.url, 'GET', '/api/wait?project=alpha&timeout=20', tokH);
@@ -262,22 +270,28 @@ test('end-to-end one-paste connect: mint prompt, scoped /api/start, live Listeni
     assert.ok(woken.json.tasks.some((t: any) => t.title === 'Alpha wake test'));
     assert.ok(!woken.json.tasks.some((t: any) => t.goal !== 'alpha'), '/api/wait must never leak tasks outside project scope');
 
-    // 6. Open another /api/wait and revoke the token -> MUST disconnect immediately with 401 and clear Listening!
-    const wait2Promise = httpReq(srv.url, 'GET', `/api/wait?project=alpha&since=${woken.json.version}&timeout=30`, tokH);
-    for (let i = 0; i < 25; i++) {
+    // 6. Per-token listener cap (8 max -> 9th gets 429) AND revoke immediately disconnects ALL 8 open waits with 401!
+    const openWaits = Array.from({ length: 8 }, () =>
+      httpReq(srv.url, 'GET', `/api/wait?project=alpha&since=${woken.json.version}&timeout=30`, tokH),
+    );
+    for (let i = 0; i < 30; i++) {
       const list = await unixReq(tsSock, 'GET', '/api/team/tokens', humanH);
       const row = (list.json.tokens || []).find((x: any) => x.id === tokenId);
-      if (row?.open_connections === 1) break;
+      if (row?.open_connections === 8) break;
       await new Promise((r) => setTimeout(r, 40));
     }
+    const ninth = await httpReq(srv.url, 'GET', `/api/wait?project=alpha&since=${woken.json.version}&timeout=30`, tokH);
+    assert.equal(ninth.status, 429, 'per-token listener cap must reject the 9th concurrent wait');
 
     const rev = await unixReq(tsSock, 'POST', `/api/team/tokens/${tokenId}/revoke`, humanH, {});
     assert.equal(rev.status, 200);
-    assert.equal(rev.json.disconnected, 1);
+    assert.equal(rev.json.disconnected, 8);
 
-    const cut = await wait2Promise;
-    assert.equal(cut.status, 401);
-    assert.equal(cut.json.revoked, true);
+    const cutAll = await Promise.all(openWaits);
+    for (const cut of cutAll) {
+      assert.equal(cut.status, 401);
+      assert.equal(cut.json.revoked, true);
+    }
 
     // Listening flips to false immediately
     const listAfter = await unixReq(tsSock, 'GET', '/api/team/tokens', humanH);
