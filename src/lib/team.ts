@@ -42,6 +42,43 @@ export const DEFAULT_SLACK: SlackConfig = {
   workspace_id: '',
 };
 
+export interface DelegateProviderConfig {
+  /** 'webhook' = signed outbound HTTP POST to a cloud/Tailnet runner; 'command' = admin-configured executable (never user input). */
+  type: 'webhook' | 'command';
+  /** Human-friendly label shown in the UI (e.g. "Claude Cloud", "Codex Sandbox"). */
+  label?: string;
+  /** Webhook endpoint URL (https:// or loopback/Tailnet http://; metadata IPs blocked). */
+  url?: string;
+  /** Optional cancel URL when type === 'webhook'. */
+  cancel_url?: string;
+  /** Admin-configured executable + fixed args when type === 'command'. */
+  command?: string[];
+  /** Lease & single-use token TTL in seconds (60..7200, default 1800). */
+  ttl_s?: number;
+  /** Secret key lookup inside <secretsDir()>/delegates.json (defaults to provider key). */
+  secret_key?: string;
+}
+
+export interface DelegatesConfig {
+  enabled: boolean;
+  /** Base URL cloud runners call back to (defaults to team.slack.board_url or local server URL). */
+  callback_base_url: string;
+  /** Max simultaneously active cloud delegate runs per teammate (default 2, 1..20). */
+  max_concurrent_per_member: number;
+  /** Max cloud delegate runs per teammate per UTC day (default 20, 0 = unlimited). */
+  daily_limit_per_member: number;
+  /** Admin-registered delegate providers keyed by provider ID (lowercase letters/digits/._-, ≤19). */
+  providers: Record<string, DelegateProviderConfig>;
+}
+
+export const DEFAULT_DELEGATES: DelegatesConfig = {
+  enabled: false,
+  callback_base_url: '',
+  max_concurrent_per_member: 2,
+  daily_limit_per_member: 20,
+  providers: {},
+};
+
 export interface TeamConfig {
   mode: WorkspaceMode;
   /** Owner of Dasks member handles (1+ required in team mode; multiple co-owners allowed). */
@@ -56,6 +93,8 @@ export interface TeamConfig {
   max_proposed_per_member: number;
   /** Slack integration settings. */
   slack: SlackConfig;
+  /** Optional Phase 2 Cloud Delegate adapters (official projects only; BYO-Agent remains default). */
+  delegates: DelegatesConfig;
 }
 
 export const DEFAULT_TEAM: TeamConfig = {
@@ -66,6 +105,7 @@ export const DEFAULT_TEAM: TeamConfig = {
   tailscale_socket: '',
   max_proposed_per_member: 3,
   slack: DEFAULT_SLACK,
+  delegates: DEFAULT_DELEGATES,
 };
 
 let activeTeam: TeamConfig = DEFAULT_TEAM;
@@ -213,5 +253,64 @@ export function teamConfigErrors(t: TeamConfig): string[] {
     }
     if (s.board_url && !/^https?:\/\//.test(s.board_url)) e.push('team.slack.board_url must start with http:// or https://');
   }
+  const d = t.delegates;
+  if (d !== undefined) {
+    if (!d || typeof d !== 'object' || Array.isArray(d)) {
+      e.push('team.delegates must be an object');
+    } else {
+      if (typeof d.enabled !== 'boolean') e.push('team.delegates.enabled must be boolean');
+      if (typeof d.callback_base_url !== 'string' || (d.callback_base_url && !/^https?:\/\//.test(d.callback_base_url))) {
+        e.push('team.delegates.callback_base_url must be empty or start with http:// or https://');
+      }
+      if (!Number.isInteger(d.max_concurrent_per_member) || d.max_concurrent_per_member < 1 || d.max_concurrent_per_member > 20) {
+        e.push('team.delegates.max_concurrent_per_member must be an integer 1-20');
+      }
+      if (!Number.isInteger(d.daily_limit_per_member) || d.daily_limit_per_member < 0 || d.daily_limit_per_member > 1000) {
+        e.push('team.delegates.daily_limit_per_member must be an integer 0-1000');
+      }
+      if (!d.providers || typeof d.providers !== 'object' || Array.isArray(d.providers)) {
+        e.push('team.delegates.providers must be a map of provider id to config');
+      } else {
+        for (const [k, p] of Object.entries(d.providers)) {
+          if (!AGENT_PART_RE.test(k) || k.includes('--')) e.push(`team.delegates.providers: invalid provider id "${k}"`);
+          if (!p || typeof p !== 'object' || Array.isArray(p)) { e.push(`team.delegates.providers.${k} must be an object`); continue; }
+          if (p.type !== 'webhook' && p.type !== 'command') e.push(`team.delegates.providers.${k}.type must be "webhook" or "command"`);
+          if (p.type === 'webhook') {
+            if (!p.url || !isSafeDelegateUrl(p.url)) e.push(`team.delegates.providers.${k}.url must be a valid non-metadata http(s) URL`);
+            if (p.cancel_url && !isSafeDelegateUrl(p.cancel_url)) e.push(`team.delegates.providers.${k}.cancel_url must be a valid non-metadata http(s) URL`);
+          }
+          if (p.type === 'command') {
+            if (!Array.isArray(p.command) || p.command.length === 0 || !p.command.every((a) => typeof a === 'string' && a.trim() && !/[\r\n\0]/.test(a))) {
+              e.push(`team.delegates.providers.${k}.command must be a non-empty argv array`);
+            }
+          }
+          if (p.ttl_s !== undefined && (!Number.isInteger(p.ttl_s) || p.ttl_s < 60 || p.ttl_s > 7200)) {
+            e.push(`team.delegates.providers.${k}.ttl_s must be 60-7200 seconds`);
+          }
+        }
+      }
+    }
+  }
   return e;
+}
+
+/** Reject metadata/link-local/wildcard URLs and embedded credentials on outbound delegate webhooks. */
+export function isSafeDelegateUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    if (u.username || u.password) return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h || h === '0.0.0.0' || h === '::') return false;
+    if (/^169\.254\./.test(h) || /^fe80:/i.test(h) || h === 'metadata.google.internal') return false;
+    // Plain HTTP only allowed for loopback or Tailnet (.ts.net / 100.64.0.0/10)
+    if (u.protocol === 'http:') {
+      const loopback = h === 'localhost' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h);
+      const tailnet = h.endsWith('.ts.net') || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(h);
+      if (!loopback && !tailnet) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }

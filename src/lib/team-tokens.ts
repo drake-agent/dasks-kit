@@ -234,6 +234,9 @@ export function checkTeamToken(
   }
   const cardScope = String(row.card_scope || '');
   const projectScope = String(row.project_scope || '');
+  if (cardScope && opts.requiredScope === 'write' && (!opts.cardId || opts.cardId !== cardScope)) {
+    return { ok: false, reason: 'scope-denied' };
+  }
   if (cardScope && opts.cardId && opts.cardId !== cardScope) {
     return { ok: false, reason: 'scope-denied' };
   }

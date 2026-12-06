@@ -51,7 +51,7 @@ import { ALARM_ACTOR, type AlarmIo, alarmTickMs, cardAlarms, ringAlarms, startAl
 import { claimHeldByAlarm } from './lib/alarm-store.ts';
 import { alarmRead, alarmWrite, type AlarmRouteCtx } from './lib/alarm-routes.ts';
 import { stageStall } from './lib/stage.ts'; // card stage (docs/cards.md "Stage")
-import { type Board, type Task, ACTOR_RE, goalIdsOf, isTaskId, cardOwner } from './lib/schema.ts';
+import { type Board, type Task, ACTOR_RE, goalIdsOf, isClosedStatus, isTaskId, cardOwner } from './lib/schema.ts';
 import { assertProject, projectIds, milestonesOf, readView, readViewActivity, viewSummaries, writeView } from './lib/views.ts';
 import { filterMessages, looksSecret, parseFilter, parseTimeout, participants, postMessage, readMessages, ROLES as MSG_ROLES, touch, waitMessages } from './lib/messages.ts'; // card messages (informational; no gate reads them)
 import { addLesson, DEFAULT_RELEVANT, LESSON_STATUSES, lessonFiles, MAX_TASK_FILES, lessonSummaries, promoteLessonToGuardrail, readLessons, relevantLessons, taskFiles, updateLesson } from './lib/lessons.ts';
@@ -67,6 +67,12 @@ import { checkTeamToken, closeTeamTokensDb, issueTeamToken, listTeamTokens, revo
 import { approvalEntryId, approvalsLedgerPath, recordTeamApproval, teamMergeLedgerEntries, verifyApprovalsLedger } from './lib/team-approvals.ts';
 import { approveProject, archiveProject, assertOfficialForSharedResource, listProjects, projectPromoteScope, proposeProject, readProject } from './lib/projects.ts';
 import { readEvidence, writeEvidence } from './lib/evidence.ts';
+import { redact } from './lib/redact.ts';
+import {
+  ACTIVE_DELEGATE_STATUSES, checkDelegateQuotas, closeDelegatesDb, createDelegateRun,
+  dispatchDelegateRun, listDelegateProviders, listDelegateRuns, loadDelegateSecret,
+  notifyDelegateCancel, readDelegateRun, updateDelegateRun, verifyDelegateSignature,
+} from './lib/delegate.ts';
 import { acceptChannelSync, cardForThread, closeSyncDb, linkForCard, listChannelSyncs, listUndelivered, pauseChannelSync, requestChannelSync } from './lib/sync-store.ts';
 import { loadSlackSecrets, parseSlackPermalink, SlackBridge, slackPermalink, verifySlackSignature } from './lib/slack.ts';
 import { assertSpecSize, parseSpecPut, parseVersionParam, readSpec, SPEC_MAX_BODY, writeSpec } from './lib/specs.ts';
@@ -909,9 +915,10 @@ const remoteReq = new WeakSet<http.IncomingMessage>();
 /** The machine a request's token belongs to ('' for a local token, absent without a valid token). */
 const tokenMachine = new WeakMap<http.IncomingMessage, string>();
 /** What anyone may fetch from the network without a token or login: the UI's files, health, the login itself. */
+const DELEGATE_CB_RE = /^\/api\/delegates\/(del_[0-9a-f]{12})\/callback$/;
 function remotePublic(method: string, p: string): boolean {
   if (method === 'GET' || method === 'HEAD') return !!STATIC[p] || DS_FILE_RE.test(p) || /^\/p\/[a-z0-9-]{1,24}\/?$/.test(p) || p === '/fleet' || p === '/api/health' || p === '/api/session';
-  return method === 'POST' && (p === '/api/session' || p === '/api/session/logout' || p === '/webhooks/slack');
+  return method === 'POST' && (p === '/api/session' || p === '/api/session/logout' || p === '/webhooks/slack' || DELEGATE_CB_RE.test(p));
 }
 /** A request from the network or Tailscale proxy: public routes, verified Tailscale member, human session, or a valid
  *  machine/team token. Returns the refusal to send, or null. */
@@ -951,6 +958,7 @@ const OWN_AUTH_ROUTES: ReadonlyArray<readonly [string, string, string]> = [
 /** Written requests the token check covers: not GET/HEAD/OPTIONS, not OWN_AUTH_ROUTES. ("user" is left out by the caller.) */
 function authChecked(method: string, p: string): boolean {
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false;
+  if (method === 'POST' && DELEGATE_CB_RE.test(p)) return false;
   return !OWN_AUTH_ROUTES.some(([m, r]) => m === method && r === p);
 }
 /** Last used per token id: in memory, written to run/agent-token-usage.json at most once per id per 10 minutes. */
@@ -1407,7 +1415,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   }
   // A human write (actor "user" in personal mode, or a registered member handle / logged-in human session in team mode)
   // must carry a valid session + CSRF + same-origin Origin (requireBoardHuman: 401/403 otherwise).
-  if ((claimingHuman || (TEAM_MODE && sessionHumanMember && !tokenActor.has(req))) && req.method !== 'GET' && req.method !== 'HEAD' && p !== '/api/session' && p !== '/api/session/logout' && p !== '/webhooks/slack') {
+  if ((claimingHuman || (TEAM_MODE && sessionHumanMember && !tokenActor.has(req))) && req.method !== 'GET' && req.method !== 'HEAD' && p !== '/api/session' && p !== '/api/session/logout' && p !== '/webhooks/slack' && !DELEGATE_CB_RE.test(p)) {
     const h = requireBoardHuman(req);
     actor = TEAM_MODE ? h.member : 'user';
   }
@@ -1546,6 +1554,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
       if (!board.tasks.some((t) => t.id === id)) return send(res, 404, { error: 'not found' });
       return send(res, 200, { card: id, evidence: readEvidence(ROOT, id) });
+    }
+    if (p === '/api/delegates') {
+      const card = url.searchParams.get('card') ?? undefined;
+      const member = url.searchParams.get('member') ?? undefined;
+      return send(res, 200, {
+        enabled: TEAM_MODE && cfg.team.delegates.enabled,
+        providers: TEAM_MODE ? listDelegateProviders(cfg.team) : [],
+        runs: TEAM_MODE ? listDelegateRuns(ROOT, { cardId: card, member }) : [],
+      });
+    }
+    const delGet = /^\/api\/delegates\/(del_[0-9a-f]{12})$/.exec(p);
+    if (delGet) {
+      const run = readDelegateRun(ROOT, delGet[1]);
+      return run ? send(res, 200, { run }) : send(res, 404, { error: 'delegate run not found' });
     }
     const dr = /^\/api\/decisions\/request\/([^/]+)$/.exec(p);
     if (dr) {
@@ -1818,6 +1840,118 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     return send(res, 200, out);
   }
 
+  // Phase 2 Cloud Delegate callback: POST /api/delegates/:runId/callback (HMAC signature OR single-use run token + lease_id fencing).
+  const delCb = req.method === 'POST' ? DELEGATE_CB_RE.exec(p) : null;
+  if (delCb) {
+    if (!TEAM_MODE) return send(res, 404, { error: 'cloud delegates require team mode' });
+    const run = readDelegateRun(ROOT, delCb[1]);
+    if (!run) return send(res, 404, { error: 'delegate run not found' });
+    if (!ACTIVE_DELEGATE_STATUSES.has(run.status)) {
+      return send(res, 409, { error: `delegate run ${run.id} is already ${run.status}`, status: run.status });
+    }
+    const raw = await readRawBody(req, 256 * 1024);
+    const provider = cfg.team.delegates.providers[run.provider];
+    const secret = provider ? loadDelegateSecret(run.provider, provider) : '';
+    const sig = String(req.headers['x-dasks-signature'] || '');
+    const sigOk = secret ? verifyDelegateSignature(raw, sig, secret) : false;
+    let tokOk = false;
+    if (!sigOk) {
+      const bearer = bearerOf(req);
+      const tr = checkTeamToken(ROOT, bearer, { requiredScope: 'delegate', cardId: run.card_id });
+      tokOk = tr.ok && tr.id === run.token_id;
+    }
+    if (!sigOk && !tokOk) {
+      return send(res, 401, { error: 'delegate callback requires a valid X-Dasks-Signature or the run single-use Bearer token' });
+    }
+    let cb: Record<string, any>;
+    try { cb = JSON.parse(raw || '{}'); if (!cb || typeof cb !== 'object' || Array.isArray(cb)) throw new Error(); }
+    catch { return send(res, 400, { error: 'invalid JSON object' }); }
+
+    const leaseId = String(cb.lease_id || req.headers['x-dasks-lease-id'] || '').trim();
+    try {
+      assertLeaseHeld(ROOT, 'card', run.card_id, run.actor, leaseId);
+    } catch (e: any) {
+      return send(res, 409, { error: `delegate callback fenced: ${e?.message || 'lease not held'}`, rule: 'lease_fenced' });
+    }
+
+    const ev = String(cb.event || 'progress').trim().toLowerCase();
+    if (!['progress', 'evidence', 'completed', 'failed'].includes(ev)) {
+      return send(res, 400, { error: 'event must be progress | evidence | completed | failed' });
+    }
+    if (ev === 'progress') {
+      const ttlS = provider?.ttl_s ?? 1800;
+      renewLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: leaseId, ttl_s: ttlS });
+      const note = cb.note ? redact(String(cb.note)).trim() : '';
+      if (note) {
+        updateTask(ROOT, run.card_id, {}, run.actor, { appendNote: `[delegate:${run.provider}] ${note}` });
+        reloadAfterWrite();
+      }
+      const updated = updateDelegateRun(ROOT, run.id, { status: 'running', external_ref: cb.external_ref ? String(cb.external_ref) : undefined }) ?? run;
+      return send(res, 200, { run: updated });
+    }
+    if (ev === 'evidence') {
+      const bundle = writeEvidence(ROOT, run.card_id, {
+        ci_sha: cb.ci_sha !== undefined ? String(cb.ci_sha) : undefined,
+        checks: cb.checks,
+        artifacts: cb.artifacts,
+        summary: cb.summary !== undefined ? String(cb.summary) : undefined,
+        lease_id: leaseId,
+      }, run.actor);
+      reloadAfterWrite();
+      const updated = updateDelegateRun(ROOT, run.id, { status: 'running', summary: bundle.summary || undefined }) ?? run;
+      return send(res, 200, { run: updated, evidence: bundle });
+    }
+    if (ev === 'completed') {
+      let bundle = null;
+      if (cb.evidence && typeof cb.evidence === 'object') {
+        bundle = writeEvidence(ROOT, run.card_id, {
+          ci_sha: cb.evidence.ci_sha !== undefined ? String(cb.evidence.ci_sha) : undefined,
+          checks: cb.evidence.checks,
+          artifacts: cb.evidence.artifacts,
+          summary: cb.evidence.summary !== undefined ? String(cb.evidence.summary) : undefined,
+          lease_id: leaseId,
+        }, run.actor);
+      }
+      const prUrl = typeof cb.pr_url === 'string' && /^https:\/\/github\.com\/.+\/pull\/\d+/.test(cb.pr_url.trim()) ? cb.pr_url.trim() : '';
+      const summaryText = redact(String(cb.summary || bundle?.summary || 'Cloud delegate completed')).trim();
+      const patchFields: Record<string, unknown> = {};
+      if (prUrl) {
+        patchFields.pr = prUrl;
+        patchFields.pr_summary = redact(String(cb.pr_summary || summaryText)).slice(0, 300);
+      }
+      const ctx = cb.context && typeof cb.context === 'object' ? cb.context : null;
+      if (ctx && ctx.what && ctx.why && ctx.do && ctx.rec && ctx.after) {
+        patchFields.status = 'review';
+      }
+      updateTask(ROOT, run.card_id, patchFields, run.actor, {
+        ...(ctx && ctx.what && ctx.why && ctx.do && ctx.rec && ctx.after ? { context: { what: String(ctx.what), why: String(ctx.why), do: String(ctx.do), rec: String(ctx.rec), after: String(ctx.after) } } : {}),
+        appendNote: `[delegate:${run.provider}] completed: ${summaryText}${prUrl ? ` (${prUrl})` : ''}`,
+      });
+      reloadAfterWrite();
+      try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: leaseId, force: true }); } catch { /* ignore */ }
+      try { revokeTeamToken(ROOT, run.token_id, run.requested_by, true); } catch { /* ignore */ }
+      const updated = updateDelegateRun(ROOT, run.id, { status: 'completed', summary: summaryText, pr_url: prUrl }) ?? run;
+      const cardNow = readTask(ROOT, run.card_id);
+      if (cardNow.status === 'review' || cardNow.status === 'blocked-on-user') {
+        slackBridge.enqueueCardAttention(cardNow, bundle ?? readEvidence(ROOT, run.card_id));
+      }
+      return send(res, 200, { run: updated, ...(bundle ? { evidence: bundle } : {}) });
+    }
+    // ev === 'failed'
+    const errText = redact(String(cb.error || 'cloud delegate failed')).trim();
+    try {
+      updateTask(ROOT, run.card_id, {}, run.actor, {
+        claim: { op: 'release', who: run.actor },
+        appendNote: `[delegate:${run.provider}] failed: ${errText}`,
+      });
+      reloadAfterWrite();
+    } catch { /* ignore */ }
+    try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: leaseId, force: true }); } catch { /* ignore */ }
+    try { revokeTeamToken(ROOT, run.token_id, run.requested_by, true); } catch { /* ignore */ }
+    const updated = updateDelegateRun(ROOT, run.id, { status: 'failed', error: errText }) ?? run;
+    return send(res, 200, { run: updated });
+  }
+
   // Human routes: checked before any body is read. Nothing else under /api/session or /api/decisions writes.
   if (req.method === 'POST' && p === '/api/session') return login(req, res);
   if (req.method === 'POST' && p === '/api/session/logout') {
@@ -1935,6 +2069,129 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       }
       const row = pauseChannelSync(ROOT, ssyn[1], body.reason ? String(body.reason) : `stopped by ${who}`);
       return send(res, 200, { sync: row });
+    }
+
+    // Phase 2 Cloud Delegate: POST /api/tasks/:id/delegate (human-only, official projects only, single-use card-scoped token + lease fencing).
+    const delStart = req.method === 'POST' ? /^\/api\/tasks\/([^/]+)\/delegate$/.exec(p) : null;
+    if (delStart) {
+      if (!TEAM_MODE || !cfg.team.delegates.enabled) {
+        return send(res, 403, { error: 'cloud delegates are disabled on this board (enable team.delegates.enabled)', rule: 'delegates_disabled' });
+      }
+      const human = requireBoardHuman(req);
+      const id = safeDecode(delStart[1]);
+      if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
+      const card = readTask(ROOT, id);
+      if (isClosedStatus(card.status)) return send(res, 409, { error: `cannot delegate closed card ${id} (${card.status})` });
+      assertOfficialForSharedResource(ROOT, card.goal, 'cloud delegate', cfg.team);
+      const providerId = String(body.provider ?? '').trim();
+      const provider = cfg.team.delegates.providers[providerId];
+      if (!provider) {
+        return send(res, 400, { error: `unknown delegate provider "${providerId}"`, providers: listDelegateProviders(cfg.team).map((x) => x.id) });
+      }
+      checkDelegateQuotas(ROOT, human.member, cfg.team);
+      const ttlS = provider.ttl_s ?? 1800;
+      const runHex = randomBytes(6).toString('hex');
+      const runId = `del_${runHex}`;
+      const label = runHex.slice(0, 8);
+      const issued = issueTeamToken(ROOT, {
+        ownerMember: human.member,
+        agentName: providerId,
+        scopes: ['read', 'write', 'delegate'],
+        cardScope: id,
+        projectScope: card.goal,
+        ttlSec: ttlS,
+        note: `cloud delegate ${runId} for ${id}`,
+      });
+      const delActor = `${issued.record.actor}@${label}`;
+      let leaseId = '';
+      try {
+        const leaseRes = acquireLease(ROOT, { kind: 'card', key: id, holder: delActor, ttl_s: ttlS });
+        leaseId = leaseRes.lease.lease_id;
+      } catch (e: any) {
+        try { revokeTeamToken(ROOT, issued.record.id, human.member, true); } catch { /* ignore */ }
+        throw e;
+      }
+      const promptText = String(body.prompt ?? '').trim();
+      const run = createDelegateRun(ROOT, {
+        id: runId,
+        cardId: id,
+        goal: card.goal,
+        provider: providerId,
+        providerLabel: provider.label || providerId,
+        requestedBy: human.member,
+        actor: delActor,
+        leaseId,
+        tokenId: issued.record.id,
+        prompt: promptText,
+      });
+      try {
+        updateTask(ROOT, id, { status: 'doing' }, delActor, {
+          claim: { op: 'claim', who: delActor, force: body.force === true },
+          appendNote: `cloud delegate ${runId} (${provider.label || providerId}) requested by ${human.member}`,
+        });
+        reloadAfterWrite();
+      } catch (e) {
+        try { revokeTeamToken(ROOT, issued.record.id, human.member, true); } catch { /* ignore */ }
+        try { releaseLease(ROOT, { kind: 'card', key: id, holder: delActor, lease_id: leaseId, force: true }); } catch { /* ignore */ }
+        updateDelegateRun(ROOT, runId, { status: 'failed', error: (e as Error).message });
+        throw e;
+      }
+      const baseUrl = (cfg.team.delegates.callback_base_url || cfg.team.slack.board_url || `${SCHEME}://127.0.0.1:${Number(process.env.DASKS_PORT) || cfg.server.port}`).replace(/\/+$/, '');
+      const proj = readProject(ROOT, card.goal, cfg.team);
+      try {
+        const ack = await dispatchDelegateRun(providerId, provider, {
+          event: 'delegate.start',
+          run_id: runId,
+          card_id: id,
+          goal: card.goal,
+          title: card.title,
+          repo: proj?.repo || '',
+          prompt: promptText,
+          requested_by: human.member,
+          actor: delActor,
+          display_actor: displayActor(delActor),
+          lease_id: leaseId,
+          token: issued.token,
+          callback_url: `${baseUrl}/api/delegates/${runId}/callback`,
+          board_url: baseUrl,
+          expires_at: issued.record.expires_at || new Date(Date.now() + ttlS * 1000).toISOString(),
+        });
+        const updated = updateDelegateRun(ROOT, runId, { status: 'running', external_ref: ack.external_ref }) ?? run;
+        return send(res, 201, { run: updated });
+      } catch (e: any) {
+        try { revokeTeamToken(ROOT, issued.record.id, human.member, true); } catch { /* ignore */ }
+        try { releaseLease(ROOT, { kind: 'card', key: id, holder: delActor, lease_id: leaseId, force: true }); } catch { /* ignore */ }
+        try { updateTask(ROOT, id, {}, delActor, { claim: { op: 'release', who: delActor }, appendNote: `cloud delegate ${runId} dispatch failed` }); reloadAfterWrite(); } catch { /* ignore */ }
+        updateDelegateRun(ROOT, runId, { status: 'failed', error: e?.message || 'dispatch failed' });
+        throw e;
+      }
+    }
+
+    // Cancel an active cloud delegate run: POST /api/delegates/:runId/cancel (requester or Owner).
+    const delCancel = req.method === 'POST' ? /^\/api\/delegates\/(del_[0-9a-f]{12})\/cancel$/.exec(p) : null;
+    if (delCancel) {
+      const human = requireBoardHuman(req);
+      const run = readDelegateRun(ROOT, delCancel[1]);
+      if (!run) return send(res, 404, { error: 'delegate run not found' });
+      if (run.requested_by !== human.member && !isOwner(human.member, cfg.team)) {
+        return send(res, 403, { error: 'only the requester or an Owner of Dasks may cancel a delegate run' });
+      }
+      if (!ACTIVE_DELEGATE_STATUSES.has(run.status)) {
+        return send(res, 200, { run, already_finished: true });
+      }
+      try { revokeTeamToken(ROOT, run.token_id, human.member, true); } catch { /* already revoked */ }
+      try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: run.lease_id, force: true }); } catch { /* ignore */ }
+      try {
+        const cur = readTask(ROOT, run.card_id);
+        if (cur.claimed_by === run.actor && !isClosedStatus(cur.status)) {
+          updateTask(ROOT, run.card_id, {}, human.member, { claim: { op: 'release', who: human.member }, appendNote: `cancelled cloud delegate ${run.id}` });
+          reloadAfterWrite();
+        }
+      } catch { /* ignore */ }
+      const updated = updateDelegateRun(ROOT, run.id, { status: 'cancelled', error: `cancelled by ${human.member}` }) ?? run;
+      const provider = cfg.team.delegates.providers[run.provider];
+      if (provider) void notifyDelegateCancel(run.provider, provider, updated, human.member);
+      return send(res, 200, { run: updated });
     }
     // PUT /api/tasks/:id/spec {text, expected_spec_version, note?}: shape 400 → task 404 → size 413 → version 409 →
     // contract 422 → a new version.
@@ -2404,6 +2661,7 @@ function shutdown(sig: string) {
     try { slackBridge.stop(); } catch { /* ignore */ }
     try { closeLeasesDb(ROOT); } catch { /* ignore */ }
     try { closeTeamTokensDb(ROOT); } catch { /* ignore */ }
+    try { closeDelegatesDb(ROOT); } catch { /* ignore */ }
     try { closeSyncDb(ROOT); } catch { /* ignore */ }
     if (tailscaleSocketPath) { try { fs.unlinkSync(tailscaleSocketPath); } catch { /* ignore */ } } // not-board: unix socket
     process.exit(0);

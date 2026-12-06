@@ -994,9 +994,24 @@ button.fold-btn[aria-expanded="true"] { background: var(--ds-color-bg-surface-su
 /* Card stage held too long (stage_stall_min): amber, as a needs-a-look sign. The alarm row stays on one line. */
 .panel .kv .stage-stall { color: var(--ds-color-status-warning-text); font-weight: var(--ds-weight-semibold); }
 .panel .kv dd.alarm-row { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* Team mode: collision radar & proposed project approval strip (tokens only, no hex). */
+/* Team mode: collision radar, proposed projects, workspace tools, evidence & cloud delegate (tokens only, no hex). */
 .team-collision-banner { margin-bottom: var(--ds-space-3); }
 .team-proposed-box { margin-bottom: var(--ds-space-4); }
+.team-proposed-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ds-space-2) var(--ds-space-3); padding: var(--ds-space-3); margin-top: var(--ds-space-2); }
+.team-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2); margin-bottom: var(--ds-space-3); }
+.team-tool-panel { padding: var(--ds-space-4); margin-bottom: var(--ds-space-4); }
+.team-tool-head { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-2); margin-bottom: var(--ds-space-3); }
+.team-tool-head h3 { margin: 0; font-size: var(--ds-type-body-size); }
+.team-tool-form { display: grid; gap: var(--ds-space-2); margin-bottom: var(--ds-space-3); }
+.team-token-secret { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2); padding: var(--ds-space-2) var(--ds-space-3); border: 1px solid var(--line); border-radius: var(--ds-radius-sm); background: var(--ds-color-bg-surface-sunken); margin-bottom: var(--ds-space-3); }
+.team-token-secret code { font-family: var(--mono); font-size: var(--ds-type-caption-size); word-break: break-all; flex: 1 1 16rem; }
+.team-list-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ds-space-2); padding: var(--ds-space-2) 0; border-top: 1px solid var(--line-subtle); font-size: var(--ds-type-label-size); }
+.ev-checks { display: flex; flex-wrap: wrap; gap: var(--ds-space-1); margin: var(--ds-space-2) 0; }
+.ev-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--ds-radius-sm); font-size: var(--ds-type-caption-size); border: 1px solid var(--line-subtle); background: var(--ds-color-bg-surface-raised); }
+.ev-pill[data-status="pass"] { color: var(--ds-color-status-success-text); }
+.ev-pill[data-status="fail"] { color: var(--ds-color-status-danger-text); }
+.ev-pill[data-status="skip"] { color: var(--muted); }
+.del-run { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ds-space-2); padding: var(--ds-space-2) var(--ds-space-3); border: 1px solid var(--line-subtle); border-radius: var(--ds-radius-sm); background: var(--ds-color-bg-surface-raised); margin-bottom: var(--ds-space-2); font-size: var(--ds-type-label-size); }
 .team-proposed-list { display: grid; gap: var(--ds-space-2); margin-top: var(--ds-space-2); }
 .team-proposed-row { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-3); flex-wrap: wrap; padding: var(--ds-space-3); }
 .proj-badge-proposed { background: var(--ds-color-status-warning-bg); color: var(--ds-color-status-warning-text); }

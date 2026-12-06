@@ -244,7 +244,7 @@ function login() {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: form.passphrase.value }) });
         data = await r.json().catch(() => ({}));
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok) { CSRF = data.csrf || ''; AUTH = { known: true, in: true, until: data.expires_at || '' }; renderAuth(); return done(true); }
+      if (r.ok) { CSRF = data.csrf || ''; AUTH = { known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', team_mode: !!data.team_mode }; renderAuth(); return done(true); }
       err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : (data.error || t('login.failed'));
       err.hidden = false; form.passphrase.value = ''; form.passphrase.focus();
     });
@@ -468,10 +468,77 @@ const isTurn = (x) => (x.status === 'blocked-on-user'
   || (x.status === 'review' && hasOpenUserPr(x) && waitsOnUser(x)))
   && !(typeof S !== 'undefined' && S.data && S.data.team_mode && AUTH.in && AUTH.member && AUTH.member !== 'user' && x.owner && x.owner !== AUTH.member && x.next_owner !== AUTH.member);
 
-/** Live team collision radar banner + proposed projects awaiting Owner approval. */
+/** Inline Team workspace tool panel (Propose project, Agent tokens, Slack channel sync). */
+function teamToolPanelHtml() {
+  if (!S.teamTool) return '';
+  const closeBtn = `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-tool" data-key="">${esc(t('team.close'))}</button>`;
+  if (S.teamTool === 'propose') {
+    return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.propose.title'))}</h3>${closeBtn}</div>
+      <form class="team-tool-form" data-form="team-propose">
+        <div class="grid2">
+          <label>${esc(t('team.propose.id'))}<input class="ds-input" name="id" pattern="[a-z][a-z0-9]{0,23}" placeholder="atlas" required></label>
+          <label>${esc(t('team.propose.name'))}<input class="ds-input" name="title" placeholder="Atlas Auth Engine" required></label>
+        </div>
+        <label>${esc(t('team.propose.why'))}<input class="ds-input" name="why" required></label>
+        <label>${esc(t('team.propose.repo'))}<input class="ds-input" name="repo" type="url" placeholder="https://github.com/org/repo"></label>
+        <div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.propose.submit'))}</button></div>
+      </form></section>`;
+  }
+  if (S.teamTool === 'tokens') {
+    if (!AUTH.in) {
+      return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div><p class="empty">${esc(t('team.tokens.login'))}</p></section>`;
+    }
+    const minted = S.teamMintedToken
+      ? `<div class="team-token-secret"><span>${esc(t('team.tokens.once'))}</span><code>${esc(S.teamMintedToken)}</code><button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="team-token-copy">${esc(t('team.tokens.copy'))}</button></div>` : '';
+    const rows = (S.teamTokens || []).filter((tok) => !tok.revoked_at);
+    const list = rows.length ? rows.map((tok) => `<div class="team-list-row">
+      <div><strong>${esc(tok.display_actor)}</strong> <span class="mono">${esc(tok.id)}</span>${tok.note ? ` · <span class="muted">${esc(tok.note)}</span>` : ''}</div>
+      <button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-token-revoke" data-id="${esc(tok.id)}">${esc(t('team.tokens.revoke'))}</button>
+    </div>`).join('') : `<p class="empty">${esc(t('team.tokens.empty'))}</p>`;
+    return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div>
+      ${minted}
+      <form class="team-tool-form" data-form="team-token">
+        <div class="grid2">
+          <label>${esc(t('team.tokens.agent'))}<select class="ds-select" name="agent"><option value="claude">claude</option><option value="codex">codex</option><option value="grok">grok</option><option value="t3">t3</option></select></label>
+          <label>${esc(t('team.tokens.note'))}<input class="ds-input" name="note" placeholder="MacBook Pro"></label>
+        </div>
+        <div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.tokens.mint'))}</button></div>
+      </form>${list}</section>`;
+  }
+  if (S.teamTool === 'slack') {
+    const officials = (S.data.projects || []).filter((p) => p.lifecycle === 'official');
+    const cmdBox = S.teamSyncCmd ? `<div class="team-token-secret"><span>${esc(t('team.slack.accept_cmd'))}</span><code>${esc(S.teamSyncCmd)}</code></div>` : '';
+    const form = officials.length
+      ? `<form class="team-tool-form" data-form="team-slack-sync"><div class="grid2">
+          <label>${esc(t('team.slack.project'))}<select class="ds-select" name="project_id">${officials.map((p) => `<option value="${esc(p.id)}">${esc(p.title)} (${esc(p.id)})</option>`).join('')}</select></label>
+          <label>${esc(t('team.slack.channel'))}<input class="ds-input" name="slack_channel" placeholder="C0123ATLAS or #team-atlas" required></label>
+        </div><div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.slack.request'))}</button></div></form>`
+      : `<p class="empty">${esc(t('team.slack.need_official'))}</p>`;
+    const syncs = S.teamSyncs || [];
+    const list = syncs.length ? syncs.map((syn) => `<div class="team-list-row">
+      <div><strong>${esc(syn.project_id)}</strong> ↔ <span class="mono">${esc(syn.slack_channel)}</span> <span class="chip">${esc(syn.state)}</span></div>
+      ${syn.state !== 'paused' ? `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-slack-stop" data-id="${esc(syn.id)}">${esc(t('team.slack.stop'))}</button>` : ''}
+    </div>`).join('') : `<p class="empty">${esc(t('team.slack.empty'))}</p>`;
+    return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.slack.title'))}</h3>${closeBtn}</div>${cmdBox}${form}${list}</section>`;
+  }
+  return '';
+}
+
+async function loadTeamToolData(kind) {
+  if (kind === 'tokens' && AUTH.in) {
+    try { const r = await api('/api/team/tokens'); S.teamTokens = r.tokens || []; } catch { S.teamTokens = []; }
+  } else if (kind === 'slack') {
+    try { const r = await api('/api/slack/syncs'); S.teamSyncs = r.syncs || []; } catch { S.teamSyncs = []; }
+  }
+}
+
+/** Live team collision radar banner, workspace tools bar, and proposed projects awaiting Owner approval. */
 function teamBannersHtml() {
   if (!S.data?.team_mode) return '';
   const out = [];
+  const toolBtn = (k, label) => `<button type="button" class="ds-button" data-variant="${S.teamTool === k ? 'primary' : 'secondary'}" data-size="sm" data-action="team-tool" data-key="${k}">${esc(label)}</button>`;
+  out.push(`<div class="team-toolbar">${toolBtn('propose', t('team.tools.propose'))}${toolBtn('tokens', t('team.tools.tokens'))}${toolBtn('slack', t('team.tools.slack'))}</div>`);
+  if (S.teamTool) out.push(teamToolPanelHtml());
   const cols = S.data.collisions || [];
   if (cols.length) {
     out.push(`<div class="ds-banner team-collision-banner" data-tone="warning"><div class="ds-banner-body">${cols.map((c) => `<div>${esc(t('team.collision', { a: c.a.display_actor, ac: c.a.id, b: c.b.display_actor, bc: c.b.id }))}</div>`).join('')}</div></div>`);
@@ -856,7 +923,7 @@ function renderPanel() {
   // Don't clobber a form the user is typing in, or has changed and not saved yet, when a live update arrives.
   if (!p.hidden && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
   if (n.kind === 'task') {
-    showPanel(mode === 'full' ? fullPanel(n.obj) : quickPanel(n.obj), id, mode); fillActivity(id, mode === 'quick' ? QV_ACTS : 0);
+    showPanel(mode === 'full' ? fullPanel(n.obj) : quickPanel(n.obj), id, mode); fillActivity(id, mode === 'quick' ? QV_ACTS : 0); fillEvidence(id); fillDelegate(id);
     if (mode === 'quick') fillLive(id);
     return;
   }
@@ -1016,6 +1083,8 @@ function quickPanel(x) {
     ${specBlockHtml(x)}
     ${ctx ? `<div class="qv-glance" data-qv="glance">${ctx}</div>` : ''}
     ${qvFacts(x)}
+    <div data-evidence="${esc(x.id)}"></div>
+    <div data-delegate="${esc(x.id)}"></div>
     <div data-live="${esc(x.id)}">${liveHtml(LIVES.get(x.id))}</div>
     ${x.pr_summary ? sec('prsum', t('kv.prsum'), `<p class="qv-text">${esc(x.pr_summary)}</p>`) : ''}
     ${next ? sec('next', t('qv.next'), `<div class="qv-text">${qvLines(next.text)}</div>`) : ''}
@@ -1133,6 +1202,8 @@ function taskPanel(x) {
     ${dt('kv.updated', `${stamp(x.updated)} (${esc(agoText(x.updated))})`)}
     <dt>${esc(t('kv.file'))}</dt><dd class="mono">${esc(x.file)}</dd>
   </dl>
+  <div data-evidence="${esc(x.id)}"></div>
+  <div data-delegate="${esc(x.id)}"></div>
   <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}"><p class="empty">${esc(t('loading'))}</p></div></section>
   <section><h3>${esc(t('sec.body'))}</h3>${cardLead(x) ? `<p class="lead">${esc(cardLead(x))}</p>` : ''}<pre class="body">${esc(foldLog(x.body).plain)}</pre>${rawToggle(x.body, `${x.id}|body`)}</section>
   <section><h3>${esc(t('sec.addnote'))}</h3><form data-form="note" data-id="${esc(x.id)}"><textarea class="ds-input" name="note" rows="2" placeholder="${esc(t('note.ph'))}"></textarea><div class="actions" style="margin-top:8px"><button class="ds-button" data-variant="secondary" type="submit">${esc(t('note.add'))}</button></div></form></section>`;
@@ -1166,6 +1237,57 @@ async function fillActivity(id, n = 0) {
     if (!el.isConnected) return;
     el.innerHTML = actsHtml(acts, n);
   } catch (e) { el.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+
+/** Structured verification evidence viewer inside the card panel (GET /api/tasks/:id/evidence). */
+function evidenceHtml(ev) {
+  if (!ev) return '';
+  const checks = (ev.checks || []).map((c) => `<span class="ev-pill" data-status="${esc(c.status)}">${esc(c.name)}: ${esc(t(`team.ev.${c.status}`) || c.status)}${c.detail ? ` (${esc(c.detail)})` : ''}</span>`).join('');
+  const arts = (ev.artifacts || []).filter((a) => safeUrl(a.url)).map((a) => `<a class="chip" href="${esc(safeUrl(a.url))}" target="_blank" rel="noopener noreferrer">${esc(a.label || a.url)}</a>`).join(' ');
+  return `<section class="qv-sec"><h3>${esc(t('team.ev.title'))}${ev.ci_sha ? ` <span class="mono chip">${esc(t('team.ev.sha'))} ${esc(ev.ci_sha.slice(0, 10))}</span>` : ''}</h3>
+    ${ev.summary ? `<p class="qv-text">${esc(ev.summary)}</p>` : ''}
+    ${checks ? `<div class="ev-checks">${checks}</div>` : ''}
+    ${arts ? `<div style="margin-top:6px">${arts}</div>` : ''}
+    ${ev.recorded_by ? `<div class="muted" style="font-size:12px">${esc(t('team.ev.by', { who: actorLabel(ev.recorded_by) }))}${ev.recorded_at ? ` · ${esc(agoText(ev.recorded_at))}` : ''}</div>` : ''}
+  </section>`;
+}
+async function fillEvidence(id) {
+  const el = document.querySelector(`#panel [data-evidence="${CSS.escape(id)}"]`);
+  if (!el) return;
+  try {
+    const r = await api(`/api/tasks/${encodeURIComponent(id)}/evidence`);
+    if (el.isConnected) el.innerHTML = evidenceHtml(r.evidence);
+  } catch { /* optional */ }
+}
+
+/** Phase 2 Cloud Delegate control & run history inside the card panel (team mode only). */
+async function fillDelegate(id) {
+  if (!S.data?.team_mode) return;
+  const el = document.querySelector(`#panel [data-delegate="${CSS.escape(id)}"]`);
+  if (!el) return;
+  try {
+    const r = await api(`/api/delegates?card=${encodeURIComponent(id)}`);
+    if (!el.isConnected || (!r.enabled && !(r.runs || []).length)) return;
+    const task = D.task(id);
+    const proj = (S.data.projects || []).find((p) => p.id === task?.goal);
+    const isOfficial = !proj || proj.lifecycle === 'official';
+    const runs = r.runs || [];
+    const active = runs.find((x) => x.status === 'queued' || x.status === 'running');
+    const runsHtml = runs.slice(0, 3).map((run) => `<div class="del-run">
+      <div><strong>${esc(run.provider_label || run.provider)}</strong> · <span class="chip">${esc(run.status)}</span> · ${esc(run.display_actor)}${run.pr_url && safeUrl(run.pr_url) ? ` · <a href="${esc(safeUrl(run.pr_url))}" target="_blank" rel="noopener noreferrer">PR</a>` : ''}${run.summary ? `<div class="muted">${esc(run.summary)}</div>` : ''}</div>
+      ${(run.status === 'queued' || run.status === 'running') ? `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-delegate-cancel" data-id="${esc(run.id)}" data-card="${esc(id)}">${esc(t('team.del.cancel'))}</button>` : ''}
+    </div>`).join('');
+    let formHtml = '';
+    if (r.enabled && !active && task && task.status !== 'done' && task.status !== 'cancelled' && (r.providers || []).length) {
+      formHtml = isOfficial
+        ? `<form class="team-tool-form" data-form="team-delegate" data-id="${esc(id)}"><div class="grid2">
+            <label>${esc(t('team.del.provider'))}<select class="ds-select" name="provider">${r.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select></label>
+            <label>${esc(t('team.del.prompt'))}<input class="ds-input" name="prompt" placeholder="..."></label>
+          </div><div class="actions"><button type="submit" class="ds-button" data-variant="secondary" data-size="sm">${esc(t('team.del.launch'))}</button></div></form>`
+        : `<p class="empty">${esc(t('team.del.need_official'))}</p>`;
+    }
+    el.innerHTML = `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`;
+  } catch { /* optional */ }
 }
 
 // ---------- live window (GET /api/tasks/:id/live; SSE `live` says it changed) ----------
@@ -1654,6 +1776,30 @@ document.addEventListener('click', async (e) => {
     el.disabled = true;
     try { await api(`/api/projects/${encodeURIComponent(id)}/archive`, {}); toast(t('team.archived_ok', { id })); await load(); }
     catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'team-tool') {
+    const k = el.dataset.key || null;
+    S.teamTool = S.teamTool === k ? null : k;
+    if (S.teamTool !== 'tokens') S.teamMintedToken = '';
+    if (S.teamTool !== 'slack') S.teamSyncCmd = '';
+    if (S.teamTool) await loadTeamToolData(S.teamTool);
+    render();
+  } else if (a === 'team-token-copy') {
+    if (S.teamMintedToken && navigator.clipboard) {
+      await navigator.clipboard.writeText(S.teamMintedToken).catch(() => {});
+      toast(t('team.tokens.copied'));
+    }
+  } else if (a === 'team-token-revoke') {
+    el.disabled = true;
+    try { await api(`/api/team/tokens/${encodeURIComponent(id)}/revoke`, {}); toast(t('team.tokens.revoked')); await loadTeamToolData('tokens'); render(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'team-slack-stop') {
+    el.disabled = true;
+    try { await api(`/api/slack/syncs/${encodeURIComponent(id)}/stop`, {}); toast(t('team.slack.stopped')); await loadTeamToolData('slack'); render(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'team-delegate-cancel') {
+    el.disabled = true;
+    try { await api(`/api/delegates/${encodeURIComponent(id)}/cancel`, {}); toast(t('team.del.cancelled')); if (el.dataset.card) fillDelegate(el.dataset.card); await load(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
   } else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
   else if (a === 'board-stuck') { S.boardStuck = !S.boardStuck; render(); }
   else if (a === 'link') { S.link = Number(el.dataset.i); S.selected = null; if (!el.closest('#panel')) S.opener = { link: S.link }; render(); }
@@ -1731,6 +1877,22 @@ document.addEventListener('submit', async (e) => {
       // Sent: the field is empty again, so the panel no longer counts as "being edited" and can refresh.
       for (const el of f.querySelectorAll('textarea')) if (el.value.trim() === note) el.value = '';
       toast(t('toast.comment')); document.activeElement?.blur(); await load();
+    } else if (f.dataset.form === 'team-propose') {
+      const payload = { id: String(fd.get('id') || '').trim(), title: String(fd.get('title') || '').trim(), why: String(fd.get('why') || '').trim(), repo: String(fd.get('repo') || '').trim() || undefined };
+      const r = await api('/api/projects', payload);
+      S.teamTool = null; toast(t('team.propose.ok', { id: r.project.id })); await load();
+    } else if (f.dataset.form === 'team-token') {
+      const payload = { agent: String(fd.get('agent') || 'claude').trim(), note: String(fd.get('note') || '').trim() };
+      const r = await api('/api/team/tokens', payload);
+      S.teamMintedToken = r.token || ''; await loadTeamToolData('tokens'); render();
+    } else if (f.dataset.form === 'team-slack-sync') {
+      const payload = { project_id: String(fd.get('project_id') || '').trim(), slack_channel: String(fd.get('slack_channel') || '').trim() };
+      const r = await api('/api/slack/syncs', payload);
+      S.teamSyncCmd = r.accept_command || ''; await loadTeamToolData('slack'); render();
+    } else if (f.dataset.form === 'team-delegate') {
+      const payload = { provider: String(fd.get('provider') || '').trim(), prompt: String(fd.get('prompt') || '').trim() };
+      const r = await api(`/api/tasks/${encodeURIComponent(id)}/delegate`, payload);
+      toast(t('team.del.started', { id: r.run.id })); fillDelegate(id); await load();
     }
   } catch (err) { toast(err.message, true); } finally { if (btn) btn.disabled = false; }
 });
