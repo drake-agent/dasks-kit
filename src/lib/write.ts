@@ -372,6 +372,33 @@ function crashPoint(point: 'before-commit' | 'after-commit'): void {
   if (process.env.DASKS_TEST_CRASH_AT === point) process.kill(process.pid, 'SIGKILL');
 }
 
+const OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+/** Fast HEAD commit id from ref files (no git spawn); returns null on anything unusual so callers fall back to git. */
+function fastHeadSha(root: string): string | null {
+  try {
+    const common = gitCommonDir(root);
+    const dotgit = path.join(root, '.git');
+    const own = fs.statSync(dotgit).isFile() // not-board: git refs
+      ? path.resolve(root, /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotgit, 'utf8'))![1].trim()) // not-board: git refs
+      : dotgit;
+    let v = fs.readFileSync(path.join(own, 'HEAD'), 'utf8').trim(); // not-board: git refs
+    for (let hop = 0; hop < 8; hop++) {
+      if (OID_RE.test(v)) return v;
+      const ref = /^ref:\s*(.+)$/.exec(v)?.[1];
+      if (!ref) return null;
+      let next: string | undefined;
+      try { next = fs.readFileSync(path.join(common, ref), 'utf8').trim(); } catch { /* packed */ } // not-board: git refs
+      if (next === undefined) {
+        let packed = ''; try { packed = fs.readFileSync(path.join(common, 'packed-refs'), 'utf8'); } catch { /* none */ } // not-board: git refs
+        next = packed.split('\n').find((l) => l.endsWith(' ' + ref))?.split(' ')[0];
+      }
+      if (next === undefined) return null;
+      v = next;
+    }
+  } catch { /* fall back */ }
+  return null;
+}
+
 /** `expect`: repo-relative path -> the bytes the caller read and based its change on. If the file differs now (e.g. a
  *  hand commit landed meanwhile), nothing is written: 409. */
 /** Atomically write files and commit exactly those paths. Rolls back on any failure before the commit lands. */
@@ -401,7 +428,8 @@ export function commitFiles(root: string, files: { rel: string; content: string 
     // those, so an unrelated unstaged edit that was there is not lost either.
     const before = Object.fromEntries(backups.map((f) => [f.rel, f.old === null ? null : f.old.toString('base64')]));
     // head + written (git blob ids): recovery can tell a commit that landed from one that did not
-    try { head = git(root, ['rev-parse', '-q', '--verify', 'HEAD']).trim(); } catch { /* first commit */ }
+    head = fastHeadSha(root) ?? '';
+    if (!head) { try { head = git(root, ['rev-parse', '-q', '--verify', 'HEAD']).trim(); } catch { /* first commit */ } }
     written = Object.fromEntries(backups.map((f) => [f.rel, blobId(f.content)]));
     atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, written }) + '\n');
     for (const f of backups) atomicWrite(f.abs, f.content);
@@ -445,6 +473,8 @@ export function commitFiles(root: string, files: { rel: string; content: string 
     // puts those files back to HEAD before anything else happens.
     if (consistent) try { fs.rmSync(journal, { force: true }); } catch { /* gone */ } // not-board: git store write
   }
+  const sha = fastHeadSha(root);
+  if (sha) return sha;
   try { return git(root, ['rev-parse', 'HEAD']).trim(); } catch { return ''; }
 }
 

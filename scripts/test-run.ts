@@ -11,6 +11,7 @@
 // Output: TAP when stdout is not a terminal (as `node --test`), spec on a terminal. Exit 1 when any test fails.
 import { run } from 'node:test';
 import { spec, tap } from 'node:test/reporters';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +30,21 @@ export function orderFiles(files: string[], times: Record<string, number>): stri
 /** Files run at once: cores minus one (what `node --test` uses), never below the floor. */
 export function concurrencyFor(cores: number, min: number): number {
   return Math.max(cores - 1, min, 1);
+}
+
+/** Partition ordered files into `total` balanced shards (LPT greedy by recorded ms) and return 1-based shard `index`. */
+export function shardFiles(ordered: string[], times: Record<string, number>, index: number, total: number): string[] {
+  const buckets: string[][] = Array.from({ length: total }, () => []);
+  const loads = new Array<number>(total).fill(0);
+  // Unknown files get a moderate default weight so they distribute evenly across shards too.
+  const weight = (f: string) => (Number.isFinite(times[f]) && times[f] >= 0 ? times[f] : 5000);
+  for (const f of ordered) {
+    let best = 0;
+    for (let i = 1; i < total; i++) if (loads[i] < loads[best]) best = i;
+    buckets[best].push(f);
+    loads[best] += weight(f);
+  }
+  return buckets[index - 1];
 }
 
 export function readTimes(file = TIMES_FILE): Record<string, number> {
@@ -56,6 +72,7 @@ async function main(argv: string[]) {
   let forceExit = false;
   let writeTimes = false;
   let minConcurrency = 1;
+  let shard: { index: number; total: number } | undefined;
   const imports: string[] = [];
   const files: string[] = [];
   for (const a of argv) {
@@ -67,6 +84,13 @@ async function main(argv: string[]) {
     else if (a.startsWith('--min-concurrency=')) {
       minConcurrency = Number(a.slice('--min-concurrency='.length));
       if (!Number.isInteger(minConcurrency) || minConcurrency < 1 || minConcurrency > 64) throw new Error(`bad ${a}`);
+    }
+    else if (a.startsWith('--shard=')) {
+      const m = /^(\d+)\/(\d+)$/.exec(a.slice('--shard='.length));
+      const index = m ? Number(m[1]) : 0;
+      const total = m ? Number(m[2]) : 0;
+      if (!m || total < 1 || index < 1 || index > total) throw new Error(`bad ${a}`);
+      shard = { index, total };
     }
     else if (a.startsWith('--times-from=')) {
       const fresh = JSON.parse(fs.readFileSync(a.slice('--times-from='.length), 'utf8'));
@@ -82,15 +106,51 @@ async function main(argv: string[]) {
   for (const f of files) if (!fs.statSync(f).isFile()) throw new Error(`not a file: ${f}`);
 
   const times = readTimes();
-  const ordered = orderFiles([...new Set(files)], times);
+  let ordered = orderFiles([...new Set(files)], times);
+  if (shard) {
+    ordered = shardFiles(ordered, times, shard.index, shard.total);
+    if (ordered.length === 0) {
+      process.stderr.write(`test-run: shard ${shard.index}/${shard.total} has 0 files\n`);
+      return;
+    }
+  }
   // Each file process gets the same flags `node --test` would hand it; test/file-limit-preload.ts reads --test-timeout.
   // scripts/test-time-preload.ts writes each file process's lifetime into timesDir on exit (whole-file times).
   const timesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-test-times-'));
   process.env.DASKS_TEST_TIMES_DIR = timesDir;
+  // On macOS, /usr/bin/git is an xcrun trampoline (~20 ms extra per spawn). Resolve the real git once into a temp bin
+  // dir (cleaned up with timesDir) so every test file and subprocess bypasses xcrun.
+  if (process.platform === 'darwin' && !process.env.DASKS_FAST_GIT_BIN) {
+    try {
+      const whichGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (whichGit === '/usr/bin/git') {
+        const realGit = execFileSync('xcrun', ['-f', 'git'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        if (realGit && realGit !== '/usr/bin/git' && fs.existsSync(realGit)) {
+          const fastBin = path.join(timesDir, 'bin');
+          const gitUsr = path.resolve(path.dirname(realGit), '..');
+          fs.mkdirSync(fastBin, { recursive: true });
+          fs.symlinkSync(realGit, path.join(fastBin, 'git'));
+          for (const sub of ['libexec', 'share']) {
+            const target = path.join(gitUsr, sub);
+            if (fs.existsSync(target)) fs.symlinkSync(target, path.join(timesDir, sub));
+          }
+          process.env.PATH = `${fastBin}:${process.env.PATH ?? ''}`;
+          process.env.DASKS_FAST_GIT_BIN = fastBin;
+        }
+      }
+    } catch { /* keep PATH as-is */ }
+  }
+  // Skip hardware fsync and background gc/maintenance in throwaway test repos without overriding repo-local hooksPath.
+  if (process.env.DASKS_TEST_GIT_FSYNC !== '1') {
+    const fastGitCfg = "'core.fsync=none' 'gc.auto=0' 'maintenance.auto=false'";
+    process.env.GIT_CONFIG_PARAMETERS = process.env.GIT_CONFIG_PARAMETERS
+      ? `${process.env.GIT_CONFIG_PARAMETERS} ${fastGitCfg}`
+      : fastGitCfg;
+  }
   const timePreload = `--import=${new URL('./test-time-preload.ts', import.meta.url).href}`;
   const execArgv = [timePreload, ...imports, ...(timeout ? [`--test-timeout=${timeout}`] : [])];
   const concurrency = concurrencyFor(os.availableParallelism(), minConcurrency);
-  process.stderr.write(`test-run: ${ordered.length} files, ${concurrency} at once\n`);
+  process.stderr.write(`test-run: ${ordered.length} files, ${concurrency} at once${shard ? ` (shard ${shard.index}/${shard.total})` : ''}\n`);
   const stream = run({
     files: ordered.map((f) => path.resolve(f)),
     concurrency,

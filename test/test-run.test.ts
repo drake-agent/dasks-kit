@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { concurrencyFor, orderFiles } from '../scripts/test-run.ts';
+import { concurrencyFor, orderFiles, shardFiles } from '../scripts/test-run.ts';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNNER = path.join(ROOT, 'scripts', 'test-run.ts');
@@ -26,6 +26,19 @@ test('concurrency: cores minus one, raised to the floor, never below 1', () => {
   assert.equal(concurrencyFor(3, 4), 4);
   assert.equal(concurrencyFor(3, 1), 2);
   assert.equal(concurrencyFor(1, 1), 1);
+});
+
+test('shardFiles: partitions every file exactly once, balanced by recorded ms', () => {
+  const times = { a: 100, b: 80, c: 70, d: 60, e: 50, f: 40 };
+  const ordered = orderFiles(Object.keys(times), times);
+  const s1 = shardFiles(ordered, times, 1, 3);
+  const s2 = shardFiles(ordered, times, 2, 3);
+  const s3 = shardFiles(ordered, times, 3, 3);
+  assert.deepEqual([...s1, ...s2, ...s3].sort(), Object.keys(times).sort());
+  const sum = (xs: string[]) => xs.reduce((a, k) => a + times[k as keyof typeof times], 0);
+  assert.equal(sum(s1), 140);
+  assert.equal(sum(s2), 130);
+  assert.equal(sum(s3), 130);
 });
 
 test('--min-concurrency=N runs N files at once on any machine; the run says how many', { timeout: 60_000 }, () => {

@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -110,33 +110,30 @@ async function login(s: Srv): Promise<Record<string, string>> {
   return { Cookie: cookie, 'X-Dasks-CSRF': csrf, Origin: `http://127.0.0.1:${s.port}`, 'X-Dasks-Actor': 'user' };
 }
 
-interface Ctx { root: string; secrets: string; s: Srv; g: Api; mk: (title: string, over?: Record<string, unknown>) => string; restart: () => Promise<void> }
+interface Ctx { root: string; secrets: string; s: Srv; g: Api; unseen: string[]; mk: (title: string, over?: Record<string, unknown>) => string; restart: () => Promise<void>; settle: () => Promise<void> }
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function withBoard(fn: (c: Ctx) => Promise<void>, extraCfg: Record<string, unknown> = {}, fixtures: ReturnType<typeof taskFixture>[] = []) {
   const { root, cleanup } = tempRepo(fixtures);
   const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-secrets-'));
   fs.chmodSync(secrets, 0o700); writePassphrase(secrets);
   let s = await startServer(root, secrets, extraCfg);
-  activeUrl = s.url; unseen.length = 0;
+  const unseen: string[] = [];
   const c: Ctx = {
-    root, secrets, s, g: api(s),
+    root, secrets, s, g: api(s), unseen,
     // Tasks made through createTask get an empty, complete claim history.
     mk: (title, over = {}) => { const id = createTask(root, { goal: 'shared', title, ...over }, 'helper').id; unseen.push(id); return id; },
-    restart: async () => { await stopServer(c.s.proc); s = await startServer(root, secrets, extraCfg); c.s = s; c.g = api(s); activeUrl = s.url; },
+    restart: async () => { await stopServer(c.s.proc); s = await startServer(root, secrets, extraCfg); c.s = s; c.g = api(s); },
+    /** Give the watcher time to reload, then wait until the server shows every task mk() made (a slow watcher can take
+     *  longer than any fixed wait). */
+    settle: async () => {
+      await sleep(400);
+      for (const id of unseen.splice(0)) {
+        for (let i = 0; i < 100 && !(await fetch(`${c.s.url}/api/tasks/${id}`)).ok; i++) await sleep(100);
+      }
+    },
   };
   try { await fn(c); } finally { await stopServer(c.s.proc); cleanup(); fs.rmSync(secrets, { recursive: true, force: true }); }
 }
-// Tasks made with mk() that the server may not have loaded yet, and the server they belong to (tests run one at a time).
-const unseen: string[] = [];
-let activeUrl = '';
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** Give the watcher time to reload, then wait until the server shows every task mk() made (a slow watcher can take
- *  longer than any fixed wait). */
-const settle = async () => {
-  await sleep(400);
-  for (const id of unseen.splice(0)) {
-    for (let i = 0; i < 100 && !(await fetch(`${activeUrl}/api/tasks/${id}`)).ok; i++) await sleep(100);
-  }
-};
 /** Poll a condition (100 ms steps, at most 10 s), then fail with `what`. */
 const waitFor = async (ok: () => Promise<boolean>, what: string) => {
   for (let i = 0; i < 100; i++) { if (await ok()) return; await sleep(100); }
@@ -156,8 +153,9 @@ function snapshot(root: string, id: string) {
 const okStatus = (r: Res, want = 200, what = '') => assert.equal(r.status, want, `${what} ${JSON.stringify(r.body)}`);
 
 // ---------- 1. claims refused to the answer key's authors ----------
+describe('spec-state', { concurrency: 2 }, () => {
 test('1 claim: an Acceptance or Oracle author can never claim (who, force, expired lease, user session); others can', () => withBoard(async (c) => {
-  const id = c.mk('Answer key card'); await settle();
+  const id = c.mk('Answer key card'); await c.settle();
   okStatus(await c.g.put(id, card(), A), 200, 'A writes Acceptance');
   okStatus(await c.g.claim(id, B), 200, 'B claims');
   okStatus(await c.g.release(id, B), 200, 'B releases');
@@ -183,7 +181,7 @@ test('1 claim: an Acceptance or Oracle author can never claim (who, force, expir
 }));
 
 test('1 claim: an expired lease does not let the answer key author take the card', () => withBoard(async (c) => {
-  const id = c.mk('Lease card'); await settle();
+  const id = c.mk('Lease card'); await c.settle();
   okStatus(await c.g.put(id, card(), A), 200);
   okStatus(await c.g.claim(id, B), 200);
   await new Promise((r) => setTimeout(r, 1500)); // stale_hours 0.0002 h = 0.72 s
@@ -194,7 +192,7 @@ test('1 claim: an expired lease does not let the answer key author take the card
 
 // ---------- 2. implementers cannot touch protected sections ----------
 test('2 protected sections: a history member adding, changing, removing or restoring Acceptance or Oracle gets 403; Background passes', () => withBoard(async (c) => {
-  const id = c.mk('Protected card'); await settle();
+  const id = c.mk('Protected card'); await c.settle();
   const acc1 = '1. first answer key\n', acc2 = '1. second answer key\n';
   const or1 = 'oracle one\n', or2 = 'oracle two\n';
   okStatus(await c.g.put(id, card({ acc: acc1 }), A), 200);
@@ -221,7 +219,7 @@ test('2 protected sections: a history member adding, changing, removing or resto
 
 // ---------- 3. claim history ----------
 test('3 history: effective who is recorded, survives release, a long activity log and restart; refused claims add nothing', () => withBoard(async (c) => {
-  const id = c.mk('History card'); await settle();
+  const id = c.mk('History card'); await c.settle();
   assert.deepEqual(history(c.root, id), { partial: false, who: [] });
   okStatus(await c.g.put(id, card(), A), 200);
   okStatus(await c.g.claim(id, B, { who: C }), 200, 'B claims for C');
@@ -251,7 +249,7 @@ test('3 history: a task without a claim history is seeded once from claimed_by +
     const act = path.join(c.root, 'data/activity/shared/t-bare.jsonl');
     fs.writeFileSync(act, JSON.stringify({ at: '2026-10-01T10:00:00+09:00', actor: 'old-worker@desktop', action: 'claim', note: '' }) + '\n');
     execFileSync('git', ['-C', c.root, 'add', 'data']); execFileSync('git', ['-C', c.root, 'commit', '-qm', 'activity']);
-    await settle();
+    await c.settle();
     assert.equal(history(c.root, id), null, 'no history before the first claim');
     okStatus(await c.g.put(id, card(), A), 200);
     okStatus(await c.g.claim(id, B), 200);
@@ -273,7 +271,7 @@ test('3 history: a task without a claim history is seeded once from claimed_by +
 
 // ---------- 4. check order ----------
 test('4 PUT /spec order: version 409 → contract 422 → protected 403; every refusal leaves everything unchanged', () => withBoard(async (c) => {
-  const id = c.mk('Order card'); await settle();
+  const id = c.mk('Order card'); await c.settle();
   okStatus(await c.g.put(id, card(), A), 200);
   okStatus(await c.g.claim(id, B), 200); okStatus(await c.g.release(id, B), 200);
   const forbiddenInvalid = card({ acc: '1. B rewrites\n' }).replace(/^role: builder\n/m, '');
@@ -290,7 +288,7 @@ test('4 PUT /spec order: version 409 → contract 422 → protected 403; every r
 // ---------- 5. size and state ----------
 test('5 state: Acceptance + size decide draft/ready; big needs a pass for the current version; a new version clears it', () => withBoard(async (c) => {
   const state = async (id: string) => (await c.g.task(id)).spec_state;
-  const t = c.mk('State card'); await settle();
+  const t = c.mk('State card'); await c.settle();
   assert.equal(await state(t), 'none');
   for (const acc of [null, '', '   \n\t\n']) {
     okStatus(await c.g.put(t, card({ acc }), A), 200);
@@ -317,7 +315,7 @@ test('5 state: Acceptance + size decide draft/ready; big needs a pass for the cu
 // ---------- 6. review families ----------
 test('6 review: reviewer family must be known and differ from every protected-section author; claimants and authors refused', () => withBoard(async (c) => {
   const big = (o: CardOpts = {}) => card({ size: 'big', ...o });
-  const t1 = c.mk('Family one'); const t2 = c.mk('Family two'); const t3 = c.mk('Family three'); const t4 = c.mk('Family four'); await settle();
+  const t1 = c.mk('Family one'); const t2 = c.mk('Family two'); const t3 = c.mk('Family three'); const t4 = c.mk('Family four'); await c.settle();
   okStatus(await c.g.put(t1, big(), A), 200);
   let r = await c.g.reviewNow(t1, 'pass', B); okStatus(r, 403, 'B reviews A (same family)');
   okStatus(await c.g.put(t2, big(), B), 200);
@@ -359,7 +357,7 @@ function mcp(url: string, actor: string) {
 }
 
 test('7 review/block/unblock input: raw actor, exact field types, 404s, stale versions 409 with nothing changed; MCP = HTTP', () => withBoard(async (c) => {
-  const id = c.mk('Input card'); const nospec = c.mk('No spec card'); await settle();
+  const id = c.mk('Input card'); const nospec = c.mk('No spec card'); await c.settle();
   okStatus(await c.g.put(id, card({ size: 'big' }), A), 200);
   const tv = async () => (await c.g.task(id)).version;
   const sv = 1;
@@ -403,7 +401,7 @@ test('7 review/block/unblock input: raw actor, exact field types, 404s, stale ve
   const m = mcp(c.s.url, D);
   try {
     await m.rpc('initialize', { protocolVersion: '2025-06-18' });
-    const id2 = c.mk('MCP card'); await settle();
+    const id2 = c.mk('MCP card'); await c.settle();
     okStatus(await c.g.put(id2, card({ size: 'big' }), A), 200);
     const same = async (tool: string, args: any, http: () => Promise<Res>) => {
       const h = await http(); const x = await m.call(tool, args);
@@ -433,7 +431,7 @@ test('7 review/block/unblock input: raw actor, exact field types, 404s, stale ve
 // ---------- 8. blocks ----------
 test('8 block: claims refused but for the user; writes and reviews stored while blocked; lift rules; reblock resets the baseline', () => withBoard(async (c) => {
   const state = async (id: string) => (await c.g.task(id)).spec_state;
-  const id = c.mk('Block card'); const held = c.mk('Held card'); await settle();
+  const id = c.mk('Block card'); const held = c.mk('Held card'); await c.settle();
   okStatus(await c.g.put(held, card(), A), 200); okStatus(await c.g.claim(held, E), 200);
   let r = await c.g.blockNow(held, D); okStatus(r, 200);
   assert.equal(r.body.status, 'doing'); assert.equal(r.body.claimed_by, E); assert.equal(r.body.spec_state, 'blocked');
@@ -471,7 +469,7 @@ test('8 block: claims refused but for the user; writes and reviews stored while 
   assert.equal((await c.g.task(id)).blocked_spec_version, await c.g.specVersion(id));
   okStatus(await c.g.unblockNow(id, F), 409, 'reblocked after F\'s version: not newer any more');
   // Two writes in one second keep their order (versions decide, not the clock).
-  const t2 = c.mk('Same second'); await settle();
+  const t2 = c.mk('Same second'); await c.settle();
   okStatus(await c.g.put(t2, card(), A), 200);
   okStatus(await c.g.blockNow(t2, D), 200);
   okStatus(await c.g.put(t2, card({ bg: 'same second' }), F), 200);
@@ -509,7 +507,7 @@ test('9 fields: tasks without stored fields derive their state on read without w
     assert.equal(head(c.root), h0, 'reads write nothing');
     assert.deepEqual(fx.map((t) => fs.readFileSync(path.join(c.root, t.file), 'utf8')), files0);
     // Valid values round-trip through a restart.
-    const id = c.mk('Round trip'); await settle();
+    const id = c.mk('Round trip'); await c.settle();
     okStatus(await c.g.put(id, card({ size: 'big' }), A), 200);
     okStatus(await c.g.reviewNow(id, 'pass', D), 200);
     okStatus(await c.g.blockNow(id, C, 'note with ünïcode'), 200);
@@ -552,7 +550,7 @@ test('10 ready: ?all=1 unchanged for every spec state (the default is strict); s
   const none = c.mk('Ready none'); const draft = c.mk('Ready draft', { priority: 'p0' }); const ready = c.mk('Ready ready', { priority: 'p2' }); const blocked = c.mk('Ready blocked');
   const claimed = c.mk('Ready claimed'); const closed = c.mk('Ready closed'); const dep = c.mk('Dependency');
   const waitA = c.mk('Waits A', { depends_on: dep }); const waitB = c.mk('Waits B', { depends_on: dep });
-  await settle();
+  await c.settle();
   okStatus(await c.g.put(draft, card({ acc: null }), A), 200);
   okStatus(await c.g.put(ready, card(), A), 200);
   okStatus(await c.g.put(blocked, card(), A), 200); okStatus(await c.g.blockNow(blocked, D), 200);
@@ -591,7 +589,7 @@ test('10 ready: ?all=1 unchanged for every spec state (the default is strict); s
 
 // ---------- 11. versions and atomicity ----------
 test('11 versions: spec field changes bump the task version once, in one commit with the spec files; a failed commit rolls back; reads are immediate', () => withBoard(async (c) => {
-  const id = c.mk('Version card'); await settle();
+  const id = c.mk('Version card'); await c.settle();
   const t0 = await c.g.task(id);
   await new Promise((r) => setTimeout(r, 1100)); // `updated` has 1 s resolution
   okStatus(await c.g.put(id, card({ size: 'big' }), A), 200);
@@ -620,7 +618,7 @@ test('11 versions: spec field changes bump the task version once, in one commit 
 
 // ---------- 12. race ----------
 test('12 race: a never-claimant\'s claim vs its own Acceptance write: exactly one wins, in both orders', () => withBoard(async (c) => {
-  const fresh = async (title: string) => { const id = c.mk(title); await settle(); okStatus(await c.g.put(id, card(), A), 200); return id; };
+  const fresh = async (title: string) => { const id = c.mk(title); await c.settle(); okStatus(await c.g.put(id, card(), A), 200); return id; };
   const write = (id: string) => c.g.putAt(id, card({ acc: '1. E rewrites the key\n' }), 1, E);
   let id = await fresh('Race claim first');
   okStatus(await c.g.claim(id, E), 200); okStatus(await write(id), 403);
@@ -643,7 +641,7 @@ test('12 race: a never-claimant\'s claim vs its own Acceptance write: exactly on
 
 test('a status → doing write takes the card like a claim: refused when blocked or by the answer key author, recorded in history', () => withBoard(async (c) => {
   const doing = (id: string, actor: string) => c.g.call('POST', `/api/tasks/${id}`, { status: 'doing' }, c.g.as(actor));
-  const blocked = c.mk('Doing blocked'); const authored = c.mk('Doing authored'); const free = c.mk('Doing free'); await settle();
+  const blocked = c.mk('Doing blocked'); const authored = c.mk('Doing authored'); const free = c.mk('Doing free'); await c.settle();
   okStatus(await c.g.put(blocked, card(), A), 200); okStatus(await c.g.blockNow(blocked, D), 200);
   let r = await doing(blocked, E); okStatus(r, 409); assert.match(r.body.error, /blocked/);
   okStatus(await c.g.put(authored, card(), A), 200);
@@ -656,7 +654,7 @@ test('a status → doing write takes the card like a claim: refused when blocked
 
 test('a spec-field write never moves body notes to the archive', () => withBoard(async (c) => {
   const notes = Array.from({ length: 60 }, (_, i) => `- 2026-10-2${i % 10} 10:00 helper: note ${i} ${'x'.repeat(80)}`).join('\n');
-  const id = c.mk('Long notes', { body: `\n## Context\nx\n\n## Notes\n${notes}\n` }); await settle();
+  const id = c.mk('Long notes', { body: `\n## Context\nx\n\n## Notes\n${notes}\n` }); await c.settle();
   const body0 = (await c.g.task(id)).body;
   okStatus(await c.g.blockNow(id, D, 'n'.repeat(1024)), 200);
   assert.equal((await c.g.task(id)).body, body0);
@@ -682,7 +680,7 @@ test('null is a malformed value for every spec field but spec_review', () => {
 });
 
 test('another process writes spec_state ready, its commit is slow and rolls back: no read ever shows ready', () => withBoard(async (c) => {
-  const id = c.mk('Slow commit'); await settle();
+  const id = c.mk('Slow commit'); await c.settle();
   okStatus(await c.g.put(id, card({ size: 'big' }), A), 200); // committed: draft
   const [g, slug] = id.split(/\.(.*)/s);
   const file = path.join(c.root, `data/tasks/${g}/${slug}.md`);
@@ -702,19 +700,19 @@ test('another process writes spec_state ready, its commit is slow and rolls back
   fs.writeFileSync(file, committed.replace(/^spec_state: draft$/m, `spec_state: ready\nspec_review:\n${Object.entries(review).map(([k, v]) => `  ${k}: ${JSON.stringify(v)}`).join('\n')}`));
   assert.match(fs.readFileSync(file, 'utf8'), /spec_state: ready/);
   execFileSync('git', ['-C', c.root, 'add', file]);
-  await settle(); // the watcher reloads the board from the working tree
+  await c.settle(); // the watcher reloads the board from the working tree
   assert.deepEqual(await reads(), want, 'uncommitted ready is never shown');
   // An uncommitted new spec version (the same slow write) is not read either.
   const vdir = path.join(c.root, `data/specs/${g}/${slug}/versions`);
   fs.writeFileSync(path.join(vdir, '2.md'), card());
   fs.writeFileSync(path.join(vdir, '2.json'), JSON.stringify({ version: 2, by: E, at: '2026-10-25T00:00:00+09:00', note: '', sha256: sha(card()), section_authors: { acceptance_tests: { by: E, sha256: 'x' }, oracle: null }, warnings: [] }));
-  await settle();
+  await c.settle();
   assert.deepEqual(await reads(), want, 'uncommitted spec version is never shown');
   assert.equal((await c.g.ready('?all=1')).body.ready.find((x: any) => x.id === id).spec_by, A);
   // The commit fails and rolls back: still the committed state.
   execFileSync('git', ['-C', c.root, 'reset', '-q', '--', file]); fs.writeFileSync(file, committed);
   fs.rmSync(path.join(vdir, '2.md')); fs.rmSync(path.join(vdir, '2.json'));
-  await settle();
+  await c.settle();
   assert.deepEqual(await reads(), want);
 }));
 
@@ -738,11 +736,11 @@ const stateEverywhere = async (c: Ctx, id: string) => ({
 const everywhere = (st: string) => ({ task: st, list: st, board: st, ready: st, strict: st === 'ready' });
 
 test('a slow external commit that succeeds shows on the next read, with no data/ file event after it', () => withBoard(async (c) => {
-  const id = c.mk('Slow but committed'); await settle();
+  const id = c.mk('Slow but committed'); await c.settle();
   okStatus(await c.g.put(id, card({ size: 'big' }), A), 200); // committed: draft
   const { file } = pollute(c.root, id);
   execFileSync('git', ['-C', c.root, 'add', file]);
-  await settle(); // the watcher reloads; HEAD has not moved
+  await c.settle(); // the watcher reloads; HEAD has not moved
   assert.deepEqual(await stateEverywhere(c, id), everywhere('draft'), 'written and staged, not committed');
   execFileSync('git', ['-C', c.root, 'commit', '-qm', 'other process: review + ready']); // touches .git only
   assert.deepEqual(await stateEverywhere(c, id), everywhere('ready'), 'the next read, no wait');
@@ -756,7 +754,7 @@ test('a slow external commit that succeeds shows on the next read, with no data/
 }));
 
 test('an uncommitted write rolled back, then the index rebuilt on a clean tree while the board still holds it: never shown', () => withBoard(async (c) => {
-  const id = c.mk('Rolled back'); unseen.splice(unseen.indexOf(id), 1);
+  const id = c.mk('Rolled back'); c.unseen.splice(c.unseen.indexOf(id), 1);
   await waitFor(async () => (await fetch(`${c.s.url}/api/tasks/${id}`)).ok, `the server loads ${id}`);
   okStatus(await c.g.put(id, card({ size: 'big' }), A), 200);
   const { file, committed } = pollute(c.root, id);
@@ -799,7 +797,7 @@ test('an uncommitted write rolled back, then the index rebuilt on a clean tree w
 }));
 
 test('quoted YAML keys are spec fields too: a committed block written as "spec_state": blocked shows blocked', () => withBoard(async (c) => {
-  const id = c.mk('Quoted keys'); await settle();
+  const id = c.mk('Quoted keys'); await c.settle();
   okStatus(await c.g.put(id, card(), A), 200); okStatus(await c.g.reviewNow(id, 'pass', C), 200);
   const [g, slug] = id.split(/\.(.*)/s);
   const file = path.join(c.root, `data/tasks/${g}/${slug}.md`);
@@ -808,7 +806,7 @@ test('quoted YAML keys are spec fields too: a committed block written as "spec_s
   assert.deepEqual(await stateEverywhere(c, id), everywhere('blocked'));
   assert.equal((await c.g.task(id)).block_note, 'quoted');
   // Keys written with YAML escapes ("spec_state") are the same keys.
-  const id2 = c.mk('Escaped keys'); await settle();
+  const id2 = c.mk('Escaped keys'); await c.settle();
   okStatus(await c.g.put(id2, card(), A), 200); okStatus(await c.g.reviewNow(id2, 'pass', C), 200);
   const [g2, slug2] = id2.split(/\.(.*)/s);
   const file2 = path.join(c.root, `data/tasks/${g2}/${slug2}.md`);
@@ -840,7 +838,7 @@ async function refusedWhileBroken(c: Ctx, other: string) {
 }
 
 test('an unresolvable HEAD (a ref cycle) is a failed rebuild: reads keep the last good index, writes 503, then it recovers', () => withBoard(async (c) => {
-  const id = c.mk('Ref cycle'); const other = c.mk('Ref cycle other'); await settle();
+  const id = c.mk('Ref cycle'); const other = c.mk('Ref cycle other'); await c.settle();
   okStatus(await c.g.put(id, card(), A), 200); okStatus(await c.g.put(other, card(), A), 200);
   for (const x of [id, other]) okStatus(await c.g.reviewNow(x, 'pass', C), 200);
   const gd = path.join(c.root, '.git');
@@ -859,7 +857,7 @@ test('an unresolvable HEAD (a ref cycle) is a failed rebuild: reads keep the las
 }));
 
 test('a missing git object fails the rebuild: reads keep the last good index, claims and spec writes answer 503 until it recovers', () => withBoard(async (c) => {
-  const id = c.mk('Missing object'); const other = c.mk('Other card'); await settle();
+  const id = c.mk('Missing object'); const other = c.mk('Other card'); await c.settle();
   okStatus(await c.g.put(id, card(), A), 200); okStatus(await c.g.put(other, card(), A), 200);
   for (const x of [id, other]) okStatus(await c.g.reviewNow(x, 'pass', C), 200);
   // Another process commits a block; then that commit's task blob goes missing from the object store.
@@ -884,7 +882,7 @@ test('a missing git object fails the rebuild: reads keep the last good index, cl
 }));
 
 test('the guard runs on the card read from disk: a card another process just committed, not loaded yet, gets 503 for claim and status → doing; bad fields stay 400', () => withBoard(async (c) => {
-  const other = c.mk('Loaded card'); await settle();
+  const other = c.mk('Loaded card'); await c.settle();
   // Synchronously, before the watcher's next reload: another process commits two new cards, then one of their objects
   // goes missing, so the next rebuild fails.
   // A loaded machine can let the watcher reload (and rebuild) in between: then try again with new cards.
@@ -904,7 +902,7 @@ test('the guard runs on the card read from disk: a card another process just com
     // A reload between the two commits rebuilt (and cached) fresh1 while its blob was still there; then the rebuild on
     // this read succeeds without it: try again unless /api/health says the rebuild failed.
     if (r.status === 404 && (await c.g.call('GET', '/api/health')).body.spec_index.ok === false) break;
-    fs.writeFileSync(obj, saved); await settle();
+    fs.writeFileSync(obj, saved); await c.settle();
     assert.ok(attempt < 5, 'the watcher always reloaded before the object went missing');
   }
   fs.rmSync(gate, { force: true });
@@ -934,7 +932,7 @@ test('headSha follows symbolic ref chains and packed refs, like git rev-parse', 
 });
 
 test('a repo lock held by another process does not stall the read routes', () => withBoard(async (c) => {
-  const id = c.mk('Lock card'); await settle();
+  const id = c.mk('Lock card'); await c.settle();
   okStatus(await c.g.put(id, card(), A), 200); okStatus(await c.g.reviewNow(id, 'pass', C), 200);
   // Another process takes the repo lock and keeps it for 6 s (a slow git commit).
   const holder = spawn(process.execPath, ['--input-type=module', '-e',
@@ -970,7 +968,7 @@ test('12 every size needs a review: small, big and no size are draft until anoth
   // Board over HTTP.
   const state = async (id: string) => (await c.g.task(id)).spec_state;
   const ids: [string, string | null][] = [[c.mk('Review small'), 'small'], [c.mk('Review big'), 'big'], [c.mk('Review no size'), null]];
-  await settle();
+  await c.settle();
   for (const [id, size] of ids) {
     okStatus(await c.g.put(id, card({ size }), A), 200);
     assert.equal(await state(id), 'draft', `${size}: Acceptance, no review → draft`);
@@ -994,7 +992,7 @@ test('12 every size needs a review: small, big and no size are draft until anoth
     assert.ok(!(await strictIds(c.g)).includes(id));
   }
   // MCP review_spec gives the same result as HTTP for a small card.
-  const t = c.mk('Review small over MCP'); await settle();
+  const t = c.mk('Review small over MCP'); await c.settle();
   okStatus(await c.g.put(t, card(), A), 200);
   assert.equal(await state(t), 'draft');
   const m = mcp(c.s.url, C);
@@ -1031,7 +1029,7 @@ test('13 auto-ok header change carries the pass: only an auto-ok header line cha
   for (const ch of [' ', ' ', '\u0085', '\u0007', '\u007f', '\u001f'])
     cleared(ss.fieldsAfterSpecWrite(t1, v2(card({ head: `auto-ok: true${ch}repo: example-org/lanes\n` })), base), `auto-ok line with U+${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
   // Board over HTTP.
-  const id = c.mk('Carry card'); await settle();
+  const id = c.mk('Carry card'); await c.settle();
   const task = () => c.g.task(id);
   const pass = async () => { okStatus(await c.g.reviewNow(id, 'pass', C), 200); assert.equal((await task()).spec_state, 'ready'); };
   const keeps = async (text: string, what: string) => {
@@ -1121,7 +1119,7 @@ test('an auto-ok line that splits pass_checks from its items clears the pass; a 
     assert.equal(f.spec_state, 'ready');
   }
   // Over HTTP: the body example card gets its auto-ok line after the pass and stays ready.
-  const id = c.mk('Body example'); await settle();
+  const id = c.mk('Body example'); await c.settle();
   const ex = { bg: 'Example header:\n\n```\nauto-ok: <true|false>\n```' };
   okStatus(await c.g.put(id, card(ex), A), 200);
   okStatus(await c.g.reviewNow(id, 'pass', C), 200);
@@ -1152,4 +1150,5 @@ test('an auto-ok line before a blank line and the pass_checks items clears the p
     assert.deepEqual(f.spec_review, { ...PASS_V1, spec_version: 2 }, `${size}: auto-ok after the last item → carried`);
     assert.equal(f.spec_state, 'ready');
   }
+});
 });
