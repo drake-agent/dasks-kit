@@ -1005,6 +1005,11 @@ button.fold-btn[aria-expanded="true"] { background: var(--ds-color-bg-surface-su
 .team-tool-form { display: grid; gap: var(--ds-space-2); margin-bottom: var(--ds-space-3); }
 .team-token-secret { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ds-space-2); padding: var(--ds-space-2) var(--ds-space-3); border: 1px solid var(--line); border-radius: var(--ds-radius-sm); background: var(--ds-color-bg-surface-sunken); margin-bottom: var(--ds-space-3); }
 .team-token-secret code { font-family: var(--mono); font-size: var(--ds-type-caption-size); word-break: break-all; flex: 1 1 16rem; }
+.team-prompt-preview { flex: 1 0 100%; margin-top: var(--ds-space-1); }
+.team-prompt-preview summary { cursor: pointer; font-size: var(--ds-type-caption-size); color: var(--muted); }
+.team-prompt-preview pre { margin: var(--ds-space-2) 0 0; padding: var(--ds-space-2); max-height: 220px; overflow: auto; font-family: var(--mono); font-size: var(--ds-type-caption-size); white-space: pre-wrap; word-break: break-word; background: var(--ds-color-bg-surface); border: 1px solid var(--line-subtle); border-radius: var(--ds-radius-sm); }
+.tok-live { display: inline-flex; align-items: center; gap: 5px; background: var(--ds-color-status-success-bg); color: var(--ds-color-status-success-text); }
+.tok-dot { width: 7px; height: 7px; border-radius: 999px; background: currentColor; display: inline-block; }
 .team-list-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ds-space-2); padding: var(--ds-space-2) 0; border-top: 1px solid var(--line-subtle); font-size: var(--ds-type-label-size); }
 .ev-checks { display: flex; flex-wrap: wrap; gap: var(--ds-space-1); margin: var(--ds-space-2) 0; }
 .ev-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--ds-radius-sm); font-size: var(--ds-type-caption-size); border: 1px solid var(--line-subtle); background: var(--ds-color-bg-surface-raised); }
