@@ -1944,12 +1944,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const flag = (k: string) => { const v = url.searchParams.get(k); if (v !== null && !['0', '1', 'true', 'false'].includes(v)) throw new HttpError(400, `${k} must be 1 or 0`); return v === null ? null : v === '1' || v === 'true'; };
       const all = flag('all'), strict = flag('require_spec_ready');
       const scopedProj = tokenProjectScope.get(req);
-      const viewBoard = scopedProj
-        ? { ...board, tasks: board.tasks.filter((t) => t.goal === scopedProj), goals: board.goals.filter((g0) => g0.id === scopedProj || g0.parent === scopedProj) }
-        : board;
       const goalFilter = scopedProj ? [scopedProj] : (g ? g.split(',').map((s) => s.trim()).filter(Boolean) : null);
-      return send(res, 200, readyQueue(viewBoard, { missing_hours: cfg.stuck.missing_hours, goal: goalFilter, limit: lim > 0 ? lim : undefined,
-        spec: (t) => ({ spec_state: specIndex.facts.get(t.id)?.spec_state ?? 'none', spec_by: specIndex.facts.get(t.id)?.spec_by ?? null }), requireSpecReady: !(all === true || strict === false), versionTargets: versionTargets(viewBoard.goals) }));
+      const out = readyQueue(board, { missing_hours: cfg.stuck.missing_hours, goal: goalFilter, limit: lim > 0 ? lim : undefined,
+        spec: (t) => ({ spec_state: specIndex.facts.get(t.id)?.spec_state ?? 'none', spec_by: specIndex.facts.get(t.id)?.spec_by ?? null }), requireSpecReady: !(all === true || strict === false), versionTargets: versionTargets(board.goals) });
+      if (scopedProj) {
+        out.cycles = out.cycles.filter((cyc) => cyc.split(' -> ').every((id) => id.startsWith(`${scopedProj}.`)));
+      }
+      return send(res, 200, out);
     }
     if (p === '/api/intake') {
       // Todo intake report: counts by goal, creator, id family, spec state; ?goal=a,b.
@@ -1970,14 +1971,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       if (roles && !roles.every((r) => (MSG_ROLES as readonly string[]).includes(r))) return send(res, 400, { error: `roles must be from ${MSG_ROLES.join('|')}` });
       const rules = flag('rules'), peek = flag('peek'), strict = flag('spec_ready');
       const scopedProj = tokenProjectScope.get(req);
-      const viewBoard = scopedProj
-        ? { ...board, tasks: board.tasks.filter((t) => t.goal === scopedProj), goals: board.goals.filter((g) => g.id === scopedProj || g.parent === scopedProj) }
-        : board;
-      const known = new Set(viewBoard.tasks.map((t) => t.id));
+      const known = new Set(board.tasks.filter((t) => !scopedProj || t.goal === scopedProj).map((t) => t.id));
       const messages = new Map(cardsWithMessages(ROOT).filter((c) => known.has(c)).map((c) => [c, readMessages(ROOT, c)]));
       const reqApps = scopedProj ? [scopedProj] : (list('app')?.length ? list('app') : null);
-      const out = startText({ board: viewBoard, actor: who, version, app: reqApps, repo: q.get('repo') ?? '', rules: rules !== false, ready: readyQ === null ? undefined : Number(readyQ),
-        roles: roles ?? undefined, requireSpecReady: !!strict, missingHours: cfg.stuck.missing_hours, messages, cursor: readCursor(ROOT, who), lessons: lessonSummaries(ROOT, viewBoard), families: cfg.families,
+      const out = startText({ board, actor: who, version, app: reqApps, strictApp: Boolean(scopedProj), repo: q.get('repo') ?? '', rules: rules !== false, ready: readyQ === null ? undefined : Number(readyQ),
+        roles: roles ?? undefined, requireSpecReady: !!strict, missingHours: cfg.stuck.missing_hours, messages, cursor: readCursor(ROOT, who), lessons: lessonSummaries(ROOT, board), families: cfg.families,
         spec: (t) => ({ spec_state: specIndex.facts.get(t.id)?.spec_state ?? 'none', spec_by: specIndex.facts.get(t.id)?.spec_by ?? null }) });
       // The cursor moves only after the reply was sent in full (a failed send leaves the lines unread), never for ?peek=1
       // or HEAD, and under auth enforce only for a caller whose token proves the name.
