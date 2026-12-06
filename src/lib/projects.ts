@@ -187,6 +187,8 @@ export function approveProject(
     expectedVersion?: number;
     slackChannel?: string;
     now?: Date;
+    /** Optional recovery predicate: returns true if an already-official project lacks a matching signed ledger row and may be re-signed. */
+    canResignOfficial?: (current: ProjectSummary) => boolean;
     /** Prepares approval (returns approvalId + post-commit flush hook) AFTER preconditions pass, BEFORE commitFiles.
      *  The flush hook runs ONLY after commitFiles succeeds so a failed commit never leaves an orphan ledger entry. */
     withPreparedApproval?: (current: ProjectSummary, commitDoc: (stampedId?: string) => void) => void;
@@ -205,11 +207,14 @@ export function approveProject(
     if (!doc || typeof doc !== 'object') throw new HttpError(409, `${rel} is unreadable`);
     const curLife = projectLifecycleOf(doc as Goal, team);
     const curVer = projectVersionOf(doc as Goal);
+    const curSummary = summarizeProject(doc as Goal, team);
     if (curLife === 'official' && opts.approvalId && doc.approval_id === opts.approvalId) {
       return readProject(root, id, team)!;
     }
     if (curLife === 'archived') throw new HttpError(409, `project "${id}" is archived; reopen it before approving`);
-    if (curLife === 'official') throw new HttpError(409, `project "${id}" is already official`);
+    if (curLife === 'official' && !(doc.approval_id ? opts.canResignOfficial?.(curSummary) : true)) {
+      throw new HttpError(409, `project "${id}" is already official`);
+    }
     if (opts.expectedVersion !== undefined && opts.expectedVersion !== curVer) {
       throw new HttpError(409, `project "${id}" version conflict: at ${curVer}, expected ${opts.expectedVersion}`, { current_version: curVer });
     }

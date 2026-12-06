@@ -293,19 +293,17 @@ export class SlackBridge {
     if (/^[CG][A-Z0-9]{8,}$/.test(cur.slack_channel) && observedChannelId && observedChannelId !== cur.slack_channel) {
       throw new Error(`channel mismatch: requested ${cur.slack_channel}, command ran in ${observedChannelId}`);
     }
-    let isExtShared = false;
-    if (this.secrets.bot_token) {
-      const info = await this.api('conversations.info', this.secrets.bot_token, { channel: targetCh });
-      const chObj = info?.channel && typeof info.channel === 'object' ? info.channel : null;
-      if (chObj) {
-        if (chObj.id && String(chObj.id) !== targetCh) {
-          throw new Error(`channel ID mismatch from Slack API: expected ${targetCh}, got ${chObj.id}`);
-        }
-        isExtShared = Boolean(chObj.is_ext_shared || chObj.is_shared);
-        if (cur.slack_channel.startsWith('#') && chObj.name && `#${String(chObj.name).toLowerCase()}` !== cur.slack_channel.toLowerCase()) {
-          throw new Error(`channel mismatch: requested ${cur.slack_channel}, got #${chObj.name}`);
-        }
-      }
+    if (!this.secrets.bot_token) {
+      throw new Error('Slack bot token is required to verify channel membership and Slack Connect status');
+    }
+    const info = await this.api('conversations.info', this.secrets.bot_token, { channel: targetCh });
+    const chObj = info?.channel && typeof info.channel === 'object' ? info.channel : null;
+    if (!chObj || String(chObj.id || '') !== targetCh) {
+      throw new Error(`Slack API did not confirm channel ID ${targetCh}`);
+    }
+    const isExtShared = Boolean(chObj.is_ext_shared || chObj.is_shared);
+    if (cur.slack_channel.startsWith('#') && chObj.name && `#${String(chObj.name).toLowerCase()}` !== cur.slack_channel.toLowerCase()) {
+      throw new Error(`channel mismatch: requested ${cur.slack_channel}, got #${chObj.name}`);
     }
     return acceptChannelSync(this.root, syncId, member, { isExtShared, resolvedChannelId: targetCh });
   }

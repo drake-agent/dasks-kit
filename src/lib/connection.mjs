@@ -43,7 +43,10 @@ export function findBoardMarker(cwd = process.cwd()) {
 
 /** The Dasks home folder: DASKS_HOME > DASKS_PROFILE (~/.dasks-<profile>) > repo .dasks-board marker > ~/.dasks. */
 export function dasksHome(cwd) {
-  if (process.env.DASKS_HOME) return process.env.DASKS_HOME;
+  if (process.env.DASKS_HOME) {
+    const raw = process.env.DASKS_HOME;
+    return raw === '~' ? os.homedir() : raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+  }
   const envProfile = String(process.env.DASKS_PROFILE || '').trim().toLowerCase();
   if (envProfile && PROFILE_RE.test(envProfile)) return path.join(os.homedir(), `.dasks-${envProfile}`);
   if (cwd !== false) {

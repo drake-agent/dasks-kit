@@ -799,6 +799,14 @@ function approveProjectUnified(
   const project = approveProject(ROOT, projectId, ownerHandle, cfg.team, {
     expectedVersion: opts.expectedVersion,
     slackChannel: opts.slackChannel,
+    canResignOfficial: (cur) => {
+      // Allow re-signing legacy official projects without approval_id OR recovering if a prior ledger flush was interrupted.
+      if (!cur.approval_id) return true;
+      const wantHash = sha256(projectPromoteScope(cur));
+      const matched = verifyApprovalsLedger(APPROVALS_LEDGER, key, approvalsHead())
+        .some((e) => approvalEntryId(e) === cur.approval_id && e.target_type === 'project_promote' && e.target_id === cur.id && e.scope_hash === wantHash);
+      return !matched;
+    },
     withPreparedApproval: (cur, commitDoc) => {
       const scope = projectPromoteScope({ id: cur.id, title: cur.title, why: cur.why, repo: cur.repo, proposed_by: cur.proposed_by });
       if (opts.expectedScopeHash && sha256(scope) !== opts.expectedScopeHash) {
@@ -1014,7 +1022,8 @@ function remoteGate(req: http.IncomingMessage, p: string): { status: number; bod
   const bearer = bearerOf(req);
   if (TEAM_MODE && bearer) {
     const target = extractTokenTarget(p);
-    const reqScope = (req.method === 'GET' || req.method === 'HEAD') ? 'read' : 'write';
+    const isWhoami = (req.method === 'GET' || req.method === 'HEAD') && p === '/api/whoami';
+    const reqScope = isWhoami ? undefined : ((req.method === 'GET' || req.method === 'HEAD') ? 'read' : 'write');
     const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: reqScope });
     if (tr.ok) {
       tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember);
@@ -1551,6 +1560,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         return res.end(req.method === 'HEAD' ? undefined : data);
       } catch { return send(res, 404, { error: 'not found' }); }
     }
+    // Enforce card/project scope on ALL GET /api/* (except /api/health, /api/session, /api/whoami) before any read handler runs.
+    if (TEAM_MODE && p.startsWith('/api/') && p !== '/api/health' && p !== '/api/session' && p !== '/api/whoami') {
+      const bearer = bearerOf(req);
+      if (bearer) {
+        const raw = req.headers['x-dasks-actor'];
+        const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+        const target = extractTokenTarget(p);
+        const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, requiredScope: 'read' });
+        if (!tr.ok && (tr.reason === 'scope-denied' || tr.reason === 'mismatch')) {
+          return send(res, 403, { error: AUTH_ERROR['mismatch'], rule: 'auth', reason: tr.reason });
+        }
+      }
+    }
     if (p === '/api/fleet') return send(res, 200, { now: new Date().toISOString(), dead_min: cfg.fleet.dead_min, kit: KIT_COMMIT, machines: fleet.list(cfg.fleet.dead_min).map((m) => ({ ...m, behind: behindOf(m.version) })) });
     if (p === '/api/backup') return send(res, 200, { remote: remoteShown(cfg.backup.remote), every_min: cfg.backup.every_min, ...backup.status(), ...backupNow() });
     if (p === '/api/review-triage') { void prStatus.refresh(reviewPrs()); return send(res, 200, reviewTriage()); }
@@ -1580,19 +1602,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         network: remoteReq.has(req) || tailscaleProxyReq.has(req),
         team_mode: TEAM_MODE,
       });
-    }
-    // Enforce card/project scope on GET /api/* whenever a scoped team Bearer token is presented (loopback or remote).
-    if (TEAM_MODE && p.startsWith('/api/') && p !== '/api/health' && p !== '/api/session') {
-      const bearer = bearerOf(req);
-      if (bearer) {
-        const raw = req.headers['x-dasks-actor'];
-        const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-        const target = extractTokenTarget(p);
-        const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, requiredScope: 'read' });
-        if (!tr.ok && (tr.reason === 'scope-denied' || tr.reason === 'mismatch')) {
-          return send(res, 403, { error: AUTH_ERROR['mismatch'], rule: 'auth', reason: tr.reason });
-        }
-      }
     }
     if (p === '/api/captain') {
       const l = lease.current();
@@ -2125,8 +2134,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         targetProj = typeof body.goal === 'string' ? body.goal.trim() : '';
       } else if (p === '/api/nodes') {
         targetCard = '';
-        const par = typeof body.parent === 'string' ? body.parent.trim() : '';
-        targetProj = par === 'north' ? (typeof body.id === 'string' ? body.id.trim() : '') : (par ? par.split('.')[0] : '');
+        // addGoal uses `id`, addMilestone uses `goal` (or `id` prefix `<goal>.m1`).
+        targetProj = typeof body.goal === 'string' && body.goal.trim()
+          ? body.goal.trim()
+          : (typeof body.id === 'string' ? body.id.trim().split('.')[0] : '');
       } else if (/^\/api\/leases\/(?:acquire|renew|release)$/.test(p)) {
         targetCard = body.kind === 'card' && typeof body.key === 'string' ? body.key.trim() : '';
         targetProj = targetCard && isTaskId(targetCard) ? targetCard.split('.')[0] : '';

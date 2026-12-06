@@ -380,6 +380,7 @@ function postPinnedJson(
         port: u.port ? Number(u.port) : (isHttps ? 443 : 80),
         path: `${u.pathname}${u.search}`,
         method: 'POST',
+        agent: false, // Dedicated non-pooled socket so Node never reuses an existing keep-alive connection bypassing `lookup`.
         headers: { ...headers, 'Content-Length': String(Buffer.byteLength(rawBody)) },
         lookup: ((_h: string, opts: any, cb: any) => {
           const fn = typeof opts === 'function' ? opts : cb;
