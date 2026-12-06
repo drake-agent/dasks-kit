@@ -1,6 +1,7 @@
 // The claim lease's "last sign of life": one rule for the lazy 6 h lease in updateTask (src/lib/write.ts) and for
 // GET /api/claims/dead, the report a dead claim sweep reads to release claims whose holder is gone.
 import { type Task } from './schema.ts';
+import { isHumanActor } from './team.ts';
 
 /** When the holder of a claim was last seen: its claim, its last claim_seen heartbeat, or its own last write in the
  *  activity log (a rename is housekeeping, not a sign of life). Other actors' writes never count. 0 = no claim. */
@@ -16,7 +17,7 @@ const SESSION_NAMES: readonly (readonly [string, string])[] = [['human-claude', 
  *  machine; and for a runner's claim (`runner@M`), any agent on machine M (the runner's build agent writes under its own
  *  tool name). Never `user`, and never an empty holder. Used for card alarms and the card stage, not for the lease. */
 export function writesAsHolder(holder: string | undefined, actor: string): boolean {
-  if (!holder || !actor || actor === 'user') return false;
+  if (!holder || !actor || isHumanActor(actor)) return false;
   if (actor === holder) return true;
   const [hn, hm] = splitAt(holder), [an, am] = splitAt(actor);
   if (!hm || hm !== am) return false;

@@ -78,6 +78,33 @@ function openLeasesDb(root: string, create: boolean): DatabaseSync | null {
   return db;
 }
 
+/** Verify `holder` currently owns an unexpired lease with fencing token `leaseId` for `(kind, key)`; throws 409 otherwise. */
+export function assertLeaseHeld(root: string, kind: LeaseKind, key: string, holder: string, leaseId: string, nowMs = Date.now()): LeaseRow {
+  if (!leaseId || !UUID_RE.test(leaseId)) {
+    throw new HttpError(409, `valid lease_id is required to write ${kind}:${key}`, { rule: 'lease-fencing' });
+  }
+  const db = openLeasesDb(root, false);
+  if (!db) throw new HttpError(409, `no active lease for ${kind}:${key}`, { rule: 'lease-fencing' });
+  const row = db.prepare('SELECT kind, key, holder, lease_id, acquired_ms, expires_ms, meta_json FROM leases WHERE kind = ? AND key = ?').get(kind, key) as any;
+  if (!row || Number(row.expires_ms) <= nowMs) {
+    throw new HttpError(409, `lease expired for ${kind}:${key}; re-claim before writing`, { rule: 'lease-expired' });
+  }
+  if (row.holder !== holder || row.lease_id !== leaseId) {
+    throw new HttpError(409, `lease fencing mismatch for ${kind}:${key} (held by ${row.holder})`, { rule: 'lease-fencing', holder: row.holder });
+  }
+  let meta: Record<string, unknown> | undefined;
+  if (row.meta_json) { try { meta = JSON.parse(String(row.meta_json)); } catch { /* ignore */ } }
+  return {
+    kind: row.kind,
+    key: row.key,
+    holder: row.holder,
+    lease_id: row.lease_id,
+    acquired_at: new Date(Number(row.acquired_ms)).toISOString(),
+    expires_at: new Date(Number(row.expires_ms)).toISOString(),
+    ...(meta ? { meta } : {}),
+  };
+}
+
 export function closeLeasesDb(root?: string): void {
   if (root !== undefined) {
     const dbPath = leasesDbPath(root);

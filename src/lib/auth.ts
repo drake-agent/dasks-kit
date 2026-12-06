@@ -26,11 +26,11 @@ const SID_RE = /^[A-Za-z0-9_-]{43}$/; // 32 random bytes, base64url
 const DEFAULT_TTL_S = 14 * 24 * 3600;
 
 export function secretsDir(): string {
-  return expandHome(process.env.DASKS_SECRETS_DIR || '~/.dasks/secrets');
+  return expandHome(process.env.DASKS_SECRETS_DIR || path.join(dasksHome(), 'secrets'));
 }
 
 export function passphraseFile(): string {
-  return expandHome(process.env.DASKS_PASSPHRASE_FILE || '~/.dasks/passphrase');
+  return expandHome(process.env.DASKS_PASSPHRASE_FILE || path.join(dasksHome(), 'passphrase'));
 }
 
 /** Tests only: trust any passphrase file, whatever its mode or owner. Never set it on a real board. */
@@ -126,35 +126,59 @@ export class PassphraseAuth implements Authenticator {
 }
 
 // ---------- sessions ----------
-export interface Human { sid: string; sidHash: string }
+export interface Human { sid: string; sidHash: string; member: string; source: 'session' | 'tailscale' }
+
+interface SessionEntry { exp: number; member: string; source: 'session' | 'tailscale' }
 
 /** In memory only: nothing on disk is read, so a file an agent plants (or a key it reads) never makes a session. */
 export class Sessions {
-  /** sid hash → expiry (ms). Only hashes are kept, never the cookie value. */
-  private live = new Map<string, number>();
+  /** sid hash → { exp, member, source }. Only hashes are kept, never the cookie value. */
+  private live = new Map<string, SessionEntry>();
   private key: Buffer;
   private ttlMs: number;
   constructor(ttlMs: number, key = randomBytes(32)) { this.key = key; this.ttlMs = ttlMs; }
   hash(sid: string): string { return hmac(this.key, `sid\0${sid}`).toString('hex'); }
   csrf(sid: string): string { return hmac(this.key, `csrf\0${sid}`).toString('base64url'); }
   get ttlSeconds() { return Math.floor(this.ttlMs / 1000); }
-  create(): { sid: string; csrf: string; exp: number } {
+  create(member = 'user', source: 'session' | 'tailscale' = 'session'): { sid: string; csrf: string; exp: number; member: string } {
     const sid = randomBytes(32).toString('base64url');
     const exp = Date.now() + this.ttlMs;
     const now = Date.now();
-    for (const [h, e] of this.live) if (e <= now) this.live.delete(h);
-    this.live.set(this.hash(sid), exp);
-    return { sid, csrf: this.csrf(sid), exp };
+    for (const [h, e] of this.live) if (e.exp <= now) this.live.delete(h);
+    this.live.set(this.hash(sid), { exp, member, source });
+    return { sid, csrf: this.csrf(sid), exp, member };
   }
   valid(sid: string): boolean {
     if (!SID_RE.test(sid)) return false;
-    const exp = this.live.get(this.hash(sid));
-    if (exp === undefined) return false;
-    if (exp <= Date.now()) { this.revoke(sid); return false; }
+    const entry = this.live.get(this.hash(sid));
+    if (!entry) return false;
+    if (entry.exp <= Date.now()) { this.revoke(sid); return false; }
     return true;
   }
-  expiry(sid: string): number { return this.live.get(this.hash(sid)) ?? 0; }
+  memberOf(sid: string): string | null {
+    if (!this.valid(sid)) return null;
+    return this.live.get(this.hash(sid))?.member ?? null;
+  }
+  sourceOf(sid: string): 'session' | 'tailscale' | null {
+    if (!this.valid(sid)) return null;
+    return this.live.get(this.hash(sid))?.source ?? null;
+  }
+  expiry(sid: string): number { return this.live.get(this.hash(sid))?.exp ?? 0; }
   revoke(sid: string) { this.live.delete(this.hash(sid)); }
+}
+
+/** Read Tailscale-User-Login ONLY when the request arrived over the dedicated tailscale serve proxy socket AND
+ *  Host matches the configured portless Tailnet FQDN. Never trusts headers on regular loopback TCP sockets. */
+export function tailscaleLoginOf(req: http.IncomingMessage, fromProxySocket: boolean, allowedHost: string): string | null {
+  if (!fromProxySocket || !allowedHost) return null;
+  const host = String(req.headers.host || '').trim().toLowerCase();
+  if (host !== allowedHost.trim().toLowerCase()) return null;
+  // Funnel requests carry Tailscale-Funnel-Request and must never authenticate as a teammate.
+  if (req.headers['tailscale-funnel-request']) return null;
+  const login = req.headers['tailscale-user-login'];
+  if (typeof login !== 'string') return null;
+  const clean = login.trim();
+  return clean ? clean : null;
 }
 
 export function sessionTtlMs(): number {
@@ -178,30 +202,43 @@ export function isHttps(req: http.IncomingMessage): boolean {
   return Boolean((req.socket as any).encrypted) || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
 }
 
-/** A browser page of this very board: Origin present and exactly scheme://Host; Sec-Fetch-Site, when sent, same-origin. */
-export function sameOrigin(req: http.IncomingMessage): boolean {
+/** A browser page of this very board: Origin present and exactly scheme://Host (or fixed publicOrigin); Sec-Fetch-Site, when sent, same-origin. */
+export function sameOrigin(req: http.IncomingMessage, publicOrigin?: string): boolean {
   const o = req.headers.origin; const host = String(req.headers.host || '').toLowerCase();
   if (typeof o !== 'string' || !host) return false;
-  if (o.toLowerCase() !== `${isHttps(req) ? 'https' : 'http'}://${host}`) return false;
+  const want = publicOrigin ? publicOrigin.toLowerCase() : `${isHttps(req) ? 'https' : 'http'}://${host}`;
+  if (o.toLowerCase() !== want) return false;
   const sfs = req.headers['sec-fetch-site'];
   return sfs === undefined || sfs === 'same-origin';
 }
 
-export function cookieHeader(req: http.IncomingMessage, sid: string, maxAge: number): string {
-  return `${SESSION_COOKIE}=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${isHttps(req) ? '; Secure' : ''}`;
+export function cookieHeader(req: http.IncomingMessage, sid: string, maxAge: number, forceSecure = false): string {
+  return `${SESSION_COOKIE}=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${forceSecure || isHttps(req) ? '; Secure' : ''}`;
 }
 
-/** The only way a request acts as the human: valid session (401) + same-origin page (403) + this session's CSRF (403). */
+export interface RequireHumanOpts {
+  /** In team mode over tailscale serve, pin Origin to this exact https://<tailscale_host> origin. */
+  publicOrigin?: string;
+  /** When the request arrived on the tailscale proxy socket, require the session member to match this verified login. */
+  expectedMember?: string | null;
+}
+
+/** The only way a request acts as a human: valid session (401) + same-origin page (403) + this session's CSRF (403). */
 /** getSessions is called only when a session cookie is present (no cookie: 401 without touching the secrets dir). */
-export function requireHuman(req: http.IncomingMessage, getSessions: () => Sessions | null): Human {
+export function requireHuman(req: http.IncomingMessage, getSessions: () => Sessions | null, opts: RequireHumanOpts = {}): Human {
   const sid = sessionCookie(req);
   const sessions = sid ? getSessions() : null;
   if (sid && !sessions) throw new HttpError(503, 'login is unavailable (secrets dir unreadable; see server log)');
-  if (!sessions || !sessions.valid(sid)) throw new HttpError(401, 'login required: only the human in the board UI acts as "user"', { login: true });
-  if (!sameOrigin(req)) throw new HttpError(403, 'cross-origin request refused');
+  if (!sessions || !sessions.valid(sid)) throw new HttpError(401, 'login required: only a logged-in human in the board UI may do this', { login: true });
+  const member = sessions.memberOf(sid) ?? 'user';
+  const source = sessions.sourceOf(sid) ?? 'session';
+  if (opts.expectedMember && member !== opts.expectedMember) {
+    throw new HttpError(403, 'session member does not match verified proxy identity');
+  }
+  if (!sameOrigin(req, opts.publicOrigin)) throw new HttpError(403, 'cross-origin request refused');
   const sent = req.headers[CSRF_HEADER];
   if (typeof sent !== 'string' || !eq(Buffer.from(sent), Buffer.from(sessions.csrf(sid)))) throw new HttpError(403, 'missing or wrong CSRF token');
-  return { sid, sidHash: sessions.hash(sid) };
+  return { sid, sidHash: sessions.hash(sid), member, source };
 }
 
 /** Failed logins counted per client address: one client guessing (or locking on purpose) locks only itself, so an agent
