@@ -28,7 +28,7 @@ export function findBoardMarker(cwd = process.cwd()) {
           if (eq <= 0) continue;
           const k = line.slice(0, eq).trim().toLowerCase();
           const v = line.slice(eq + 1).trim();
-          if (k === 'profile' && PROFILE_RE.test(v)) profile = v;
+          if (k === 'profile' && PROFILE_RE.test(v.toLowerCase())) profile = v.toLowerCase();
           if (k === 'home' && v) home = v;
         }
         if (home || profile) return { file: f, profile, home };
@@ -43,7 +43,10 @@ export function findBoardMarker(cwd = process.cwd()) {
 
 /** The Dasks home folder: DASKS_HOME > DASKS_PROFILE (~/.dasks-<profile>) > repo .dasks-board marker > ~/.dasks. */
 export function dasksHome(cwd) {
-  if (process.env.DASKS_HOME) return process.env.DASKS_HOME;
+  if (process.env.DASKS_HOME) {
+    const raw = process.env.DASKS_HOME;
+    return raw === '~' ? os.homedir() : raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+  }
   const envProfile = String(process.env.DASKS_PROFILE || '').trim().toLowerCase();
   if (envProfile && PROFILE_RE.test(envProfile)) return path.join(os.homedir(), `.dasks-${envProfile}`);
   if (cwd !== false) {
@@ -86,10 +89,20 @@ export function trustBoardCa() {
   tls.setDefaultCACertificates([...tls.getCACertificates('default'), pem]);
 }
 
-/** Board base URL without a trailing slash (http:// on this Mac, https:// for a board with TLS). */
+/** Board base URL without a trailing slash (http:// on this Mac, https:// for a board with TLS).
+ *  When a named profile (DASKS_PROFILE or .dasks-board) is active without DASKS_URL or client.json, refuse to fall
+ *  back silently to the personal board on :4747. */
 export function boardUrl() {
   trustBoardCa();
-  const u = process.env.DASKS_URL || readClient().url || DEFAULT_URL;
+  const explicit = process.env.DASKS_URL || readClient().url;
+  if (!explicit) {
+    const resolvedHome = path.resolve(dasksHome());
+    const defaultHome = path.resolve(path.join(os.homedir(), '.dasks'));
+    if (resolvedHome !== defaultHome) {
+      throw new Error(`no board URL configured in ${clientFile()} (refusing to fall back to personal board ${DEFAULT_URL})`);
+    }
+  }
+  const u = explicit || DEFAULT_URL;
   return String(u).replace(/\/+$/, '');
 }
 

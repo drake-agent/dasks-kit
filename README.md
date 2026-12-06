@@ -82,6 +82,7 @@ make.
 | CI runners | optional: `dasks-ci` runs your repos' GitHub Actions jobs on your own Macs, sized to each Mac, with a cap on jobs at once ([docs/ci-runners.md](docs/ci-runners.md)) |
 | Merge gate | optional hook: an agent's merge runs only after you approve that exact head |
 | Captain and fleet | optional: one board for many Macs, and a captain session that steers them ([below](#captain-and-fleet)) |
+| Team mode | optional: multi-human Tailnet board with BYO-Agent `<agent> via <human>` tokens, Owner-approved projects, collision radar, structured evidence, zero-dep Slack sync, and Cloud Delegate adapters ([docs/team.md](docs/team.md)) |
 | UI languages | English (default) and Korean, switched in the top bar |
 
 ## Use it
@@ -225,6 +226,7 @@ flowchart LR
 | Build one version at a time | [docs/versions.md](docs/versions.md) |
 | Login and tokens | [docs/auth.md](docs/auth.md) |
 | Fleet and captain | [docs/fleet.md](docs/fleet.md), [docs/captain.md](docs/captain.md) |
+| Team mode and Slack sync | [docs/team.md](docs/team.md) |
 | Upgrade, backup to a remote, restore, roll back | [docs/upgrade.md](docs/upgrade.md) |
 
 Run the tests with `npm ci && npm test`.

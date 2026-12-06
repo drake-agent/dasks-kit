@@ -183,6 +183,13 @@ export function requestChannelSync(root: string, projectId: string, slackChannel
   return toSyncRow(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(id));
 }
 
+export function getChannelSync(root: string, syncId: string): ChannelSyncRow | null {
+  const db = openDb(root, false);
+  if (!db) return null;
+  const row = db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId) as any;
+  return row ? toSyncRow(row) : null;
+}
+
 export function acceptChannelSync(root: string, syncId: string, acceptedBy: string, opts: { isExtShared?: boolean; resolvedChannelId?: string; nowMs?: number } = {}): ChannelSyncRow {
   const db = openDb(root, false);
   if (!db) throw new HttpError(404, `sync "${syncId}" not found`);
@@ -194,9 +201,17 @@ export function acceptChannelSync(root: string, syncId: string, acceptedBy: stri
       .run('paused', 'refused: Slack Connect externally shared channel', nowMs, syncId);
     throw new HttpError(403, 'Slack Connect externally shared channels cannot be synced');
   }
-  const channel = opts.resolvedChannelId || String(row.slack_channel);
-  db.prepare('UPDATE channel_syncs SET state = ?, slack_channel = ?, accepted_by = ?, reason = ?, updated_ms = ? WHERE id = ?')
-    .run('active', channel, acceptedBy, '', nowMs, syncId);
+  const requested = String(row.slack_channel || '');
+  if (/^[CG][A-Z0-9]{8,}$/.test(requested) && opts.resolvedChannelId && opts.resolvedChannelId !== requested) {
+    throw new HttpError(403, `channel mismatch: requested ${requested}, got ${opts.resolvedChannelId}`);
+  }
+  const channel = opts.resolvedChannelId || requested;
+  // Atomic state transition: only a `pending` sync may become `active` (never resurrecting a concurrently stopped sync).
+  const res = db.prepare("UPDATE channel_syncs SET state = 'active', slack_channel = ?, accepted_by = ?, reason = '', updated_ms = ? WHERE id = ? AND state = 'pending'")
+    .run(channel, acceptedBy, nowMs, syncId);
+  if (Number(res.changes) === 0) {
+    throw new HttpError(409, `sync "${syncId}" is no longer pending (current state: ${row.state})`);
+  }
   return toSyncRow(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId));
 }
 
@@ -259,7 +274,8 @@ export function cardForThread(root: string, slackChannel: string, threadTs: stri
 }
 
 // ---------- inbox (idempotent inbound ingestion) ----------
-/** Persist an inbound Slack event/action BEFORE acking. Returns true if newly inserted, false if duplicate replay. */
+/** Persist an inbound Slack event/action BEFORE acking. Returns true if newly inserted (or retrying a previously failed
+ *  row), false if already pending or done. Callers MUST pass only redacted/minimal metadata in `payload`. */
 export function recordInboxEvent(
   root: string,
   id: string,
@@ -271,7 +287,12 @@ export function recordInboxEvent(
     `INSERT OR IGNORE INTO sync_inbox (id, workspace_id, event_type, channel_id, thread_ts, payload_json, status, created_ms, updated_ms)
      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
   ).run(id, event.workspaceId || '', event.eventType, event.channelId || '', event.threadTs || '', JSON.stringify(event.payload), nowMs, nowMs);
-  return Number(r.changes) > 0;
+  if (Number(r.changes) > 0) return true;
+  // Allow redelivery of a previously failed event (e.g. transient board lock/error) without swallowing it as duplicate.
+  const retry = db.prepare(
+    `UPDATE sync_inbox SET status = 'pending', updated_ms = ? WHERE id = ? AND status = 'failed'`,
+  ).run(nowMs, id);
+  return Number(retry.changes) > 0;
 }
 
 export function markInboxDone(root: string, id: string, nowMs = Date.now()): void {

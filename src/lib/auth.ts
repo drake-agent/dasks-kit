@@ -216,11 +216,26 @@ export function cookieHeader(req: http.IncomingMessage, sid: string, maxAge: num
   return `${SESSION_COOKIE}=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${forceSecure || isHttps(req) ? '; Secure' : ''}`;
 }
 
+const LOGOUT_COOKIE = 'dasks_logged_out';
+export function logoutCookieHeader(req: http.IncomingMessage, active: boolean, forceSecure = false): string {
+  return `${LOGOUT_COOKIE}=${active ? '1' : ''}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${active ? 3600 : 0}${forceSecure || isHttps(req) ? '; Secure' : ''}`;
+}
+
+export function hasLogoutCookie(req: http.IncomingMessage): boolean {
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === LOGOUT_COOKIE && part.slice(i + 1).trim() === '1') return true;
+  }
+  return false;
+}
+
 export interface RequireHumanOpts {
   /** In team mode over tailscale serve, pin Origin to this exact https://<tailscale_host> origin. */
   publicOrigin?: string;
   /** When the request arrived on the tailscale proxy socket, require the session member to match this verified login. */
   expectedMember?: string | null;
+  /** When true (any proxy request or tailscale-sourced session), refuse unless expectedMember is present and matches. */
+  requireVerifiedProxy?: boolean;
 }
 
 /** The only way a request acts as a human: valid session (401) + same-origin page (403) + this session's CSRF (403). */
@@ -232,7 +247,10 @@ export function requireHuman(req: http.IncomingMessage, getSessions: () => Sessi
   if (!sessions || !sessions.valid(sid)) throw new HttpError(401, 'login required: only a logged-in human in the board UI may do this', { login: true });
   const member = sessions.memberOf(sid) ?? 'user';
   const source = sessions.sourceOf(sid) ?? 'session';
-  if (opts.expectedMember && member !== opts.expectedMember) {
+  if (opts.requireVerifiedProxy || source === 'tailscale') {
+    if (!opts.expectedMember) throw new HttpError(401, 'verified Tailscale proxy identity required', { login: true });
+    if (member !== opts.expectedMember) throw new HttpError(403, 'session member does not match verified proxy identity');
+  } else if (opts.expectedMember && member !== opts.expectedMember) {
     throw new HttpError(403, 'session member does not match verified proxy identity');
   }
   if (!sameOrigin(req, opts.publicOrigin)) throw new HttpError(403, 'cross-origin request refused');

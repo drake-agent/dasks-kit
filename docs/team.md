@@ -19,7 +19,7 @@ DASKS_HOME=~/.dasks-team \
 DASKS_ROOT=~/.dasks-team/data \
 DASKS_SECRETS_DIR=~/.dasks-team/secrets \
 DASKS_PORT=4748 \
-node bin/dasks-server
+bin/dasks-server
 ```
 
 In any team git repository, drop a `.dasks-board` file at the repo root so `dask` CLI and Node clients automatically route to `~/.dasks-team/client.json` instead of your personal `~/.dasks/client.json`:
@@ -108,3 +108,46 @@ Store Slack credentials in `<secretsDir()>/slack.json` (`chmod 600`) or environm
 - **`mode: "socket"` (Stage 2, Tailnet-friendly):** Outbound WebSocket via Node 22 native `WebSocket` — no public URL or Funnel required.
 - **`mode: "http"` (Stage 2, public deploy):** Point Slack Events API / Interactivity to `POST /webhooks/slack` (HMAC-SHA256 verified).
 - **Channel consent:** Request a mirror with `POST /api/slack/syncs` (`state: "pending"`), then run `/dask sync accept <syn_id>` inside that Slack channel to activate (and `/dask sync stop <syn_id>` to pause anytime).
+
+---
+
+## 6. Cloud Delegate Adapters (Phase 2, Optional)
+
+BYO-Agent stays the default. Teams that also want one-click remote/cloud agent runs on `official` projects can enable `team.delegates` in `config.json`:
+
+```json
+{
+  "team": {
+    "delegates": {
+      "enabled": true,
+      "callback_base_url": "https://dasks.tailnet.ts.net",
+      "max_concurrent_per_member": 2,
+      "daily_limit_per_member": 20,
+      "providers": {
+        "cloud_codex": {
+          "type": "webhook",
+          "label": "Codex Cloud",
+          "url": "https://runner.tailnet.ts.net/start",
+          "cancel_url": "https://runner.tailnet.ts.net/cancel",
+          "ttl_s": 1800
+        }
+      }
+    }
+  }
+}
+```
+
+- Store provider HMAC signing secrets in `<secretsDir()>/delegates.json` (`chmod 600`, e.g. `{"cloud_codex": "..."}`) or `DASKS_DELEGATE_SECRET_<PROVIDER>`.
+- **Official projects only:** delegating a card in a `proposed` or `archived` project returns `403 project_not_official`.
+- **Single-use card-scoped token + lease fencing:** each run receives a short-lived token scoped strictly to that card and a SQLite `lease_id`. Callbacks (`POST /api/delegates/:runId/callback`) verify HMAC signature or the run's token plus active `lease_id`, record structured evidence, and immediately revoke the token on `completed`, `failed`, or `POST /api/delegates/:runId/cancel`.
+
+---
+
+## 7. Team Workspace UI
+
+In team mode, the Home and Today views show:
+
+- **Team tools bar:** **Propose project**, **Agent tokens** (one-time copy & revoke), and **Slack sync** (request & stop channel mirrors).
+- **Collision radar banner** whenever two active agents hold overlapping `touches:` paths.
+- **Proposed projects strip** for Owners with 1-tap **Approve project** / **Archive**.
+- **Card panel:** structured **Verification evidence** viewer (`ci_sha`, check pills, artifact links) and **Cloud delegate** launch/cancel controls.

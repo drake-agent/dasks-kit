@@ -199,7 +199,7 @@ export function revokeTeamToken(root: string, id: string, callerMember: string, 
 export function checkTeamToken(
   root: string,
   rawToken: string | null,
-  opts: { requestedActor?: string; cardId?: string; projectId?: string; requiredScope?: 'read' | 'write' | 'delegate'; nowMs?: number } = {},
+  opts: { requestedActor?: string; cardId?: string; projectId?: string; requiredScope?: 'read' | 'write' | 'delegate'; deferProjectCheck?: boolean; nowMs?: number } = {},
 ): TeamTokenCheck {
   if (!rawToken) return { ok: false, reason: 'no-token' };
   const m = TEAM_TOKEN_RE.exec(rawToken);
@@ -234,11 +234,27 @@ export function checkTeamToken(
   }
   const cardScope = String(row.card_scope || '');
   const projectScope = String(row.project_scope || '');
-  if (cardScope && opts.cardId && opts.cardId !== cardScope) {
-    return { ok: false, reason: 'scope-denied' };
+  if (cardScope) {
+    if (opts.requiredScope === 'write' || opts.requiredScope === 'read') {
+      if (!opts.cardId || opts.cardId !== cardScope) {
+        if (!(opts.requiredScope === 'write' && opts.deferProjectCheck)) {
+          return { ok: false, reason: 'scope-denied' };
+        }
+      }
+    } else if (opts.cardId && opts.cardId !== cardScope) {
+      return { ok: false, reason: 'scope-denied' };
+    }
   }
-  if (projectScope && opts.projectId && opts.projectId !== projectScope) {
-    return { ok: false, reason: 'scope-denied' };
+  if (projectScope) {
+    if (opts.requiredScope === 'write' || opts.requiredScope === 'read') {
+      if (opts.projectId) {
+        if (opts.projectId !== projectScope) return { ok: false, reason: 'scope-denied' };
+      } else if (!(opts.requiredScope === 'write' && opts.deferProjectCheck)) {
+        return { ok: false, reason: 'scope-denied' };
+      }
+    } else if (opts.projectId && opts.projectId !== projectScope) {
+      return { ok: false, reason: 'scope-denied' };
+    }
   }
 
   // Throttle last_used_ms writes to once per minute per token

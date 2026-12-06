@@ -73,8 +73,8 @@ def _dasks_home():
                         if "=" not in line:
                             continue
                         k, v = [x.strip() for x in line.split("=", 1)]
-                        if k.lower() == "profile" and re.match(r"^[a-z][a-z0-9-]{0,31}$", v):
-                            p_val = v
+                        if k.lower() == "profile" and re.match(r"^[a-z][a-z0-9-]{0,31}$", v.lower()):
+                            p_val = v.lower()
                         elif k.lower() == "home" and v:
                             h_val = v
                 if h_val:
@@ -89,7 +89,8 @@ def _dasks_home():
         cur = up
     return os.path.expanduser("~/.dasks")
 
-DASKS_HOME_DIR = _dasks_home()
+DASKS_HOME_DIR = os.path.abspath(os.path.expanduser(_dasks_home()))
+DEFAULT_HOME_DIR = os.path.abspath(os.path.expanduser("~/.dasks"))
 
 def _client():
     """<dasks_home>/client.json: the connection install.sh stored; {} when there is none."""
@@ -98,7 +99,11 @@ def _client():
         return j if isinstance(j, dict) else {}
     except Exception: return {}
 CLIENT = _client()
-BOARD = (os.environ.get("DASKS_URL") or CLIENT.get("url") or "http://127.0.0.1:4747").rstrip("/")
+_EXPLICIT_BOARD = os.environ.get("DASKS_URL") or CLIENT.get("url")
+if not _EXPLICIT_BOARD and DASKS_HOME_DIR != DEFAULT_HOME_DIR:
+    sys.stderr.write(f"dask: no board URL configured in {os.path.join(DASKS_HOME_DIR, 'client.json')} (refusing to fall back to personal board http://127.0.0.1:4747)\n")
+    sys.exit(2)
+BOARD = (_EXPLICIT_BOARD or "http://127.0.0.1:4747").rstrip("/")
 # An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file).
 CA = os.environ.get("DASKS_CA_FILE") or CLIENT.get("ca") or ""
 if CA:

@@ -103,7 +103,7 @@ export function addMilestone(root: string, goalId: string, input: unknown, actor
 
 /** Add a project: goal `id` under the north star, born with its first milestone so its first card has somewhere to go.
  *  Written only if no goal file of that name exists. */
-export function addGoal(root: string, input: unknown, actor: string, mode: CriteriaMode = 'warn'): AddResult {
+export function addGoal(root: string, input: unknown, actor: string, mode: CriteriaMode = 'warn', ownerMemberOverride?: string): AddResult {
   if (!isMap(input)) throw new HttpError(400, 'body must be a JSON object {id, title, why?, owner?, repo?, milestone: {id, title, done_criteria}}');
   const extra = Object.keys(input).filter((k) => !GOAL_NEW_FIELDS.includes(k));
   if (extra.length) throw new HttpError(400, `field(s) ${extra.join(', ')} are not goal fields (${GOAL_NEW_FIELDS.join(', ')})`);
@@ -118,7 +118,7 @@ export function addGoal(root: string, input: unknown, actor: string, mode: Crite
   const entry = milestoneEntry(id, milestone, ['id', 'title', 'title_ko', 'title_en', 'status', 'due', 'done_criteria'], 'active', 'milestone ');
   const warnings = milestoneCriteriaCheck(mode, entry.id as string, null, entry as { status: string; done_criteria: string[] }, true);
   const team = getTeamConfig();
-  const proposer = proposerMemberOf(actor);
+  const proposer = proposerMemberOf(actor, ownerMemberOverride);
   const doc: Record<string, unknown> = {
     id,
     parent: NORTHSTAR_ID,

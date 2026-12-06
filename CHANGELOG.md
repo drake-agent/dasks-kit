@@ -1,6 +1,33 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — 2026-12-06
+
+**Team Mode (opt-in, personal mode 100% unchanged, zero new runtime dependencies)**
+
+- Dual-board isolation (`src/lib/connection.mjs`, `bin/dask`, `src/lib/auth.ts`): `DASKS_PROFILE` and upward `.dasks-board`
+  repo markers keep personal (`~/.dasks`) and team (`~/.dasks-team`) servers, secrets, and clients strictly separated.
+- Multi-human principals & Tailscale Unix proxy (`src/lib/team.ts`, `src/lib/auth.ts`, `src/server.ts`): dedicated `0600`
+  Unix domain socket boundary for `tailscale serve` (never trusts `Tailscale-User-Login` on loopback TCP; blocks Funnel
+  and cross-origin writes; enforces pinned `Origin` + CSRF).
+- BYO-Agent self-service tokens (`src/lib/team-tokens.ts`, `/api/team/tokens*`): SQLite WAL per-member tokens
+  (`<root>/run/team-tokens.db`, mode `0600`) formatted as `claude--alex` internally and **`claude via alex`** in UI and
+  Slack; agent tokens can never approve projects or impersonate humans.
+- Project proposal & Owner approval gate (`src/lib/projects.ts`, `src/lib/team-approvals.ts`, `/api/projects*`): anyone
+  proposes (`lifecycle: "proposed"`) and prototypes locally immediately; an Owner approves (`official`) in an HMAC-chained
+  team ledger (`data/decisions/approvals.jsonl`) to unlock shared team resources.
+- Collision radar, structured evidence & guardrail promotion (`src/lib/claim-guard.ts`, `src/lib/evidence.ts`,
+  `src/lib/lessons.ts`): `GET /api/collisions`, `POST/GET /api/tasks/:id/evidence` with secret checks and `lease_id`
+  fencing, Owner-only lease force-release, and `POST /api/lessons/:app/:id/promote-guardrail`.
+- Zero-dependency Slack integration (`src/lib/sync-store.ts`, `src/lib/slack.ts`, `/api/slack/*`, `/webhooks/slack`):
+  Stage 1 signal-only outbound alerts + Stage 2 Socket Mode & HMAC-verified Events API with explicit channel consent
+  (`/dask sync accept|stop`, Slack Connect refusal), Inbox/Outbox/Receipt echo suppression, 5-retry backoff, Owner button
+  approval, and full secret redaction.
+- Phase 2 Cloud Delegate adapters (`src/lib/delegate.ts`, `POST /api/tasks/:id/delegate`, `POST /api/delegates/:id/callback`,
+  `POST /api/delegates/:id/cancel`): opt-in signed webhook or admin-configured command runners restricted to `official`
+  projects and human requesters, with single-use card-scoped tokens, `lease_id` fencing, SSRF guards, concurrency/daily
+  quotas, and instant token revocation on completion or cancellation.
+- Team Workspace UI (`public/app.js`, `public/i18n.js`, `public/style.css`): collision radar banner, Owner 1-tap project
+  approval strip, inline Propose Project / Agent Tokens / Slack Sync tools, card Evidence viewer, and Cloud Delegate controls.
 
 **Reliability & Throughput**
 

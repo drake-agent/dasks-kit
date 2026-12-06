@@ -88,11 +88,32 @@ function readHead(headFile: string): { seq: number; hash: string } | null {
   }
 }
 
+function atomicWriteFile(file: string, content: string, mode = 0o600): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  const buf = Buffer.from(content, 'utf8');
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmp, 'w', mode); // not-board: decisions ledger
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = fs.writeSync(fd, buf, offset, buf.length - offset); // not-board: decisions ledger
+      if (n <= 0) throw new Error('short write while updating decisions ledger');
+      offset += n;
+    }
+    fs.fsyncSync(fd); // not-board: decisions ledger
+    fs.closeSync(fd); // not-board: decisions ledger
+    fd = null;
+    fs.renameSync(tmp, file); // not-board: decisions ledger
+  } catch (e) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } } // not-board: decisions ledger
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ } // not-board: decisions ledger
+    throw e;
+  }
+}
+
 function writeHead(headFile: string, seq: number, hash: string): void {
-  fs.mkdirSync(path.dirname(headFile), { recursive: true, mode: 0o700 }); // not-board: secrets dir
-  const tmp = `${headFile}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify({ seq, hash }) + '\n', { mode: 0o600 }); // not-board: secrets head
-  fs.renameSync(tmp, headFile); // not-board: secrets head
+  atomicWriteFile(headFile, JSON.stringify({ seq, hash }) + '\n', 0o600);
 }
 
 export function verifyApprovalsLedger(file: string, key: Buffer, headFile?: string): TeamApproval[] {
@@ -133,16 +154,51 @@ export function verifyApprovalsLedger(file: string, key: Buffer, headFile?: stri
   return out;
 }
 
-/** Append an approval entry idempotently per (target_type, target_id, revision, scope_hash, who).
- *  If the same member already signed this exact target/revision/scope, returns `{ entry, duplicate: true }` without
- *  writing a second row. A different member signing the same target succeeds (supports multi-approver Tier 2). */
-export function recordTeamApproval(
+/** Cross-process exclusive lock for approvals.jsonl + approvals.head so concurrent writers never collide on seq/prev. */
+export function withLedgerLock<T>(file: string, fn: () => T): T {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + 5_000;
+  let fd: number | null = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600); // not-board: decisions ledger lock
+      fs.writeSync(fd, `${process.pid}\n`);
+    } catch (e: any) {
+      if (e?.code !== 'EEXIST') throw e;
+      try {
+        const st = fs.statSync(lock); // not-board: decisions ledger lock
+        if (Date.now() - st.mtimeMs > 30_000) {
+          fs.unlinkSync(lock); // not-board: stale ledger lock
+          continue;
+        }
+      } catch { continue; }
+      if (Date.now() >= deadline) throw new Error('approvals ledger busy (lock timeout)');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lock); } catch { /* ignore */ } // not-board: decisions ledger lock
+  }
+}
+
+export interface PreparedApproval {
+  entry: TeamApproval;
+  duplicate: boolean;
+  line: string;
+}
+
+/** Validate the ledger and compute the next signed entry WITHOUT writing it yet (caller must hold withLedgerLock). */
+export function prepareTeamApproval(
   file: string,
   key: Buffer,
   input: AppendApprovalInput,
   headFile?: string,
   now = new Date(),
-): { entry: TeamApproval; duplicate: boolean } {
+): PreparedApproval {
   const existing = verifyApprovalsLedger(file, key, headFile);
   const scopeHash = hashHex(input.scope);
   const dup = existing.find(
@@ -152,7 +208,7 @@ export function recordTeamApproval(
       && e.scope_hash === scopeHash
       && e.who === input.who,
   );
-  if (dup) return { entry: dup, duplicate: true };
+  if (dup) return { entry: dup, duplicate: true, line: JSON.stringify(dup) };
 
   let prev = GENESIS;
   if (existing.length > 0) {
@@ -176,11 +232,36 @@ export function recordTeamApproval(
     prev,
   };
   const entry: TeamApproval = { ...base, sig: hmacHex(key, canonicalPayload(base)) };
-  const line = JSON.stringify(entry);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
-  fs.appendFileSync(file, line + '\n', { mode: 0o600 }); // not-board: decisions ledger
-  if (headFile) writeHead(headFile, entry.seq, hashHex(line));
-  return { entry, duplicate: false };
+  return { entry, duplicate: false, line: JSON.stringify(entry) };
+}
+
+/** Flush a previously prepared entry atomically via temp+fsync+rename (caller must hold withLedgerLock). */
+export function commitPreparedApproval(file: string, prepared: PreparedApproval, headFile?: string): void {
+  if (prepared.duplicate) return;
+  let existing = '';
+  try { existing = fs.readFileSync(file, 'utf8'); } catch (e: any) { // not-board: decisions ledger
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
+  atomicWriteFile(file, `${prefix}${prepared.line}\n`, 0o600);
+  if (headFile) writeHead(headFile, prepared.entry.seq, hashHex(prepared.line));
+}
+
+/** Append an approval entry idempotently per (target_type, target_id, revision, scope_hash, who).
+ *  If the same member already signed this exact target/revision/scope, returns `{ entry, duplicate: true }` without
+ *  writing a second row. A different member signing the same target succeeds (supports multi-approver Tier 2). */
+export function recordTeamApproval(
+  file: string,
+  key: Buffer,
+  input: AppendApprovalInput,
+  headFile?: string,
+  now = new Date(),
+): { entry: TeamApproval; duplicate: boolean } {
+  return withLedgerLock(file, () => {
+    const prepared = prepareTeamApproval(file, key, input, headFile, now);
+    commitPreparedApproval(file, prepared, headFile);
+    return { entry: prepared.entry, duplicate: prepared.duplicate };
+  });
 }
 
 /** Find all verified approvals for one exact target/revision/scope. */

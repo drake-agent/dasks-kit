@@ -7,7 +7,7 @@ import path from 'node:path';
 import { ACTOR_RE, isFamily, GOAL_ID_RE, LANE_RE, setProjects } from './schema.ts';
 import { dasksHome } from './connection.mjs';
 import { backupConfigErrors, DEFAULT_BACKUP, type BackupConfig } from './backup.ts';
-import { DEFAULT_SLACK, DEFAULT_TEAM, setTeamConfig, teamConfigErrors, type TeamConfig } from './team.ts';
+import { DEFAULT_DELEGATES, DEFAULT_SLACK, DEFAULT_TEAM, setTeamConfig, teamConfigErrors, type TeamConfig } from './team.ts';
 
 export interface StuckConfig {
   doing_hours: number;
@@ -219,6 +219,11 @@ export function loadConfig(root: string): Config {
       ...DEFAULT_TEAM,
       ...(user.team ?? {}),
       slack: { ...DEFAULT_SLACK, ...(user.team?.slack ?? {}) },
+      delegates: {
+        ...DEFAULT_DELEGATES,
+        ...(user.team?.delegates ?? {}),
+        providers: { ...(user.team?.delegates?.providers ?? {}) },
+      },
     },
   };
   if (cfg.team.mode === 'team' && user.store?.mode === undefined) {
