@@ -28,7 +28,7 @@ export function findBoardMarker(cwd = process.cwd()) {
           if (eq <= 0) continue;
           const k = line.slice(0, eq).trim().toLowerCase();
           const v = line.slice(eq + 1).trim();
-          if (k === 'profile' && PROFILE_RE.test(v)) profile = v;
+          if (k === 'profile' && PROFILE_RE.test(v.toLowerCase())) profile = v.toLowerCase();
           if (k === 'home' && v) home = v;
         }
         if (home || profile) return { file: f, profile, home };
@@ -92,10 +92,10 @@ export function trustBoardCa() {
 export function boardUrl() {
   trustBoardCa();
   const explicit = process.env.DASKS_URL || readClient().url;
-  if (!explicit && !process.env.DASKS_HOME) {
-    const prof = (process.env.DASKS_PROFILE || '').trim();
-    const marker = !prof ? findBoardMarker(process.cwd()) : null;
-    if (prof || marker) {
+  if (!explicit) {
+    const resolvedHome = path.resolve(dasksHome());
+    const defaultHome = path.resolve(path.join(os.homedir(), '.dasks'));
+    if (resolvedHome !== defaultHome) {
       throw new Error(`no board URL configured in ${clientFile()} (refusing to fall back to personal board ${DEFAULT_URL})`);
     }
   }

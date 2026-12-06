@@ -206,8 +206,12 @@ export function acceptChannelSync(root: string, syncId: string, acceptedBy: stri
     throw new HttpError(403, `channel mismatch: requested ${requested}, got ${opts.resolvedChannelId}`);
   }
   const channel = opts.resolvedChannelId || requested;
-  db.prepare('UPDATE channel_syncs SET state = ?, slack_channel = ?, accepted_by = ?, reason = ?, updated_ms = ? WHERE id = ?')
-    .run('active', channel, acceptedBy, '', nowMs, syncId);
+  // Atomic state transition: only a `pending` sync may become `active` (never resurrecting a concurrently stopped sync).
+  const res = db.prepare("UPDATE channel_syncs SET state = 'active', slack_channel = ?, accepted_by = ?, reason = '', updated_ms = ? WHERE id = ? AND state = 'pending'")
+    .run(channel, acceptedBy, nowMs, syncId);
+  if (Number(res.changes) === 0) {
+    throw new HttpError(409, `sync "${syncId}" is no longer pending (current state: ${row.state})`);
+  }
   return toSyncRow(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId));
 }
 

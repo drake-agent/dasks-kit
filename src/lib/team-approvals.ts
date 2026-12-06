@@ -134,7 +134,7 @@ export function verifyApprovalsLedger(file: string, key: Buffer, headFile?: stri
 }
 
 /** Cross-process exclusive lock for approvals.jsonl + approvals.head so concurrent writers never collide on seq/prev. */
-function withLedgerLock<T>(file: string, fn: () => T): T {
+export function withLedgerLock<T>(file: string, fn: () => T): T {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
   const lock = `${file}.lock`;
   const deadline = Date.now() + 5_000;
@@ -164,6 +164,64 @@ function withLedgerLock<T>(file: string, fn: () => T): T {
   }
 }
 
+export interface PreparedApproval {
+  entry: TeamApproval;
+  duplicate: boolean;
+  line: string;
+}
+
+/** Validate the ledger and compute the next signed entry WITHOUT writing it yet (caller must hold withLedgerLock). */
+export function prepareTeamApproval(
+  file: string,
+  key: Buffer,
+  input: AppendApprovalInput,
+  headFile?: string,
+  now = new Date(),
+): PreparedApproval {
+  const existing = verifyApprovalsLedger(file, key, headFile);
+  const scopeHash = hashHex(input.scope);
+  const dup = existing.find(
+    (e) => e.target_type === input.target_type
+      && e.target_id === input.target_id
+      && e.revision === input.revision
+      && e.scope_hash === scopeHash
+      && e.who === input.who,
+  );
+  if (dup) return { entry: dup, duplicate: true, line: JSON.stringify(dup) };
+
+  let prev = GENESIS;
+  if (existing.length > 0) {
+    const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim()); // not-board: decisions ledger
+    prev = hashHex(lines[lines.length - 1]);
+  }
+  const base: Omit<TeamApproval, 'sig'> = {
+    v: 1,
+    seq: existing.length + 1,
+    at: now.toISOString(),
+    who: input.who,
+    source: input.source,
+    session: input.session,
+    target_type: input.target_type,
+    target_id: input.target_id,
+    revision: input.revision,
+    choice: input.choice,
+    scope: input.scope,
+    scope_hash: scopeHash,
+    comment: String(input.comment || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+    prev,
+  };
+  const entry: TeamApproval = { ...base, sig: hmacHex(key, canonicalPayload(base)) };
+  return { entry, duplicate: false, line: JSON.stringify(entry) };
+}
+
+/** Flush a previously prepared entry to disk (caller must hold withLedgerLock). No-op when `duplicate` is true. */
+export function commitPreparedApproval(file: string, prepared: PreparedApproval, headFile?: string): void {
+  if (prepared.duplicate) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
+  fs.appendFileSync(file, prepared.line + '\n', { mode: 0o600 }); // not-board: decisions ledger
+  if (headFile) writeHead(headFile, prepared.entry.seq, hashHex(prepared.line));
+}
+
 /** Append an approval entry idempotently per (target_type, target_id, revision, scope_hash, who).
  *  If the same member already signed this exact target/revision/scope, returns `{ entry, duplicate: true }` without
  *  writing a second row. A different member signing the same target succeeds (supports multi-approver Tier 2). */
@@ -175,44 +233,9 @@ export function recordTeamApproval(
   now = new Date(),
 ): { entry: TeamApproval; duplicate: boolean } {
   return withLedgerLock(file, () => {
-    const existing = verifyApprovalsLedger(file, key, headFile);
-    const scopeHash = hashHex(input.scope);
-    const dup = existing.find(
-      (e) => e.target_type === input.target_type
-        && e.target_id === input.target_id
-        && e.revision === input.revision
-        && e.scope_hash === scopeHash
-        && e.who === input.who,
-    );
-    if (dup) return { entry: dup, duplicate: true };
-
-    let prev = GENESIS;
-    if (existing.length > 0) {
-      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim()); // not-board: decisions ledger
-      prev = hashHex(lines[lines.length - 1]);
-    }
-    const base: Omit<TeamApproval, 'sig'> = {
-      v: 1,
-      seq: existing.length + 1,
-      at: now.toISOString(),
-      who: input.who,
-      source: input.source,
-      session: input.session,
-      target_type: input.target_type,
-      target_id: input.target_id,
-      revision: input.revision,
-      choice: input.choice,
-      scope: input.scope,
-      scope_hash: scopeHash,
-      comment: String(input.comment || '').replace(/\s+/g, ' ').trim().slice(0, 400),
-      prev,
-    };
-    const entry: TeamApproval = { ...base, sig: hmacHex(key, canonicalPayload(base)) };
-    const line = JSON.stringify(entry);
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
-    fs.appendFileSync(file, line + '\n', { mode: 0o600 }); // not-board: decisions ledger
-    if (headFile) writeHead(headFile, entry.seq, hashHex(line));
-    return { entry, duplicate: false };
+    const prepared = prepareTeamApproval(file, key, input, headFile, now);
+    commitPreparedApproval(file, prepared, headFile);
+    return { entry: prepared.entry, duplicate: prepared.duplicate };
   });
 }
 

@@ -64,7 +64,7 @@ import { appendDecision, CHOICES, type Decision, decisionRequest, entryId, findD
 import { mergeOkAt, SHA40_RE } from './lib/merge-ok.ts';
 import { displayActor, isHumanActor, isMember, isOwner, isTeamMode, resolveMemberByLogin } from './lib/team.ts';
 import { checkTeamToken, closeTeamTokensDb, issueTeamToken, listTeamTokens, revokeTeamToken } from './lib/team-tokens.ts';
-import { approvalEntryId, approvalsLedgerPath, recordTeamApproval, teamMergeLedgerEntries, verifyApprovalsLedger } from './lib/team-approvals.ts';
+import { approvalEntryId, approvalsLedgerPath, commitPreparedApproval, prepareTeamApproval, recordTeamApproval, teamMergeLedgerEntries, verifyApprovalsLedger, withLedgerLock } from './lib/team-approvals.ts';
 import { approveProject, archiveProject, assertOfficialForSharedResource, listProjects, projectPromoteScope, proposeProject, readProject } from './lib/projects.ts';
 import { readEvidence, writeEvidence } from './lib/evidence.ts';
 import { redact } from './lib/redact.ts';
@@ -782,8 +782,8 @@ function requireBoardHuman(req: http.IncomingMessage) {
 }
 
 /** Unified project promotion used by both Web UI and Slack interactive buttons.
- *  All preconditions (lifecycle, expectedVersion, expectedScopeHash, slackChannel) are checked inside withRepoLock
- *  BEFORE writing to approvals.jsonl so a failing/stale approval never leaves an orphan ledger row. */
+ *  All preconditions pass and `commitFiles` commits `data/goals/<id>.yaml` BEFORE the prepared ledger row is
+ *  flushed to `approvals.jsonl` (under withRepoLock + withLedgerLock), so a failed commit never leaves an orphan row. */
 function approveProjectUnified(
   projectId: string,
   ownerHandle: string,
@@ -799,7 +799,7 @@ function approveProjectUnified(
   const project = approveProject(ROOT, projectId, ownerHandle, cfg.team, {
     expectedVersion: opts.expectedVersion,
     slackChannel: opts.slackChannel,
-    beforeCommit: (cur) => {
+    withPreparedApproval: (cur, commitDoc) => {
       const scope = projectPromoteScope({ id: cur.id, title: cur.title, why: cur.why, repo: cur.repo, proposed_by: cur.proposed_by });
       if (opts.expectedScopeHash && sha256(scope) !== opts.expectedScopeHash) {
         throw new HttpError(409, `project "${cur.id}" changed since it was shown (scope mismatch); reload before approving`, {
@@ -807,20 +807,23 @@ function approveProjectUnified(
           current_scope_hash: sha256(scope),
         });
       }
-      const { entry, duplicate } = recordTeamApproval(APPROVALS_LEDGER, key, {
-        who: ownerHandle,
-        source,
-        session: sessionTag,
-        target_type: 'project_promote',
-        target_id: cur.id,
-        revision: cur.version,
-        choice: 'approve',
-        scope,
-        comment: opts.comment || '',
-      }, approvalsHead());
-      recordedEntry = entry;
-      recordedDup = duplicate;
-      return approvalEntryId(entry);
+      withLedgerLock(APPROVALS_LEDGER, () => {
+        const prepared = prepareTeamApproval(APPROVALS_LEDGER, key, {
+          who: ownerHandle,
+          source,
+          session: sessionTag,
+          target_type: 'project_promote',
+          target_id: cur.id,
+          revision: cur.version,
+          choice: 'approve',
+          scope,
+          comment: opts.comment || '',
+        }, approvalsHead());
+        commitDoc(approvalEntryId(prepared.entry));
+        commitPreparedApproval(APPROVALS_LEDGER, prepared, approvalsHead());
+        recordedEntry = prepared.entry;
+        recordedDup = prepared.duplicate;
+      });
     },
   });
   reloadAfterWrite();
@@ -838,24 +841,44 @@ function archiveProjectUnified(
   const out = archiveProject(ROOT, projectId, callerHandle, cfg.team, {
     reason: opts.reason,
     expectedVersion: opts.expectedVersion,
-    beforeCommit: (cur) => {
+    withPreparedArchive: (cur, commitDoc) => {
       if (key && TEAM_MODE) {
-        recordTeamApproval(APPROVALS_LEDGER, key, {
-          who: callerHandle,
-          source,
-          session: sessionTag,
-          target_type: 'project_archive',
-          target_id: cur.id,
-          revision: cur.version,
-          choice: 'archive',
-          scope: projectPromoteScope({ id: cur.id, title: cur.title, why: cur.why, repo: cur.repo, proposed_by: cur.proposed_by }),
-          comment: opts.reason || '',
-        }, approvalsHead());
+        withLedgerLock(APPROVALS_LEDGER, () => {
+          const prepared = prepareTeamApproval(APPROVALS_LEDGER, key, {
+            who: callerHandle,
+            source,
+            session: sessionTag,
+            target_type: 'project_archive',
+            target_id: cur.id,
+            revision: cur.version,
+            choice: 'archive',
+            scope: projectPromoteScope({ id: cur.id, title: cur.title, why: cur.why, repo: cur.repo, proposed_by: cur.proposed_by }),
+            comment: opts.reason || '',
+          }, approvalsHead());
+          commitDoc();
+          commitPreparedApproval(APPROVALS_LEDGER, prepared, approvalsHead());
+        });
+      } else {
+        commitDoc();
       }
     },
   });
   reloadAfterWrite();
   return out;
+}
+
+/** Shared cleanup for cancelled or expired cloud delegate runs: revokes token, releases only this run's lease
+ *  (`force: false`), and releases the card claim ONLY if still held by this run's actor. */
+function cleanupDelegateRun(run: { id: string; card_id: string; actor: string; lease_id: string; token_id: string; requested_by: string }, note: string): void {
+  try { revokeTeamToken(ROOT, run.token_id, run.requested_by, true); } catch { /* already revoked */ }
+  try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: run.lease_id, force: false }); } catch { /* expired or replaced */ }
+  try {
+    const cur = readTask(ROOT, run.card_id);
+    if (cur.claimed_by === run.actor && !isClosedStatus(cur.status)) {
+      updateTask(ROOT, run.card_id, {}, run.actor, { claim: { op: 'release', who: run.actor }, appendNote: note });
+      reloadAfterWrite();
+    }
+  } catch { /* ignore */ }
 }
 
 const slackBridge = new SlackBridge(ROOT, cfg.team, {
@@ -982,7 +1005,10 @@ function remoteGate(req: http.IncomingMessage, p: string): { status: number; bod
     if (m) return null;
   }
   const sid = sessionCookie(req);
-  if (!onProxy && sid && sessionsOrNull()?.valid(sid)) return null;
+  if (!onProxy && sid) {
+    const sessions = sessionsOrNull();
+    if (sessions?.valid(sid) && sessions.sourceOf(sid) !== 'tailscale') return null;
+  }
   const raw = req.headers['x-dasks-actor'];
   const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
   const bearer = bearerOf(req);
@@ -1535,7 +1561,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         const raw = req.headers['x-dasks-actor'];
         const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
         const bearer = bearerOf(req);
-        const tr = TEAM_MODE ? checkTeamToken(ROOT, bearer, { requestedActor: header, requiredScope: 'read' }) : null;
+        // /api/whoami only returns the caller's own identity, so scoped tokens may inspect themselves.
+        const tr = TEAM_MODE ? checkTeamToken(ROOT, bearer, { requestedActor: header }) : null;
         if (tr?.ok) {
           tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember);
         } else {
@@ -1553,6 +1580,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         network: remoteReq.has(req) || tailscaleProxyReq.has(req),
         team_mode: TEAM_MODE,
       });
+    }
+    // Enforce card/project scope on GET /api/* whenever a scoped team Bearer token is presented (loopback or remote).
+    if (TEAM_MODE && p.startsWith('/api/') && p !== '/api/health' && p !== '/api/session') {
+      const bearer = bearerOf(req);
+      if (bearer) {
+        const raw = req.headers['x-dasks-actor'];
+        const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+        const target = extractTokenTarget(p);
+        const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, requiredScope: 'read' });
+        if (!tr.ok && (tr.reason === 'scope-denied' || tr.reason === 'mismatch')) {
+          return send(res, 403, { error: AUTH_ERROR['mismatch'], rule: 'auth', reason: tr.reason });
+        }
+      }
     }
     if (p === '/api/captain') {
       const l = lease.current();
@@ -1595,9 +1635,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     }
     if (p === '/api/team/tokens') {
       if (!TEAM_MODE) return send(res, 404, { error: 'team tokens are only available in team mode' });
+      const onProxy = tailscaleProxyReq.has(req);
       const sid = sessionCookie(req);
       const sessions = sid ? sessionsOrNull() : null;
-      const member = (sid && sessions?.valid(sid) ? sessions.memberOf(sid) : null) || verifiedProxyMember(req);
+      let member: string | null = null;
+      if (onProxy) {
+        const proxyMember = verifiedProxyMember(req);
+        if (!proxyMember || hasLogoutCookie(req)) return send(res, 401, { error: 'login required', login: true });
+        if (sid && sessions?.valid(sid) && sessions.memberOf(sid) !== proxyMember) {
+          return send(res, 403, { error: 'session member does not match verified proxy identity' });
+        }
+        member = proxyMember;
+      } else if (sid && sessions?.valid(sid) && sessions.sourceOf(sid) !== 'tailscale') {
+        member = sessions.memberOf(sid);
+      }
       if (!member) return send(res, 401, { error: 'login required', login: true });
       const tokens = isOwner(member, cfg.team) ? listTeamTokens(ROOT) : listTeamTokens(ROOT, member);
       return send(res, 200, { member, role: isOwner(member, cfg.team) ? 'owner' : 'member', tokens });
@@ -1638,7 +1689,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (p === '/api/delegates') {
       if (TEAM_MODE) {
         for (const stale of sweepExpiredDelegateRuns(ROOT)) {
-          try { revokeTeamToken(ROOT, stale.token_id, stale.requested_by, true); } catch { /* ignore */ }
+          cleanupDelegateRun(stale, `expired cloud delegate ${stale.id}`);
         }
       }
       const card = url.searchParams.get('card') ?? undefined;
@@ -1971,7 +2022,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         updateTask(ROOT, run.card_id, {}, run.actor, { appendNote: `[delegate:${run.provider}] ${note}` });
         reloadAfterWrite();
       }
-      const updated = updateDelegateRun(ROOT, run.id, { status: 'running', external_ref: cb.external_ref ? String(cb.external_ref) : undefined }) ?? run;
+      const updated = updateDelegateRun(ROOT, run.id, { status: 'running', external_ref: cb.external_ref ? String(cb.external_ref) : undefined }, Date.now(), ['queued', 'running']) ?? run;
       return send(res, 200, { run: updated });
     }
     if (ev === 'evidence') {
@@ -1983,7 +2034,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         lease_id: leaseId,
       }, run.actor);
       reloadAfterWrite();
-      const updated = updateDelegateRun(ROOT, run.id, { status: 'running', summary: bundle.summary || undefined }) ?? run;
+      const updated = updateDelegateRun(ROOT, run.id, { status: 'running', summary: bundle.summary || undefined }, Date.now(), ['queued', 'running']) ?? run;
       return send(res, 200, { run: updated, evidence: bundle });
     }
     if (ev === 'completed') {
@@ -2059,22 +2110,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const rr = req.method === 'POST' ? /^\/api\/tasks\/([^/]+)\/review-runs$/.exec(p) : null;
     const body = await readJson(req, sp ? SPEC_MAX_BODY : rr ? REVIEW_RUN_MAX_BODY : MAX_BODY, !!(sp || rr));
     if (isHumanActor(actor)) requireBoardHuman(req); // again: the session may have been logged out mid-body
-    // Enforce card/project scope on body-targeted team token writes (POST /api/tasks, /api/nodes, /api/projects, /api/leases/*).
+    // Enforce card/project scope strictly per route (matching the exact field each route writes to).
     const scopedCard = tokenCardScope.get(req);
     const scopedProject = tokenProjectScope.get(req);
-    if (scopedCard) {
-      const targetCard = /^\/api\/tasks\/([^/]+)/.exec(p)?.[1] ? safeDecode(/^\/api\/tasks\/([^/]+)/.exec(p)![1])
-        : (body.kind === 'card' && typeof body.key === 'string' ? body.key : '');
-      if (targetCard !== scopedCard) return send(res, 403, { error: `token is scoped strictly to card ${scopedCard}`, rule: 'auth', reason: 'scope-denied' });
-    }
-    if (scopedProject) {
-      const pathTarget = extractTokenTarget(p).projectId;
-      const bodyProj = typeof body.goal === 'string' ? body.goal.trim()
-        : typeof body.parent === 'string' ? (body.parent.includes('.') ? body.parent.split('.')[0] : body.parent.trim())
-        : typeof body.id === 'string' && p === '/api/projects' ? body.id.trim()
-        : (body.kind === 'card' && typeof body.key === 'string' && isTaskId(body.key) ? body.key.split('.')[0] : '');
-      const effProj = pathTarget || bodyProj;
-      if (!effProj || effProj !== scopedProject) {
+    if (scopedCard || scopedProject) {
+      const pathTarget = extractTokenTarget(p);
+      let targetCard = pathTarget.cardId || '';
+      let targetProj = pathTarget.projectId || '';
+      if (p === '/api/projects') {
+        targetCard = '';
+        targetProj = typeof body.id === 'string' ? body.id.trim() : '';
+      } else if (p === '/api/tasks') {
+        targetCard = '';
+        targetProj = typeof body.goal === 'string' ? body.goal.trim() : '';
+      } else if (p === '/api/nodes') {
+        targetCard = '';
+        const par = typeof body.parent === 'string' ? body.parent.trim() : '';
+        targetProj = par === 'north' ? (typeof body.id === 'string' ? body.id.trim() : '') : (par ? par.split('.')[0] : '');
+      } else if (/^\/api\/leases\/(?:acquire|renew|release)$/.test(p)) {
+        targetCard = body.kind === 'card' && typeof body.key === 'string' ? body.key.trim() : '';
+        targetProj = targetCard && isTaskId(targetCard) ? targetCard.split('.')[0] : '';
+      }
+      if (scopedCard && targetCard !== scopedCard) {
+        return send(res, 403, { error: `token is scoped strictly to card ${scopedCard}`, rule: 'auth', reason: 'scope-denied' });
+      }
+      if (scopedProject && (!targetProj || targetProj !== scopedProject)) {
         return send(res, 403, { error: `token is scoped strictly to project ${scopedProject}`, rule: 'auth', reason: 'scope-denied' });
       }
     }
@@ -2170,12 +2230,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const human = requireBoardHuman(req);
       const who = TEAM_MODE ? human.member : 'user';
       if (ssyn[2] === 'accept') {
-        // Never trust client-supplied channel_id or is_ext_shared; verify channel ownership & Slack Connect via Slack API.
-        if (!slackBridge.active) {
-          return send(res, 403, { error: 'channel consent must be verified in Slack (/dask sync accept <id>) while Slack integration is active' });
-        }
-        const row = await slackBridge.verifyAndAcceptChannelSync(ssyn[1], who);
-        return send(res, 200, { sync: row });
+        // Channel consent MUST originate from inside the target Slack channel via `/dask sync accept <syn_id>`, never Web.
+        return send(res, 403, { error: 'channel consent must be granted inside the target Slack channel via `/dask sync accept <syn_id>`', rule: 'slack_channel_consent_required' });
       }
       const row = pauseChannelSync(ROOT, ssyn[1], body.reason ? String(body.reason) : `stopped by ${who}`);
       return send(res, 200, { sync: row });
@@ -2193,17 +2249,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       const card = readTask(ROOT, id);
       if (isClosedStatus(card.status)) return send(res, 409, { error: `cannot delegate closed card ${id} (${card.status})` });
       const proj = assertOfficialForSharedResource(ROOT, card.goal, 'cloud delegate', cfg.team);
-      // Verify the project's current approval scope (including repo) matches the signed ledger entry.
-      if (proj.approval_id) {
-        const ledgerKey = humanSecrets()?.ledgerKey;
-        if (ledgerKey) {
-          const wantHash = sha256(projectPromoteScope(proj));
-          const approved = verifyApprovalsLedger(APPROVALS_LEDGER, ledgerKey, approvalsHead())
-            .find((e) => approvalEntryId(e) === proj.approval_id && e.target_type === 'project_promote' && e.target_id === proj.id);
-          if (!approved || approved.scope_hash !== wantHash) {
-            return send(res, 409, { error: `project "${proj.id}" approval scope no longer matches current project metadata; Owner re-approval required`, rule: 'approval_scope_mismatch' });
-          }
-        }
+      // Unconditionally verify a signed Owner approval record in approvals.jsonl matching the project's live scope (including repo).
+      const ledgerKey = humanSecrets()?.ledgerKey;
+      if (!ledgerKey) return send(res, 503, { error: 'approvals ledger unavailable; cannot verify project approval for cloud delegate' });
+      if (!proj.approval_id) {
+        return send(res, 409, { error: `project "${proj.id}" lacks a signed approval_id; an Owner of Dasks must approve it before cloud delegation`, rule: 'approval_required' });
+      }
+      const wantHash = sha256(projectPromoteScope(proj));
+      const approved = verifyApprovalsLedger(APPROVALS_LEDGER, ledgerKey, approvalsHead())
+        .find((e) => approvalEntryId(e) === proj.approval_id && e.target_type === 'project_promote' && e.target_id === proj.id);
+      if (!approved || approved.scope_hash !== wantHash) {
+        return send(res, 409, { error: `project "${proj.id}" approval scope no longer matches current project metadata; Owner re-approval required`, rule: 'approval_scope_mismatch' });
       }
       const providerId = String(body.provider ?? '').trim();
       const provider = cfg.team.delegates.providers[providerId];
@@ -2211,7 +2267,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         return send(res, 400, { error: `unknown delegate provider "${providerId}"`, providers: listDelegateProviders(cfg.team).map((x) => x.id) });
       }
       for (const stale of sweepExpiredDelegateRuns(ROOT)) {
-        try { revokeTeamToken(ROOT, stale.token_id, stale.requested_by, true); } catch { /* ignore */ }
+        cleanupDelegateRun(stale, `expired cloud delegate ${stale.id}`);
       }
       checkDelegateQuotas(ROOT, human.member, cfg.team);
       const ttlS = provider.ttl_s ?? 1800;
@@ -2305,16 +2361,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       if (!ACTIVE_DELEGATE_STATUSES.has(run.status)) {
         return send(res, 200, { run, already_finished: true });
       }
-      try { revokeTeamToken(ROOT, run.token_id, human.member, true); } catch { /* already revoked */ }
-      // Never use force: true here — release ONLY if this exact run still holds the lease so a newer run's lease is never deleted.
-      try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: run.lease_id, force: false }); } catch { /* ignore if expired or replaced */ }
-      try {
-        const cur = readTask(ROOT, run.card_id);
-        if (cur.claimed_by === run.actor && !isClosedStatus(cur.status)) {
-          updateTask(ROOT, run.card_id, {}, human.member, { claim: { op: 'release', who: human.member }, appendNote: `cancelled cloud delegate ${run.id}` });
-          reloadAfterWrite();
-        }
-      } catch { /* ignore */ }
+      cleanupDelegateRun(run, `cancelled cloud delegate ${run.id} by ${human.member}`);
       const updated = updateDelegateRun(ROOT, run.id, { status: 'cancelled', error: `cancelled by ${human.member}` }, Date.now(), ['queued', 'running']) ?? run;
       const provider = cfg.team.delegates.providers[run.provider];
       if (provider) void notifyDelegateCancel(run.provider, provider, updated, human.member);

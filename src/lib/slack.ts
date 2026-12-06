@@ -298,6 +298,9 @@ export class SlackBridge {
       const info = await this.api('conversations.info', this.secrets.bot_token, { channel: targetCh });
       const chObj = info?.channel && typeof info.channel === 'object' ? info.channel : null;
       if (chObj) {
+        if (chObj.id && String(chObj.id) !== targetCh) {
+          throw new Error(`channel ID mismatch from Slack API: expected ${targetCh}, got ${chObj.id}`);
+        }
         isExtShared = Boolean(chObj.is_ext_shared || chObj.is_shared);
         if (cur.slack_channel.startsWith('#') && chObj.name && `#${String(chObj.name).toLowerCase()}` !== cur.slack_channel.toLowerCase()) {
           throw new Error(`channel mismatch: requested ${cur.slack_channel}, got #${chObj.name}`);
@@ -312,7 +315,11 @@ export class SlackBridge {
   async handleInboundEnvelope(envelope: { type: string; payload: any; envelope_id?: string }): Promise<Record<string, unknown>> {
     const payload = envelope.payload ?? {};
     const teamId = String(payload.team_id || payload.team?.id || '').trim();
-    if (this.team.slack.workspace_id && teamId !== this.team.slack.workspace_id) {
+    const expectedWs = String(this.team.slack.workspace_id || '').trim();
+    if (!expectedWs) {
+      return { ok: false, error: 'team.slack.workspace_id must be configured for inbound Slack events' };
+    }
+    if (!teamId || teamId !== expectedWs) {
       return { ok: false, error: 'workspace_id mismatch or missing' };
     }
 
@@ -350,8 +357,9 @@ export class SlackBridge {
             markInboxDone(this.root, inboxId);
             return { ok: true, skipped: 'sync_inactive' };
           }
-          recordReceipt(this.root, extId, linked.card_id, 'slack', member);
+          // Write the board reply FIRST, then record the dedupe receipt so a transient write failure can be cleanly retried.
           await this.hooks.onThreadReply(linked.card_id, member, redactedText, extId);
+          recordReceipt(this.root, extId, linked.card_id, 'slack', member);
         }
         markInboxDone(this.root, inboxId);
         return { ok: true, card_id: linked?.card_id ?? null };

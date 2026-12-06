@@ -234,20 +234,27 @@ export function checkTeamToken(
   }
   const cardScope = String(row.card_scope || '');
   const projectScope = String(row.project_scope || '');
-  if (cardScope && opts.requiredScope === 'write' && (!opts.cardId || opts.cardId !== cardScope)) {
-    return { ok: false, reason: 'scope-denied' };
-  }
-  if (cardScope && opts.cardId && opts.cardId !== cardScope) {
-    return { ok: false, reason: 'scope-denied' };
-  }
-  if (projectScope && opts.requiredScope === 'write') {
-    if (opts.projectId) {
-      if (opts.projectId !== projectScope) return { ok: false, reason: 'scope-denied' };
-    } else if (!opts.deferProjectCheck) {
+  if (cardScope) {
+    if (opts.requiredScope === 'write' || opts.requiredScope === 'read') {
+      if (!opts.cardId || opts.cardId !== cardScope) {
+        if (!(opts.requiredScope === 'write' && opts.deferProjectCheck)) {
+          return { ok: false, reason: 'scope-denied' };
+        }
+      }
+    } else if (opts.cardId && opts.cardId !== cardScope) {
       return { ok: false, reason: 'scope-denied' };
     }
-  } else if (projectScope && opts.projectId && opts.projectId !== projectScope) {
-    return { ok: false, reason: 'scope-denied' };
+  }
+  if (projectScope) {
+    if (opts.requiredScope === 'write' || opts.requiredScope === 'read') {
+      if (opts.projectId) {
+        if (opts.projectId !== projectScope) return { ok: false, reason: 'scope-denied' };
+      } else if (!(opts.requiredScope === 'write' && opts.deferProjectCheck)) {
+        return { ok: false, reason: 'scope-denied' };
+      }
+    } else if (opts.projectId && opts.projectId !== projectScope) {
+      return { ok: false, reason: 'scope-denied' };
+    }
   }
 
   // Throttle last_used_ms writes to once per minute per token

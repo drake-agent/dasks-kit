@@ -309,13 +309,22 @@ test('end-to-end cloud delegate: official gate, HMAC dispatch, card-scoped token
     assert.equal(capRes.status, 429);
     assert.equal((await capRes.json()).rule, 'delegate_concurrency_cap');
 
-    // 6. Single-use delegate token CANNOT touch card2 (403 scope-denied)
+    // 6. Single-use delegate token CANNOT touch or read other cards or whole-board GETs (403 scope-denied),
+    //    but CAN read its own card (200)!
     const crossCard = await fetch(`${BASE}/api/tasks/${card2.id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dispatched.token}`, 'X-Dasks-Actor': dispatched.actor },
       body: JSON.stringify({ note: 'should be blocked' }),
     });
     assert.equal(crossCard.status, 403);
+    const boardLeak = await fetch(`${BASE}/api/board`, {
+      headers: { Authorization: `Bearer ${dispatched.token}`, 'X-Dasks-Actor': dispatched.actor },
+    });
+    assert.equal(boardLeak.status, 403);
+    const ownCardRead = await fetch(`${BASE}/api/tasks/${card1.id}`, {
+      headers: { Authorization: `Bearer ${dispatched.token}`, 'X-Dasks-Actor': dispatched.actor },
+    });
+    assert.equal(ownCardRead.status, 200);
 
     // 7. Callback with wrong lease_id is fenced with 409!
     const fenced = await fetch(dispatched.callback_url, {
@@ -381,6 +390,9 @@ test('end-to-end cloud delegate: official gate, HMAC dispatch, card-scoped token
     const cancelRes = await fetch(`${BASE}/api/delegates/${run2.id}/cancel`, { method: 'POST', headers: alexH, body: '{}' });
     assert.equal(cancelRes.status, 200);
     assert.equal((await cancelRes.json()).run.status, 'cancelled');
+    // Card claim MUST be cleanly released after cancel!
+    const card2After = await (await fetch(`${BASE}/api/tasks/${card2.id}`)).json();
+    assert.ok(!card2After.claimed_by, `expected card2 claim released after cancel, got ${card2After.claimed_by}`);
 
     const lateCb = await fetch(`${BASE}/api/delegates/${run2.id}/callback`, {
       method: 'POST',

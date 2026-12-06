@@ -1399,20 +1399,20 @@ export function updateNode(root: string, id: string, patch: Record<string, unkno
     }
     if (was && nopts.onMilestone) nopts.onMilestone({ status: String(was.status ?? ''), done_criteria: Array.isArray(was.done_criteria) ? was.done_criteria : [] },
       { status: strOf('status'), done_criteria: Array.isArray(o.done_criteria) ? o.done_criteria : [] }, Object.hasOwn(patch, 'done_criteria'));
-    // Team mode: editing approval-scoped fields on a goal bumps version; changing `repo` on an official project
-    // requires fresh Owner re-approval so the signed approvals ledger always matches the repository used by delegates.
+    // Team mode: editing any approval-scoped field (`title`, `why`, `repo`) on a goal bumps version and demotes
+    // an `official` project back to `proposed` so the Owner can re-approve the updated scope cleanly.
     if (kind === 'goal' && isTeamMode()) {
       const approvalScopedChanged = changed.some((c) => c === 'title' || c === 'why' || c === 'repo');
       if (approvalScopedChanged) {
         const curVer = Number(target.get('version') ?? 1);
         target.set('version', (Number.isInteger(curVer) && curVer >= 1 ? curVer : 1) + 1);
-      }
-      if (changed.includes('repo') && String(target.get('lifecycle') ?? 'official') === 'official') {
-        target.set('lifecycle', 'proposed');
-        target.delete('approved_by');
-        target.delete('approved_at');
-        target.delete('approval_id');
-        changed.push('lifecycle -> proposed (repo changed)');
+        if (String(target.get('lifecycle') ?? 'official') === 'official') {
+          target.set('lifecycle', 'proposed');
+          target.delete('approved_by');
+          target.delete('approved_at');
+          target.delete('approval_id');
+          changed.push('lifecycle -> proposed (scope changed)');
+        }
       }
     }
     const content = doc.toString({ lineWidth: 0 });

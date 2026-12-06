@@ -14,6 +14,8 @@
 //   - Zero external runtime dependencies: Node 22 built-in `node:sqlite`, `fetch`, `node:dns`, `node:crypto`, `node:child_process`.
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { createHmac, randomBytes } from 'node:crypto';
@@ -100,20 +102,21 @@ function openDb(root: string, create: boolean): DatabaseSync | null {
   const file = dbPath(root);
   const existing = dbs.get(file);
   if (existing) {
-    if (fs.existsSync(file)) return existing;
+    if (fs.existsSync(file)) return existing; // not-board: run/ delegates.db
     try { existing.close(); } catch { /* ignore */ }
     dbs.delete(file);
   }
-  if (!create && !fs.existsSync(file)) return null;
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  if (!create && !fs.existsSync(file)) return null; // not-board: run/ delegates.db
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: run/ delegates.db
   const { DatabaseSync: Db } = sqliteModule();
   const db = new Db(file);
   db.exec(SCHEMA);
-  // Migrate pre-existing delegates.db without expires_ms cleanly.
+  // Migrate pre-existing delegates.db without expires_ms cleanly and backfill NULL active rows.
   const cols = (db.prepare('PRAGMA table_info(delegate_runs)').all() as Array<{ name: string }>).map((c) => c.name);
   if (!cols.includes('expires_ms')) {
     db.exec('ALTER TABLE delegate_runs ADD COLUMN expires_ms INTEGER');
   }
+  db.exec("UPDATE delegate_runs SET expires_ms = created_ms + 1800000 WHERE expires_ms IS NULL AND status IN ('queued','running')");
   try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
   dbs.set(file, db);
   return db;
@@ -328,20 +331,22 @@ function isBlockedResolvedIp(ip: string, protocol: string): boolean {
   return false;
 }
 
-/** Resolve hostname via DNS and verify every resolved IP before sending a delegate token over HTTP(S). */
-export async function verifyResolvedDelegateUrl(rawUrl: string): Promise<void> {
+/** Resolve hostname via DNS and verify every resolved IP before sending a delegate token over HTTP(S).
+ *  Returns the pinned `{ address, family }` so the HTTP(S) transport connects directly to the verified IP (no DNS rebinding). */
+export async function verifyResolvedDelegateUrl(rawUrl: string): Promise<{ address: string; family: 4 | 6 }> {
   if (!isSafeDelegateUrl(rawUrl)) {
     throw new HttpError(400, 'delegate webhook URL failed safety validation');
   }
   const u = new URL(rawUrl);
   const host = u.hostname.replace(/^\[|\]$/g, '');
-  if (net.isIP(host)) {
+  const ipVer = net.isIP(host);
+  if (ipVer === 4 || ipVer === 6) {
     if (isBlockedResolvedIp(host, u.protocol)) {
       throw new HttpError(400, `delegate webhook IP "${host}" is not allowed`);
     }
-    return;
+    return { address: host, family: ipVer };
   }
-  let addrs: Array<{ address: string }>;
+  let addrs: Array<{ address: string; family: number }>;
   try {
     addrs = await dns.lookup(host, { all: true, verbatim: true });
   } catch (e: any) {
@@ -353,6 +358,50 @@ export async function verifyResolvedDelegateUrl(rawUrl: string): Promise<void> {
       throw new HttpError(403, `delegate webhook host "${host}" resolved to blocked address ${a.address}`);
     }
   }
+  return { address: addrs[0].address, family: addrs[0].family === 6 ? 6 : 4 };
+}
+
+/** POST JSON directly to the pinned resolved IP (preserving TLS SNI & cert verification, never following redirects). */
+function postPinnedJson(
+  rawUrl: string,
+  pinned: { address: string; family: 4 | 6 },
+  headers: Record<string, string>,
+  rawBody: string,
+  timeoutMs: number,
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(rawUrl);
+    const isHttps = u.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const req = mod.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname.replace(/^\[|\]$/g, ''),
+        port: u.port ? Number(u.port) : (isHttps ? 443 : 80),
+        path: `${u.pathname}${u.search}`,
+        method: 'POST',
+        headers: { ...headers, 'Content-Length': String(Buffer.byteLength(rawBody)) },
+        lookup: ((_h: string, opts: any, cb: any) => {
+          const fn = typeof opts === 'function' ? opts : cb;
+          if (opts && typeof opts === 'object' && opts.all) {
+            fn(null, [{ address: pinned.address, family: pinned.family }]);
+          } else {
+            fn(null, pinned.address, pinned.family);
+          }
+        }) as any,
+        ...(isHttps ? { servername: u.hostname.replace(/^\[|\]$/g, '') } : {}),
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.on('timeout', () => { req.destroy(new Error('delegate webhook request timed out')); });
+    req.on('error', reject);
+    req.end(rawBody);
+  });
 }
 
 export interface DispatchPayload {
@@ -394,7 +443,7 @@ export async function dispatchDelegateRun(
     if (!provider.url || !isSafeDelegateUrl(provider.url)) {
       throw new HttpError(400, `delegate provider "${providerId}" has an invalid webhook URL`);
     }
-    if (!opts.skipDnsCheck) await verifyResolvedDelegateUrl(provider.url);
+    const pinned = opts.skipDnsCheck ? null : await verifyResolvedDelegateUrl(provider.url);
     const rawBody = JSON.stringify(payload);
     const secret = loadDelegateSecret(providerId, provider);
     const headers: Record<string, string> = {
@@ -403,14 +452,30 @@ export async function dispatchDelegateRun(
       'X-Dasks-Lease-Id': payload.lease_id,
     };
     if (secret) headers['X-Dasks-Signature'] = signDelegatePayload(rawBody, secret);
-    const f = opts.fetchImpl ?? fetch;
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? 15_000);
+    const timeoutMs = opts.timeoutMs ?? 15_000;
     try {
-      const res = await f(provider.url, { method: 'POST', headers, body: rawBody, redirect: 'error', signal: ac.signal });
-      const text = await res.text();
-      if (!res.ok) {
-        throw new HttpError(502, `delegate provider "${providerId}" returned HTTP ${res.status}: ${redact(text).slice(0, 200)}`);
+      let status: number;
+      let text: string;
+      if (opts.fetchImpl) {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), timeoutMs);
+        try {
+          const res = await opts.fetchImpl(provider.url, { method: 'POST', headers, body: rawBody, redirect: 'error', signal: ac.signal });
+          status = res.status;
+          text = await res.text();
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        const res = await postPinnedJson(provider.url, pinned!, headers, rawBody, timeoutMs);
+        status = res.status;
+        text = res.text;
+      }
+      if (status >= 300 && status < 400) {
+        throw new HttpError(502, `delegate provider "${providerId}" redirect (${status}) refused`);
+      }
+      if (status < 200 || status >= 300) {
+        throw new HttpError(502, `delegate provider "${providerId}" returned HTTP ${status}: ${redact(text).slice(0, 200)}`);
       }
       let ref = '';
       try {
@@ -422,8 +487,6 @@ export async function dispatchDelegateRun(
     } catch (e: any) {
       if (e instanceof HttpError) throw e;
       throw new HttpError(502, `delegate provider "${providerId}" unreachable: ${e?.message || e}`);
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -473,7 +536,7 @@ export async function notifyDelegateCancel(
   const target = provider.cancel_url || provider.url;
   if (!target || !isSafeDelegateUrl(target)) return;
   try {
-    if (!opts.skipDnsCheck) await verifyResolvedDelegateUrl(target);
+    const pinned = opts.skipDnsCheck ? null : await verifyResolvedDelegateUrl(target);
     const rawBody = JSON.stringify({
       event: 'delegate.cancel',
       run_id: run.id,
@@ -488,9 +551,12 @@ export async function notifyDelegateCancel(
       'X-Dasks-Run-Id': run.id,
     };
     if (secret) headers['X-Dasks-Signature'] = signDelegatePayload(rawBody, secret);
-    const f = opts.fetchImpl ?? fetch;
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 5_000);
-    await f(target, { method: 'POST', headers, body: rawBody, redirect: 'error', signal: ac.signal }).finally(() => clearTimeout(timer));
+    if (opts.fetchImpl) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 5_000);
+      await opts.fetchImpl(target, { method: 'POST', headers, body: rawBody, redirect: 'error', signal: ac.signal }).finally(() => clearTimeout(timer));
+    } else {
+      await postPinnedJson(target, pinned!, headers, rawBody, 5_000);
+    }
   } catch { /* best effort: token is already revoked & lease released locally */ }
 }

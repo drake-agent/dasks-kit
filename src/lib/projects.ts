@@ -187,8 +187,9 @@ export function approveProject(
     expectedVersion?: number;
     slackChannel?: string;
     now?: Date;
-    /** Runs inside withRepoLock ONLY after all preconditions pass, right before commitFiles. Returns approvalId to stamp. */
-    beforeCommit?: (current: ProjectSummary) => string | undefined;
+    /** Prepares approval (returns approvalId + post-commit flush hook) AFTER preconditions pass, BEFORE commitFiles.
+     *  The flush hook runs ONLY after commitFiles succeeds so a failed commit never leaves an orphan ledger entry. */
+    withPreparedApproval?: (current: ProjectSummary, commitDoc: (stampedId?: string) => void) => void;
   } = {},
 ): ProjectSummary {
   if (!isOwner(ownerHandle, team)) {
@@ -217,13 +218,19 @@ export function approveProject(
       if (ch && !SLACK_CH_RE.test(ch)) throw new HttpError(400, 'slack_channel must be a Slack channel ID (C…) or #name');
       if (ch) doc.slack_channel = ch; else delete doc.slack_channel;
     }
-    const stampedId = opts.beforeCommit ? opts.beforeCommit(summarizeProject(doc as Goal, team)) : opts.approvalId;
-    doc.lifecycle = 'official';
-    doc.approved_by = ownerHandle;
-    doc.approved_at = isoLocal(opts.now);
-    if (stampedId) doc.approval_id = stampedId;
-    doc.version = curVer + 1;
-    commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${ownerHandle}: project ${id} approved`, { [rel]: raw });
+    const doCommit = (stampedId?: string) => {
+      doc.lifecycle = 'official';
+      doc.approved_by = ownerHandle;
+      doc.approved_at = isoLocal(opts.now);
+      if (stampedId) doc.approval_id = stampedId;
+      doc.version = curVer + 1;
+      commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${ownerHandle}: project ${id} approved`, { [rel]: raw });
+    };
+    if (opts.withPreparedApproval) {
+      opts.withPreparedApproval(summarizeProject(doc as Goal, team), doCommit);
+    } else {
+      doCommit(opts.approvalId);
+    }
     return readProject(root, id, team)!;
   });
 }
@@ -238,8 +245,8 @@ export function archiveProject(
     reason?: string;
     expectedVersion?: number;
     now?: Date;
-    /** Runs inside withRepoLock ONLY after permission & version preconditions pass, right before commitFiles. */
-    beforeCommit?: (current: ProjectSummary) => void;
+    /** Wraps commitFiles inside withRepoLock so ledger flush happens ONLY after commitFiles succeeds. */
+    withPreparedArchive?: (current: ProjectSummary, commitDoc: () => void) => void;
   } = {},
 ): { project: ProjectSummary; released_cards: string[] } {
   if (!GOAL_ID_RE.test(id)) throw new HttpError(400, `bad project id "${id}"`);
@@ -259,12 +266,18 @@ export function archiveProject(
     if (opts.expectedVersion !== undefined && opts.expectedVersion !== curVer) {
       throw new HttpError(409, `project "${id}" version conflict: at ${curVer}, expected ${opts.expectedVersion}`, { current_version: curVer });
     }
-    opts.beforeCommit?.(summarizeProject(doc as Goal, team));
     const reason = String(opts.reason || '').replace(/\s+/g, ' ').trim().slice(0, 300);
-    doc.lifecycle = 'archived';
-    if (reason) doc.archive_reason = reason;
-    doc.version = curVer + 1;
-    commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${callerHandle}: project ${id} archived`, { [rel]: raw });
+    const doCommit = () => {
+      doc.lifecycle = 'archived';
+      if (reason) doc.archive_reason = reason;
+      doc.version = curVer + 1;
+      commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${callerHandle}: project ${id} archived`, { [rel]: raw });
+    };
+    if (opts.withPreparedArchive) {
+      opts.withPreparedArchive(summarizeProject(doc as Goal, team), doCommit);
+    } else {
+      doCommit();
+    }
     return readProject(root, id, team)!;
   });
 
