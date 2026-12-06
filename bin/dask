@@ -54,21 +54,62 @@ Codex session id), so two sessions on one machine are two identities. $DASKS_ACT
 import hashlib, json, os, re, signal, socket, subprocess, sys, time, urllib.parse, urllib.request, urllib.error, uuid
 from datetime import datetime
 
+def _dasks_home():
+    """DASKS_HOME > DASKS_PROFILE (~/.dasks-<profile>) > repo .dasks-board marker > ~/.dasks."""
+    if os.environ.get("DASKS_HOME"):
+        return os.environ["DASKS_HOME"]
+    prof = os.environ.get("DASKS_PROFILE", "").strip().lower()
+    if prof and re.match(r"^[a-z][a-z0-9-]{0,31}$", prof):
+        return os.path.expanduser(f"~/.dasks-{prof}")
+    cur = os.path.abspath(os.getcwd())
+    for _ in range(12):
+        marker = os.path.join(cur, ".dasks-board")
+        if os.path.isfile(marker):
+            try:
+                p_val, h_val = "", ""
+                with open(marker) as f:
+                    for raw in f:
+                        line = raw.split("#", 1)[0].strip()
+                        if "=" not in line:
+                            continue
+                        k, v = [x.strip() for x in line.split("=", 1)]
+                        if k.lower() == "profile" and re.match(r"^[a-z][a-z0-9-]{0,31}$", v.lower()):
+                            p_val = v.lower()
+                        elif k.lower() == "home" and v:
+                            h_val = v
+                if h_val:
+                    return os.path.expanduser(h_val) if h_val.startswith("~/") else os.path.abspath(os.path.join(cur, h_val))
+                if p_val:
+                    return os.path.expanduser(f"~/.dasks-{p_val}")
+            except Exception:
+                pass
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+    return os.path.expanduser("~/.dasks")
+
+DASKS_HOME_DIR = os.path.abspath(os.path.expanduser(_dasks_home()))
+DEFAULT_HOME_DIR = os.path.abspath(os.path.expanduser("~/.dasks"))
+
 def _client():
-    """~/.dasks/client.json (or $DASKS_HOME/client.json): the connection install.sh stored; {} when there is none."""
-    home = os.environ.get("DASKS_HOME") or os.path.expanduser("~/.dasks")
+    """<dasks_home>/client.json: the connection install.sh stored; {} when there is none."""
     try:
-        with open(os.path.join(home, "client.json")) as f: j = json.load(f)
+        with open(os.path.join(DASKS_HOME_DIR, "client.json")) as f: j = json.load(f)
         return j if isinstance(j, dict) else {}
     except Exception: return {}
 CLIENT = _client()
-BOARD = (os.environ.get("DASKS_URL") or CLIENT.get("url") or "http://127.0.0.1:4747").rstrip("/")
+_EXPLICIT_BOARD = os.environ.get("DASKS_URL") or CLIENT.get("url")
+if not _EXPLICIT_BOARD and DASKS_HOME_DIR != DEFAULT_HOME_DIR:
+    sys.stderr.write(f"dask: no board URL configured in {os.path.join(DASKS_HOME_DIR, 'client.json')} (refusing to fall back to personal board http://127.0.0.1:4747)\n")
+    sys.exit(2)
+BOARD = (_EXPLICIT_BOARD or "http://127.0.0.1:4747").rstrip("/")
 # An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file).
 CA = os.environ.get("DASKS_CA_FILE") or CLIENT.get("ca") or ""
 if CA:
     import ssl
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CA))))
-STATE = os.path.join(os.environ.get("DASKS_HOME") or os.path.expanduser("~/.dasks"), "claims")
+STATE = os.path.join(DASKS_HOME_DIR, "claims")
 ID_RE = re.compile(r"^[a-z][a-z0-9]{0,23}\.t-[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 def _machine():

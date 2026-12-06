@@ -24,12 +24,17 @@ import { secretGate } from '../lib/secret-gate.ts';
 import { versionHolds } from '../lib/version-mode.ts';
 import { applyUpdate, boardDbCopy, mayUpdate, planUpdate } from '../lib/self-update.ts';
 import { codemapCache } from '../lib/codemap/map.ts';
+import { cardFingerprint, isBreakerTripped, loadBreaker, recordBreakerFailure, recordBreakerSuccess } from '../lib/circuit-breaker.ts';
+import { isHeavyCard } from '../lib/build-queue.ts';
+import { ensureNoIndex } from '../lib/worktree-hygiene.ts';
+import type { ResolvedRunnerPolicy } from '../lib/runner-config.ts';
 import { execFileSync, spawn } from 'node:child_process';
 
 const KIT = path.resolve(import.meta.dirname, '../..');
 const HOME = dasksHome();
 const STATE_DIR = path.join(HOME, 'runner');
 const STATE_FILE = path.join(STATE_DIR, 'state.json');
+const BREAKER_FILE = path.join(STATE_DIR, 'breaker.json');
 const LOCK_FILE = path.join(STATE_DIR, 'lock');
 /** Builds parked on a card alarm (src/lib/alarm-park.ts): claim kept, slot free, resumed when the alarm fires. */
 const PARKED_FILE = path.join(STATE_DIR, 'parked.json');
@@ -134,11 +139,13 @@ function which(cmd: string): string | null {
 
 // ---------- board ----------
 function flowEnvBase(cfg: RunnerConfig): FlowEnv { const { park: _p, ...env } = flowEnv(cfg); return env; }
-function flowEnv(cfg: RunnerConfig): FlowEnv {
+function flowEnv(cfg: RunnerConfig, policy?: ResolvedRunnerPolicy | null): FlowEnv {
   const machine = cfg.machine || machineName();
   const actor = `runner@${machine}`;
   const url = boardUrl();
-  return {
+  const breakerEnabled = cfg.breaker?.enabled ?? policy?.breaker.enabled ?? true;
+  const breakerThreshold = cfg.breaker?.threshold ?? policy?.breaker.threshold ?? 2;
+  const env: FlowEnv = {
     kit: KIT, runsDir: path.join(HOME, 'runs'), worktreesDir: path.join(HOME, 'worktrees'), machine, actor, boardUrl: url,
     agentEnv: { DASKS_URL: url, DASKS_MACHINE: machine },
     api: async (method, route, body, as) => {
@@ -167,6 +174,37 @@ function flowEnv(cfg: RunnerConfig): FlowEnv {
     // DASKS_RUNNER_ALARM_MS=0).
     ...(alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS) && !onceMode ? { park: (run: Parameters<NonNullable<FlowEnv['park']>>[0], result: string) => parkerFor(cfg).park(run, result) } : {}),
   };
+  env.onFailure = async (card, reason, elapsedMs) => {
+    if (!breakerEnabled) return;
+    const res = await recordBreakerFailure({
+      file: BREAKER_FILE,
+      card,
+      reason,
+      elapsedMs,
+      threshold: breakerThreshold,
+      getFingerprint: async () => {
+        const t = await env.api('GET', `/api/tasks/${card}?log=0`).catch(() => null);
+        const info = await cardInfo(env, card);
+        return cardFingerprint({
+          status: t?.status,
+          lane: t?.lane,
+          title: t?.title,
+          specText: info.hasSpec ? info.text : undefined,
+          body: info.hasSpec ? undefined : (t?.body ?? info.text),
+          touches: cardTouches(info.text),
+          spec_state: t?.spec_state,
+        });
+      },
+      postTripNote: async (note) => {
+        await env.api('POST', `/api/tasks/${card}`, { note });
+      },
+    });
+    if (res.newlyTripped) log(`${card}: circuit-breaker tripped after ${res.entry?.failures} failures (${oneLine(reason, 160)})`);
+  };
+  env.onSuccess = async (card) => {
+    await recordBreakerSuccess(BREAKER_FILE, card);
+  };
+  return env;
 }
 
 /** Runs the board fenced off (a write of theirs answered 409 stale-run): their agent is stopped and the run ends
@@ -204,12 +242,12 @@ function parkerFor(cfg: RunnerConfig) {
 }
 
 /** A card's text (its spec, else the board body) and its answer key's authors (Acceptance tests, Oracle). */
-async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; authors: string[] }> {
+async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; authors: string[]; hasSpec: boolean }> {
   try {
     const sp = await env.api('GET', `/api/tasks/${id}/spec`);
-    if (sp && typeof sp.text === 'string') return { text: sp.text, authors: [sp.section_authors?.acceptance_tests?.by, sp.section_authors?.oracle?.by].filter((x): x is string => typeof x === 'string' && !!x) };
+    if (sp && typeof sp.text === 'string') return { text: sp.text, authors: [sp.section_authors?.acceptance_tests?.by, sp.section_authors?.oracle?.by].filter((x): x is string => typeof x === 'string' && !!x), hasSpec: true };
   } catch { /* no spec */ }
-  return { text: await cardText(env, id), authors: [] };
+  return { text: await cardText(env, id), authors: [], hasSpec: false };
 }
 async function cardText(env: FlowEnv, id: string): Promise<string> {
   try { const sp = await env.api('GET', `/api/tasks/${id}/spec`); if (sp && typeof sp.text === 'string') return sp.text; } catch { /* no spec */ }
@@ -266,11 +304,25 @@ async function prFirst(cfg: RunnerConfig, cands: Candidate[], repos: Map<string,
   return prHolds(counts, cfg.pr_limit);
 }
 
+async function fetchRemotePolicy(env: FlowEnv): Promise<ResolvedRunnerPolicy | null> {
+  try {
+    const res = await env.api('GET', `/api/runner-config?host=${encodeURIComponent(env.machine)}`);
+    if (res && typeof res === 'object' && typeof res.hold_import_overlap === 'boolean') return res as ResolvedRunnerPolicy;
+  } catch {}
+  return null;
+}
+
 async function look(): Promise<void> {
   await heartbeat();
   const doc = configDoc();
   const cfg = runnerConfig(doc);
-  const env = flowEnv(cfg);
+  const baseEnv = flowEnv(cfg);
+  const remotePolicy = await fetchRemotePolicy(baseEnv);
+  const env = remotePolicy ? flowEnv(cfg, remotePolicy) : baseEnv;
+  const holdImportOverlap = cfg.hold_import_overlap ?? remotePolicy?.hold_import_overlap ?? true;
+  const splitHeavyQueue = cfg.split_heavy_queue ?? remotePolicy?.split_heavy_queue ?? false;
+  const maxHeavyParallel = cfg.max_heavy_parallel ?? remotePolicy?.max_heavy_parallel ?? 1;
+  const breakerEnabled = cfg.breaker?.enabled ?? remotePolicy?.breaker.enabled ?? true;
   await retryPending(env);
   const hold = stateHold();
   if (hold) { if (holdSaid !== hold) log(hold); holdSaid = hold; return; }
@@ -284,15 +336,37 @@ async function look(): Promise<void> {
   const queue: any[] = (await env.api('GET', '/api/ready?all=1')).ready ?? [];
   const ready = queue.filter((r) => r.spec_state === 'ready');
   const parked = await checkParks(env, new Set(queue.map((r) => String(r.id))));
+  const breakerState = breakerEnabled ? loadBreaker(BREAKER_FILE) : null;
+  const nowMs = Date.now();
   const tools = new Set<Tool>((['claude', 'codex'] as Tool[]).filter((t) => which(t)));
   const cands: Candidate[] = [];
   const titles = new Map<string, string>();
   for (const r of ready) {
     titles.set(r.id, r.title ?? '');
     const eligible = (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal);
-    const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [] };
-    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches: eligible ? cardTouches(info.text) : [],
-      ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}) });
+    const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [], hasSpec: false };
+    const touches = eligible ? cardTouches(info.text) : [];
+    let breakerWhy: string | undefined;
+    if (eligible && breakerState) {
+      const entry = breakerState.entries[r.id];
+      if (entry?.tripped) {
+        const fp = cardFingerprint({
+          status: r.status ?? 'todo',
+          lane: r.lane,
+          title: r.title,
+          specText: info.hasSpec ? info.text : undefined,
+          body: info.hasSpec ? undefined : info.text,
+          touches,
+          spec_state: r.spec_state,
+        });
+        if (isBreakerTripped(entry, fp, nowMs)) {
+          breakerWhy = `circuit-breaker: parked after ${entry.failures} failed runs (${entry.last_reason}); edit card or spec to re-arm`;
+        }
+      }
+    }
+    const heavy = eligible ? isHeavyCard({ touches, text: info.text }) : false;
+    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches,
+      ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}), ...(breakerWhy ? { breaker: breakerWhy } : {}), ...(heavy ? { heavy: true } : {}) });
   }
   const specQueue = cfg.spec ? queue.filter((r) => (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal)) : [];
   const held = await prFirst(cfg, [...cands, ...specQueue.map((r) => ({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, touches: [] }))], repos);
@@ -301,13 +375,17 @@ async function look(): Promise<void> {
   const state = loadState();
   const now = new Date();
   for (const [tool, until] of Object.entries(state.backoff)) if (until && Date.parse(until) <= now.getTime()) delete state.backoff[tool as Tool];
-  const running = Object.entries(state.running).map(([card, r]) => ({ card, tool: r.tool, repo: r.repo, touches: r.touches }));
+  const running = Object.entries(state.running).map(([card, r]) => ({ card, tool: r.tool, repo: r.repo, touches: r.touches, ...(r.heavy ? { heavy: true } : {}) }));
   // A red main's fix card still waiting for its spec takes the next free slot: no other build starts this look.
   const fixSpecWaits = cfg.spec && queue.some((r) => isMainFix(r) && (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal));
   if (fixSpecWaits !== fixSpecSaid) { if (fixSpecWaits) log('a red main\'s fix card waits for its spec: only fix cards start until it has one'); fixSpecSaid = fixSpecWaits; }
   // A card parked here on its alarm is never started again as a new run (it would take over its worktree).
   const alarmParked = parkedCards(PARKED_FILE);
-  const { picked, skipped } = pickCards({ ready: (fixSpecWaits ? cands.filter((c) => c.main_fix) : cands).filter((c) => !alarmParked.has(c.id)), running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine });
+  const { picked, skipped } = pickCards({
+    ready: (fixSpecWaits ? cands.filter((c) => c.main_fix) : cands).filter((c) => !alarmParked.has(c.id)),
+    running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine,
+    codemap: (repo) => codemap.view(repo), holdImportOverlap, splitHeavyQueue, maxHeavyParallel,
+  });
   for (const s of skipped) if (lastSkip.get(s.card) !== s.why) { lastSkip.set(s.card, s.why); log(`${s.card}: skipped: ${s.why}`); }
   let started = 0;
   for (const p of picked) {
@@ -472,6 +550,7 @@ async function main(): Promise<void> {
   if (unknown.length) { console.error(`dasks-runner: unknown option ${unknown[0]} (--once, --status, --help)`); process.exit(2); }
   runnerConfig(configDoc());   // a bad config stops here, before the lock
   takeLock();
+  ensureNoIndex([STATE_DIR, path.join(HOME, 'worktrees'), path.join(HOME, 'runs')]);
   process.on('exit', dropLock);
   let wake: (() => void) | null = null;
   const onSignal = (sig: string) => {

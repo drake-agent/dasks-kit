@@ -29,6 +29,7 @@ import { cleanProfileInput } from './profile.ts';
 import { launchGateOf, versionTarget } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import * as sqliteStore from './board-sqlite.ts';
+import { isHumanActor, isTeamMode } from './team.ts';
 
 export class HttpError extends Error {
   status: number;
@@ -763,8 +764,8 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       throw new HttpError(409, 'only the retry cap moves a card to the failed-terminal lane', { rule: 'retry-cap' });
     // A capped card can still be closed: anyone may cancel it, and the user may mark it done. It leaves the terminal lane.
     // In gates: warn any actor may also mark it done, logged like other gate warnings.
-    const warnDone = cur.lane === 'failed-terminal' && fields.status === 'done' && actor !== 'user' && loadConfig(root).gates !== 'enforce';
-    const closesCapped = cur.lane === 'failed-terminal' && !opts.claim && isClosedStatus(fields.status) && (fields.status === 'cancelled' || actor === 'user' || warnDone);
+    const warnDone = cur.lane === 'failed-terminal' && fields.status === 'done' && !isHumanActor(actor) && loadConfig(root).gates !== 'enforce';
+    const closesCapped = cur.lane === 'failed-terminal' && !opts.claim && isClosedStatus(fields.status) && (fields.status === 'cancelled' || isHumanActor(actor) || warnDone);
     if (closesCapped) fields.lane = 'none';
     if (closesCapped && warnDone) gate(root, id, actor, opts.warnings, () => { throw new HttpError(409, `transition ${cur.status} -> done: retry cap reached (failed-terminal); only the user may close it as done`, { rule: 'transition', from: cur.status, to: 'done' }); });
     if (!opts.resetAttempts && !closesCapped && (opts.claim?.op === 'claim' || fields.status === 'doing' && cur.status !== 'doing' || cur.lane === 'failed-terminal' && (opts.claim || fields.status !== undefined && fields.status !== cur.status || fields.lane !== undefined && fields.lane !== cur.lane))) assertRetryAllowed(root, cur);
@@ -823,7 +824,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       // Spec rules first: neither force nor an expired lease gets past a Spec block or the answer key's author.
       assertClaimAllowed(root, cur, who, actor);
       // A claim for someone else counts both names (the human's own session is not a name in a history).
-      const delegated = who !== actor && actor !== 'user';
+      const delegated = who !== actor && !isHumanActor(actor);
       if (delegated) assertClaimAllowed(root, cur, actor, actor);
       claimHistory = historyAfterClaim(root, cur, who, delegated ? actor : undefined);
       if (!opts.claim.force && !staleClaim) {
@@ -934,7 +935,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       for (const k of I18N_ONLY) if (fields[k] === undefined && (next as any)[k]) { (next as any)[k] = ''; (next as any).__present = [...(next as any).__present, k]; }
     if (next.status !== cur.status || fields.pr !== undefined || fields.result !== undefined)
       // The user's own Done/Approve/checkbox on the board is the evidence; every other actor needs a PR, log or RESULT.md.
-      gate(root, id, actor, opts.warnings, () => assertTransition(cur.status, next, { reopen: opts.reopen, forcedClaim: opts.claim?.op === 'claim' && opts.claim.force, humanDone: actor === 'user' }));
+      gate(root, id, actor, opts.warnings, () => assertTransition(cur.status, next, { reopen: opts.reopen, forcedClaim: opts.claim?.op === 'claim' && opts.claim.force, humanDone: isHumanActor(actor) }));
     // After every field and body change: the gate judges the card as this write would leave it.
     if (opts.statusGate && next.status !== cur.status) opts.statusGate(cur, next);
     // Notes that would push the file past the limit move to the notes archive, so status, claim, result and note writes
@@ -978,7 +979,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
 /** Set the user's push (opts.push), or drop one that no longer holds: the card left todo, was claimed, or moved lane. */
 function applyPush(cur: Task, next: Task, actor: string, opts: UpdateOpts): void {
   if (opts.push) {
-    if (actor !== 'user') throw new HttpError(403, 'only the user can push a card to the front of its lane');
+    if (!isHumanActor(actor)) throw new HttpError(403, 'only the user can push a card to the front of its lane');
     if (next.status !== 'todo' || next.claimed_by || !next.lane || next.lane === 'none')
       throw new HttpError(409, 'push needs a todo, unclaimed card on a lane', { rule: 'push', status: next.status, lane: next.lane });
     next.pushed = formatPush({ at: isoLocal(opts.now), by: actor, lane: next.lane });
@@ -1054,7 +1055,7 @@ export const userNoteCount = (body: string) => userLines(body).length;
 /** A writer other than the human may keep or drop "user:" lines but never add one or change its text (each line of the
  *  result must already be in the card, as often as it is used). */
 function assertNoForgedUserNote(actor: string, before: string, after: string): void {
-  if (actor === 'user') return;
+  if (isHumanActor(actor)) return;
   const had = new Map<string, number>();
   for (const l of userLines(before)) had.set(l, (had.get(l) ?? 0) + 1);
   for (const l of userLines(after)) {
@@ -1243,7 +1244,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
       pr: str(input.pr), pr_summary: str(input.pr_summary), result: str(input.result), needs_user: str(input.needs_user),
       approvals: str(input.approvals) || 'none', created: ts, updated: ts,
       title_ko: cleanTitle(str(input.title_ko), 'title_ko'), title_en: cleanTitle(str(input.title_en), 'title_en'), idea: copts.idea ?? '', depends_on: normDeps(input.depends_on), secrets: normDeps(input.secrets), project,
-      started_by: str(input.started_by) || (actor === 'user' ? 'user' : 'bot'),
+      started_by: str(input.started_by) || (isHumanActor(actor) ? 'user' : 'bot'),
       body: typeof input.body === 'string' ? input.body : '',
       file: taskRelPath(id),
     };
@@ -1252,7 +1253,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
     if (t.status === 'blocked-on-user' && !t.needs_user.trim() && copts.context?.do) t.needs_user = copts.context.do;
     t.version = '1';
     t.__present = [...TASK_ALL_FIELDS];
-    gate(root, id, actor, copts.warnings, () => assertTransition(null, t, { humanDone: actor === 'user' }));
+    gate(root, id, actor, copts.warnings, () => assertTransition(null, t, { humanDone: isHumanActor(actor) }));
     assertNoForgedUserNote(actor, '', t.body);
     validateOrThrow(t, root);
     if (copts.context || !contextExempt(actor, copts.exempt)) {
@@ -1263,7 +1264,8 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
     // limit (the create becomes an idea). Exempt actors and idea promotion (a deliberate create) skip both. The limit
     // counts todo cards, so it holds only a create that lands in todo (a card filed straight into review is written).
     const ik = copts.intake;
-    if (ik && !copts.idea && !copts.extraFiles && !ik.exempt_actors.includes(actor)) {
+    const exemptHuman = ik?.exempt_actors.includes('user') && isHumanActor(actor);
+    if (ik && !copts.idea && !copts.extraFiles && !ik.exempt_actors.includes(actor) && !exemptHuman) {
       const mine = goalTasks(root, goal);
       if (ik.dup_check && !copts.force) {
         const dup = nearDuplicate(mine, goal, title);
@@ -1397,6 +1399,22 @@ export function updateNode(root: string, id: string, patch: Record<string, unkno
     }
     if (was && nopts.onMilestone) nopts.onMilestone({ status: String(was.status ?? ''), done_criteria: Array.isArray(was.done_criteria) ? was.done_criteria : [] },
       { status: strOf('status'), done_criteria: Array.isArray(o.done_criteria) ? o.done_criteria : [] }, Object.hasOwn(patch, 'done_criteria'));
+    // Team mode: editing any approval-scoped field (`title`, `why`, `repo`) on a goal bumps version and demotes
+    // an `official` project back to `proposed` so the Owner can re-approve the updated scope cleanly.
+    if (kind === 'goal' && isTeamMode()) {
+      const approvalScopedChanged = changed.some((c) => c === 'title' || c === 'why' || c === 'repo');
+      if (approvalScopedChanged) {
+        const curVer = Number(target.get('version') ?? 1);
+        target.set('version', (Number.isInteger(curVer) && curVer >= 1 ? curVer : 1) + 1);
+        if (String(target.get('lifecycle') ?? 'official') === 'official') {
+          target.set('lifecycle', 'proposed');
+          target.delete('approved_by');
+          target.delete('approved_at');
+          target.delete('approval_id');
+          changed.push('lifecycle -> proposed (scope changed)');
+        }
+      }
+    }
     const content = doc.toString({ lineWidth: 0 });
     // Nothing really changed (same values sent again): no empty commit.
     if (!changed.length || content === boardFiles.readFileSync(abs, 'utf8')) return;

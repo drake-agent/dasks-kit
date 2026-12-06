@@ -172,6 +172,15 @@ export function loadBoard(root: string, withTasks = true): Board {
       goals.push({
         id: str(g?.id), parent: str(g?.parent), title: str(g?.title), ...i18nTitles(g), why: str(g?.why), owner: str(g?.owner),
         ...(g?.repo ? { repo: str(g.repo) } : {}),
+        ...(g?.lifecycle ? { lifecycle: str(g.lifecycle) as any } : {}),
+        ...(g?.proposed_by ? { proposed_by: str(g.proposed_by) } : {}),
+        ...(g?.proposed_at ? { proposed_at: str(g.proposed_at) } : {}),
+        ...(g?.approved_by ? { approved_by: str(g.approved_by) } : {}),
+        ...(g?.approved_at ? { approved_at: str(g.approved_at) } : {}),
+        ...(g?.approval_id ? { approval_id: str(g.approval_id) } : {}),
+        ...(g?.archive_reason ? { archive_reason: str(g.archive_reason) } : {}),
+        ...(g?.slack_channel ? { slack_channel: str(g.slack_channel) } : {}),
+        ...(Number.isInteger(g?.version) ? { version: Number(g.version) } : {}),
         ...(g?.version_target ? { version_target: str(g.version_target) } : {}),
         ...(g?.profile != null ? { profile: g.profile } : {}),
         milestones: Array.isArray(g?.milestones)

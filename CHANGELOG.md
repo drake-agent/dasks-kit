@@ -1,5 +1,70 @@
 # Changelog
 
+## 1.4.1 — 2026-12-06
+
+**One-Paste Agent Connect (Team Mode)**
+
+- Zero-install agent onboarding (`src/lib/agent-connect.ts`, `POST /api/team/tokens`): minting an agent token returns a
+  ready-to-paste `connect_prompt` with `DASKS_URL`, `DASKS_TOKEN`, `DASKS_ACTOR`, scoped `/api/start` + `/api/wait`
+  commands, expiry date, and a prompt-injection boundary.
+- Live `Listening` status & scoped long-poll (`GET /api/wait`, `GET /api/events`, `GET /api/team/tokens`): tracks active
+  agent listeners per token with per-token (`8`, HTTP `429`) and total agent (`64`, HTTP `503`) connection caps, live
+  token expiry timers, and strict project/card scope isolation across `/api/wait`, `/api/ready`, and `/api/start`.
+- Instant disconnect on revoke (`POST /api/team/tokens/:id/revoke` and delegate cleanup paths): revoking a token
+  immediately terminates every active `/api/wait` (`401 revoked`) and `/api/events` (`event: revoked`) connection.
+- Team UI (`public/app.js`, `public/i18n.js`, `public/style.css`): project scope & expiry selector (default 7 days),
+  primary **Copy prompt** CTA with collapsible preview, live green **Listening** badge, and **Disconnect** / **Revoke**
+  action in EN and KO.
+
+## 1.4.0 — 2026-12-06
+
+**Team Mode (opt-in, personal mode 100% unchanged, zero new runtime dependencies)**
+
+- Dual-board isolation (`src/lib/connection.mjs`, `bin/dask`, `src/lib/auth.ts`): `DASKS_PROFILE` and upward `.dasks-board`
+  repo markers keep personal (`~/.dasks`) and team (`~/.dasks-team`) servers, secrets, and clients strictly separated.
+- Multi-human principals & Tailscale Unix proxy (`src/lib/team.ts`, `src/lib/auth.ts`, `src/server.ts`): dedicated `0600`
+  Unix domain socket boundary for `tailscale serve` (never trusts `Tailscale-User-Login` on loopback TCP; blocks Funnel
+  and cross-origin writes; enforces pinned `Origin` + CSRF).
+- BYO-Agent self-service tokens (`src/lib/team-tokens.ts`, `/api/team/tokens*`): SQLite WAL per-member tokens
+  (`<root>/run/team-tokens.db`, mode `0600`) formatted as `claude--alex` internally and **`claude via alex`** in UI and
+  Slack; agent tokens can never approve projects or impersonate humans.
+- Project proposal & Owner approval gate (`src/lib/projects.ts`, `src/lib/team-approvals.ts`, `/api/projects*`): anyone
+  proposes (`lifecycle: "proposed"`) and prototypes locally immediately; an Owner approves (`official`) in an HMAC-chained
+  team ledger (`data/decisions/approvals.jsonl`) to unlock shared team resources.
+- Collision radar, structured evidence & guardrail promotion (`src/lib/claim-guard.ts`, `src/lib/evidence.ts`,
+  `src/lib/lessons.ts`): `GET /api/collisions`, `POST/GET /api/tasks/:id/evidence` with secret checks and `lease_id`
+  fencing, Owner-only lease force-release, and `POST /api/lessons/:app/:id/promote-guardrail`.
+- Zero-dependency Slack integration (`src/lib/sync-store.ts`, `src/lib/slack.ts`, `/api/slack/*`, `/webhooks/slack`):
+  Stage 1 signal-only outbound alerts + Stage 2 Socket Mode & HMAC-verified Events API with explicit channel consent
+  (`/dask sync accept|stop`, Slack Connect refusal), Inbox/Outbox/Receipt echo suppression, 5-retry backoff, Owner button
+  approval, and full secret redaction.
+- Phase 2 Cloud Delegate adapters (`src/lib/delegate.ts`, `POST /api/tasks/:id/delegate`, `POST /api/delegates/:id/callback`,
+  `POST /api/delegates/:id/cancel`): opt-in signed webhook or admin-configured command runners restricted to `official`
+  projects and human requesters, with single-use card-scoped tokens, `lease_id` fencing, SSRF guards, concurrency/daily
+  quotas, and instant token revocation on completion or cancellation.
+- Team Workspace UI (`public/app.js`, `public/i18n.js`, `public/style.css`): collision radar banner, Owner 1-tap project
+  approval strip, inline Propose Project / Agent Tokens / Slack Sync tools, card Evidence viewer, and Cloud Delegate controls.
+
+**Reliability & Throughput**
+
+- Repeat-failure circuit breaker (`src/lib/circuit-breaker.ts`): tracks consecutive counted build failures per card keyed
+  on a stable content fingerprint (spec text or runner-note-stripped body). After `threshold` consecutive failures on
+  unchanged text, parks the card locally until the card or spec changes (with a 2-hour cooldown for cancel-guard stops
+  and automatic exclusion of transient/rate-limit/infra stops).
+- Hardened overlap gate & 1-hop import holds (`src/lib/overlap-gate.ts`, `src/lib/codemap/overlap.ts`): exact glob and
+  framework dynamic-route (`app/[id]/page.tsx`, `app/[team-id]/page.tsx`) matching for open-PR overlap checks, plus
+  intra-batch 1-hop import holds in `pickCards` that defer conflicting cards without wasting slots.
+- Unified SQLite runtime leases (`src/lib/leases-store.ts`, `GET /api/leases`, `POST /api/leases/{acquire,renew,release}`):
+  WAL-backed runtime leases in `run/leases.db` with UUID `lease_id` fencing tokens, per-kind TTL caps, global and
+  per-holder cardinality caps, lazy DB creation on idle boards, and mandatory token/session authentication on writes.
+- Proven review findings (`src/lib/proven-findings.ts`, `POST /api/tasks/:id/review-runs`): optional structured
+  `findings[]` payload with strict validation, prototype-safe proof-rate summaries, and configurable `proven_review_mode`
+  (`shadow` | `enforce`).
+- Split heavy/light build queue (`src/lib/build-queue.ts`): optional `split_heavy_queue` caps heavy native/UI/`needs:`
+  builds (`max_heavy_parallel`, default 1) so light cards backfill remaining slots.
+- Runner configuration endpoint (`GET /api/runner-config[?host=<machine>]`, `src/lib/runner-config.ts`) and symlink-safe
+  Spotlight exclusion (`ensureNoIndex`, `src/lib/worktree-hygiene.ts`) for runner worktrees and run directories.
+
 ## 1.3.0 — 2026-12-04
 
 **Stability**

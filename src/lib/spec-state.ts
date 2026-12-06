@@ -16,6 +16,7 @@ import { currentSpecVersion, isoNow, readSpecUnlocked, sectionOf, SECTIONS, spec
 import { cardDeps, cardRepo, cardSize, cardTouches, field } from './card-fields.ts';
 import { sameExceptAutoOk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
+import { isHumanActor } from './team.ts';
 
 // ---------- families ----------
 
@@ -255,7 +256,7 @@ export function historyAfterClaim(root: string, t: Task, who: string, actor?: st
 // ---------- claims ----------
 /** Refuse a claim on a blocked card (but for the user) or by an author of the current Acceptance / Oracle. */
 export function assertClaimAllowed(root: string, t: Task, who: string, actor: string): void {
-  if (isBlocked(t) && actor !== 'user') throw new HttpError(409, `${t.id} is blocked for Spec: ${t.block_note || 'no note'} (blocked by ${t.blocked_by || '?'})`, { rule: 'spec-blocked', blocked_by: t.blocked_by ?? '', block_note: t.block_note ?? '' });
+  if (isBlocked(t) && !isHumanActor(actor)) throw new HttpError(409, `${t.id} is blocked for Spec: ${t.block_note || 'no note'} (blocked by ${t.blocked_by || '?'})`, { rule: 'spec-blocked', blocked_by: t.blocked_by ?? '', block_note: t.block_note ?? '' });
   const sp = currentSpec(root, t.id);
   const a = sp?.section_authors;
   // By tool identity: a session's draft (human-claude-s1@box) bars the same harness on that machine (claude@box) too.
@@ -402,7 +403,7 @@ export function unblockSpec(root: string, id: string, body: Record<string, unkno
     const sv = currentSpecVersion(root, id);
     assertVersions(t, sv, body);
     if (!isBlocked(t)) throw new HttpError(409, `${id} is not blocked`, { rule: 'spec-unblock' });
-    if (actor !== 'user') {
+    if (!isHumanActor(actor)) {
       const base = Number(t.blocked_spec_version ?? 0);
       if (inHistory(root, id, actor)) throw new HttpError(403, `${actor} has claimed ${id}: an implementer can't lift its Spec block`, { rule: 'spec-unblock' });
       if (sv <= base) throw new HttpError(409, `no newer spec version than the block's (v${base}): write the fix first`, { rule: 'spec-unblock', blocked_spec_version: base, current_spec_version: sv });

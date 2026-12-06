@@ -40,6 +40,7 @@ Key operational facts:
 - [Card Runner](docs/runner.md): Build/review/fix pipeline, recovery records, WIP branch saving, rethink cards, code map import warnings, live window redaction, settings, and self-updates.
 - [Captain](docs/captain.md): Captain lease API, `dasks-captain-watch`, `dask captain-merge`, `risk-paths.txt`, hands-off mode, and captain chat.
 - [Fleet](docs/fleet.md): Multi-Mac network mode, TLS certificates, machine tokens, `~/.dasks/runner.json`, and heartbeats.
+- [Team Mode & Slack Sync](docs/team.md): Multi-human Tailnet board, BYO-Agent tokens, Owner-approved projects, collision radar, structured evidence, Slack sync, and Cloud Delegate adapters.
 - [Auth](docs/auth.md): Passphrase login, `user` vs `system` token stores, `auth.mode`, and threat boundaries.
 - [Secrets (`dasks-secret`)](docs/secrets.md): Keychain commands, label rules, refused commands, audit log, and threat model.
 - [Versions](docs/versions.md): `version_target`, `launch_gate`, `version_gate`, and automated version judge cards.

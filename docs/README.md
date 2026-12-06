@@ -37,6 +37,7 @@ Dasks is a local task board for macOS that you and your coding agents (Claude Co
 - [Card Runner Reference](runner.md): Execution pipeline, recovery records, WIP saving, rethink cards, code maps, live window redaction, settings, and runner self-updates.
 - [Captain Reference](captain.md): Captain lease API, `dasks-captain-watch` event lines, `dask captain-merge` checks, `risk-paths.txt`, hands-off mode, and captain chat.
 - [Fleet Reference](fleet.md): Network listen mode, TLS certificates and `--ca-file`, machine tokens, `~/.dasks/runner.json`, and heartbeats.
+- [Team Mode & Slack Sync](team.md): Multi-human Tailnet board, BYO-Agent tokens, Owner-approved projects, collision radar, structured evidence, Slack sync, and Cloud Delegate adapters.
 - [Auth & Token Reference](auth.md): Board login passphrase, `user` vs `system` token stores, `auth.mode` settings, and threat boundaries.
 - [Secrets Reference (`dasks-secret`)](secrets.md): Commands, label naming rules, refused commands, audit log format, and Keychain details.
 - [Versions Reference](versions.md): `version_target`, `launch_gate`, `version_gate`, and automated version judge cards.

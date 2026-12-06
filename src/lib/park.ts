@@ -16,6 +16,7 @@ const FLOOR = /승인|approv|삭제|지우|delete|결제|billing|비용|요금|�
 /** Infra-shaped notes: the job could not run, not a question for anyone. */
 const INFRA = /재실행|다시 실행|re-?run|rerun|누락|missing|not found|없어서|찾을 수 없|no such file|refs?\/|refs 없|설치 실패|설치 오류|install(?:ation)? fail|pip install|npm (?:ci|install) fail|claim|클레임|\bssh\b|publickey|unreachable|연결 실패|timed? ?out|타임아웃|disk full|디스크|no space left|fetch failed|network/i;
 
+import { isHumanActor } from './team.ts';
 export type ParkRoute = 'park' | 'retry' | 'rework';
 
 export const floorShaped = (text: string): boolean => FLOOR.test(text);
@@ -40,7 +41,7 @@ export function parkNote(route: Exclude<ParkRoute, 'park'>, text: string): strin
  *  on POST /api/tasks/<id>), so anything that is not a floor matter goes to the owner; any other writer is turned only when the wait
  *  is infra-shaped. The card goes to todo in the spec-rework lane (out of the ready queue) for its owner. */
 export function unpark(text: string, o: { actor: string; hasAsk: boolean; sweep: boolean; owner: string }): { fields: Record<string, string>; note: string } | null {
-  if (o.actor === 'user' || o.hasAsk) return null;
+  if (isHumanActor(o.actor) || o.hasAsk) return null;
   const route = parkRoute(text, false);
   if (route === 'park' || !o.sweep && route !== 'retry') return null;
   const note = route === 'retry' ? `not parked on the user, sent back to the card's owner: this looks like an infra problem (${text.replace(/\s+/g, ' ').trim().slice(0, 300)})` : parkNote(route, text);

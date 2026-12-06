@@ -7,6 +7,7 @@ import path from 'node:path';
 import { ACTOR_RE, isFamily, GOAL_ID_RE, LANE_RE, setProjects } from './schema.ts';
 import { dasksHome } from './connection.mjs';
 import { backupConfigErrors, DEFAULT_BACKUP, type BackupConfig } from './backup.ts';
+import { DEFAULT_DELEGATES, DEFAULT_SLACK, DEFAULT_TEAM, setTeamConfig, teamConfigErrors, type TeamConfig } from './team.ts';
 
 export interface StuckConfig {
   doing_hours: number;
@@ -88,6 +89,9 @@ export interface Config {
   /** Milestone done criteria (src/lib/milestones.ts): "warn" (default) flags weak criteria in the milestones view and in
    *  the reply of a milestone write; "enforce" refuses a milestone write whose criteria are not checkable (400). */
   milestones: MilestonesConfig;
+  /** Team mode (src/lib/team.ts): personal (default) keeps one human "user"; team enables multi-human Tailscale/token
+   *  identities, Owner-approved projects, and Slack integration, and requires store.mode = "sqlite". */
+  team: TeamConfig;
 }
 
 export interface AlarmsConfig { grace_minutes: number }
@@ -175,6 +179,7 @@ export const DEFAULT_CONFIG: Config = {
   alarms: DEFAULT_ALARMS,
   stage: DEFAULT_STAGE,
   milestones: DEFAULT_MILESTONES,
+  team: DEFAULT_TEAM,
 };
 
 export function expandHome(p: string): string {
@@ -210,11 +215,25 @@ export function loadConfig(root: string): Config {
     alarms: { ...DEFAULT_ALARMS, ...(user.alarms ?? {}) },
     stage: { ...DEFAULT_STAGE, ...(user.stage ?? {}) },
     milestones: { ...DEFAULT_MILESTONES, ...(user.milestones ?? {}) },
+    team: {
+      ...DEFAULT_TEAM,
+      ...(user.team ?? {}),
+      slack: { ...DEFAULT_SLACK, ...(user.team?.slack ?? {}) },
+      delegates: {
+        ...DEFAULT_DELEGATES,
+        ...(user.team?.delegates ?? {}),
+        providers: { ...(user.team?.delegates?.providers ?? {}) },
+      },
+    },
   };
+  if (cfg.team.mode === 'team' && user.store?.mode === undefined) {
+    cfg.store.mode = 'sqlite';
+  }
   for (const e of backupConfigErrors(user.backup)) throw new Error(`config: ${e}`);
   validateConfig(cfg);
   // The projects' owners decide who owns a card that names none (schema.ts cardOwner); config lanes are valid lanes.
   setProjects(cfg.projects, cfg.lanes);
+  setTeamConfig(cfg.team);
   if (process.env.DASKS_GATES) cfg.gates = process.env.DASKS_GATES as Config['gates'];
   if (cfg.gates !== 'warn' && cfg.gates !== 'enforce') throw new Error('config: gates must be "warn" or "enforce" (also DASKS_GATES)');
   if (process.env.DASKS_ASK_RULE) cfg.ask_rule = process.env.DASKS_ASK_RULE as Config['ask_rule'];
@@ -226,6 +245,10 @@ export function loadConfig(root: string): Config {
 }
 
 function validateConfig(cfg: Config): void {
+  for (const e of teamConfigErrors(cfg.team)) throw new Error(`config: ${e}`);
+  if (cfg.team.mode === 'team' && cfg.store.mode !== 'sqlite') {
+    throw new Error('config: team.mode "team" requires store.mode "sqlite"');
+  }
   if (cfg.store.mode !== 'git' && cfg.store.mode !== 'sqlite') throw new Error('config: store.mode must be "git" or "sqlite"');
   if (typeof cfg.store.sqlite_path !== 'string') throw new Error('config: store.sqlite_path must be a file path ("" = the default)');
   for (const k of ['doing_hours', 'review_hours', 'ready_idle_hours', 'missing_hours', 'top_n'] as const)

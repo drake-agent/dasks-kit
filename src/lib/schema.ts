@@ -216,6 +216,9 @@ export interface Milestone {
   status: string;
 }
 
+export const PROJECT_LIFECYCLES = ['proposed', 'official', 'archived'] as const;
+export type ProjectLifecycle = typeof PROJECT_LIFECYCLES[number];
+
 export interface Goal {
   id: string;
   parent: string;
@@ -226,6 +229,18 @@ export interface Goal {
   owner: string;
   /** GitHub repo URL (https://github.com/owner/name), shown on the project page and in the CLI and MCP. */
   repo?: string;
+  /** Team mode project approval lifecycle: proposed (anyone) -> official (Owner of Dasks approved) -> archived. */
+  lifecycle?: ProjectLifecycle;
+  proposed_by?: string;
+  proposed_at?: string;
+  approved_by?: string;
+  approved_at?: string;
+  approval_id?: string;
+  archive_reason?: string;
+  /** Official project Slack channel ID or name for team notifications/sync. */
+  slack_channel?: string;
+  /** Monotonic integer version for optimistic concurrency on project lifecycle transitions. */
+  version?: number;
   /** What the project can do today and what it lacks (lib/profile.ts). Raw as read; `dasks check` validates it. */
   profile?: Profile;
   /** The milestone this goal builds now (docs/versions.md); unset = no version mode. */

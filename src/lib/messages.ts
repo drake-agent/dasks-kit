@@ -9,6 +9,7 @@ import { HttpError } from './write.ts';
 import { ACTOR_RE } from './schema.ts';
 import { redact } from './redact.ts';
 import { hasKeyShape } from './secret-shapes.ts';
+import { isHumanActor } from './team.ts';
 
 export const KINDS = ['question', 'answer', 'fyi', 'blocked-on', 'heads-up'] as const;
 export const ROLES = ['spec', 'owner', 'impl', 'review', 'human'] as const;
@@ -217,7 +218,7 @@ export function participants(card: string, t: { claimed_by?: string; claimed_at?
 const rank = (s: string) => ['known', 'idle', 'working', 'waiting'].indexOf(s);
 /** The role of a message writer the card itself does not name (claim, owner, spec writer come first). */
 function roleOf(actor: string): string {
-  if (actor === 'user' || actor.startsWith('human') || /^(claude-code|codex)@/.test(actor)) return 'human';
+  if (isHumanActor(actor) || actor.startsWith('human') || /^(claude-code|codex)@/.test(actor)) return 'human';
   if (actor.startsWith('runner@')) return 'impl';
   return 'other';
 }

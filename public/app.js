@@ -142,8 +142,14 @@ const prioLegend = (items) => {
   const used = Object.keys(PRIO).filter((p) => items.some((x) => (PRIO[x.priority] ? x.priority : 'p3') === p));
   return used.length ? `<p class="prio-legend">${used.map((p) => `<span>${prioIcon(p)}${esc(t(`prio.${PRIO[p][0]}`))}</span>`).join('')}</p>` : '';
 };
+/** Render internal agent ID `claude--alex` as "claude via alex" in UI chips and panels. */
+const actorLabel = (a) => {
+  const s = String(a || '');
+  const i = s.indexOf('--');
+  return i > 0 ? `${s.slice(0, i)} via ${s.slice(i + 2)}` : s;
+};
 const claimChip = (x) => (x.claimed_by && x.status !== 'done' && x.status !== 'cancelled'
-  ? `<span class="chip claim" title="${esc(x.claimed_by)} · ${esc((x.claimed_at || '').slice(0, 16).replace('T', ' '))}">● ${esc(x.claimed_by)}${x.claimed_at ? ` · ${ago(x.claimed_at)}` : ''}</span>` : '');
+  ? `<span class="chip claim" title="${esc(actorLabel(x.claimed_by))} · ${esc((x.claimed_at || '').slice(0, 16).replace('T', ' '))}">● ${esc(actorLabel(x.claimed_by))}${x.claimed_at ? ` · ${ago(x.claimed_at)}` : ''}</span>` : '');
 const stamp = (iso) => esc(String(iso || '').slice(0, 16).replace('T', ' '));
 function ago(iso) {
   const ms = Date.now() - Date.parse(iso);
@@ -169,7 +175,8 @@ async function csrfToken() {
   return CSRF;
 }
 async function api(path, body, retried = false) {
-  const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': await csrfToken() }, body: JSON.stringify(body) };
+  const actorHdr = AUTH.teamMode && AUTH.member ? AUTH.member : 'user';
+  const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actorHdr, 'X-Dasks-CSRF': await csrfToken() }, body: JSON.stringify(body) };
   const r = await fetch(path, opts);
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json() : await r.text();
@@ -183,12 +190,12 @@ async function api(path, body, retried = false) {
 // ---------- header login button ----------
 // The board asks for the passphrase when something is first changed; the header button lets the human log in (or out)
 // up front. Its state comes from GET /api/session (cookie only; 401 = not logged in).
-let AUTH = { known: false, in: false, until: '' };
+let AUTH = { known: false, in: false, until: '', member: '', role: '', teamMode: false };
 async function refreshAuth() {
   try {
     const r = await fetch('/api/session', { credentials: 'same-origin' });
     const d = await r.json().catch(() => ({}));
-    AUTH = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '' };
+    AUTH = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '', member: d.member || '', role: d.role || '', teamMode: d.team_mode === true };
     if (AUTH.in && d.csrf) CSRF = d.csrf;
   } catch { AUTH = { ...AUTH, known: false }; }
   renderAuth();
@@ -237,7 +244,7 @@ function login() {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: form.passphrase.value }) });
         data = await r.json().catch(() => ({}));
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok) { CSRF = data.csrf || ''; AUTH = { known: true, in: true, until: data.expires_at || '' }; renderAuth(); return done(true); }
+      if (r.ok) { CSRF = data.csrf || ''; AUTH = { known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', teamMode: !!data.team_mode }; renderAuth(); return done(true); }
       err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : (data.error || t('login.failed'));
       err.hidden = false; form.passphrase.value = ''; form.passphrase.focus();
     });
@@ -457,8 +464,116 @@ const hasOpenUserPr = (x) => {
   if (/\b\[draft\]|\bdraft\s+pr\b/i.test(blob)) return false;
   return true;
 };
-const isTurn = (x) => x.status === 'blocked-on-user'
-  || (x.status === 'review' && hasOpenUserPr(x) && waitsOnUser(x));
+const isTurn = (x) => (x.status === 'blocked-on-user'
+  || (x.status === 'review' && hasOpenUserPr(x) && waitsOnUser(x)))
+  && !(typeof S !== 'undefined' && S.data && S.data.team_mode && AUTH.in && AUTH.member && AUTH.member !== 'user' && x.owner && x.owner !== AUTH.member && x.next_owner !== AUTH.member);
+
+/** Inline Team workspace tool panel (Propose project, Agent tokens, Slack channel sync). */
+function teamToolPanelHtml() {
+  if (!S.teamTool) return '';
+  const closeBtn = `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-tool" data-key="">${esc(t('team.close'))}</button>`;
+  if (S.teamTool === 'propose') {
+    return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.propose.title'))}</h3>${closeBtn}</div>
+      <form class="team-tool-form" data-form="team-propose">
+        <div class="grid2">
+          <label>${esc(t('team.propose.id'))}<input class="ds-input" name="id" pattern="[a-z][a-z0-9]{0,23}" placeholder="${esc(t('team.propose.id_ph'))}" required></label>
+          <label>${esc(t('team.propose.name'))}<input class="ds-input" name="title" placeholder="${esc(t('team.propose.name_ph'))}" required></label>
+        </div>
+        <label>${esc(t('team.propose.why'))}<input class="ds-input" name="why" required></label>
+        <label>${esc(t('team.propose.repo'))}<input class="ds-input" name="repo" type="url" placeholder="${esc(t('team.propose.repo_ph'))}"></label>
+        <div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.propose.submit'))}</button></div>
+      </form></section>`;
+  }
+  if (S.teamTool === 'tokens') {
+    if (!AUTH.in) {
+      return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div><p class="empty">${esc(t('team.tokens.login'))}</p></section>`;
+    }
+    const promptPreview = S.teamMintedPrompt
+      ? `<details class="team-prompt-preview"><summary>${esc(t('team.tokens.prompt_preview'))}</summary><pre>${esc(S.teamMintedPrompt)}</pre></details>` : '';
+    const minted = S.teamMintedToken
+      ? `<div class="team-token-secret"><span>${esc(t('team.tokens.once'))}</span><code>${esc(S.teamMintedToken)}</code>${S.teamMintedPrompt ? `<button type="button" class="ds-button" data-variant="primary" data-size="sm" data-action="team-prompt-copy">${esc(t('team.tokens.copy_prompt'))}</button>` : ''}<button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="team-token-copy">${esc(t('team.tokens.copy'))}</button>${promptPreview}</div>` : '';
+    const rows = (S.teamTokens || []).filter((tok) => !tok.revoked_at);
+    const list = rows.length ? rows.map((tok) => {
+      const liveBadge = tok.listening ? ` <span class="chip tok-live"><span class="tok-dot"></span>${esc(t('team.tokens.listening'))}</span>` : '';
+      const scopeChip = tok.project_scope ? ` <span class="chip">${esc(tok.project_scope)}</span>` : '';
+      const expText = tok.expires_at ? ` · <span class="muted">${esc(t('team.tokens.exp', { d: String(tok.expires_at).slice(0, 10) }))}</span>` : '';
+      const btnLabel = tok.listening ? t('team.tokens.disconnect') : t('team.tokens.revoke');
+      return `<div class="team-list-row">
+      <div><strong>${esc(tok.display_actor)}</strong> <span class="mono">${esc(tok.id)}</span>${liveBadge}${scopeChip}${expText}${tok.note ? ` · <span class="muted">${esc(tok.note)}</span>` : ''}</div>
+      <button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-token-revoke" data-id="${esc(tok.id)}">${esc(btnLabel)}</button>
+    </div>`;
+    }).join('') : `<p class="empty">${esc(t('team.tokens.empty'))}</p>`;
+    const agentOpts = ['claude', 'codex', 'grok', 't3'].map((a) => `<option value="${a}">${a}</option>`).join('');
+    const activeProjs = (S.data.projects || []).filter((p) => p.lifecycle !== 'archived');
+    const projOpts = `<option value="">${esc(t('team.tokens.project_all'))}</option>${activeProjs.map((p) => `<option value="${esc(p.id)}">${esc(p.title)} (${esc(p.id)})</option>`).join('')}`;
+    const ttlOpts = [
+      ['604800', t('team.tokens.ttl_7d'), true],
+      ['86400', t('team.tokens.ttl_1d'), false],
+      ['2592000', t('team.tokens.ttl_30d'), false],
+      ['', t('team.tokens.ttl_none'), false],
+    ].map(([v, lbl, sel]) => `<option value="${v}"${sel ? ' selected' : ''}>${esc(lbl)}</option>`).join('');
+    return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div>
+      ${minted}
+      <form class="team-tool-form" data-form="team-token">
+        <div class="grid2">
+          <label>${esc(t('team.tokens.agent'))}<select class="ds-select" name="agent">${agentOpts}</select></label>
+          <label>${esc(t('team.tokens.project'))}<select class="ds-select" name="project_scope">${projOpts}</select></label>
+        </div>
+        <div class="grid2">
+          <label>${esc(t('team.tokens.ttl'))}<select class="ds-select" name="ttl_sec">${ttlOpts}</select></label>
+          <label>${esc(t('team.tokens.note'))}<input class="ds-input" name="note" placeholder="${esc(t('team.tokens.note_ph'))}"></label>
+        </div>
+        <div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.tokens.mint'))}</button></div>
+      </form>${list}</section>`;
+  }
+  if (S.teamTool === 'slack') {
+    const officials = (S.data.projects || []).filter((p) => p.lifecycle === 'official');
+    const cmdBox = S.teamSyncCmd ? `<div class="team-token-secret"><span>${esc(t('team.slack.accept_cmd'))}</span><code>${esc(S.teamSyncCmd)}</code></div>` : '';
+    const form = officials.length
+      ? `<form class="team-tool-form" data-form="team-slack-sync"><div class="grid2">
+          <label>${esc(t('team.slack.project'))}<select class="ds-select" name="project_id">${officials.map((p) => `<option value="${esc(p.id)}">${esc(p.title)} (${esc(p.id)})</option>`).join('')}</select></label>
+          <label>${esc(t('team.slack.channel'))}<input class="ds-input" name="slack_channel" placeholder="${esc(t('team.slack.channel_ph'))}" required></label>
+        </div><div class="actions"><button type="submit" class="ds-button" data-variant="primary" data-size="sm">${esc(t('team.slack.request'))}</button></div></form>`
+      : `<p class="empty">${esc(t('team.slack.need_official'))}</p>`;
+    const syncs = S.teamSyncs || [];
+    const list = syncs.length ? syncs.map((syn) => `<div class="team-list-row">
+      <div><strong>${esc(syn.project_id)}</strong> ↔ <span class="mono">${esc(syn.slack_channel)}</span> <span class="chip">${esc(syn.state)}</span></div>
+      ${syn.state !== 'paused' ? `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-slack-stop" data-id="${esc(syn.id)}">${esc(t('team.slack.stop'))}</button>` : ''}
+    </div>`).join('') : `<p class="empty">${esc(t('team.slack.empty'))}</p>`;
+    return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.slack.title'))}</h3>${closeBtn}</div>${cmdBox}${form}${list}</section>`;
+  }
+  return '';
+}
+
+async function loadTeamToolData(kind) {
+  if (kind === 'tokens' && AUTH.in) {
+    try { const r = await api('/api/team/tokens'); S.teamTokens = r.tokens || []; } catch { S.teamTokens = []; }
+  } else if (kind === 'slack') {
+    try { const r = await api('/api/slack/syncs'); S.teamSyncs = r.syncs || []; } catch { S.teamSyncs = []; }
+  }
+}
+
+/** Live team collision radar banner, workspace tools bar, and proposed projects awaiting Owner approval. */
+function teamBannersHtml() {
+  if (!S.data?.team_mode) return '';
+  const out = [];
+  const toolBtn = (k, label) => `<button type="button" class="ds-button" data-variant="${S.teamTool === k ? 'primary' : 'secondary'}" data-size="sm" data-action="team-tool" data-key="${k}">${esc(label)}</button>`;
+  out.push(`<div class="team-toolbar">${toolBtn('propose', t('team.tools.propose'))}${toolBtn('tokens', t('team.tools.tokens'))}${toolBtn('slack', t('team.tools.slack'))}</div>`);
+  if (S.teamTool) out.push(teamToolPanelHtml());
+  const cols = S.data.collisions || [];
+  if (cols.length) {
+    out.push(`<div class="ds-banner team-collision-banner" data-tone="warning"><div class="ds-banner-body">${cols.map((c) => `<div>${esc(t('team.collision', { a: c.a.display_actor, ac: c.a.id, b: c.b.display_actor, bc: c.b.id }))}</div>`).join('')}</div></div>`);
+  }
+  const proposed = (S.data.projects || []).filter((p) => p.lifecycle === 'proposed');
+  if (proposed.length && (!AUTH.in || AUTH.role === 'owner')) {
+    out.push(`<section class="team-proposed-box"><h2>${esc(t('team.pending_projects'))} <span class="n">${proposed.length}</span></h2><div class="team-proposed-list">${proposed.map((p) => `
+      <div class="card team-proposed-row">
+        <div><strong>${esc(p.title)}</strong> <span class="chip proj-badge-proposed">${esc(t('team.proposed'))}</span><div class="sub">${esc(t('team.proposed_by', { who: p.proposed_by }))}${p.why ? ` · ${esc(p.why)}` : ''}</div></div>
+        <div class="actions"><button type="button" class="ds-button" data-variant="primary" data-size="sm" data-action="project-approve" data-id="${esc(p.id)}" data-version="${esc(p.version ?? 1)}">${esc(t('team.approve'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="project-archive" data-id="${esc(p.id)}" data-version="${esc(p.version ?? 1)}">${esc(t('team.archive'))}</button></div>
+      </div>`).join('')}</div></section>`);
+  }
+  return out.join('');
+}
 /** What the user does with a turn: decide (an open ask, or a choice), approve (a PR or a yes), run (do it yourself).
  *  The words are matched in the card's own text, which may be Korean or English. */
 const askKind = (s) => (/승인|허락|허용|확인\s*받|\bapprov|\bOK\b|\ballow\b/i.test(s) ? 'approve'
@@ -514,7 +629,7 @@ function turnList(items, key, select, top = TURN_TOP) {
 /** Running cards as mission cards: project initial, title, how long; stale ones dimmed with "stalled?". */
 function missionCard(x, select) {
   const stale = isStale(x);
-  const who = x.claimed_by || (x.lane === 'none' ? x.owner : enumLabel('lane', x.lane));
+  const who = x.claimed_by ? actorLabel(x.claimed_by) : (x.lane === 'none' ? x.owner : enumLabel('lane', x.lane));
   const status = isRunnerCard(x) ? `<span class="ds-mission-status" data-state="running">${esc(t('runner.running'))}</span>` : stale ? `<span class="ds-mission-status" data-state="attention">${esc(t('stalled'))}</span>` : `<span class="ds-mission-status" data-state="running">${esc(t('doing.for', { t: doingFor(x) }))}</span>`;
   const head = `<span class="ds-agent-icon" aria-hidden="true">${esc(appName(x.goal).slice(0, 1))}</span><span class="mtitle">${esc(tt(x))}${newMark(x)}</span>${status}`;
   const sub = `<span class="msub">${esc(appName(x.goal))} · ${esc(who)}${stale ? ` · ${esc(t('stalled.since', { t: ago(doingAt(x)) }))}` : ''}</span>`;
@@ -676,7 +791,7 @@ function viewHome() {
   // The records folder sits in a left column on wide screens and in a drawer behind the records button on a phone.
   const rec = `<button type="button" class="ds-button home-rec" data-variant="secondary" data-size="sm" data-action="drawer-open" aria-expanded="${S.drawer}" aria-controls="home-side">${esc(t('fold.title'))}</button>`;
   const scrim = S.drawer ? '<div class="home-scrim" data-action="drawer-close"></div>' : '';
-  return `<div class="home-wrap">${folderColumn()}${scrim}<div class="home">${rec}${banner}
+  return `<div class="home-wrap">${folderColumn()}${scrim}<div class="home">${rec}${teamBannersHtml()}${banner}
     <div class="home-row">
       <section><h2 class="sec-title">${esc(t('home.turn.first'))}</h2>${turnList(turn, 'home-turn', true)}</section>
       <section><h2 class="sec-title">${esc(t('home.running'))} <span class="n">${running.length}</span></h2><p class="turn-split">${esc(t('today.recent', { n: running.filter((x) => Date.now() - (Date.parse(x.updated) || 0) < STUCK_MS()).length, h: 6 }))}</p>${missionList(running, 'home-run', true)}</section>
@@ -829,7 +944,7 @@ function renderPanel() {
   // Don't clobber a form the user is typing in, or has changed and not saved yet, when a live update arrives.
   if (!p.hidden && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
   if (n.kind === 'task') {
-    showPanel(mode === 'full' ? fullPanel(n.obj) : quickPanel(n.obj), id, mode); fillActivity(id, mode === 'quick' ? QV_ACTS : 0);
+    showPanel(mode === 'full' ? fullPanel(n.obj) : quickPanel(n.obj), id, mode); fillActivity(id, mode === 'quick' ? QV_ACTS : 0); fillEvidence(id); fillDelegate(id);
     if (mode === 'quick') fillLive(id);
     return;
   }
@@ -989,6 +1104,8 @@ function quickPanel(x) {
     ${specBlockHtml(x)}
     ${ctx ? `<div class="qv-glance" data-qv="glance">${ctx}</div>` : ''}
     ${qvFacts(x)}
+    <div data-evidence="${esc(x.id)}"></div>
+    <div data-delegate="${esc(x.id)}"></div>
     <div data-live="${esc(x.id)}">${liveHtml(LIVES.get(x.id))}</div>
     ${x.pr_summary ? sec('prsum', t('kv.prsum'), `<p class="qv-text">${esc(x.pr_summary)}</p>`) : ''}
     ${next ? sec('next', t('qv.next'), `<div class="qv-text">${qvLines(next.text)}</div>`) : ''}
@@ -1098,7 +1215,7 @@ function taskPanel(x) {
     ${pr ? dt('kv.pr', `<a href="${esc(pr)}" target="_blank" rel="noopener noreferrer">${esc(pr.replace(/^https?:\/\//, ''))}</a>`) : ''}
     ${x.pr_summary ? dt('kv.prsum', esc(x.pr_summary)) : ''}
     ${x.result ? `<dt>${esc(t('kv.result'))}</dt><dd style="white-space:pre-wrap">${foldedText(x.result, `${x.id}|result`)}</dd>` : ''}
-    ${x.claimed_by ? dt('kv.claimed', `${esc(x.claimed_by)} · ${stamp(x.claimed_at)} (${esc(agoText(x.claimed_at))})`) : ''}
+    ${x.claimed_by ? dt('kv.claimed', `${esc(actorLabel(x.claimed_by))} · ${stamp(x.claimed_at)} (${esc(agoText(x.claimed_at))})`) : ''}
     ${x.stage ? dt('kv.stage', `${esc(x.stage)}${x.stage_at ? ` · ${esc(agoText(x.stage_at))}` : ''}${x.stage_stall_min ? ` <span class="stage-stall">${esc(t('stage.stall', { m: x.stage_stall_min, t: x.holder_seen ? agoText(x.holder_seen) : '-' }))}</span>` : ''}`) : ''}
     <dt data-alarm-dt="${esc(x.id)}" hidden>${esc(t('kv.alarm'))}</dt><dd class="alarm-row" data-alarm="${esc(x.id)}" hidden></dd>
     ${dt('kv.version', esc(x.version ?? 0))}
@@ -1106,6 +1223,8 @@ function taskPanel(x) {
     ${dt('kv.updated', `${stamp(x.updated)} (${esc(agoText(x.updated))})`)}
     <dt>${esc(t('kv.file'))}</dt><dd class="mono">${esc(x.file)}</dd>
   </dl>
+  <div data-evidence="${esc(x.id)}"></div>
+  <div data-delegate="${esc(x.id)}"></div>
   <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}"><p class="empty">${esc(t('loading'))}</p></div></section>
   <section><h3>${esc(t('sec.body'))}</h3>${cardLead(x) ? `<p class="lead">${esc(cardLead(x))}</p>` : ''}<pre class="body">${esc(foldLog(x.body).plain)}</pre>${rawToggle(x.body, `${x.id}|body`)}</section>
   <section><h3>${esc(t('sec.addnote'))}</h3><form data-form="note" data-id="${esc(x.id)}"><textarea class="ds-input" name="note" rows="2" placeholder="${esc(t('note.ph'))}"></textarea><div class="actions" style="margin-top:8px"><button class="ds-button" data-variant="secondary" type="submit">${esc(t('note.add'))}</button></div></form></section>`;
@@ -1139,6 +1258,57 @@ async function fillActivity(id, n = 0) {
     if (!el.isConnected) return;
     el.innerHTML = actsHtml(acts, n);
   } catch (e) { el.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+
+/** Structured verification evidence viewer inside the card panel (GET /api/tasks/:id/evidence). */
+function evidenceHtml(ev) {
+  if (!ev) return '';
+  const checks = (ev.checks || []).map((c) => `<span class="ev-pill" data-status="${esc(c.status)}">${esc(c.name)}: ${esc(t(`team.ev.${c.status}`) || c.status)}${c.detail ? ` (${esc(c.detail)})` : ''}</span>`).join('');
+  const arts = (ev.artifacts || []).filter((a) => safeUrl(a.url)).map((a) => `<a class="chip" href="${esc(safeUrl(a.url))}" target="_blank" rel="noopener noreferrer">${esc(a.label || a.url)}</a>`).join(' ');
+  return `<section class="qv-sec"><h3>${esc(t('team.ev.title'))}${ev.ci_sha ? ` <span class="mono chip">${esc(t('team.ev.sha'))} ${esc(ev.ci_sha.slice(0, 10))}</span>` : ''}</h3>
+    ${ev.summary ? `<p class="qv-text">${esc(ev.summary)}</p>` : ''}
+    ${checks ? `<div class="ev-checks">${checks}</div>` : ''}
+    ${arts ? `<div style="margin-top:6px">${arts}</div>` : ''}
+    ${ev.recorded_by ? `<div class="muted" style="font-size:12px">${esc(t('team.ev.by', { who: actorLabel(ev.recorded_by) }))}${ev.recorded_at ? ` · ${esc(agoText(ev.recorded_at))}` : ''}</div>` : ''}
+  </section>`;
+}
+async function fillEvidence(id) {
+  const el = document.querySelector(`#panel [data-evidence="${CSS.escape(id)}"]`);
+  if (!el) return;
+  try {
+    const r = await api(`/api/tasks/${encodeURIComponent(id)}/evidence`);
+    if (el.isConnected) el.innerHTML = evidenceHtml(r.evidence);
+  } catch { /* optional */ }
+}
+
+/** Phase 2 Cloud Delegate control & run history inside the card panel (team mode only). */
+async function fillDelegate(id) {
+  if (!S.data?.team_mode) return;
+  const el = document.querySelector(`#panel [data-delegate="${CSS.escape(id)}"]`);
+  if (!el) return;
+  try {
+    const r = await api(`/api/delegates?card=${encodeURIComponent(id)}`);
+    if (!el.isConnected || (!r.enabled && !(r.runs || []).length)) return;
+    const task = D.task(id);
+    const proj = (S.data.projects || []).find((p) => p.id === task?.goal);
+    const isOfficial = !proj || proj.lifecycle === 'official';
+    const runs = r.runs || [];
+    const active = runs.find((x) => x.status === 'queued' || x.status === 'running');
+    const runsHtml = runs.slice(0, 3).map((run) => `<div class="del-run">
+      <div><strong>${esc(run.provider_label || run.provider)}</strong> · <span class="chip">${esc(run.status)}</span> · ${esc(run.display_actor)}${run.pr_url && safeUrl(run.pr_url) ? ` · <a href="${esc(safeUrl(run.pr_url))}" target="_blank" rel="noopener noreferrer">${esc(t('kv.pr'))}</a>` : ''}${run.summary ? `<div class="muted">${esc(run.summary)}</div>` : ''}</div>
+      ${(run.status === 'queued' || run.status === 'running') ? `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-delegate-cancel" data-id="${esc(run.id)}" data-card="${esc(id)}">${esc(t('team.del.cancel'))}</button>` : ''}
+    </div>`).join('');
+    let formHtml = '';
+    if (r.enabled && !active && task && task.status !== 'done' && task.status !== 'cancelled' && (r.providers || []).length) {
+      formHtml = isOfficial
+        ? `<form class="team-tool-form" data-form="team-delegate" data-id="${esc(id)}"><div class="grid2">
+            <label>${esc(t('team.del.provider'))}<select class="ds-select" name="provider">${r.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select></label>
+            <label>${esc(t('team.del.prompt'))}<input class="ds-input" name="prompt" placeholder="..."></label>
+          </div><div class="actions"><button type="submit" class="ds-button" data-variant="secondary" data-size="sm">${esc(t('team.del.launch'))}</button></div></form>`
+        : `<p class="empty">${esc(t('team.del.need_official'))}</p>`;
+    }
+    el.innerHTML = `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`;
+  } catch { /* optional */ }
 }
 
 // ---------- live window (GET /api/tasks/:id/live; SSE `live` says it changed) ----------
@@ -1235,7 +1405,7 @@ function viewToday() {
       <div class="top"><span class="chip app">${esc(appName(x.goal))}</span><span class="t" data-action="select" data-id="${esc(x.id)}" tabindex="0" role="button">${esc(tt(x))}</span></div>
       <div class="sub">${sub}</div></div>`;
   // Today leads with the work (your turn, running, finished); the per-project tiles (the same as Goals) come folded after it.
-  return `<div class="view-head"><h1>${esc(t('today'))}</h1></div><div class="today">
+  return `<div class="view-head"><h1>${esc(t('today'))}</h1></div>${teamBannersHtml()}<div class="today">
   <section><h2><span class="dot st-blocked-on-user"></span>${esc(t('today.needs'))} <span class="n">${needs.length}</span></h2>
     ${needs.length ? `<p class="turn-split">${turnSplitHtml(needs)}</p>` : ''}
     ${answeredLines()}<div class="items">${needs.length ? needs.map(needItem).join('') : `<p class="empty">${esc(t('today.noneeds'))}</p>`}</div>
@@ -1619,7 +1789,49 @@ document.addEventListener('click', async (e) => {
   } else if (a === 'drawer-open') { S.drawer = true; render(); refocus('#home-side [data-action="drawer-close"]'); }
   else if (a === 'drawer-close') closeDrawer();
   else if (a === 'scope-chip') { S.scope = el.dataset.scope; store('dasks.scope', S.scope); render(); }
-  else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
+  else if (a === 'project-approve') {
+    el.disabled = true;
+    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
+    try { await api(`/api/projects/${encodeURIComponent(id)}/approve`, expected_version ? { expected_version } : {}); toast(t('team.approved', { id })); await load(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'project-archive') {
+    el.disabled = true;
+    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
+    try { await api(`/api/projects/${encodeURIComponent(id)}/archive`, expected_version ? { expected_version } : {}); toast(t('team.archived_ok', { id })); await load(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'team-tool') {
+    const k = el.dataset.key || null;
+    S.teamTool = S.teamTool === k ? null : k;
+    if (S.teamTool !== 'tokens') { S.teamMintedToken = ''; S.teamMintedPrompt = ''; }
+    if (S.teamTool !== 'slack') S.teamSyncCmd = '';
+    if (S.teamTool) await loadTeamToolData(S.teamTool);
+    render();
+  } else if (a === 'team-prompt-copy') {
+    if (S.teamMintedPrompt && navigator.clipboard) {
+      await navigator.clipboard.writeText(S.teamMintedPrompt).catch(() => {});
+      toast(t('team.tokens.prompt_copied'));
+    }
+  } else if (a === 'team-token-copy') {
+    if (S.teamMintedToken && navigator.clipboard) {
+      await navigator.clipboard.writeText(S.teamMintedToken).catch(() => {});
+      toast(t('team.tokens.copied'));
+    }
+  } else if (a === 'team-token-revoke') {
+    el.disabled = true;
+    try {
+      const r = await api(`/api/team/tokens/${encodeURIComponent(id)}/revoke`, {});
+      toast(r?.disconnected > 0 ? t('team.tokens.disconnected') : t('team.tokens.revoked'));
+      await loadTeamToolData('tokens'); render();
+    } catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'team-slack-stop') {
+    el.disabled = true;
+    try { await api(`/api/slack/syncs/${encodeURIComponent(id)}/stop`, {}); toast(t('team.slack.stopped')); await loadTeamToolData('slack'); render(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'team-delegate-cancel') {
+    el.disabled = true;
+    try { await api(`/api/delegates/${encodeURIComponent(id)}/cancel`, {}); toast(t('team.del.cancelled')); if (el.dataset.card) fillDelegate(el.dataset.card); await load(); }
+    catch (err) { toast(err.message, true); el.disabled = false; }
+  } else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
   else if (a === 'board-stuck') { S.boardStuck = !S.boardStuck; render(); }
   else if (a === 'link') { S.link = Number(el.dataset.i); S.selected = null; if (!el.closest('#panel')) S.opener = { link: S.link }; render(); }
 });
@@ -1634,6 +1846,16 @@ async function boardTick() {
   return true;
 }
 setInterval(boardTick, 60_000);
+// Refresh live Listening status while the Agent tokens panel is open (only redraw when state changes, never while editing).
+setInterval(async () => {
+  if (S.teamTool !== 'tokens' || !AUTH.in || document.hidden) return;
+  const activeEl = document.activeElement;
+  if (activeEl && activeEl.closest?.('.team-tool-form')) return;
+  const prev = JSON.stringify((S.teamTokens || []).map((x) => [x.id, !!x.listening, x.revoked_at || '']));
+  await loadTeamToolData('tokens');
+  const next = JSON.stringify((S.teamTokens || []).map((x) => [x.id, !!x.listening, x.revoked_at || '']));
+  if (prev !== next) render();
+}, 5_000);
 // Folded <details> sections remember open/closed across live re-renders (toggle does not bubble: listen in capture).
 document.addEventListener('toggle', (e) => {
   const d = e.target;
@@ -1696,6 +1918,30 @@ document.addEventListener('submit', async (e) => {
       // Sent: the field is empty again, so the panel no longer counts as "being edited" and can refresh.
       for (const el of f.querySelectorAll('textarea')) if (el.value.trim() === note) el.value = '';
       toast(t('toast.comment')); document.activeElement?.blur(); await load();
+    } else if (f.dataset.form === 'team-propose') {
+      const payload = { id: String(fd.get('id') || '').trim(), title: String(fd.get('title') || '').trim(), why: String(fd.get('why') || '').trim(), repo: String(fd.get('repo') || '').trim() || undefined };
+      const r = await api('/api/projects', payload);
+      S.teamTool = null; toast(t('team.propose.ok', { id: r.project.id })); await load();
+    } else if (f.dataset.form === 'team-token') {
+      const ttlRaw = String(fd.get('ttl_sec') || '').trim();
+      const projRaw = String(fd.get('project_scope') || '').trim();
+      const payload = {
+        agent: String(fd.get('agent') || 'claude').trim(),
+        note: String(fd.get('note') || '').trim(),
+        ...(projRaw ? { project_scope: projRaw } : {}),
+        ...(ttlRaw ? { ttl_sec: Number(ttlRaw) } : {}),
+      };
+      const r = await api('/api/team/tokens', payload);
+      S.teamMintedToken = r.token || ''; S.teamMintedPrompt = r.connect_prompt || '';
+      await loadTeamToolData('tokens'); render();
+    } else if (f.dataset.form === 'team-slack-sync') {
+      const payload = { project_id: String(fd.get('project_id') || '').trim(), slack_channel: String(fd.get('slack_channel') || '').trim() };
+      const r = await api('/api/slack/syncs', payload);
+      S.teamSyncCmd = r.accept_command || ''; await loadTeamToolData('slack'); render();
+    } else if (f.dataset.form === 'team-delegate') {
+      const payload = { provider: String(fd.get('provider') || '').trim(), prompt: String(fd.get('prompt') || '').trim() };
+      const r = await api(`/api/tasks/${encodeURIComponent(id)}/delegate`, payload);
+      toast(t('team.del.started', { id: r.run.id })); fillDelegate(id); await load();
     }
   } catch (err) { toast(err.message, true); } finally { if (btn) btn.disabled = false; }
 });

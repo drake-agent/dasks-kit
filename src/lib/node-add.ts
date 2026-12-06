@@ -9,6 +9,9 @@ import { ACTOR_RE, GOAL_ID_RE, goalOf, isMilestoneId, MILESTONE_STATUSES, NORTHS
 import { boardIndex, cleanTitle, commitFiles, HttpError, isGoal, safeAbs, withRepoLock } from './write.ts';
 import { milestoneCriteriaCheck, type CriteriaMode } from './milestones.ts';
 import * as boardFiles from './board-files.ts';
+import { getTeamConfig, isTeamMode } from './team.ts';
+import { listProjects, proposerMemberOf } from './projects.ts';
+import { isoLocal } from './write.ts';
 
 const MILESTONE_NEW_FIELDS = ['id', 'title', 'title_ko', 'title_en', 'status', 'due', 'done_criteria'];
 const GOAL_NEW_FIELDS = ['id', 'title', 'title_ko', 'title_en', 'why', 'owner', 'repo', 'milestone'];
@@ -100,7 +103,7 @@ export function addMilestone(root: string, goalId: string, input: unknown, actor
 
 /** Add a project: goal `id` under the north star, born with its first milestone so its first card has somewhere to go.
  *  Written only if no goal file of that name exists. */
-export function addGoal(root: string, input: unknown, actor: string, mode: CriteriaMode = 'warn'): AddResult {
+export function addGoal(root: string, input: unknown, actor: string, mode: CriteriaMode = 'warn', ownerMemberOverride?: string): AddResult {
   if (!isMap(input)) throw new HttpError(400, 'body must be a JSON object {id, title, why?, owner?, repo?, milestone: {id, title, done_criteria}}');
   const extra = Object.keys(input).filter((k) => !GOAL_NEW_FIELDS.includes(k));
   if (extra.length) throw new HttpError(400, `field(s) ${extra.join(', ')} are not goal fields (${GOAL_NEW_FIELDS.join(', ')})`);
@@ -114,12 +117,33 @@ export function addGoal(root: string, input: unknown, actor: string, mode: Crite
   if (!isMap(milestone)) throw new HttpError(400, 'milestone is required: the first milestone {id, title, done_criteria}');
   const entry = milestoneEntry(id, milestone, ['id', 'title', 'title_ko', 'title_en', 'status', 'due', 'done_criteria'], 'active', 'milestone ');
   const warnings = milestoneCriteriaCheck(mode, entry.id as string, null, entry as { status: string; done_criteria: string[] }, true);
-  const doc: Record<string, unknown> = { id, parent: NORTHSTAR_ID, title: cleanTitle(title, 'title'), ...displayTitles(input, ''), why: (why as string).trim(), owner: (owner as string).trim() || 'user' };
+  const team = getTeamConfig();
+  const proposer = proposerMemberOf(actor, ownerMemberOverride);
+  const doc: Record<string, unknown> = {
+    id,
+    parent: NORTHSTAR_ID,
+    title: cleanTitle(title, 'title'),
+    ...displayTitles(input, ''),
+    why: (why as string).trim(),
+    owner: (owner as string).trim() || (isTeamMode(team) ? proposer : 'user'),
+  };
   if (repo) doc.repo = repo;
+  if (isTeamMode(team)) {
+    doc.lifecycle = 'proposed';
+    doc.proposed_by = proposer;
+    doc.proposed_at = isoLocal();
+    doc.version = 1;
+  }
   doc.milestones = [entry];
   const rel = `data/goals/${id}.yaml`;
   return withRepoLock(root, () => {
     if (isGoal(root, id) || boardFiles.existsSync(safeAbs(root, rel))) throw new HttpError(409, `goal "${id}" already exists`);
+    if (isTeamMode(team) && team.max_proposed_per_member > 0) {
+      const openProposed = listProjects(root, team).filter((p) => p.lifecycle === 'proposed' && p.proposed_by === proposer);
+      if (openProposed.length >= team.max_proposed_per_member) {
+        throw new HttpError(409, `${proposer} already has ${openProposed.length} proposed projects waiting for Owner approval (max ${team.max_proposed_per_member})`, { rule: 'proposed_limit' });
+      }
+    }
     nodeAddTest.afterRead?.();
     // expect null: a file of that name that appears meanwhile is refused (409), not overwritten.
     commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${actor}: goal ${id} added`, { [rel]: null });

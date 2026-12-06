@@ -16,13 +16,14 @@ import { TASK_ID_RE, isTaskId } from './schema.ts';
 import { isoNow } from './specs.ts';
 import { familyOf, readClaimHistory } from './spec-state.ts';
 import * as boardFiles from './board-files.ts';
+import { evaluateFindings, validateFindings, type ProvenReviewMode } from './proven-findings.ts';
 
 /** Review passes per card (one card, one PR): pass 1 reads the whole change, pass 2 re-checks its findings and the fixes. */
 export const REVIEW_PASSES = 2;
 export const REVIEW_ANSWER_MAX_BYTES = 262_144;   // answer text, UTF-8
 export const REVIEW_RUN_MAX_BODY = 2_097_152;     // raw JSON body (an answer at the cap written as \uXXXX is ~1.5 MiB)
 
-const FIELDS = ['pass', 'head', 'base', 'merge_base', 'tier', 'mode', 'reviewer', 'impl', 'verdict', 'open', 'noted', 'at', 'log_sha256', 'answer'] as const;
+const FIELDS = ['pass', 'head', 'base', 'merge_base', 'tier', 'mode', 'reviewer', 'impl', 'verdict', 'open', 'noted', 'at', 'log_sha256', 'answer', 'findings'] as const;
 const TIERS = ['normal'];
 const MODES = ['simple'];
 const IMPLS = ['claude', 'codex'];
@@ -61,7 +62,7 @@ function oneOf(body: Record<string, unknown>, k: string, allowed: string[]): str
 }
 
 /** Request shape of POST /review-runs (400, 413 for an answer over the cap): the row without actor/ts, in field order. */
-export function parseReviewRun(body: Record<string, unknown>): ReviewRow {
+export function parseReviewRun(body: Record<string, unknown>, opts: { provenMode?: ProvenReviewMode } = {}): ReviewRow {
   const extra = Object.keys(body).filter((k) => !(FIELDS as readonly string[]).includes(k));
   if (extra.length) throw bad(`unknown field(s) for a review run: ${extra.join(', ')} (takes ${FIELDS.join(', ')})`);
   const pass = int(body, 'pass', 999);
@@ -74,8 +75,8 @@ export function parseReviewRun(body: Record<string, unknown>): ReviewRow {
   const tier = oneOf(body, 'tier', TIERS);
   const mode = oneOf(body, 'mode', MODES);
   const reviewer = text(body, 'reviewer', 200);
-  const verdict = oneOf(body, 'verdict', VERDICTS);
-  const open = int(body, 'open', 999);
+  let verdict = oneOf(body, 'verdict', VERDICTS);
+  let open = int(body, 'open', 999);
   const noted = body.noted === undefined ? 0 : int(body, 'noted', 999);
   const at = text(body, 'at', 40);
   const absent = (k: string) => body[k] === undefined || body[k] === null;
@@ -96,8 +97,25 @@ export function parseReviewRun(body: Record<string, unknown>): ReviewRow {
       throw new HttpError(413, `answer is ${buf.length} bytes; the cap is ${REVIEW_ANSWER_MAX_BYTES}`, { bytes: buf.length, max_bytes: REVIEW_ANSWER_MAX_BYTES });
     if (createHash('sha256').update(buf).digest('hex') !== log) throw bad('log_sha256 is not the sha256 of the UTF-8 bytes of answer');
   }
+  let findings: ReturnType<typeof validateFindings> | undefined;
+  let proofSummary: ReturnType<typeof evaluateFindings> | undefined;
+  if (body.findings !== undefined) {
+    const provenMode = opts.provenMode ?? 'shadow';
+    findings = validateFindings(body.findings);
+    proofSummary = evaluateFindings(findings, provenMode);
+    if (provenMode === 'enforce') {
+      if (verdict === 'clean' && proofSummary.effective_blocking > 0) {
+        throw bad(`verdict clean conflicts with ${proofSummary.effective_blocking} proven blocking finding(s)`);
+      }
+      if (verdict === 'open' && proofSummary.downgraded.length > 0) {
+        open = proofSummary.effective_blocking;
+        if (open === 0) verdict = 'clean';
+      }
+    }
+  }
   return {
     pass, head, base, merge_base: mb, tier, mode, reviewer, impl, verdict, open, noted, at, log_sha256: log, answer,
+    ...(findings !== undefined ? { findings, proof_summary: proofSummary } : {}),
   };
 }
 

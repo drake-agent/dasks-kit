@@ -9,6 +9,9 @@ import { toolIdentity } from './spec-state.ts';
 import { HUMAN_STEP_RULE } from './human-steps.ts';
 import { versionHold } from './version-mode.ts';
 import { redact } from './redact.ts';
+import { activeImportHold, openPrOverlap, type OpenPrEntry } from './overlap-gate.ts';
+import { PROVEN_REVIEW_MODES, type ProvenReviewMode } from './proven-findings.ts';
+import type { MapView } from './codemap/map.ts';
 
 export type Tool = 'claude' | 'codex';
 
@@ -47,6 +50,11 @@ export interface RunnerConfig {
   update?: boolean;
   /** Rethink cards one line of cards gets when its review is not clean after the last pass (src/lib/rethink.ts); 0 = off. */
   rethinks: number;
+  hold_import_overlap?: boolean;
+  split_heavy_queue?: boolean;
+  max_heavy_parallel?: number;
+  proven_review_mode?: ProvenReviewMode;
+  breaker?: { enabled?: boolean; threshold?: number };
 }
 
 export const RUNNER_DEFAULTS: RunnerConfig = {
@@ -70,6 +78,17 @@ export function runnerConfig(doc: unknown): RunnerConfig {
   num('poll_minutes', 0, true); num('timeout_min', 0, true); num('idle_min', 0, false); num('max_min', 0, true); num('backoff_min', 0, false);
   if (typeof c.model !== 'string' || !/^[A-Za-z0-9._:\[\]-]{0,80}$/.test(c.model)) errs.push('runner.model must be a model name, or empty for the CLI default');
   if (c.machine !== undefined && (typeof c.machine !== 'string' || !/^[a-z0-9-]{1,16}$/.test(c.machine))) errs.push('runner.machine must be 1-16 lowercase letters, digits or -');
+  if (c.hold_import_overlap !== undefined && typeof c.hold_import_overlap !== 'boolean') errs.push('runner.hold_import_overlap must be true or false');
+  if (c.split_heavy_queue !== undefined && typeof c.split_heavy_queue !== 'boolean') errs.push('runner.split_heavy_queue must be true or false');
+  if (c.max_heavy_parallel !== undefined && (!Number.isSafeInteger(c.max_heavy_parallel) || c.max_heavy_parallel < 1)) errs.push('runner.max_heavy_parallel must be a whole number >= 1');
+  if (c.proven_review_mode !== undefined && !(PROVEN_REVIEW_MODES as readonly string[]).includes(c.proven_review_mode)) errs.push(`runner.proven_review_mode must be ${PROVEN_REVIEW_MODES.join(' or ')}`);
+  if (c.breaker !== undefined) {
+    if (!c.breaker || typeof c.breaker !== 'object' || Array.isArray(c.breaker)) errs.push('runner.breaker must be an object');
+    else {
+      if (c.breaker.enabled !== undefined && typeof c.breaker.enabled !== 'boolean') errs.push('runner.breaker.enabled must be true or false');
+      if (c.breaker.threshold !== undefined && (!Number.isSafeInteger(c.breaker.threshold) || c.breaker.threshold < 1)) errs.push('runner.breaker.threshold must be a whole number >= 1');
+    }
+  }
   if (errs.length) throw new Error('config: ' + errs.join('; '));
   return { ...c, max_min: Math.max(c.timeout_min, c.max_min) };
 }
@@ -106,8 +125,10 @@ export interface Candidate {
   main_fix?: boolean;
   /** why the card is parked (its last run ended `RESULT: skipped` and the card has not changed since) */
   parked?: string;
+  breaker?: string;
+  heavy?: boolean;
 }
-export interface Running { card: string; tool: Tool; repo: string; touches: string[] }
+export interface Running { card: string; tool: Tool; repo: string; touches: string[]; heavy?: boolean }
 export interface PickInput {
   ready: Candidate[];
   running: Running[];
@@ -123,8 +144,13 @@ export interface PickInput {
   held?: Map<string, string>;
   /** This runner's machine: a card whose current spec was written by <tool>@<machine> is not built by that tool. */
   machine?: string;
+  codemap?: (repo: string) => MapView | null;
+  holdImportOverlap?: boolean;
+  splitHeavyQueue?: boolean;
+  maxHeavyParallel?: number;
+  openPrFiles?: Map<string, OpenPrEntry[]>;
 }
-export interface Picked { card: string; tool: Tool; repo: string; touches: string[] }
+export interface Picked { card: string; tool: Tool; repo: string; touches: string[]; heavy?: boolean }
 
 const PRIO = (p: string) => { const m = /^p(\d)$/.exec(p); return m ? Number(m[1]) : 9; };
 
@@ -143,12 +169,17 @@ export function pickCards(x: PickInput): { picked: Picked[]; skipped: { card: st
   const picked: Picked[] = [], skipped: { card: string; why: string }[] = [];
   const busy = new Set(x.running.map((r) => r.card));
   // Touches only conflict inside one repo: `src/` in two projects' checkouts is two different folders.
-  const holding = x.running.map((r) => ({ repo: r.repo, touches: r.touches }));
+  const holding = x.running.map((r) => ({ card: r.card, repo: r.repo, touches: r.touches }));
   let slots = Math.min(x.cfg.max_parallel - x.running.length, x.cfg.daily_cap - x.startedToday - x.running.length);
+  const splitHeavy = x.splitHeavyQueue === true;
+  const maxHeavy = Math.max(1, x.maxHeavyParallel ?? 1);
+  let heavyRunning = x.running.filter((r) => r.heavy).length;
+  const holdImports = x.holdImportOverlap !== false;
   const first = (c: Candidate) => (c.main_fix ? 0 : c.pushed ? 1 : c.kind === 'bug' ? 2 : 3);
   const order = x.ready.map((c, i) => ({ c, i })).sort((a, b) => first(a.c) - first(b.c) || PRIO(a.c.priority) - PRIO(b.c.priority) || a.i - b.i).map((o) => o.c);
   for (const c of order) {
     if (busy.has(c.id)) continue;
+    if (c.breaker) { skipped.push({ card: c.id, why: c.breaker }); continue; }
     if (c.parked) { skipped.push({ card: c.id, why: `parked: its last run ended RESULT: skipped (${c.parked}); it waits until the card changes` }); continue; }
     const off = versionHold(c);
     if (off) { skipped.push({ card: c.id, why: off }); continue; }
@@ -165,10 +196,32 @@ export function pickCards(x: PickInput): { picked: Picked[]; skipped: { card: st
     if (!repo) { skipped.push({ card: c.id, why: `project ${c.goal} has no repo in config.json (projects[].repo)` }); continue; }
     const held = c.main_fix ? undefined : x.held?.get(repo);
     if (held) { skipped.push({ card: c.id, why: held }); continue; }
-    if (holding.some((h) => h.repo === repo && touchesOverlap(h.touches, c.touches))) { skipped.push({ card: c.id, why: 'touches overlap a card being built' }); continue; }
+    const repoPrs = c.main_fix ? undefined : x.openPrFiles?.get(repo);
+    if (repoPrs?.length) {
+      const hits = openPrOverlap(c.touches, repoPrs);
+      if (hits.length) {
+        const summary = hits.slice(0, 3).map((h) => `#${h.pr} (${h.files.slice(0, 2).join(', ')})`).join('; ');
+        skipped.push({ card: c.id, why: `touches overlap open PR ${summary}` });
+        continue;
+      }
+    }
+    const repoHolding = holding.filter((h) => h.repo === repo);
+    if (repoHolding.some((h) => touchesOverlap(h.touches, c.touches))) { skipped.push({ card: c.id, why: 'touches overlap a card being built' }); continue; }
+    if (holdImports && x.codemap && repoHolding.length && c.touches.length) {
+      const imp = activeImportHold(c.touches, repoHolding, x.codemap(repo));
+      if (imp) {
+        skipped.push({ card: c.id, why: `import overlap: 1 hop from ${imp.other} (${imp.from} -> ${imp.to})` });
+        continue;
+      }
+    }
+    if (splitHeavy && c.heavy && heavyRunning >= maxHeavy) {
+      skipped.push({ card: c.id, why: `heavy build slot busy (${heavyRunning}/${maxHeavy}); light cards can backfill` });
+      continue;
+    }
     if (slots <= 0) { skipped.push({ card: c.id, why: x.startedToday + x.running.length >= x.cfg.daily_cap ? `daily cap ${x.cfg.daily_cap} reached` : `all ${x.cfg.max_parallel} slots busy` }); continue; }
-    picked.push({ card: c.id, tool, repo, touches: c.touches });
-    holding.push({ repo, touches: c.touches });
+    picked.push({ card: c.id, tool, repo, touches: c.touches, ...(c.heavy ? { heavy: true } : {}) });
+    holding.push({ card: c.id, repo, touches: c.touches });
+    if (c.heavy) heavyRunning++;
     slots--;
   }
   return { picked, skipped };
@@ -569,6 +622,7 @@ export interface RunRecord {
   pending?: { reason: string; count: boolean };
   /** Set once the draft PR is open: what the hand-back needs if it has to be retried. */
   handback?: { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[] };
+  heavy?: boolean;
 }
 
 export interface HistoryRow { card: string; tool: Tool; started: string; ended: string; outcome: 'review' | 'released' | 'rate-limited' | 'error' | 'skipped' | 'spec-ready' | 'spec-draft' | 'parked'; detail: string; log: string; pr?: string }

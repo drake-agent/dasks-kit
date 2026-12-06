@@ -87,7 +87,7 @@ Browse the full [Documentation Hub](docs/README.md) organized with [Diátaxis](h
 |---|---|---|
 | **Tutorials** | Step-by-step onboarding from install to first card and runner pass | [Getting Started](docs/tutorials/getting-started.md) |
 | **How-to Guides** | Focused recipes for day-to-day workflows | [Author Cards & Specs](docs/how-to/author-cards-and-specs.md) · [Run an Autonomous Fleet](docs/how-to/run-autonomous-fleet.md) · [Manage Secrets & Auth](docs/how-to/manage-secrets-and-auth.md) · [Upgrade & Backup](docs/upgrade.md) · [CI Runners](docs/ci-runners.md) |
-| **Reference** | Exact CLIs, 39 MCP tools, HTTP routes, file formats, and flags | [Reference Index](docs/reference/index.md) · [HTTP API](docs/api.md) · [Cards](docs/cards.md) · [Specs](docs/specs.md) · [Runner](docs/runner.md) · [Captain](docs/captain.md) · [Fleet](docs/fleet.md) · [Auth](docs/auth.md) · [Secrets](docs/secrets.md) · [Versions](docs/versions.md) · [Storage](docs/storage.md) |
+| **Reference** | Exact CLIs, 39 MCP tools, HTTP routes, file formats, and flags | [Reference Index](docs/reference/index.md) · [HTTP API](docs/api.md) · [Cards](docs/cards.md) · [Specs](docs/specs.md) · [Runner](docs/runner.md) · [Captain](docs/captain.md) · [Fleet](docs/fleet.md) · [Team Mode](docs/team.md) · [Auth](docs/auth.md) · [Secrets](docs/secrets.md) · [Versions](docs/versions.md) · [Storage](docs/storage.md) |
 | **Explanation** | System boundaries, cross-model safety, and storage tradeoffs | [Architecture & Mental Model](docs/explanation/architecture.md) |
 
 > [!TIP]
@@ -106,6 +106,7 @@ Browse the full [Documentation Hub](docs/README.md) organized with [Diátaxis](h
 | **CI runners** | Optional `dasks-ci` manager for sized, slot-capped GitHub Actions self-hosted macOS runners ([docs/ci-runners.md](docs/ci-runners.md)) |
 | **Secrets & merge gate** | Optional `dasks-secret` Keychain + Touch ID injector ([docs/secrets.md](docs/secrets.md)) and Claude Code merge-gate hook |
 | **Captain & fleet** | Optional multi-Mac TLS fleet and single-lease captain session ([Captain and fleet](#captain-and-fleet)) |
+| **Team mode** | Optional multi-human Tailnet board with BYO-Agent `<agent> via <human>` tokens, Owner-approved projects, collision radar, structured evidence, zero-dep Slack sync, and Cloud Delegate adapters ([docs/team.md](docs/team.md)) |
 
 ## Use It
 
