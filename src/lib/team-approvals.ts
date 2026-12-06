@@ -91,10 +91,16 @@ function readHead(headFile: string): { seq: number; hash: string } | null {
 function atomicWriteFile(file: string, content: string, mode = 0o600): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: decisions ledger
   const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+  const buf = Buffer.from(content, 'utf8');
   let fd: number | null = null;
   try {
     fd = fs.openSync(tmp, 'w', mode); // not-board: decisions ledger
-    fs.writeSync(fd, content, null, 'utf8'); // not-board: decisions ledger
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = fs.writeSync(fd, buf, offset, buf.length - offset); // not-board: decisions ledger
+      if (n <= 0) throw new Error('short write while updating decisions ledger');
+      offset += n;
+    }
     fs.fsyncSync(fd); // not-board: decisions ledger
     fs.closeSync(fd); // not-board: decisions ledger
     fd = null;
