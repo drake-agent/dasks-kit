@@ -201,14 +201,26 @@ export function prepareTeamApproval(
 ): PreparedApproval {
   const existing = verifyApprovalsLedger(file, key, headFile);
   const scopeHash = hashHex(input.scope);
-  const dup = existing.find(
-    (e) => e.target_type === input.target_type
+  // Check the member's LATEST decision on this exact target/revision/scope:
+  // re-clicking the same choice is idempotent, while changing choice (e.g. approve -> reject)
+  // appends a new superseding signed entry so mergeOkAt / audits reflect the latest choice.
+  let latestByWho: TeamApproval | undefined;
+  for (let i = existing.length - 1; i >= 0; i--) {
+    const e = existing[i];
+    if (
+      e.target_type === input.target_type
       && e.target_id === input.target_id
       && e.revision === input.revision
       && e.scope_hash === scopeHash
-      && e.who === input.who,
-  );
-  if (dup) return { entry: dup, duplicate: true, line: JSON.stringify(dup) };
+      && e.who === input.who
+    ) {
+      latestByWho = e;
+      break;
+    }
+  }
+  if (latestByWho && latestByWho.choice === input.choice) {
+    return { entry: latestByWho, duplicate: true, line: JSON.stringify(latestByWho) };
+  }
 
   let prev = GENESIS;
   if (existing.length > 0) {

@@ -38,7 +38,7 @@ What this single command does automatically:
    sudo tailscale serve --bg unix:$HOME/.dasks-team/data/run/tailscale-proxy.sock
    ```
    > **macOS Tailscale requirement:** Per [Tailscale Serve docs](https://tailscale.com/docs/features/tailscale-serve), proxying a Unix domain socket requires `root` (`sudo`) and the open-source `tailscaled` daemon (e.g. `brew install tailscale` + `sudo brew services start tailscale`). The sandboxed Mac App Store / Standalone GUI Tailscale apps do not support `unix:` Serve targets, and Dasks refuses `Tailscale-User-Login` on plain TCP listeners to prevent loopback spoofing.
-3. **Verify SSO before sharing:** Open `https://dasks.tailnet.ts.net/api/whoami` in your browser and confirm the JSON response shows your member handle (`"member": "alex"`).
+3. **Verify SSO before sharing:** Open `https://dasks.tailnet.ts.net/api/whoami` in your browser and confirm the JSON response shows your member handle (`"actor": "alex"`).
 4. **Send teammates the URL (`https://dasks.tailnet.ts.net`):**
    - Teammates open the URL (Tailscale SSO signs them in automatically).
    - Click **Agent tokens** → **Create** → **Copy prompt** → paste into Claude Code or Codex.
@@ -119,6 +119,8 @@ tailscale serve --bg unix:$HOME/.dasks-team/data/run/tailscale-proxy.sock
 
 Teammates open `https://dasks.tailnet.ts.net` and are signed in automatically as themselves with an `HttpOnly; SameSite=Strict; Secure` session and CSRF token.
 
+> **Security boundary (Device trust = human trust):** Tailscale SSO authenticates the Tailnet device/user, not whether a request came from a human browser tab or a local CLI agent running on that same device. Any unsandboxed agent running on an Owner's or member's Tailnet-authenticated machine can call `https://<tailscale-host>/api/session` and inherit that member's human session (including project approval and token minting), and any process running under the board host's OS user can talk directly to the `0600` `tailscale-proxy.sock`. If you run untrusted or autonomous agents locally, isolate them in a sandbox/VM without Tailnet access to the board host, and host the team board under a dedicated Mac or OS user account.
+
 ---
 
 ## 3. Agent Tokens (`<agent> via <human>`)
@@ -150,7 +152,7 @@ Once logged in, each teammate mints personal tokens for their own coding agents 
 
 Store Slack credentials in `<secretsDir()>/slack.json` (`chmod 600`) or environment variables (`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_SIGNING_SECRET`):
 
-- **`mode: "notify"` (Stage 1):** 4 noise-free outbound alerts with board links (proposed project, card review/ask, `touches` collision, revert guardrail).
+- **`mode: "notify"` (Stage 1):** 4 noise-free outbound alerts with board links (proposed project, card review/ask, `touches` collision, and revert guardrail when a `done` card with a PR is reopened with a revert note).
 - **`mode: "socket"` (Stage 2, Tailnet-friendly):** Outbound WebSocket via Node 22 native `WebSocket` — no public URL or Funnel required.
 - **`mode: "http"` (Stage 2, public deploy):** Point Slack Events API / Interactivity to `POST /webhooks/slack` (HMAC-SHA256 verified).
 - **Channel consent:** Request a mirror with `POST /api/slack/syncs` (`state: "pending"`), then run `/dask sync accept <syn_id>` inside that Slack channel to activate (and `/dask sync stop <syn_id>` to pause anytime).

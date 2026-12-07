@@ -137,6 +137,22 @@ to the data repo after the import (for example `config.json` changes) are not on
 - Losing the db loses the writes since the last export. The export repo (and the backup branch) hold everything up to
   it: merge it into the data repo as in the rollback and import into a new db folder.
 
+### Recovering a lost or 0-byte `board.db` from `export.git`
+
+If `board.db` is lost or truncated to 0 bytes while `<store dir>/export.git` still exists, `init.ts` and `board-store import` refuse to overwrite existing history with stale working-tree files. To recover safely (with the board stopped):
+
+1. **Prefer an automatic snapshot if available** in `<store dir>/backups/`:
+   ```bash
+   node bin/board-store.ts restore --root ~/.dasks-team/data --from ~/.dasks-team/store/backups/<latest>.db
+   ```
+2. **Otherwise recover from `export.git`:**
+   ```bash
+   git -C ~/.dasks-team/data fetch ~/.dasks-team/store/export.git main
+   git -C ~/.dasks-team/data merge --ff-only FETCH_HEAD
+   mv ~/.dasks-team/store ~/.dasks-team/store.broken-$(date +%Y%m%d%H%M%S)
+   DASKS_HOME=~/.dasks-team node bin/board-store.ts import --root ~/.dasks-team/data
+   ```
+
 ## For contributors: one door for board reads
 
 Every read, list and stat of a board file in `src/` and `bin/` goes through `src/lib/board-files.ts`. Its calls mirror

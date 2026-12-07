@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.5.4 — 2026-12-07
+
+**All-Codebase Audit Fixes (Claude Opus 5.5 Verification)**
+
+- **Slack Web API & Socket Mode (`src/lib/slack.ts`, `src/lib/secret-shapes.ts`, `src/server.ts`):**
+  - Send `application/x-www-form-urlencoded` for Slack GET/info/handshake Web API methods (`conversations.info`, `apps.connections.open`) so `/dask sync accept` works against live Slack, while keeping JSON for `chat.postMessage` / `views.*`.
+  - Include slash-command response payloads in Socket Mode `{ envelope_id, payload }` ACKs (with 2.5s deadline protection and `hooks.slack.com` fallback).
+  - Add Slack App-Level Token (`xapp-…`) masking to `KEY_SHAPES` and wire `enqueueRevertGuardrail` when a `done` card with a PR is reopened with a revert note.
+- **Uninstall multi-profile hook protection & safe runner PID stop (`uninstall.sh`):**
+  - Check `installer.py shared-in-other … gate` before removing the Claude Code merge-gate hook so uninstalling `--team` never disables a personal board's hook.
+  - Verify a runner lock PID is actually a Dasks runner process before sending `SIGTERM`.
+- **Team approvals, actor binding, leases & live stream isolation (`src/lib/team-approvals.ts`, `src/lib/team.ts`, `src/server.ts`, `src/lib/agent-connect.ts`):**
+  - Check the member's *latest* approval entry so changing `approve` → `reject` appends a superseding signed entry and immediately revokes `/api/merge-ok`.
+  - Prevent team agent tokens from claiming/releasing cards under another agent's `who` name (`403`).
+  - Align `team.delegates.providers.*.ttl_s` max with `LEASE_TTL_MAX_S.card` (`1800s`), enforce active card lease fencing on `claim`, `release`, `finish` (including `force: true`), and `outcome`, and sweep expired cloud delegates automatically on the 60s timer.
+  - Cut off `messages/wait` long-polls immediately on team token revocation/expiry (`401`), filter SSE `live` events by `cardScope`/`projectScope`, and print HTTP status + JSON body in One-Paste Connect `curl` commands (no `-f` body suppression).
+- **SQLite recovery, solo-to-team guard, merge-gate remote auth & docs (`src/lib/board-sqlite.ts`, `src/cli/init.ts`, `bin/dask-merge-gate`, `docs/team.md`, `docs/storage.md`, `FOR_AGENTS.md`):**
+  - Tag empty/unimported SQLite store errors with structured error codes so interrupted initial imports recover cleanly, print actionable `export.git` recovery steps when an existing store's `board.db` is truncated, and refuse `--team` against an existing personal board instead of corrupting `client.json`.
+  - Send origin-matched Bearer tokens from `bin/dask-merge-gate` to `/api/merge-ok` so joined remote Macs work properly.
+  - Document the Tailscale SSO trust boundary (`Device trust = human trust`), fix `/api/whoami` (`"actor"`) in `docs/team.md`, add `--owner-login` to `FOR_AGENTS.md`, and regenerate `llms-full.txt`.
+
 ## 1.5.3 — 2026-12-07
 
 **Security, Isolation & Packaging Hardening (GPT 6.2 Sol Review Fixes)**

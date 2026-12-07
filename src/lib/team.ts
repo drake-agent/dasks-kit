@@ -53,7 +53,7 @@ export interface DelegateProviderConfig {
   cancel_url?: string;
   /** Admin-configured executable + fixed args when type === 'command'. */
   command?: string[];
-  /** Lease & single-use token TTL in seconds (60..7200, default 1800). */
+  /** Lease & single-use token TTL in seconds (60..1800, matching LEASE_TTL_MAX_S.card; default 1800). */
   ttl_s?: number;
   /** Secret key lookup inside <secretsDir()>/delegates.json (defaults to provider key). */
   secret_key?: string;
@@ -291,8 +291,8 @@ export function teamConfigErrors(t: TeamConfig): string[] {
               e.push(`team.delegates.providers.${k}.command must be a non-empty argv array`);
             }
           }
-          if (p.ttl_s !== undefined && (!Number.isInteger(p.ttl_s) || p.ttl_s < 60 || p.ttl_s > 7200)) {
-            e.push(`team.delegates.providers.${k}.ttl_s must be 60-7200 seconds`);
+          if (p.ttl_s !== undefined && (!Number.isInteger(p.ttl_s) || p.ttl_s < 60 || p.ttl_s > 1800)) {
+            e.push(`team.delegates.providers.${k}.ttl_s must be 60-1800 seconds`);
           }
         }
       }

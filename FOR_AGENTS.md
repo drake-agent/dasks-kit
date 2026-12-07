@@ -36,7 +36,7 @@ the user to run the installer in their own terminal, so they type it at the prom
 cd ~/dasks-kit && ./install.sh
 ```
 
-Options they may want: `--team --owner <handle> --tailscale-host <fqdn>` (isolated Team Mode board under `~/.dasks-team`), `--profile <name>`, `--port N`, `--with-runner` (read docs/runner.md with them first), `--with-merge-gate`.
+Options they may want: `--team --owner <handle> --owner-login <email> --tailscale-host <fqdn>` (isolated Team Mode board under `~/.dasks-team`), `--profile <name>`, `--port N`, `--with-runner` (read docs/runner.md with them first), `--with-merge-gate`.
 
 The installer registers the `dasks` MCP (or `dasks-team` for `--team`) for Claude Code and Codex, links `dasks`, `gb` and `dask` into
 `~/.local/bin`, installs the skills and writes `~/.dasks/client.json` (or `~/.dasks-team/client.json`) with the board URL and an agent token. Restart

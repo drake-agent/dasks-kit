@@ -162,6 +162,8 @@ test('buildAgentConnectPrompt formats unscoped, project-scoped, and card-scoped 
   assert.match(pProj, /project "alpha" only and expires 2026-12-13/);
   assert.match(pProj, /\/api\/start\?app=alpha/);
   assert.match(pProj, /\/api\/wait\?project=alpha&timeout=60/);
+  assert.match(pProj, /%\{http_code\}/);
+  assert.doesNotMatch(pProj, /curl -sf/);
   assert.match(pProj, /information only/i);
 
   const pCard = buildAgentConnectPrompt({

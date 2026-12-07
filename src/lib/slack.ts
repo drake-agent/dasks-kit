@@ -88,12 +88,68 @@ export function slackPermalink(channel: string, ts: string, workspaceDomain = ''
 
 export type SlackFetch = (method: string, token: string, body: Record<string, unknown>) => Promise<any>;
 
+// Slack Web API methods that accept JSON bodies with nested structures (blocks, views, etc.).
+// Read/info/handshake methods such as `conversations.info` and `apps.connections.open` require
+// `application/x-www-form-urlencoded` per Slack's Web API spec (JSON payloads are ignored on GET-style endpoints).
+const SLACK_JSON_METHODS = new Set([
+  'chat.postMessage',
+  'chat.update',
+  'chat.postEphemeral',
+  'views.open',
+  'views.update',
+  'views.publish',
+  'views.push',
+]);
+
+export function buildSlackApiRequest(method: string, token: string, body: Record<string, unknown>): {
+  url: string;
+  init: RequestInit;
+} {
+  const useJson = SLACK_JSON_METHODS.has(method)
+    || Object.values(body).some((v) => v !== null && v !== undefined && typeof v === 'object');
+  if (useJson) {
+    return {
+      url: `https://slack.com/api/${method}`,
+      init: {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(body),
+      },
+    };
+  }
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(body)) {
+    if (v === undefined || v === null) continue;
+    params.set(k, String(v));
+  }
+  return {
+    url: `https://slack.com/api/${method}`,
+    init: {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
+      body: params.toString(),
+    },
+  };
+}
+
+/** Build a Slack Socket Mode acknowledgement frame, preserving slash-command responses in `payload`. */
+export function socketAckFrame(msgType: string, envelopeId: string, result?: Record<string, unknown>): Record<string, unknown> {
+  if (msgType === 'slash_commands') {
+    if (result && typeof result.text === 'string') {
+      const payload: Record<string, unknown> = { text: result.text };
+      if (typeof result.response_type === 'string') payload.response_type = result.response_type;
+      return { envelope_id: envelopeId, payload };
+    }
+    if (result && result.ok === false && typeof result.error === 'string') {
+      return { envelope_id: envelopeId, payload: { response_type: 'ephemeral', text: `Dasks 오류: ${result.error}` } };
+    }
+  }
+  return { envelope_id: envelopeId };
+}
+
 export const defaultSlackFetch: SlackFetch = async (method, token, body) => {
-  const r = await fetch(`https://slack.com/api/${method}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
-    body: JSON.stringify(body),
-  });
+  const req = buildSlackApiRequest(method, token, body);
+  const r = await fetch(req.url, req.init);
   const j = await r.json() as any;
   if (!r.ok || !j?.ok) {
     throw new Error(`slack ${method}: ${j?.error || r.status}`);
@@ -465,14 +521,40 @@ export class SlackBridge {
           ws.close();
           return;
         }
-        // Persist/process then ACK envelope_id immediately (within Slack's 3s window).
-        const ack = () => {
+        // Process then ACK envelope_id with any slash-command payload within Slack's 3s window.
+        // If processing takes longer than 2.5s, ACK early so Slack does not retry, then post late slash results to response_url.
+        const msgType = String(msg.type || '');
+        let acked = false;
+        const sendAck = (result?: Record<string, unknown>) => {
+          if (acked) return;
+          acked = true;
+          clearTimeout(deadline);
           if (msg.envelope_id && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ envelope_id: msg.envelope_id }));
+            ws.send(JSON.stringify(socketAckFrame(msgType, String(msg.envelope_id), result)));
           }
         };
-        this.handleInboundEnvelope({ type: String(msg.type || ''), payload: msg.payload, envelope_id: msg.envelope_id })
-          .then(ack, (err) => { console.error(`slack socket error: ${err?.message || err}`); ack(); });
+        const deadline = setTimeout(() => {
+          sendAck(msgType === 'slash_commands' ? { response_type: 'ephemeral', text: '처리 중입니다…' } : undefined);
+        }, 2500);
+        deadline.unref?.();
+        this.handleInboundEnvelope({ type: msgType, payload: msg.payload, envelope_id: msg.envelope_id })
+          .then((result) => {
+            if (!acked) {
+              sendAck(result);
+            } else if (msgType === 'slash_commands' && typeof msg.payload?.response_url === 'string' && /^https:\/\/hooks\.slack\.com\//.test(msg.payload.response_url)) {
+              const frame = socketAckFrame(msgType, String(msg.envelope_id || ''), result);
+              if (frame.payload) {
+                void fetch(msg.payload.response_url, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                  body: JSON.stringify(frame.payload),
+                }).catch(() => {});
+              }
+            }
+          }, (err) => {
+            console.error(`slack socket error: ${err?.message || err}`);
+            sendAck(msgType === 'slash_commands' ? { ok: false, error: '요청 처리 중 오류가 발생했습니다.' } : undefined);
+          });
       });
       ws.addEventListener('close', () => {
         if (this.ws === ws) this.ws = null;
