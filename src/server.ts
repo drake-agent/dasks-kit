@@ -277,6 +277,8 @@ const MAX_TIMEOUT_MS = 20 * 24 * 3600 * 1000;
 interface SseEntry {
   res: http.ServerResponse;
   tokenId: string;
+  cardScope: string;
+  projectScope: string;
   expiresMs: number | null;
   expireTimer: NodeJS.Timeout | null;
   markCut: () => void;
@@ -295,20 +297,27 @@ interface WaitHandle {
   revoke: () => void;
   expire: () => void;
 }
+interface MsgWaitEntry {
+  tokenId: string;
+  revoke: () => void;
+  expire: () => void;
+}
 const waitHandles = new Set<WaitHandle>();
 const sseEntryByRes = new WeakMap<http.ServerResponse, SseEntry>();
 const tokenSseMap = new Map<string, Set<SseEntry>>();
 const tokenWaitMap = new Map<string, Set<WaitHandle>>();
+const tokenMsgWaitMap = new Map<string, Set<MsgWaitEntry>>();
 const tokenLastHeard = new Map<string, number>();
 const LISTENING_GRACE_MS = 15_000;
 
 function tokenOpenCount(id: string): number {
-  return (tokenSseMap.get(id)?.size ?? 0) + (tokenWaitMap.get(id)?.size ?? 0);
+  return (tokenSseMap.get(id)?.size ?? 0) + (tokenWaitMap.get(id)?.size ?? 0) + (tokenMsgWaitMap.get(id)?.size ?? 0);
 }
 function totalTokenListeners(): number {
   let n = 0;
   for (const s of tokenSseMap.values()) n += s.size;
   for (const s of tokenWaitMap.values()) n += s.size;
+  for (const s of tokenMsgWaitMap.values()) n += s.size;
   return n;
 }
 function markTokenHeard(id: string | undefined, nowMs = Date.now()) {
@@ -342,6 +351,14 @@ function disconnectTokenListeners(id: string): number {
     tokenWaitMap.delete(id);
     for (const h of [...waitSet]) {
       h.revoke();
+      cut++;
+    }
+  }
+  const msgWaitSet = tokenMsgWaitMap.get(id);
+  if (msgWaitSet) {
+    tokenMsgWaitMap.delete(id);
+    for (const mw of [...msgWaitSet]) {
+      mw.revoke();
       cut++;
     }
   }
@@ -528,6 +545,14 @@ setInterval(() => {
     }
     try { c.write(': ping\n\n'); } catch { clients.delete(c); }
   }
+  for (const [tid, set] of [...tokenMsgWaitMap]) {
+    const live = teamListenerAlive(tid, now);
+    if (live === 'revoked') disconnectTokenListeners(tid);
+    else if (live === 'expired') {
+      tokenMsgWaitMap.delete(tid);
+      for (const mw of [...set]) mw.expire();
+    }
+  }
 }, 25_000).unref();
 
 // ---------- fleet and captain (docs/fleet.md, docs/captain.md) ----------
@@ -537,6 +562,13 @@ const chat = new CaptainChat(ROOT);
 const leaseSweepTimer = setInterval(() => {
   if (stopping) return;
   try { sweepExpiredLeases(ROOT); } catch (e: any) { console.error(`leases: sweep failed (${e?.message ?? e})`); }
+  if (TEAM_MODE) {
+    try {
+      for (const stale of sweepExpiredDelegateRuns(ROOT)) {
+        cleanupDelegateRun(stale, `expired cloud delegate ${stale.id}`);
+      }
+    } catch (e: any) { console.error(`delegates: sweep failed (${e?.message ?? e})`); }
+  }
 }, 60_000);
 leaseSweepTimer.unref();
 /** The PR to send a released doing card to review with: its plain URL when gh reads it open and not a draft, else
@@ -881,7 +913,7 @@ function setWarningHeader(warnings: string[], res: http.ServerResponse) {
 
 /** Split the side-by-side options off a write body; what is left is the field patch. */
 function writeOpts(body: Body, req?: http.IncomingMessage): { opts: UpdateOpts; rest: Body } {
-  const { expected_version, what, why, do: doField, rec, after, ...rest } = body;
+  const { expected_version, lease_id: _leaseId, what, why, do: doField, rec, after, ...rest } = body;
   const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(cardPr(pr) ?? pr); return !!st?.ok && st.state === 'MERGED'; } };
   const run = req ? runOf(req) : '';
   if (run) opts.run = run; // checked again under the repo lock (updateTask)
@@ -896,14 +928,37 @@ function writeOpts(body: Body, req?: http.IncomingMessage): { opts: UpdateOpts; 
 
 function bool(v: unknown): boolean { return v === true || v === 'true' || v === 1 || v === '1'; }
 
-function whoOf(v: unknown, actor: string): string {
+function whoOf(v: unknown, actor: string, req?: http.IncomingMessage): string {
   if (v === undefined || v === null || v === '') return actor;
   if (typeof v !== 'string' || !ACTOR_RE.test(v.trim())) throw new HttpError(400, 'who must be an actor name like claude-code@my-mac');
   const clean = v.trim();
   if ((clean.toLowerCase() === 'user' || (TEAM_MODE && isMember(clean, cfg.team))) && !isHumanActor(actor)) {
     throw new HttpError(403, 'only a logged-in human acts under a human principal name');
   }
+  if (TEAM_MODE && req && tokenOwnerMember.has(req)) {
+    const base = actor.split('@')[0];
+    const allowed = clean === actor || (actor === base && clean.startsWith(`${base}@`));
+    if (!allowed) {
+      throw new HttpError(403, `team agent token ${actor} cannot act as ${clean}`);
+    }
+  }
   return clean;
+}
+
+/** Active card lease fencing for non-human writes: another agent cannot mutate/claim/release/finish/record outcome on a
+ *  leased card (even with force=true), and the lease holder must present matching lease_id when a cloud delegate holds it. */
+function assertCardLeaseAllowsWrite(req: http.IncomingMessage, id: string, actor: string, body: Body) {
+  if (isHumanActor(actor)) return;
+  const activeLease = activeLeaseFor(ROOT, 'card', id);
+  if (!activeLease) return;
+  const sentLeaseId = String(body.lease_id || req.headers['x-dasks-lease-id'] || '').trim();
+  if (
+    activeLease.holder !== actor
+    || sentLeaseId
+    || listDelegateRuns(ROOT, { cardId: id, limit: 5 }).some((r) => ACTIVE_DELEGATE_STATUSES.has(r.status) && r.lease_id === activeLease.lease_id)
+  ) {
+    assertLeaseHeld(ROOT, 'card', id, actor, sentLeaseId);
+  }
 }
 
 /** Verified Tailscale member ONLY when the request arrived over the dedicated tailscale proxy Unix socket. */
@@ -2040,8 +2095,74 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         return send(res, 200, { card: id, last_seq: all.length ? all[all.length - 1].seq : 0, messages: filterMessages(all, f) });
       }
       const timeout = parseTimeout(url.searchParams.get('timeout'));
-      const got = await waitMessages(ROOT, id, f, timeout, who, (fn) => res.on('close', fn));
+      const tokId = tokenIdOf.get(req) ?? null;
+      const tokExp = tokenExpiresMs.get(req) ?? null;
+      if (tokExp && Date.now() >= tokExp) {
+        return send(res, 401, { error: AUTH_ERROR['revoked'], rule: 'auth', reason: 'expired' });
+      }
+      if (tokId && tokenOpenCount(tokId) >= MAX_LISTENERS_PER_TOKEN) {
+        return send(res, 429, { error: 'too many live connections for this token', max_per_token: MAX_LISTENERS_PER_TOKEN });
+      }
+      let cutReason: 'revoked' | 'expired' | null = null;
+      let abortWait: (() => void) | null = null;
+      let msgEntry: MsgWaitEntry | null = null;
+      let expireTimer: NodeJS.Timeout | null = null;
+      const cleanupMsgWait = () => {
+        if (expireTimer) { clearTimeout(expireTimer); expireTimer = null; }
+        if (tokId && msgEntry) {
+          const s = tokenMsgWaitMap.get(tokId);
+          if (s) { s.delete(msgEntry); if (!s.size) tokenMsgWaitMap.delete(tokId); }
+          msgEntry = null;
+        }
+      };
+      if (tokId) {
+        markTokenHeard(tokId);
+        msgEntry = {
+          tokenId: tokId,
+          revoke: () => {
+            if (cutReason) return;
+            cutReason = 'revoked';
+            cleanupMsgWait();
+            abortWait?.();
+          },
+          expire: () => {
+            if (cutReason) return;
+            cutReason = 'expired';
+            cleanupMsgWait();
+            abortWait?.();
+          },
+        };
+        let s = tokenMsgWaitMap.get(tokId);
+        if (!s) { s = new Set(); tokenMsgWaitMap.set(tokId, s); }
+        s.add(msgEntry);
+        if (tokExp) {
+          const armExpire = () => {
+            if (!msgEntry || cutReason) return;
+            const rem = tokExp - Date.now();
+            if (rem <= 0) { msgEntry.expire(); return; }
+            expireTimer = setTimeout(() => {
+              if (Date.now() >= tokExp) msgEntry?.expire();
+              else armExpire();
+            }, Math.min(rem, MAX_TIMEOUT_MS));
+            expireTimer.unref?.();
+          };
+          armExpire();
+        }
+      }
+      const got = await waitMessages(ROOT, id, f, timeout, who, (fn) => {
+        abortWait = fn;
+        res.on('close', fn);
+      });
+      cleanupMsgWait();
       if (res.destroyed) return;
+      if (!cutReason && tokId) {
+        const live = teamListenerAlive(tokId, Date.now());
+        if (live !== 'ok') cutReason = live;
+      }
+      if (cutReason) {
+        return send(res, 401, { error: AUTH_ERROR['revoked'], rule: 'auth', reason: cutReason, ...(cutReason === 'revoked' ? { revoked: true } : { expired: true }) });
+      }
+      if (tokId) markTokenHeard(tokId);
       const all = readMessages(ROOT, id);
       return send(res, 200, { card: id, last_seq: all.length ? all[all.length - 1].seq : 0, timed_out: got.length === 0, task_correlated: false, messages: got });
     }
@@ -2267,6 +2388,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         sseEntry = {
           res,
           tokenId: tokId,
+          cardScope: tokenCardScope.get(req) ?? '',
+          projectScope: tokenProjectScope.get(req) ?? '',
           expiresMs: tokExp,
           expireTimer: null,
           markCut: () => { wasCut = true; },
@@ -2820,7 +2943,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       if (!rawActor(req)) return send(res, 400, { error: 'a live update must name its writer (X-Dasks-Actor)' });
       if (!board.tasks.some((t) => t.id === id)) return send(res, 404, { error: 'not found' });
       const w = liveWindows.update(id, body, actor);
-      if (!w.stale) for (const c of clients) c.write(`event: live\ndata: ${JSON.stringify({ card: id })}\n\n`);
+      if (!w.stale) {
+        const now = Date.now();
+        const cardGoal = id.split('.')[0];
+        const msg = `event: live\ndata: ${JSON.stringify({ card: id })}\n\n`;
+        for (const c of [...clients]) {
+          const entry = sseEntryByRes.get(c);
+          if (entry?.expiresMs && now >= entry.expiresMs) { entry.expire(); continue; }
+          if (entry?.tokenId) {
+            const live = teamListenerAlive(entry.tokenId, now);
+            if (live === 'revoked') { disconnectTokenListeners(entry.tokenId); continue; }
+            if (live === 'expired') { entry.expire(); continue; }
+            if (entry.cardScope && entry.cardScope !== id) continue;
+            if (entry.projectScope && entry.projectScope !== cardGoal) continue;
+          }
+          try { c.write(msg); } catch { clients.delete(c); }
+        }
+      }
       return send(res, 200, w);
     }
     // Check items: POST …/items/seed {expected_version?} and POST …/items/<n> {state, result?,
@@ -3012,6 +3151,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const outcomeRoute = /^\/api\/tasks\/([^/]+)\/(outcome|outcome-or-fail)$/.exec(p);
     if (outcomeRoute) {
       const id = safeDecode(outcomeRoute[1]);
+      assertCardLeaseAllowsWrite(req, id, actor, body);
       const missing = outcomeRoute[2] === 'outcome-or-fail';
       const input = missing ? parseOutcomeOrFail(body) : body;
       const { opts } = writeOpts(body, req);
@@ -3049,7 +3189,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         opts.action = 'finish';
         opts.holderOnly = { force: bool(force) };
       } else {
-        opts.claim = { op, who: whoOf(who, actor), force: bool(force), ...(run_id ? { runId: run_id.trim() } : {}) };
+        opts.claim = { op, who: whoOf(who, actor, req), force: bool(force), ...(run_id ? { runId: run_id.trim() } : {}) };
         opts.action = c[2];
         // A doing card with a PR link: read whether the PR is open and ready (not a draft) before the lock; updateTask
         // sends it to review only while the card still links that PR. Any doubt leaves it going to todo.
@@ -3066,6 +3206,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       let beside: { id: string; touches: string[] }[] | undefined;   // claimed doing cards in the same repo (code map warnings)
       let overlaps: { id: string; claimed_by: string; display_actor: string; touches: string[] }[] = [];
       const t = withRepoLock(ROOT, () => {
+        // Active card lease fencing applies to claim, release, and finish (even with force=true for non-human agents).
+        assertCardLeaseAllowsWrite(req, id, actor, body);
         if (c[2] === 'finish') {
           if (leaseId) assertLeaseHeld(ROOT, 'card', id, actor, leaseId);
           opts.appendNote = unparkWrite(id, fields, actor, note, `${result ?? ''} ${note ?? ''}`, opts);
@@ -3101,17 +3243,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     if (m) {
       const id = safeDecode(m[1]);
       if (!isTaskId(id)) return send(res, 400, { error: 'bad task id' });
-      // Active card lease fencing for non-human writes: another agent cannot mutate a leased card, and the lease holder
-      // must present matching lease_id whenever a cloud delegate run holds the lease or a lease_id is supplied.
-      if (!isHumanActor(actor)) {
-        const activeLease = activeLeaseFor(ROOT, 'card', id);
-        if (activeLease) {
-          const sentLeaseId = String(body.lease_id || req.headers['x-dasks-lease-id'] || '').trim();
-          if (activeLease.holder !== actor || sentLeaseId || listDelegateRuns(ROOT, { cardId: id, limit: 5 }).some((r) => ACTIVE_DELEGATE_STATUSES.has(r.status) && r.lease_id === activeLease.lease_id)) {
-            assertLeaseHeld(ROOT, 'card', id, actor, sentLeaseId);
-          }
-        }
-      }
+      assertCardLeaseAllowsWrite(req, id, actor, body);
       const { opts, rest } = writeOpts(body, req);
       const { if_status, body: newBody, note, append_block, housekeeping, reopen, job_end, push, sweep, fields } = parseTaskPatch(rest);
       // status → doing takes the card like a claim: updateTask runs the same spec-index guard under the lock.
@@ -3120,7 +3252,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
       // recorded the close keeps the status; otherwise this write moves the card and leaves a marker so a late outcome
       // for the same run does not move it again.
       let statusKept = false; // a job_end close whose status is kept: hands-off must not move the card either
+      let prevDonePr = '';
       const t = withRepoLock(ROOT, () => {
+        if (TEAM_MODE && bool(reopen)) {
+          try {
+            const before = readTask(ROOT, id);
+            if (before.status === 'done' && before.pr) prevDonePr = before.pr;
+          } catch { /* handled by updateTask */ }
+        }
         if (job_end !== undefined) {
           const cur = readTask(ROOT, id);
           if (cur.run_id === job_end.trim()) {
@@ -3144,6 +3283,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         return updateTask(ROOT, id, fields, actor, { ...opts, ifStatus: if_status, body: newBody, appendNote, appendBlock: append_block, housekeeping: bool(housekeeping), reopen: bool(reopen), push, ...(isHumanActor(actor) && !TEAM_MODE ? { statusGate: needsReceipt } : {}) });
       });
       reloadAfterWrite();
+      if (TEAM_MODE && prevDonePr && /\brevert(ed|ing|s)?\b/i.test(String(note || ''))) {
+        slackBridge.enqueueRevertGuardrail(t.goal, prevDonePr, `${t.id}: ${String(note).slice(0, 160)}`);
+      }
       setWarningHeader(opts.warnings!, res);
       return send(res, 200, opts.warnings!.length ? { ...publicTask(t), warnings: opts.warnings } : publicTask(t));
     }

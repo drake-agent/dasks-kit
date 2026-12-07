@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import { loadConfig, projectsConfigErrors } from '../src/lib/config.ts';
@@ -496,5 +496,115 @@ test('Team Mode CLI/security hardening: cross-origin token isolation, concurrent
       const waitRes = await waitPromise;
       assert.equal(waitRes.status, 401, 'CLI-revoked /api/wait listener receives 401 instead of board change payload');
     } finally { await s.stop(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('v1.5.4 hardening: uninstall preserves shared merge-gate hook, init refuses solo->team overwrite & recovers empty SQLite tables, merge-gate sends origin-matched token', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-v154-'));
+  try {
+    const clean = { ...process.env };
+    delete clean.DASKS_HOME; delete clean.DASKS_PROFILE; delete clean.DASKS_URL; delete clean.DASKS_TOKEN; delete clean.DASKS_ACTOR; delete clean.DASKS_SECRETS_DIR;
+
+    // 1. uninstall.sh --team preserves Claude Code merge-gate hook when personal ~/.dasks still uses it
+    const gateCmd = path.join(dir, '.local/bin/dask-merge-gate');
+    const settingsPath = path.join(dir, '.claude/settings.json');
+    fs.mkdirSync(path.join(dir, '.dasks'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.dasks-team'), { recursive: true });
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.dasks/install.json'), JSON.stringify({ gate: gateCmd }));
+    fs.writeFileSync(path.join(dir, '.dasks-team/install.json'), JSON.stringify({ gate: gateCmd }));
+    const addGate = spawnSync('python3', [path.join(ROOT, 'scripts/installer.py'), 'gate', 'add', settingsPath, gateCmd], { encoding: 'utf8' });
+    assert.equal(addGate.status, 0, addGate.stderr);
+    const unTeam = spawnSync('bash', [path.join(ROOT, 'uninstall.sh'), '--team', '--no-claude-mcp'], { env: { ...clean, HOME: dir }, encoding: 'utf8' });
+    assert.equal(unTeam.status, 0, unTeam.stdout + unTeam.stderr);
+    const settingsAfterTeam = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(settingsAfterTeam.hooks?.PreToolUse?.length, 1, 'personal board merge-gate hook is preserved after uninstall.sh --team');
+    const unSolo = spawnSync('bash', [path.join(ROOT, 'uninstall.sh'), '--no-claude-mcp'], { env: { ...clean, HOME: dir }, encoding: 'utf8' });
+    assert.equal(unSolo.status, 0, unSolo.stdout + unSolo.stderr);
+    const settingsAfterSolo = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(settingsAfterSolo.hooks?.PreToolUse, undefined, 'merge-gate hook is removed once last profile uninstalls');
+
+    // 2. init.ts --team refuses an existing personal board without modifying config.json
+    const soloRoot = path.join(dir, 'solo-board');
+    const initSolo = node([path.join(ROOT, 'src/cli/init.ts'), '--root', soloRoot], { ...clean, HOME: dir });
+    assert.equal(initSolo.status, 0, initSolo.stderr);
+    const cfgBefore = fs.readFileSync(path.join(soloRoot, 'config.json'), 'utf8');
+    const teamOnSolo = node([path.join(ROOT, 'src/cli/init.ts'), '--root', soloRoot, '--team', '--owner', 'alex'], { ...clean, HOME: dir });
+    assert.notEqual(teamOnSolo.status, 0, 'init --team refuses existing personal board');
+    assert.match(teamOnSolo.stderr, /existing personal board/);
+    assert.equal(fs.readFileSync(path.join(soloRoot, 'config.json'), 'utf8'), cfgBefore);
+
+    // 3. init.ts recovers interrupted empty SQLite store (board tables exist, 0 files) and prints export.git guidance when export.git already exists
+    const teamHome = path.join(dir, 'team-home');
+    const teamRoot = path.join(teamHome, 'data');
+    const teamEnv = { ...clean, HOME: dir, DASKS_HOME: teamHome, DASKS_SECRETS_DIR: path.join(teamHome, 'secrets') };
+    const initTeam = node([path.join(ROOT, 'src/cli/init.ts'), '--root', teamRoot, '--team', '--owner', 'alex'], teamEnv);
+    assert.equal(initTeam.status, 0, initTeam.stderr);
+    const storeDir = path.join(teamHome, 'store');
+    const dbPath = path.join(storeDir, 'board.db');
+    // Simulate an interrupted initial import (tables created, 0 files, no export.git yet)
+    fs.rmSync(storeDir, { recursive: true, force: true });
+    const { openSqliteBoard, closeSqliteBoard } = await import('../src/lib/board-sqlite.ts');
+    openSqliteBoard(teamRoot, dbPath, { create: true });
+    closeSqliteBoard();
+    const recoverEmpty = node([path.join(ROOT, 'src/cli/init.ts'), '--root', teamRoot, '--team', '--owner', 'alex'], teamEnv);
+    assert.equal(recoverEmpty.status, 0, recoverEmpty.stdout + recoverEmpty.stderr);
+    assert.ok(fs.existsSync(path.join(storeDir, 'export.git')), 'recovered interrupted empty DB by completing board-store import');
+    // Simulate a lost/0-byte DB when export.git ALREADY exists -> refuses with recovery guidance
+    fs.writeFileSync(dbPath, '');
+    const refuseExport = node([path.join(ROOT, 'src/cli/init.ts'), '--root', teamRoot, '--team', '--owner', 'alex'], teamEnv);
+    assert.notEqual(refuseExport.status, 0, 'refuses to clobber existing export.git history');
+    assert.match(refuseExport.stderr, /export\.git/);
+
+    // 4. bin/dask-merge-gate attaches origin-matched Bearer token and strips it on cross-origin DASKS_URL
+    const http = await import('node:http');
+    const sha40 = 'b'.repeat(40);
+    const fakeBin = path.join(dir, 'fakebin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBin, 'gh'),
+      `#!/bin/sh\necho '{"headRefOid":"${sha40}","headRefName":"human/demo.t-hello","title":"demo.t-hello: test","url":"https://github.com/o/r/pull/1"}'\n`,
+      { mode: 0o755 },
+    );
+    let seenAuth = '';
+    const okSrv = http.createServer((req, res) => {
+      seenAuth = String(req.headers.authorization || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const otherSrv = http.createServer((req, res) => {
+      seenAuth = String(req.headers.authorization || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => okSrv.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => otherSrv.listen(0, '127.0.0.1', resolve));
+    try {
+      const okUrl = `http://127.0.0.1:${(okSrv.address() as any).port}`;
+      const otherUrl = `http://127.0.0.1:${(otherSrv.address() as any).port}`;
+      const gateHome = path.join(dir, 'gate-home');
+      fs.mkdirSync(gateHome, { recursive: true });
+      fs.writeFileSync(path.join(gateHome, 'client.json'), JSON.stringify({ url: okUrl, machine: 'm1', token: 'tok_remote_ok' }), { mode: 0o600 });
+      const hookInput = JSON.stringify({ tool_input: { command: 'gh pr merge 1' } });
+      const runGate = (extraEnv: Record<string, string>) => new Promise<{ code: number | null; stderr: string }>((resolve) => {
+        const child = spawn('python3', [path.join(ROOT, 'bin/dask-merge-gate')], {
+          env: { ...clean, HOME: dir, DASKS_HOME: gateHome, PATH: `${fakeBin}:${clean.PATH || ''}`, ...extraEnv },
+        });
+        let stderr = '';
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('close', (code) => resolve({ code, stderr }));
+        child.stdin.end(hookInput);
+      });
+      const rSame = await runGate({});
+      assert.equal(rSame.code, 0, rSame.stderr);
+      assert.equal(seenAuth, 'Bearer tok_remote_ok', 'dask-merge-gate sends Bearer token to matching origin');
+      seenAuth = '';
+      const rDiff = await runGate({ DASKS_URL: otherUrl });
+      assert.equal(rDiff.code, 0, rDiff.stderr);
+      assert.equal(seenAuth, '', 'dask-merge-gate never sends stored token to a different origin');
+    } finally {
+      await new Promise<void>((resolve) => okSrv.close(() => resolve()));
+      await new Promise<void>((resolve) => otherSrv.close(() => resolve()));
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

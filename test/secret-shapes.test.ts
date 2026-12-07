@@ -15,6 +15,7 @@ const SAMPLES: Record<string, string> = {
   google: fake('AI', 'za', 'FAKE', 'fake'.repeat(7), '000'),
   gitlab: fake('gl', 'pat-', 'FAKE', 'fake'.repeat(5)),
   huggingface: fake('h', 'f_', 'FAKE', 'fake'.repeat(8)),
+  slackApp: fake('xa', 'pp-1-A0123456789-', '1234567890123-', 'fake'.repeat(8)),
 };
 
 test('every credential check refuses or masks each shared shape, xAI and Google keys included', () => {

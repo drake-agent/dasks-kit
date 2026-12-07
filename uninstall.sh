@@ -40,19 +40,28 @@ recall() { python3 "$KIT/scripts/installer.py" record "$RECORD" get "$1" 2>/dev/
 recorded() { recall "$1" | grep -qxF -- "$2"; }
 forget() { [ $DRY = 1 ] || python3 "$KIT/scripts/installer.py" record "$RECORD" drop "$1" "$2"; }
 alive() { kill -0 "$1" 2>/dev/null; }
+is_runner_pid() {
+  case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+  alive "$1" || return 1
+  local cmd
+  cmd=$(ps -p "$1" -o command= 2>/dev/null || true)
+  printf '%s' "$cmd" | grep -qE '(^|[ /])(dasks-runner|runner\.ts|bin/runner)([[:space:]]|$)'
+}
 
 # ---------- 1. runner: stop it and wait until its cards are back ----------
 RPLIST="$AGENTS/$RLABEL.plist"
 LOCK="$DASKS_HOME/runner/lock"
 RPID=$(cat "$LOCK" 2>/dev/null || true)
-if [ -e "$RPLIST" ] || { [ -n "$RPID" ] && alive "$RPID"; }; then
+RUNNER_LIVE=0
+if is_runner_pid "$RPID"; then RUNNER_LIVE=1; fi
+if [ -e "$RPLIST" ] || [ $RUNNER_LIVE = 1 ]; then
   say "Card runner (stopped first: it stops its agents and gives their cards back while the board still runs)"
   if [ -e "$RPLIST" ] && recorded plists "$RPLIST"; then run launchctl bootout "gui/$(id -u)/$RLABEL" 2>/dev/null || true
-  elif [ -n "$RPID" ] && alive "$RPID"; then run kill -TERM "$RPID"; fi
-  if [ $DRY = 0 ] && [ -n "$RPID" ]; then
+  elif [ $RUNNER_LIVE = 1 ]; then run kill -TERM "$RPID"; fi
+  if [ $DRY = 0 ] && [ $RUNNER_LIVE = 1 ]; then
     printf '   waiting for the runner to hand its cards back '
-    for _ in $(seq 1 120); do alive "$RPID" || break; printf .; sleep 1; done; echo
-    alive "$RPID" && echo "   the runner is still running after 2 minutes (pid $RPID); stop it yourself"
+    for _ in $(seq 1 120); do is_runner_pid "$RPID" || break; printf .; sleep 1; done; echo
+    is_runner_pid "$RPID" && echo "   the runner is still running after 2 minutes (pid $RPID); stop it yourself"
   fi
   if [ -s "$DASKS_HOME/runner/state.json" ] && [ $DRY = 0 ] \
     && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("running") else 1)' "$DASKS_HOME/runner/state.json"; then
@@ -104,7 +113,11 @@ done
 GATE=$(recall gate)
 if [ -n "$GATE" ] && [ -f "$HOME/.claude/settings.json" ]; then
   say "Merge gate hook"
-  run python3 "$KIT/scripts/installer.py" gate remove "$HOME/.claude/settings.json" "$GATE"
+  if python3 "$KIT/scripts/installer.py" shared-in-other "$HOME" "$RECORD" gate "$GATE"; then
+    echo "   $GATE (still used by another Dasks profile: kept)"
+  else
+    run python3 "$KIT/scripts/installer.py" gate remove "$HOME/.claude/settings.json" "$GATE"
+  fi
   [ $DRY = 1 ] || python3 "$KIT/scripts/installer.py" record "$RECORD" set gate ""
 fi
 

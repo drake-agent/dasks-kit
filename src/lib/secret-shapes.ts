@@ -10,7 +10,7 @@ export const KEY_SHAPES: readonly RegExp[] = [
   /(?<![A-Za-z0-9.-])xai-[A-Za-z0-9_-]{16,}/, /(?<![A-Za-z0-9])[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/,
   /(?<![A-Za-z0-9.-])glpat-[A-Za-z0-9_-]{20,}/, /(?<![A-Za-z0-9])npm_[A-Za-z0-9]{36}/, /(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}/,
   /(?<![A-Za-z0-9])gsk_[A-Za-z0-9]{40,}/,
-  /xox[abprs]-[A-Za-z0-9-]{10,}/, /(?:AKIA|ASIA)[0-9A-Z]{16}/, /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/,
+  /xox[abprs]-[A-Za-z0-9-]{10,}/, /xapp-\d+-[A-Za-z0-9-]{10,}/, /(?:AKIA|ASIA)[0-9A-Z]{16}/, /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/,
   /AIza[0-9A-Za-z_-]{30,}/, /dsk_[0-9a-f]{8}_[A-Za-z0-9_-]{20,}/i, new RegExp(`-----BEGIN ${PEM_LABEL}`),
 ];
 

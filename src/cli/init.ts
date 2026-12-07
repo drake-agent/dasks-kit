@@ -56,6 +56,8 @@ const ensureSqliteImported = (boardRoot: string) => {
   const cfg = loadConfig(boardRoot);
   if (cfg.store.mode !== 'sqlite') return;
   const dbPath = storeDbPath(cfg);
+  const storeDir = path.dirname(path.resolve(dbPath));
+  const exportDir = path.join(storeDir, 'export.git');
   if (fs.existsSync(dbPath)) { // not-board: check sqlite db integrity & completeness
     let complete = false;
     let emptyIncomplete = false;
@@ -63,25 +65,44 @@ const ensureSqliteImported = (boardRoot: string) => {
       openSqliteBoard(boardRoot, dbPath, { create: false });
       complete = fileCount() > 0;
     } catch (e: any) {
-      const msg = String(e?.message || '');
+      const code = String(e?.code || '');
       const zeroByte = (() => { try { return fs.statSync(dbPath).size === 0; } catch { return false; } })(); // not-board: sqlite store file
-      // Recover only when the DB is 0-byte or an interrupted initial import (unimported/empty), never another board's DB.
-      if (zeroByte || /not been imported|empty/i.test(msg)) emptyIncomplete = true;
+      // Recover only when the DB is 0-byte or an interrupted initial import (empty/unimported board tables), never another board's DB.
+      if (zeroByte || code === 'DASKS_STORE_EMPTY' || code === 'DASKS_STORE_UNIMPORTED') emptyIncomplete = true;
       else throw e;
     } finally { closeSqliteBoard(); }
     if (complete) return;
     if (emptyIncomplete || !complete) {
+      if (fs.existsSync(exportDir)) { // not-board: sqlite export repo
+        console.error(
+          `init: ${dbPath} is empty or incomplete, but ${exportDir} already exists.\n`
+          + `Refusing to overwrite existing board history with stale working-tree files.\n`
+          + `Restore from a snapshot in ${path.join(storeDir, 'backups')} (node bin/board-store.ts restore --root ${boardRoot} --from <backup.db>),\n`
+          + `or merge ${exportDir} back into ${boardRoot} and re-import into a fresh store directory (see docs/storage.md).`,
+        );
+        process.exit(1);
+      }
       for (const suffix of ['', '-wal', '-shm']) {
         try { fs.rmSync(dbPath + suffix, { force: true }); } catch { /* best effort */ } // not-board: sqlite store file
       }
     }
   }
-  execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(KIT_ROOT, 'bin/board-store.ts'), 'import', '--root', boardRoot], { stdio: 'pipe' });
+  try {
+    execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(KIT_ROOT, 'bin/board-store.ts'), 'import', '--root', boardRoot], { stdio: 'pipe' });
+  } catch (e: any) {
+    const detail = String(e?.stderr || e?.stdout || e?.message || e).trim();
+    console.error(`init: failed to initialize SQLite store at ${dbPath}: ${detail}`);
+    process.exit(1);
+  }
 };
 
 const cfgFile = path.join(root, 'config.json');
 if (fs.existsSync(path.join(root, 'data', 'northstar.yaml'))) { // not-board: init builds a new git board
   const cfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {}; // not-board: init builds a new git board
+  if (teamMode && cfg.team?.mode !== 'team') {
+    console.error(`init: ${root} is an existing personal board (team.mode is not "team"); refusing to apply --team. Use a separate profile (e.g. ./install.sh --team or --profile team).`);
+    process.exit(1);
+  }
   const updates: string[] = [];
   if (portArg !== undefined && cfg.server?.port !== port) {
     cfg.server = { ...(cfg.server ?? {}), port };

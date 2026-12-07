@@ -81,6 +81,20 @@ _BOARD_ORIGIN = _url_origin(BOARD)
 CLIENT_CRED = CLIENT if (not _STORED_ORIGIN or not _BOARD_ORIGIN or _STORED_ORIGIN == _BOARD_ORIGIN) else {}
 # An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file) for matching origin.
 CA = os.environ.get("DASKS_CA_FILE") or CLIENT_CRED.get("ca") or ""
+def _resolve_token():
+    if os.environ.get("DASKS_TOKEN"):
+        return os.environ["DASKS_TOKEN"].strip()
+    actor = (os.environ.get("DASKS_ACTOR") or CLIENT_CRED.get("actor") or "").strip()
+    base_actor = actor.split("@", 1)[0] if actor else ""
+    tokens = CLIENT_CRED.get("tokens")
+    if isinstance(tokens, dict):
+        if actor and isinstance(tokens.get(actor), str) and tokens[actor].strip():
+            return tokens[actor].strip()
+        if base_actor and isinstance(tokens.get(base_actor), str) and tokens[base_actor].strip():
+            return tokens[base_actor].strip()
+    tok = CLIENT_CRED.get("token")
+    return tok.strip() if isinstance(tok, str) and tok.strip() else ""
+TOKEN = _resolve_token()
 if CA:
     import ssl
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CA))))
@@ -154,8 +168,10 @@ def main():
     if not BOARD:
         refuse("no board URL configured in %s/client.json (refusing to fall back to personal board)" % CLIENT_HOME)
     q = urllib.parse.urlencode({"card": card, "sha": sha})
+    headers = {"Authorization": "Bearer " + TOKEN} if TOKEN else {}
+    req = urllib.request.Request(BOARD + "/api/merge-ok?" + q, headers=headers)
     try:
-        with urllib.request.urlopen(BOARD + "/api/merge-ok?" + q, timeout=15) as r: ok = json.loads(r.read() or b"{}").get("ok") is True
+        with urllib.request.urlopen(req, timeout=15) as r: ok = json.loads(r.read() or b"{}").get("ok") is True
     except urllib.error.HTTPError as e:
         if e.code == 410: refuse("hands-off mode is on: the board reads no merge OK; land the card with `dask captain-merge %s`" % card)
         refuse("the board could not confirm a merge OK (%s)" % e)

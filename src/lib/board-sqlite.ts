@@ -48,7 +48,9 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
     if (create) { db.exec(SCHEMA); db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)").run(randomUUID()); }
     else {
       const have = db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${TABLES.map(() => '?').join(', ')})`).get(...TABLES) as { n: number };
-      if (Number(have.n) !== TABLES.length) throw new Error(`${dbPath} is not a board store (no board tables)`);
+      if (Number(have.n) !== TABLES.length) {
+        throw Object.assign(new Error(`${dbPath} is not a board store (no board tables)`), { code: 'DASKS_STORE_NO_TABLES' });
+      }
     }
     db.exec('PRAGMA synchronous = FULL; PRAGMA busy_timeout = 15000;');
   } catch (e) { db.close(); throw e; }
@@ -65,7 +67,15 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
   };
   open = { root: path.resolve(root), realRoot: fs.realpathSync(root), dbPath, db, q };
   const why = create ? '' : storeProblem();
-  if (why) { closeSqliteBoard(); throw new Error(`${dbPath}: ${why}`); }
+  if (why) {
+    const code = fileCount() === 0
+      ? 'DASKS_STORE_EMPTY'
+      : IMPORT_META.some((k) => !meta(k))
+        ? 'DASKS_STORE_UNIMPORTED'
+        : 'DASKS_STORE_INVALID';
+    closeSqliteBoard();
+    throw Object.assign(new Error(`${dbPath}: ${why}`), { code });
+  }
   return open;
 }
 /** Why the open store cannot stand for the board at its root, or '': no files, no recorded import, another checkout's,

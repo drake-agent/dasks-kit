@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import {
-  parseSlackPermalink, SlackBridge, slackSenderName, verifySlackSignature,
+  buildSlackApiRequest, parseSlackPermalink, SlackBridge, slackSenderName, socketAckFrame, verifySlackSignature,
 } from '../src/lib/slack.ts';
 import {
   acceptChannelSync, closeSyncDb, linkForCard, listChannelSyncs, listUndelivered,
@@ -219,4 +219,32 @@ test('channel consent, bidirectional Inbox+Outbox+Receipt, echo suppression, ret
     closeSyncDb(root);
     cleanup();
   }
+});
+
+test('buildSlackApiRequest uses form-encoded body for read/handshake methods and JSON for chat.postMessage; socketAckFrame carries slash payloads', () => {
+  const infoReq = buildSlackApiRequest('conversations.info', 'xoxb-fake', { channel: 'C0123ATLAS' });
+  assert.equal(infoReq.url, 'https://slack.com/api/conversations.info');
+  assert.equal((infoReq.init.headers as Record<string, string>)['Content-Type'], 'application/x-www-form-urlencoded; charset=utf-8');
+  assert.equal(infoReq.init.body, 'channel=C0123ATLAS');
+
+  const openReq = buildSlackApiRequest('apps.connections.open', 'xapp-fake', {});
+  assert.equal((openReq.init.headers as Record<string, string>)['Content-Type'], 'application/x-www-form-urlencoded; charset=utf-8');
+  assert.equal(openReq.init.body, '');
+
+  const postReq = buildSlackApiRequest('chat.postMessage', 'xoxb-fake', { channel: 'C0123ATLAS', text: 'hi', blocks: [] });
+  assert.equal((postReq.init.headers as Record<string, string>)['Content-Type'], 'application/json; charset=utf-8');
+  assert.equal(postReq.init.body, JSON.stringify({ channel: 'C0123ATLAS', text: 'hi', blocks: [] }));
+
+  assert.deepEqual(
+    socketAckFrame('slash_commands', 'env-1', { response_type: 'in_channel', text: 'ok' }),
+    { envelope_id: 'env-1', payload: { response_type: 'in_channel', text: 'ok' } },
+  );
+  assert.deepEqual(
+    socketAckFrame('slash_commands', 'env-2', { ok: false, error: 'workspace_id mismatch' }),
+    { envelope_id: 'env-2', payload: { response_type: 'ephemeral', text: 'Dasks 오류: workspace_id mismatch' } },
+  );
+  assert.deepEqual(
+    socketAckFrame('events_api', 'env-3', { ok: true }),
+    { envelope_id: 'env-3' },
+  );
 });

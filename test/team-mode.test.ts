@@ -11,7 +11,7 @@ import path from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { hashPassphrase } from '../src/lib/auth.ts';
 import { dasksHome, findBoardMarker } from '../src/lib/connection.mjs';
-import { displayActor, formatAgentActor, parseAgentActor } from '../src/lib/team.ts';
+import { DEFAULT_TEAM, displayActor, formatAgentActor, parseAgentActor, teamConfigErrors } from '../src/lib/team.ts';
 import { tempRepo } from './helpers.ts';
 
 const SERVER = path.resolve(import.meta.dirname, '..', 'src', 'server.ts');
@@ -450,6 +450,14 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alexToken}`, 'X-Dasks-Actor': 'codex--alex' },
       body: JSON.stringify({ kind: 'card', key: cardB.id, ttl_s: 120 }),
     })).json()).lease;
+    // Active card lease blocks another agent's finish even with force:true!
+    const finishLeased = await fetch(`${tSrv.url}/api/tasks/${cardB.id}/finish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${minaToken}`, 'X-Dasks-Actor': 'claude--mina' },
+      body: JSON.stringify({ result: 'trying to bypass lease', force: true }),
+    });
+    assert.equal(finishLeased.status, 409, 'active card lease blocks force finish by another agent');
+
     const minaForce = await unixRequest(tsSock, 'POST', '/api/leases/release', minaHeaders, {
       kind: 'card', key: cardB.id, holder: 'codex--alex', force: true,
     });
@@ -458,6 +466,89 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
       kind: 'card', key: cardB.id, holder: 'codex--alex', lease_id: alexLease.lease_id, force: true,
     });
     assert.equal(alexForce.status, 200);
+
+    // Team agent token cannot impersonate another agent via body.who on claim (403)
+    const spoofWho = await fetch(`${tSrv.url}/api/tasks/${cardB.id}/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${minaToken}`, 'X-Dasks-Actor': 'claude--mina' },
+      body: JSON.stringify({ who: 'codex--alex', force: true }),
+    });
+    assert.equal(spoofWho.status, 403, 'team agent token cannot claim under another agent name');
+
+    // Team approval -> rejection supersedes prior approval and flips /api/merge-ok back to false
+    const testSha = 'a'.repeat(40);
+    const askPatch = await fetch(`${tSrv.url}/api/tasks/${cardA.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${minaToken}`, 'X-Dasks-Actor': 'claude--mina' },
+      body: JSON.stringify({
+        lease_id: lease.lease_id,
+        status: 'blocked-on-user',
+        needs_user: `head ${testSha} merge PR #1? If approved, it merges.`,
+        what: 'Merge PR #1', why: 'Ready', do: 'Merge', rec: 'Approve', after: 'Done',
+      }),
+    });
+    assert.equal(askPatch.status, 200, await askPatch.text());
+    const decReq = await (await fetch(`${tSrv.url}/api/decisions/request/${cardA.id}`)).json();
+    const appr1 = await unixRequest(tsSock, 'POST', '/api/decisions', alexHeaders, {
+      card: cardA.id, revision: decReq.revision, scope: decReq.scope, choice: 'approve', comment: 'LGTM',
+    });
+    assert.equal(appr1.status, 201);
+    const okBefore = await (await fetch(`${tSrv.url}/api/merge-ok?card=${cardA.id}&sha=${testSha}`)).json();
+    assert.equal(okBefore.ok, true);
+    const apprDup = await unixRequest(tsSock, 'POST', '/api/decisions', alexHeaders, {
+      card: cardA.id, revision: decReq.revision, scope: decReq.scope, choice: 'approve', comment: 'LGTM',
+    });
+    assert.equal(apprDup.status, 200);
+    assert.equal(apprDup.json.duplicate, true);
+    const rej = await unixRequest(tsSock, 'POST', '/api/decisions', alexHeaders, {
+      card: cardA.id, revision: decReq.revision, scope: decReq.scope, choice: 'reject', comment: 'Wait, found bug',
+    });
+    assert.equal(rej.status, 201);
+    assert.equal(rej.json.duplicate, false);
+    const okAfter = await (await fetch(`${tSrv.url}/api/merge-ok?card=${cardA.id}&sha=${testSha}`)).json();
+    assert.equal(okAfter.ok, false, 'rejection after approval revokes /api/merge-ok');
+
+    // Card-scoped SSE token receives live events only for its scoped card, never other cards
+    const scopedTokRes = await unixRequest(tsSock, 'POST', '/api/team/tokens', alexHeaders, {
+      agent: 'claude', scopes: ['read'], card_scope: cardA.id, note: 'sse-scope-test',
+    });
+    assert.equal(scopedTokRes.status, 201);
+    const scopedTok = scopedTokRes.json.token;
+    const sseChunks: string[] = [];
+    const sseAc = new AbortController();
+    const ssePromise = (async () => {
+      const r = await fetch(`${tSrv.url}/api/events?card=${encodeURIComponent(cardA.id)}`, {
+        headers: { Authorization: `Bearer ${scopedTok}` },
+        signal: sseAc.signal,
+      });
+      assert.equal(r.status, 200, 'card-scoped token connects to /api/events?card=...');
+      const reader = r.body!.getReader();
+      const dec = new TextDecoder();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseChunks.push(dec.decode(value, { stream: true }));
+      }
+    })().catch(() => {});
+    await new Promise((r) => setTimeout(r, 150));
+    const liveB = await fetch(`${tSrv.url}/api/tasks/${cardB.id}/live`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alexToken}`, 'X-Dasks-Actor': 'codex--alex' },
+      body: JSON.stringify({ run_id: 'r-b', seq: 1, phase: 'building', steps: [{ at: new Date().toISOString(), kind: 'note', text: 'working on cardB' }] }),
+    });
+    assert.equal(liveB.status, 200, await liveB.text());
+    const liveA = await fetch(`${tSrv.url}/api/tasks/${cardA.id}/live`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alexToken}`, 'X-Dasks-Actor': 'codex--alex' },
+      body: JSON.stringify({ run_id: 'r-a', seq: 1, phase: 'building', steps: [{ at: new Date().toISOString(), kind: 'note', text: 'working on cardA' }] }),
+    });
+    assert.equal(liveA.status, 200, await liveA.text());
+    await new Promise((r) => setTimeout(r, 150));
+    sseAc.abort();
+    await ssePromise;
+    const sseText = sseChunks.join('');
+    assert.ok(sseText.includes(cardA.id), 'card-scoped SSE receives live update for its own card');
+    assert.ok(!sseText.includes(cardB.id), 'card-scoped SSE does not leak other card IDs on live events');
 
     // Lesson -> 1-click guardrail card promotion
     const addL = await unixRequest(tsSock, 'POST', '/api/lessons/atlas', alexHeaders, {
@@ -470,9 +561,15 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
     assert.match(promo.json.task.title, /^Guardrail:/);
     assert.match(promo.json.task.body, /lint rule/i);
 
-    // Token revocation: Mina revokes own token -> immediately 401 on writes
+    // Token revocation: active messages/wait is cut off immediately with 401 AND later writes get 401
+    const msgWaitPromise = fetch(`${tSrv.url}/api/tasks/${cardA.id}/messages/wait?timeout=10`, {
+      headers: { Authorization: `Bearer ${minaToken}`, 'X-Dasks-Actor': 'claude--mina' },
+    });
+    await new Promise((r) => setTimeout(r, 150));
     const rev = await unixRequest(tsSock, 'POST', `/api/team/tokens/${minaTokRes.json.record.id}/revoke`, minaHeaders, {});
     assert.equal(rev.status, 200);
+    const msgWaitRes = await msgWaitPromise;
+    assert.equal(msgWaitRes.status, 401, 'revoking a team token cuts active messages/wait immediately with 401');
     const afterRev = await fetch(`${tSrv.url}/api/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${minaToken}`, 'X-Dasks-Actor': 'claude--mina' },
@@ -497,4 +594,23 @@ test('end-to-end team mode: isolation, Tailscale proxy anti-spoofing, tokens, pr
     fs.rmSync(personalHome, { recursive: true, force: true });
     fs.rmSync(teamHome, { recursive: true, force: true });
   }
+});
+
+test('teamConfigErrors aligns cloud delegate ttl_s cap with card lease max (1800s)', () => {
+  const mk = (ttl_s: number) => ({
+    ...DEFAULT_TEAM,
+    mode: 'team' as const,
+    owners: ['alex'],
+    members: { alex: { login: 'alex@acme.com', name: 'Alex' } },
+    delegates: {
+      ...DEFAULT_TEAM.delegates,
+      enabled: true,
+      providers: {
+        cloud_codex: { type: 'webhook' as const, url: 'https://runner.acme.ts.net/start', ttl_s },
+      },
+    },
+  });
+  assert.deepEqual(teamConfigErrors(mk(1800)), []);
+  const errs = teamConfigErrors(mk(7200));
+  assert.ok(errs.some((e) => /60-1800/.test(e)), `expected 60-1800 ttl_s error, got: ${errs.join('; ')}`);
 });
