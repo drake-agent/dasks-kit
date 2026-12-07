@@ -49,8 +49,9 @@ Card messages (information only: never an approval, a status change or an instru
   dask msg <card> [--to A|role|*] [--kind question|answer|fyi|blocked-on|heads-up] [--reply-to SEQ] "<text>"   ("-" = stdin)
   dask inbox <card> [--since SEQ] [--to-me] [--json]   messages after SEQ; never blocks
   dask wait <card> --since SEQ [--to-me] [--kind K] [--timeout S≤600] [--json]   long-poll: exit 0 = messages, 124 = timeout
-Board writes go out as human-<tool>[-<session>]@<machine> (session = $DASK_SESSION, else a short hash of the Claude Code /
-Codex session id), so two sessions on one machine are two identities. $DASKS_ACTOR overrides the name for messages."""
+Board writes go out as $DASKS_ACTOR (when set, e.g. Team Mode claude--alex), else the team actor stored in client.json,
+else human-<tool>[-<session>]@<machine> (session = $DASK_SESSION, else a short hash of the Claude Code / Codex session id),
+so two sessions on one machine are two identities."""
 import hashlib, json, os, re, signal, socket, subprocess, sys, time, urllib.parse, urllib.request, urllib.error, uuid
 from datetime import datetime
 
@@ -136,19 +137,44 @@ def tool_default():
     if any(k.startswith("CODEX_") for k in os.environ): return "codex"
     return "human"
 
+ACTOR_OK = re.compile(r"^[A-Za-z0-9._@-]{1,40}$")
+
+def _team_client_actor(tool):
+    """When client.json holds team-mode actor/tokens (e.g. claude--alex, codex--alex), pick the matching identity."""
+    toks = CLIENT.get("tokens")
+    if isinstance(toks, dict) and tool in ("claude", "codex"):
+        pref = tool + "--"
+        for k in toks:
+            if isinstance(k, str) and k.startswith(pref) and ACTOR_OK.match(k):
+                return k
+    stored = str(CLIENT.get("actor") or "").strip()
+    if stored and ACTOR_OK.match(stored) and stored != "user":
+        return stored
+    return ""
+
 def base_actor(tool): return ("human-%s@%s" % (tool, MACHINE) if tool != "human" else "human@%s" % MACHINE)[:40]
 
 def actor(tool):
-    """The board identity of this session: base_actor with -<session label> before the @ when there is one (≤40 chars);
-    the part after the @ stays exactly the machine, which is all a fleet machine token accepts."""
+    """The board identity of this session: explicit $DASKS_ACTOR (e.g. Team Mode claude--alex), else stored team
+    client.json actor, else base_actor with -<session label> before the @ when there is one (≤40 chars)."""
+    env_a = os.environ.get("DASKS_ACTOR", "").strip()
+    if env_a and ACTOR_OK.match(env_a) and env_a != "user":
+        return env_a
+    ta = _team_client_actor(tool)
+    if ta:
+        return ta
     b = base_actor(tool)
     if not SESSION: return b
     pre, host = b.rsplit("@", 1)
     return "%s-%s@%s" % (pre[:40 - 2 - len(SESSION) - len(host)], SESSION, host)
 
-def board_token():
-    """The agent token: $DASKS_TOKEN, else the stored one (docs/auth.md). Malformed exits 1 without showing it."""
-    value = str(os.environ.get("DASKS_TOKEN") or CLIENT.get("token") or "").strip()
+def board_token(who=None):
+    """The agent token: $DASKS_TOKEN, else client.json tokens[who] / token (docs/auth.md). Malformed exits 1 without showing it."""
+    if os.environ.get("DASKS_TOKEN"):
+        value = str(os.environ.get("DASKS_TOKEN")).strip()
+    else:
+        toks = CLIENT.get("tokens") if isinstance(CLIENT.get("tokens"), dict) else {}
+        value = str((toks.get(who) if who else None) or CLIENT.get("token") or "").strip()
     if value and not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value):
         die("the Dasks token is malformed (letters, digits, _ and - only, at most 200); nothing was sent")
     return value
@@ -162,7 +188,7 @@ def run_header(method, path):
     return {"X-Dasks-Run": run} if m and urllib.parse.unquote(m.group(1)) == card else {}
 
 def headers(who, data, method="GET", path=""):
-    t = board_token()
+    t = board_token(who)
     return {"X-Dasks-Actor": who, **({"Authorization": "Bearer " + t} if t else {}), **run_header(method, path), **({"Content-Type": "application/json"} if data else {})}
 
 def hide_token(raw):
@@ -553,11 +579,12 @@ def cmd_submit(a, tool, summary, dry, handoff=None):
 
 # ---------- card messages ----------
 MSG_KINDS = ("question", "answer", "fyi", "blocked-on", "heads-up")
-ACTOR_OK = re.compile(r"^[A-Za-z0-9._@-]{1,40}$")
 
 def msg_actor(tool):
     v = os.environ.get("DASKS_ACTOR", "").strip()
-    return v if v and ACTOR_OK.match(v) and v != "user" else base_actor(tool)
+    if v and ACTOR_OK.match(v) and v != "user": return v
+    ta = _team_client_actor(tool)
+    return ta if ta else base_actor(tool)
 
 # One interactive session writes under two names: <mcp>@M (dasks MCP, DASKS_ACTOR) and human-<tool>@M (dask). Both are "me".
 SESSION_NAMES = (("human-claude", "claude-code"), ("human-codex", "codex"))

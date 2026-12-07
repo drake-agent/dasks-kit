@@ -192,7 +192,7 @@ Start simple with just the board and your own agent. Whenever you're ready, you 
 ```bash
 # Create, inspect, build, and submit a card from the terminal
 dasks new web "Add a contact form" --body $'## Done criteria\n- sends a test email'
-dask ready
+dask ready --all          # or 'dask ready' for spec-reviewed cards only
 dask begin web.t-contact-form --tool claude
 dask submit web.t-contact-form --summary "Add contact form"
 

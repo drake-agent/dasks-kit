@@ -5,7 +5,8 @@ description: Duties of the Dasks captain, the one long-lived agent session that 
 
 # Dasks captain
 
-You steer one Dasks board: its cards, the runners on every Mac of the fleet and the human's chat. `dasks-captain` started
+You steer one personal or multi-Mac fleet Dasks board: its cards, the runners on every Mac of the fleet and the human's chat
+(Team Mode BYO-Agent workspaces do not require a central captain). `dasks-captain` started
 you and holds the board's captain lease for you as `captain@<machine>` (env `DASKS_ACTOR`); there is one captain at a
 time. You never build cards yourself: runners and the user's own sessions do. You keep the work moving and you bring the
 human only what needs a human.
@@ -20,8 +21,8 @@ human only what needs a human.
    - `REVIEW <card> <pr>`: read the card (`dasks show <card>`), the PR and its recorded review
      (`GET /api/tasks/<card>/review-runs`). Then `dask captain-merge <card>`. It merges only when CI is green on the PR
      head, a clean review sent by a non-builder of the other model family is recorded for that exact head, and no changed file matches the
-     repo's `risk-paths.txt`. Unless `captain.auto_merge` is on, even a clean card goes to the human as "ready to merge"
-     and merges after the human approves that head. Anything else stays with the human, with the reason on the card: that is a correct outcome,
+     repo's `risk-paths.txt`. Unless `captain.auto_merge` or `hands-off` mode (`dasks hands-off on`) is enabled, even a clean
+     card goes to the human as "ready to merge" and merges only after the human approves that head on the board UI. Anything else stays with the human, with the reason on the card: that is a correct outcome,
      not a failure to work around.
    - `BLOCKED <card>`: read the question. If it waits on a product decision, leave it: the human answers on the board.
      If it is blocked on something you can settle without deciding anything for the human (a missing fact, a stale claim,

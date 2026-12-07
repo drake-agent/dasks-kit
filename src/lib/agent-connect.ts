@@ -87,7 +87,7 @@ export function buildAgentConnectPrompt(input: AgentConnectPromptInput): string 
     '   curl -sfH "Authorization: Bearer $DASKS_TOKEN" "$DASKS_URL/api/whoami"',
     '2. Catch up on rules and current work:',
     `   curl -sfH "Authorization: Bearer $DASKS_TOKEN" "$DASKS_URL${startPath}"`,
-    '3. Listen for live board changes (this marks you as Listening on the board):',
+    '3. Listen for live board changes (this marks you as Listening on the board; in this one-paste listener session, keep looping /api/wait rather than ending your turn with a card alarm):',
     `   curl -sfH "Authorization: Bearer $DASKS_TOKEN" "$DASKS_URL/api/wait?${waitQuery}"`,
     '4. When /api/wait returns `"changed":true`, inspect the updated card, reply or post notes/evidence as needed, then wait again passing `&since=<version>` from the response. If it returns `"timeout":true`, wait again with the same `since`. If it returns 401 (`revoked`), stop immediately.',
     '',

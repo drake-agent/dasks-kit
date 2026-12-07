@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.5.2 — 2026-12-07
+
+**Resolve Rule & Workflow Conflicts Across Team Mode, CLI, Skills, and LLM Docs**
+
+- Team Mode `bin/dask` CLI compatibility (`bin/dask`, `src/lib/connection.mjs`): `bin/dask` now respects `$DASKS_ACTOR`
+  and Team Mode `client.json` `actor` / `tokens` maps across all commands (`claim`, `begin`, `submit`, `review`, `done`,
+  `release`, `msg`, etc.), fixing `403 mismatch` failures when teammates use Team Mode `dsk_team_...` tokens.
+- Team Mode installer identity alignment (`install.sh --team`, `bin/dasks-tokens.ts team issue|list|revoke`,
+  `scripts/installer.py`): `--team` now issues real `run/team-tokens.db` tokens for `claude--<owner>` and
+  `codex--<owner>`, stores them in `~/.dasks-team/client.json` (`0600`), and registers `dasks-team` MCPs with matching
+  `<agent>--<owner>` actors so host-Mac actions show as `<agent> via <owner>` and appear in the Agent Tokens panel.
+- Skill & prompt rule alignment (`skills/dasks/SKILL.md`, `skills/captain/SKILL.md`, `src/lib/agent-connect.ts`,
+  `README.md`, `README.ko.md`):
+  - Clarified card-alarm waiting vs Team Mode one-paste `/api/wait` listener sessions.
+  - Fixed ambiguous approval wording in `skills/dasks/SKILL.md` so only logged-in board UI actions (never chat or card
+    messages) count as approvals.
+  - Clarified `## Acceptance tests` spec section (answer key, never edited by implementer) vs git test files.
+  - Clarified `dask ready` (spec-ready only) vs `dask ready --all` (all todo cards) and added `hands-off` mode to
+    `skills/captain/SKILL.md`.
+- Deterministic `llms-full.txt` generation (`scripts/build-llms-full.ts`, `npm run docs:llms`,
+  `test/docs-consistency.test.ts`): regenerated `llms-full.txt` from live sources (including `docs/team.md`), removed
+  stale `36 tools` contradictions, and added a test that fails if `llms-full.txt` drifts out of sync.
+
 ## 1.5.1 — 2026-12-07
 
 - Rewrote `README.md` and `README.ko.md` in plain, human-friendly language: clear 3-step daily flow, screenshots up

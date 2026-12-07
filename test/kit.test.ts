@@ -302,8 +302,10 @@ test('init --team: creates an isolated SQLite team board that boots immediately 
     const again = node([path.join(ROOT, 'src/cli/init.ts'), '--root', root, '--team', '--owner', 'alex'], { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') });
     assert.equal(again.status, 0, again.stderr);
     assert.match(again.stdout, /left as it is/);
-    // Server starts cleanly without requiring a manual board-store import step.
-    const s = await serve(root, { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') });
+    // Server starts cleanly in real Team Mode + SQLite without requiring a manual board-store import step.
+    const rawCfg = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'));
+    const { server: _s, ...cfgExtra } = rawCfg;
+    const s = await serve(root, { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') }, undefined, cfgExtra);
     try {
       const h = await fetch(`${s.url}/api/health`).then((res) => res.json());
       assert.equal(h.ok, true);
@@ -332,10 +334,17 @@ test('install.sh --team and uninstall.sh --team stay completely isolated from pe
     assert.ok(fs.existsSync(path.join(home, '.dasks-team/store/board.db')), 'team SQLite DB created under ~/.dasks-team/store');
     assert.ok(!fs.existsSync(path.join(home, '.dasks/store/board.db')), 'personal ~/.dasks/store untouched');
     assert.ok(fs.existsSync(path.join(home, '.dasks-team/client.json')), 'team client.json created');
+    const teamClient = JSON.parse(fs.readFileSync(path.join(home, '.dasks-team/client.json'), 'utf8'));
+    const teamTokRe = /^dsk_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/;
+    assert.equal(teamClient.actor, 'claude--alex', 'team client.json binds claude--alex identity');
+    assert.match(teamClient.token, teamTokRe, 'team client.json stores a real Team Mode token');
+    assert.match(teamClient.tokens['claude--alex'], teamTokRe, 'claude--alex token stored in client.json tokens map');
+    assert.match(teamClient.tokens['codex--alex'], teamTokRe, 'codex--alex token stored in client.json tokens map');
     assert.equal(fs.readFileSync(path.join(home, '.dasks/sentinel.txt'), 'utf8'), 'personal-untouched');
     const toml = fs.readFileSync(path.join(home, '.codex/config.toml'), 'utf8');
     assert.match(toml, /\[mcp_servers\.dasks\]/, 'personal Codex MCP preserved');
     assert.match(toml, /\[mcp_servers\.dasks-team\]/, 'team Codex MCP added');
+    assert.match(toml, /DASKS_ACTOR = "codex--alex"/, 'team Codex MCP uses codex--alex actor');
     assert.match(toml, /DASKS_HOME = ".*\.dasks-team"/, 'team Codex MCP pinned to ~/.dasks-team');
 
     // Extra env vars on plist helper work cleanly.
@@ -362,4 +371,47 @@ test('install.sh --team and uninstall.sh --team stay completely isolated from pe
     assert.ok(!/\[mcp_servers\.dasks-team\]/.test(tomlAfter), 'team Codex MCP removed');
     assert.equal(fs.readFileSync(path.join(home, '.dasks/sentinel.txt'), 'utf8'), 'personal-untouched');
   } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('bin/dask works cleanly with Team Mode tokens (DASKS_ACTOR + client.json tokens map) without 403 mismatch', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-team-cli-'));
+  const root = path.join(dir, 'data');
+  const envBase = { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') };
+  try {
+    const init = node([path.join(ROOT, 'src/cli/init.ts'), '--root', root, '--team', '--owner', 'alex'], envBase);
+    assert.equal(init.status, 0, init.stderr);
+    const clTok = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'issue', 'alex', 'claude', '--note', 'test'], { ...envBase, DASKS_ROOT: root });
+    assert.equal(clTok.status, 0, clTok.stderr);
+    const cxTok = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'issue', 'alex', 'codex', '--note', 'test'], { ...envBase, DASKS_ROOT: root });
+    assert.equal(cxTok.status, 0, cxTok.stderr);
+    const rawCfg = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'));
+    const { server: _s, ...cfgExtra } = rawCfg;
+    const s = await serve(root, { ...envBase, DASKS_AUTH_MODE: '' }, undefined, cfgExtra);
+    try {
+      // 1. Copy-prompt env flow: DASKS_URL + DASKS_TOKEN + DASKS_ACTOR=claude--alex
+      const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DASKS?_|CLAUDE|CODEX)/.test(k)));
+      const daskEnv = { ...clean, HOME: dir, DASKS_URL: s.url, DASKS_TOKEN: clTok.stdout.trim(), DASKS_ACTOR: 'claude--alex' };
+      const claim = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'claim', 'demo.t-hello'], { env: daskEnv, encoding: 'utf8' });
+      assert.equal(claim.status, 0, claim.stdout + claim.stderr);
+      const t1 = await fetch(`${s.url}/api/tasks/demo.t-hello`, { headers: { Authorization: `Bearer ${clTok.stdout.trim()}` } }).then((r) => r.json());
+      assert.equal(t1.claimed_by, 'claude--alex', 'bin/dask respects DASKS_ACTOR for Team Mode claim');
+
+      const rel = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'release', 'demo.t-hello', '--note', 'handing off'], { env: daskEnv, encoding: 'utf8' });
+      assert.equal(rel.status, 0, rel.stdout + rel.stderr);
+
+      // 2. Profile client.json flow: tokens map selects codex--alex when DASK_TOOL=codex
+      fs.writeFileSync(path.join(dir, 'client.json'), JSON.stringify({
+        url: s.url,
+        machine: 'testmac',
+        actor: 'claude--alex',
+        token: clTok.stdout.trim(),
+        tokens: { 'claude--alex': clTok.stdout.trim(), 'codex--alex': cxTok.stdout.trim() },
+      }), { mode: 0o600 });
+      const profileEnv = { ...clean, HOME: dir, DASKS_HOME: dir, DASK_TOOL: 'codex' };
+      const claimCx = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'claim', 'demo.t-hello'], { env: profileEnv, encoding: 'utf8' });
+      assert.equal(claimCx.status, 0, claimCx.stdout + claimCx.stderr);
+      const t2 = await fetch(`${s.url}/api/tasks/demo.t-hello`, { headers: { Authorization: `Bearer ${cxTok.stdout.trim()}` } }).then((r) => r.json());
+      assert.equal(t2.claimed_by, 'codex--alex', 'bin/dask selects matching codex--alex actor & token from client.json');
+    } finally { await s.stop(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
