@@ -64,7 +64,7 @@ const ensureSqliteImported = (boardRoot: string) => {
       complete = fileCount() > 0;
     } catch (e: any) {
       const msg = String(e?.message || '');
-      const zeroByte = (() => { try { return fs.statSync(dbPath).size === 0; } catch { return false; } })();
+      const zeroByte = (() => { try { return fs.statSync(dbPath).size === 0; } catch { return false; } })(); // not-board: sqlite store file
       // Recover only when the DB is 0-byte or an interrupted initial import (unimported/empty), never another board's DB.
       if (zeroByte || /not been imported|empty/i.test(msg)) emptyIncomplete = true;
       else throw e;
@@ -72,7 +72,7 @@ const ensureSqliteImported = (boardRoot: string) => {
     if (complete) return;
     if (emptyIncomplete || !complete) {
       for (const suffix of ['', '-wal', '-shm']) {
-        try { fs.rmSync(dbPath + suffix, { force: true }); } catch { /* best effort */ }
+        try { fs.rmSync(dbPath + suffix, { force: true }); } catch { /* best effort */ } // not-board: sqlite store file
       }
     }
   }
