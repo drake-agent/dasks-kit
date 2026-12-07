@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Helpers for install.sh and uninstall.sh: file edits that shell would get wrong. Each prints one short line.
 
-  installer.py plist OUT LABEL WORKDIR LOG PATH_ENV DASKS_ROOT HOME -- ARGV...   write a LaunchAgent plist (plistlib)
+  installer.py plist OUT LABEL WORKDIR LOG PATH_ENV DASKS_ROOT HOME [K=V ...] -- ARGV...   write a LaunchAgent plist (plistlib)
   installer.py client FILE URL MACHINE [TOKEN_FILE]     write the stored connection (mode 600); keeps a stored token
                                                          unless TOKEN_FILE gives a new one
   installer.py has-token FILE                           exit 0 when the stored connection has a token
-  installer.py codex-mcp add|remove CONFIG NODE MCP ACTOR   the managed [mcp_servers.dasks] block of ~/.codex/config.toml
+  installer.py codex-mcp add CONFIG NODE MCP ACTOR [NAME [DASKS_HOME]]
+  installer.py codex-mcp remove CONFIG [NAME]           the managed [mcp_servers.<name>] block of ~/.codex/config.toml
   installer.py gate add|remove SETTINGS GATE            the merge gate hook in ~/.claude/settings.json
   installer.py record FILE get KEY                      print a recorded value (one item per line)
   installer.py record FILE add KEY VALUE                remember an item this install made
@@ -34,8 +35,16 @@ def backup(path):
 
 def plist(a):
     out, label, workdir, log, path_env, root, home = a[:7]
-    if a[7] != "--": sys.exit("plist: missing -- before the program arguments")
-    doc = {"Label": label, "ProgramArguments": a[8:], "EnvironmentVariables": {"DASKS_ROOT": root, "HOME": home, "PATH": path_env},
+    try:
+        sep = a.index("--", 7)
+    except ValueError:
+        sys.exit("plist: missing -- before the program arguments")
+    env = {"DASKS_ROOT": root, "HOME": home, "PATH": path_env}
+    for kv in a[7:sep]:
+        if "=" not in kv: sys.exit("plist: extra env must be KEY=VAL, got " + kv)
+        k, v = kv.split("=", 1)
+        if k and v: env[k] = v
+    doc = {"Label": label, "ProgramArguments": a[sep + 1:], "EnvironmentVariables": env,
            "WorkingDirectory": workdir, "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10,
            "StandardOutPath": log, "StandardErrorPath": log}
     data = plistlib.dumps(doc)
@@ -64,22 +73,30 @@ def has_token(a):
         with open(a[0]) as f: sys.exit(0 if (json.load(f) or {}).get("token") else 1)
     except Exception: sys.exit(1)
 
-BEGIN, END = "# >>> dasks (managed by dasks install.sh) >>>\n", "# <<< dasks <<<\n"
-BLOCK_RE = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
-
 def codex_mcp(a):
     op, path = a[0], a[1]
     old = open(path).read() if os.path.exists(path) else ""
+    name = "dasks"
     if op == "add":
         node, mcp, actor = a[2:5]
+        if len(a) > 5 and a[5]: name = a[5]
+        dasks_home = a[6] if len(a) > 6 else ""
+    else:
+        if len(a) > 2 and a[2]: name = a[2]
+    begin = f"# >>> {name} (managed by dasks install.sh) >>>\n"
+    end = f"# <<< {name} <<<\n"
+    block_re = re.compile(re.escape(begin) + r".*?" + re.escape(end), re.S)
+    if op == "add":
         q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-        block = BEGIN + "[mcp_servers.dasks]\ncommand = %s\nargs = [%s]\nenv = { DASKS_ACTOR = %s }\n" % (q(node), q(mcp), q(actor)) + END
-        if BLOCK_RE.search(old): new = BLOCK_RE.sub(lambda m: block, old)
-        elif re.search(r"^\[mcp_servers\.dasks\]", old, re.M):
-            print("   ~/.codex/config.toml has its own [mcp_servers.dasks]; left as it is"); sys.exit(3)
+        env_items = [f"DASKS_ACTOR = {q(actor)}"]
+        if dasks_home: env_items.append(f"DASKS_HOME = {q(dasks_home)}")
+        block = begin + f"[mcp_servers.{name}]\ncommand = {q(node)}\nargs = [{q(mcp)}]\nenv = {{ {', '.join(env_items)} }}\n" + end
+        if block_re.search(old): new = block_re.sub(lambda m: block, old)
+        elif re.search(rf"^\[mcp_servers\.{re.escape(name)}\]", old, re.M):
+            print(f"   ~/.codex/config.toml has its own [mcp_servers.{name}]; left as it is"); sys.exit(3)
         else: new = old + ("\n" if old and not old.endswith("\n") else "") + ("\n" if old else "") + block
     else:
-        new = BLOCK_RE.sub("", old)
+        new = block_re.sub("", old)
         new = re.sub(r"\n{3,}", "\n\n", new)
     if new == old: print("   Codex: unchanged"); return
     backup(path)

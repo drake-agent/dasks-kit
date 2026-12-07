@@ -2,26 +2,38 @@
 # Dasks uninstaller: removes what install.sh made, as listed in ~/.dasks/install.json (LaunchAgents, MCP registrations,
 # CLI links, skills, the merge gate hook). The runner is stopped first and its cards are given back while the board still
 # runs; then the board stops. Your board data in ~/.dasks stays unless you pass --purge.
-#   ./uninstall.sh [--dry-run] [--purge] [--no-claude-mcp]
+#   ./uninstall.sh [--dry-run] [--purge] [--no-claude-mcp] [--profile NAME | --team]
 set -euo pipefail
 
 KIT=$(cd "$(dirname "$0")" && pwd)
-DASKS_HOME="$HOME/.dasks"
-RECORD="$DASKS_HOME/install.json"
 AGENTS="$HOME/Library/LaunchAgents"
-LABEL=dev.dasks.server
-RLABEL=dev.dasks.runner
-DRY=0; PURGE=0; CLAUDE_MCP=1
+DRY=0; PURGE=0; CLAUDE_MCP=1; PROFILE=""
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) DRY=1 ;;
     --purge) PURGE=1 ;;
     --no-claude-mcp) CLAUDE_MCP=0 ;;
+    --profile) PROFILE=${2:?--profile needs a name}; shift ;;
+    --team) PROFILE=team ;;
     -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "uninstall.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
+if [ -n "$PROFILE" ]; then
+  PROFILE=$(printf '%s' "$PROFILE" | tr '[:upper:]' '[:lower:]')
+  printf '%s' "$PROFILE" | grep -qE '^[a-z][a-z0-9-]{0,31}$' || { echo "uninstall.sh: --profile must be lowercase letters, digits, and -" >&2; exit 2; }
+  DASKS_HOME="$HOME/.dasks-$PROFILE"
+  LABEL="dev.dasks.$PROFILE.server"
+  RLABEL="dev.dasks.$PROFILE.runner"
+  MCP_NAME="dasks-$PROFILE"
+else
+  DASKS_HOME="$HOME/.dasks"
+  LABEL=dev.dasks.server
+  RLABEL=dev.dasks.runner
+  MCP_NAME=dasks
+fi
+RECORD="$DASKS_HOME/install.json"
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 run() { if [ $DRY = 1 ]; then printf '   [dry-run] %s\n' "$*"; else "$@"; fi; }
 recall() { python3 "$KIT/scripts/installer.py" record "$RECORD" get "$1" 2>/dev/null || true; }
@@ -59,14 +71,14 @@ elif [ -e "$PLIST" ]; then echo "   $PLIST was not made by this installer: left 
 else echo "   not installed"; fi
 
 # ---------- 3. MCP registrations ----------
-say "MCP registrations"
+say "MCP registrations ($MCP_NAME)"
 if [ $CLAUDE_MCP = 1 ] && command -v claude >/dev/null; then
   if recorded claude_mcp yes; then
-    run claude mcp remove --scope user dasks >/dev/null 2>&1 || true; echo "   Claude Code: removed"
+    run claude mcp remove --scope user "$MCP_NAME" >/dev/null 2>&1 || true; echo "   Claude Code: removed $MCP_NAME"
     [ $DRY = 1 ] || python3 "$KIT/scripts/installer.py" record "$RECORD" set claude_mcp no
   else echo "   Claude Code: none of ours"; fi
 fi
-if [ -f "$HOME/.codex/config.toml" ]; then run python3 "$KIT/scripts/installer.py" codex-mcp remove "$HOME/.codex/config.toml"; fi
+if [ -f "$HOME/.codex/config.toml" ]; then run python3 "$KIT/scripts/installer.py" codex-mcp remove "$HOME/.codex/config.toml" "$MCP_NAME"; fi
 
 # ---------- 4. links, skills, hook ----------
 say "CLI links"

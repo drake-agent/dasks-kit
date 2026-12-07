@@ -280,3 +280,86 @@ test('installer: plists come from plistlib (paths with & and quotes stay valid);
     for (const f of ['install.sh', 'uninstall.sh']) assert.ok(!/bash -c|sh -c/.test(fs.readFileSync(path.join(ROOT, f), 'utf8')), f);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('init --team: creates an isolated SQLite team board that boots immediately and stays idempotent', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-team-init-'));
+  const root = path.join(dir, 'data');
+  try {
+    const r = node([
+      path.join(ROOT, 'src/cli/init.ts'), '--root', root, '--team',
+      '--owner', 'alex', '--owner-login', 'alex@acme.com', '--tailscale-host', 'board.tailnet.ts.net',
+    ], { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') });
+    assert.equal(r.status, 0, r.stderr);
+    const cfg = loadConfig(root);
+    assert.equal(cfg.server.port, 4748);
+    assert.equal(cfg.store.mode, 'sqlite');
+    assert.equal(cfg.team.mode, 'team');
+    assert.deepEqual(cfg.team.owners, ['alex']);
+    assert.equal(cfg.team.members.alex?.login, 'alex@acme.com');
+    assert.equal(cfg.team.tailscale_host, 'board.tailnet.ts.net');
+    assert.ok(fs.existsSync(path.join(dir, 'store/board.db')), 'SQLite store auto-imported by init --team');
+    // Re-running init --team must never overwrite existing board data.
+    const again = node([path.join(ROOT, 'src/cli/init.ts'), '--root', root, '--team', '--owner', 'alex'], { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') });
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /left as it is/);
+    // Server starts cleanly without requiring a manual board-store import step.
+    const s = await serve(root, { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') });
+    try {
+      const h = await fetch(`${s.url}/api/health`).then((res) => res.json());
+      assert.equal(h.ok, true);
+      assert.equal(h.ready, true);
+    } finally { await s.stop(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('install.sh --team and uninstall.sh --team stay completely isolated from personal ~/.dasks', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-team-install-'));
+  try {
+    // Fake personal ~/.dasks and codex CLI so we can verify dual-board isolation.
+    const fakeBin = path.join(home, 'fake-bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.mkdirSync(path.join(home, '.dasks'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.dasks/sentinel.txt'), 'personal-untouched');
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex/config.toml'), '# >>> dasks (managed by dasks install.sh) >>>\n[mcp_servers.dasks]\ncommand = "node"\n# <<< dasks <<<\n');
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DASKS?_|CLAUDE|CODEX)/.test(k)));
+    const env = { ...clean, HOME: home, PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin:/opt/homebrew/bin` };
+    const sh = (script: string, ...args: string[]) => spawnSync('bash', [path.join(ROOT, script), ...args], { env, encoding: 'utf8' });
+
+    const r = sh('install.sh', '--team', '--owner', 'alex', '--owner-login', 'alex@acme.com', '--tailscale-host', 'board.tailnet.ts.net', '--no-launchd', '--no-claude-mcp');
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(fs.existsSync(path.join(home, '.dasks-team/store/board.db')), 'team SQLite DB created under ~/.dasks-team/store');
+    assert.ok(!fs.existsSync(path.join(home, '.dasks/store/board.db')), 'personal ~/.dasks/store untouched');
+    assert.ok(fs.existsSync(path.join(home, '.dasks-team/client.json')), 'team client.json created');
+    assert.equal(fs.readFileSync(path.join(home, '.dasks/sentinel.txt'), 'utf8'), 'personal-untouched');
+    const toml = fs.readFileSync(path.join(home, '.codex/config.toml'), 'utf8');
+    assert.match(toml, /\[mcp_servers\.dasks\]/, 'personal Codex MCP preserved');
+    assert.match(toml, /\[mcp_servers\.dasks-team\]/, 'team Codex MCP added');
+    assert.match(toml, /DASKS_HOME = ".*\.dasks-team"/, 'team Codex MCP pinned to ~/.dasks-team');
+
+    // Extra env vars on plist helper work cleanly.
+    const plistOut = path.join(home, 'team.plist');
+    const pr = spawnSync('python3', [
+      path.join(ROOT, 'scripts/installer.py'), 'plist', plistOut, 'dev.dasks.team.server',
+      path.join(home, '.dasks-team/data'), path.join(home, '.dasks-team/server.log'),
+      '/usr/bin:/bin', path.join(home, '.dasks-team/data'), home,
+      `DASKS_HOME=${path.join(home, '.dasks-team')}`,
+      `DASKS_SECRETS_DIR=${path.join(home, '.dasks-team/secrets')}`,
+      '--', process.execPath, path.join(ROOT, 'src/server.ts'),
+    ], { encoding: 'utf8' });
+    assert.equal(pr.status, 0, pr.stderr);
+    const back = spawnSync('python3', ['-c', 'import plistlib,sys,json; print(json.dumps(plistlib.load(open(sys.argv[1],"rb"))))', plistOut], { encoding: 'utf8' });
+    const parsed = JSON.parse(back.stdout);
+    assert.equal(parsed.EnvironmentVariables.DASKS_HOME, path.join(home, '.dasks-team'));
+    assert.equal(parsed.EnvironmentVariables.DASKS_SECRETS_DIR, path.join(home, '.dasks-team/secrets'));
+
+    // Uninstalling --team removes only dasks-team and leaves personal ~/.dasks + [mcp_servers.dasks] intact.
+    const un = sh('uninstall.sh', '--team', '--no-claude-mcp');
+    assert.equal(un.status, 0, un.stdout + un.stderr);
+    const tomlAfter = fs.readFileSync(path.join(home, '.codex/config.toml'), 'utf8');
+    assert.match(tomlAfter, /\[mcp_servers\.dasks\]/, 'personal Codex MCP still present');
+    assert.ok(!/\[mcp_servers\.dasks-team\]/.test(tomlAfter), 'team Codex MCP removed');
+    assert.equal(fs.readFileSync(path.join(home, '.dasks/sentinel.txt'), 'utf8'), 'personal-untouched');
+  } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});

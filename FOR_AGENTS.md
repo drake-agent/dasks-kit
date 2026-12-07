@@ -36,10 +36,10 @@ the user to run the installer in their own terminal, so they type it at the prom
 cd ~/dasks-kit && ./install.sh
 ```
 
-Options they may want: `--port N`, `--with-runner` (read docs/runner.md with them first), `--with-merge-gate`.
+Options they may want: `--team --owner <handle> --tailscale-host <fqdn>` (isolated Team Mode board under `~/.dasks-team`), `--profile <name>`, `--port N`, `--with-runner` (read docs/runner.md with them first), `--with-merge-gate`.
 
-The installer registers the `dasks` MCP for Claude Code and Codex, links `dasks`, `gb` and `dask` into
-`~/.local/bin`, installs the skills and writes `~/.dasks/client.json` with the board URL and an agent token. Restart
+The installer registers the `dasks` MCP (or `dasks-team` for `--team`) for Claude Code and Codex, links `dasks`, `gb` and `dask` into
+`~/.local/bin`, installs the skills and writes `~/.dasks/client.json` (or `~/.dasks-team/client.json`) with the board URL and an agent token. Restart
 your session afterwards so the new MCP server loads.
 
 ## 4. Verify
@@ -50,7 +50,7 @@ curl -fsS "$URL/api/health"          # {"ok":true,"ready":true,...}; a 503 names
 dask ready --all                     # lists demo.t-hello
 ```
 
-Check the MCP server answers `tools/list` (36 tools):
+Check the MCP server answers `tools/list` (39 tools):
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' \
@@ -71,6 +71,15 @@ Walk the user through it, doing each step yourself and saying what happened:
 5. Show them it moved to "Finished" on Today.
 6. Offer the next step: "Tell me a project and a first task, and I will make a card for it." Projects go in
    `~/.dasks/data/config.json` with a goal file in `data/goals/` (copy `demo.yaml`).
+
+## Team Mode (when setting up a shared team board or joining one)
+
+- **Hosting a team board:** run `./install.sh --team --owner <handle> --owner-login <email> --tailscale-host <fqdn>`.
+  This installs cleanly under `~/.dasks-team` (port `4748`, SQLite store auto-imported, LaunchAgent `dev.dasks.team.server`,
+  MCP `dasks-team`) without touching personal `~/.dasks`. Expose via `tailscale serve --bg unix:$HOME/.dasks-team/data/run/tailscale-proxy.sock`.
+- **Joining as a teammate (zero install):** the teammate opens the team Tailnet URL → **Agent tokens** → **Create** → **Copy prompt**
+  and pastes that prompt directly into your session. Follow the `/api/start` catch-up and `/api/wait` loop in the prompt.
+- Details: `docs/team.md`.
 
 ## Captain and fleet (only when the user asks)
 

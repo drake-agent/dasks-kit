@@ -7,7 +7,11 @@ Quick lookup for installer flags, CLIs, MCP tools, HTTP routes, environment vari
 | Command / Option | Purpose |
 |---|---|
 | `./install.sh` | Install board server, LaunchAgent, CLIs, skills, and MCP registrations |
-| `--port N` | Serve board on port `N` (default `4747`) |
+| `--team` | Install isolated Team Mode board (`~/.dasks-team`, port `4748`, SQLite, `dasks-team` MCP) |
+| `--owner HANDLE` / `--owner-login EMAIL` | Initial Owner handle and Tailscale login (with `--team`) |
+| `--tailscale-host FQDN` | Tailscale HTTPS hostname for Unix-socket SSO proxy (with `--team`) |
+| `--profile NAME` | Install isolated `~/.dasks-<name>` profile (`dev.dasks.<name>.server`, `dasks-<name>` MCP) |
+| `--port N` | Serve board on port `N` (default `4747`, or `4748` with `--team`) |
 | `--passphrase-file F` | Read board login passphrase from first line of file `F` |
 | `--with-runner` | Install and enable `dasks-runner` LaunchAgent ([docs/runner.md](../runner.md)) |
 | `--with-merge-gate` | Install Claude Code hook blocking `gh pr merge` without signed merge OK |
@@ -19,7 +23,7 @@ Quick lookup for installer flags, CLIs, MCP tools, HTTP routes, environment vari
 | `--no-launchd` | Skip LaunchAgent installation |
 | `--no-claude-mcp` / `--no-codex-mcp` | Skip MCP registration for Claude Code or Codex |
 | `--dry-run` | Print planned changes without modifying files |
-| `./uninstall.sh [--purge]` | Stop runner and board, remove installed artifacts (`--purge` also deletes `~/.dasks`) |
+| `./uninstall.sh [--team \| --profile NAME] [--purge]` | Stop runner and board, remove installed artifacts (`--purge` also deletes profile home) |
 
 ## `dask` CLI (Card Workflow)
 

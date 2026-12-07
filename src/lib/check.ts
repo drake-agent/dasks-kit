@@ -7,13 +7,28 @@ import { cleanStoredProfile } from './profile.ts';
 
 export interface CheckResult { errors: Issue[]; warnings: Issue[] }
 
+const TS_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+const SERVER_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/;
+const IDEA_ID_RE = /^[a-z][a-z0-9]{0,23}\.i-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const DIGITS_RE = /^\d{1,9}$/;
+const UUID_RE = /^[a-f0-9-]{36}$/;
+const NEWLINE_RE = /[\r\n]/;
+const KINDS_SET = new Set<string>(KINDS);
+const STATUSES_SET = new Set<string>(ALL_STATUSES);
+const PRIORITIES_SET = new Set<string>(PRIORITIES);
+const APPROVALS_SET = new Set<string>(APPROVALS);
+const STARTED_BY_SET = new Set<string>(STARTED_BY);
+const STAGES_SET = new Set<string>(STAGES);
+const SPEC_STATES_SET = new Set<unknown>(SPEC_STATES);
+const VERDICTS_SET = new Set<unknown>(VERDICTS);
+
 export function isValidDate(s: string): boolean {
   if (!DATE_RE.test(s)) return false;
   const d = new Date(s + 'T00:00:00Z');
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
 export function isValidTimestamp(s: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(s) && !Number.isNaN(Date.parse(s));
+  return TS_RE.test(s) && !Number.isNaN(Date.parse(s));
 }
 export function isHttpUrl(s: string): boolean {
   try { const u = new URL(s); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
@@ -48,16 +63,16 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
   }
   if (!t.owner?.trim()) e.push('owner is empty');
   if (!isAllowedLane(t.lane)) e.push(`bad lane "${t.lane}"`);
-  if (!(KINDS as readonly string[]).includes(t.kind)) e.push(`bad kind "${t.kind}"`);
-  if (!(ALL_STATUSES as readonly string[]).includes(t.status)) e.push(`bad status "${t.status}"`);
-  if (!(PRIORITIES as readonly string[]).includes(t.priority)) e.push(`bad priority "${t.priority}"`);
-  if (!(APPROVALS as readonly string[]).includes(t.approvals)) e.push(`bad approvals "${t.approvals}"`);
-  if (!(STARTED_BY as readonly string[]).includes(t.started_by)) e.push(`bad started_by "${t.started_by}"`);
+  if (!KINDS_SET.has(t.kind)) e.push(`bad kind "${t.kind}"`);
+  if (!STATUSES_SET.has(t.status)) e.push(`bad status "${t.status}"`);
+  if (!PRIORITIES_SET.has(t.priority)) e.push(`bad priority "${t.priority}"`);
+  if (!APPROVALS_SET.has(t.approvals)) e.push(`bad approvals "${t.approvals}"`);
+  if (!STARTED_BY_SET.has(t.started_by)) e.push(`bad started_by "${t.started_by}"`);
   for (const k of ['title_ko', 'title_en'] as const) {
     const v = t[k];
-    if (v !== undefined && v !== '' && (!v.trim() || v.length > MAX_TITLE_LEN || /[\r\n]/.test(v))) e.push(`${k} must be one line of 1-${MAX_TITLE_LEN} characters`);
+    if (v !== undefined && v !== '' && (!v.trim() || v.length > MAX_TITLE_LEN || NEWLINE_RE.test(v))) e.push(`${k} must be one line of 1-${MAX_TITLE_LEN} characters`);
   }
-  if (t.idea && !/^[a-z][a-z0-9]{0,23}\.i-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(t.idea)) e.push(`bad idea "${t.idea}" (want <goal>.i-<slug>)`);
+  if (t.idea && !IDEA_ID_RE.test(t.idea)) e.push(`bad idea "${t.idea}" (want <goal>.i-<slug>)`);
   if (t.depends_on) {
     const ds = String(t.depends_on).split(/[\s,]+/).filter(Boolean);
     for (const d of ds) if (d.length > MAX_ID_LEN || !TASK_ID_RE.test(d)) e.push(`depends_on: bad task id "${d}"`);
@@ -82,20 +97,20 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
   }
   if (t.summary_by && !ACTOR_RE.test(t.summary_by)) e.push(`bad summary_by "${t.summary_by}"`);
   if (t.summary_at && !isValidTimestamp(t.summary_at)) e.push(`bad summary_at "${t.summary_at}"`);
-  if (t.now && /[\r\n]/.test(t.now)) e.push('now is more than one line');
+  if (t.now && NEWLINE_RE.test(t.now)) e.push('now is more than one line');
   if (t.now && t.now.length > MAX_NOW_CHARS) e.push(`now is over ${MAX_NOW_CHARS} characters`);
   if (t.now_by && !ACTOR_RE.test(t.now_by)) e.push(`bad now_by "${t.now_by}"`);
   if (t.now_at && !isValidTimestamp(t.now_at)) e.push(`bad now_at "${t.now_at}"`);
-  if (t.stage && !(STAGES as readonly string[]).includes(t.stage)) e.push(`bad stage "${String(t.stage).slice(0, 40)}"`);
+  if (t.stage && !STAGES_SET.has(t.stage)) e.push(`bad stage "${String(t.stage).slice(0, 40)}"`);
   if (t.stage_by && !ACTOR_RE.test(t.stage_by)) e.push(`bad stage_by "${t.stage_by}"`);
   if (t.stage_at && !isValidTimestamp(t.stage_at)) e.push(`bad stage_at "${t.stage_at}"`);
   if (t.status === 'blocked-on-user' && !t.needs_user?.trim()) e.push('status blocked-on-user requires needs_user');
   for (const k of ['created', 'updated'] as const) if (!isValidTimestamp(t[k] ?? '')) e.push(`bad ${k} "${t[k]}"`);
   if (t.started_at && !isValidTimestamp(t.started_at)) e.push(`bad started_at "${t.started_at}"`);
   if (t.lane === 'failed-terminal' && t.status !== 'blocked-on-user') e.push('failed-terminal requires blocked-on-user');
-  for (const k of ['attempt', 'reset_epoch'] as const) if (t[k] && !/^\d{1,9}$/.test(t[k])) e.push(`bad ${k} "${t[k]}"`);
-  if (t.run_id && (!/^[a-f0-9-]{36}$/.test(t.run_id) || !t.attempt || Number(t.attempt) < 1)) e.push('run_id requires a server id and positive attempt');
-  if (t.version && !/^\d{1,9}$/.test(t.version)) e.push(`bad version "${t.version}"`);
+  for (const k of ['attempt', 'reset_epoch'] as const) if (t[k] && !DIGITS_RE.test(t[k])) e.push(`bad ${k} "${t[k]}"`);
+  if (t.run_id && (!UUID_RE.test(t.run_id) || !t.attempt || Number(t.attempt) < 1)) e.push('run_id requires a server id and positive attempt');
+  if (t.version && !DIGITS_RE.test(t.version)) e.push(`bad version "${t.version}"`);
   if (t.claimed_at && !isValidTimestamp(t.claimed_at)) e.push(`bad claimed_at "${t.claimed_at}"`);
   if (t.claim_seen && !isValidTimestamp(t.claim_seen)) e.push(`bad claim_seen "${t.claim_seen}"`);
   if (t.claimed_by && !ACTOR_RE.test(t.claimed_by)) e.push(`bad claimed_by "${t.claimed_by}"`);
@@ -107,11 +122,11 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
 
 /** Server time on the board: `YYYY-MM-DDTHH:mm:ss±HH:MM`. */
 export function isServerTime(s: unknown): boolean {
-  return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
+  return typeof s === 'string' && SERVER_TIME_RE.test(s) && !Number.isNaN(Date.parse(s));
 }
 /** The block note: one line of 1..1,024 UTF-8 bytes. */
 export function blockNoteError(v: unknown): string | null {
-  if (typeof v !== 'string' || !v.trim() || /[\r\n]/.test(v) || !v.isWellFormed()) return 'block_note must be one line of text';
+  if (typeof v !== 'string' || !v.trim() || NEWLINE_RE.test(v) || !v.isWellFormed()) return 'block_note must be one line of text';
   if (Buffer.byteLength(v, 'utf8') > MAX_BLOCK_NOTE_BYTES) return `block_note is over ${MAX_BLOCK_NOTE_BYTES} bytes`;
   return null;
 }
@@ -121,7 +136,7 @@ function specFieldErrors(t: Task, present: ReadonlySet<string>): string[] {
   // Present means checked, null included; only spec_review may be null (= no review).
   const has = (k: string) => present.has(k) && (t as any)[k] !== undefined && !(k === 'spec_review' && (t as any)[k] === null);
   const s = (v: unknown) => String(typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 40);
-  if (has('spec_state') && !(SPEC_STATES as readonly unknown[]).includes(t.spec_state)) e.push(`bad spec_state "${s(t.spec_state)}" (want ${SPEC_STATES.join('|')})`);
+  if (has('spec_state') && !SPEC_STATES_SET.has(t.spec_state)) e.push(`bad spec_state "${s(t.spec_state)}" (want ${SPEC_STATES.join('|')})`);
   if (has('blocked_by') && !(typeof t.blocked_by === 'string' && ACTOR_RE.test(t.blocked_by))) e.push(`bad blocked_by "${s(t.blocked_by)}"`);
   if (has('blocked_at') && !isServerTime(t.blocked_at)) e.push(`bad blocked_at "${s(t.blocked_at)}" (want YYYY-MM-DDTHH:mm:ss±HH:MM)`);
   if (has('block_note')) { const ne = blockNoteError(t.block_note); if (ne) e.push(ne); } // cleared = undefined, never ''
@@ -137,7 +152,7 @@ function specFieldErrors(t: Task, present: ReadonlySet<string>): string[] {
       if ('spec_version' in r && !(typeof r.spec_version === 'number' && Number.isSafeInteger(r.spec_version) && r.spec_version > 0)) e.push('spec_review.spec_version must be a positive integer');
       if ('by' in r && !(typeof r.by === 'string' && ACTOR_RE.test(r.by))) e.push('spec_review.by must be an actor');
       if ('family' in r && !isFamily(r.family)) e.push('spec_review.family must be a family name (lowercase letters, digits, -)');
-      if ('verdict' in r && !(VERDICTS as readonly unknown[]).includes(r.verdict)) e.push(`spec_review.verdict must be ${VERDICTS.join('|')}`);
+      if ('verdict' in r && !VERDICTS_SET.has(r.verdict)) e.push(`spec_review.verdict must be ${VERDICTS.join('|')}`);
       if ('at' in r && !isServerTime(r.at)) e.push('spec_review.at must be YYYY-MM-DDTHH:mm:ss±HH:MM');
     }
   }

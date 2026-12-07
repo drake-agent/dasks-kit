@@ -82,7 +82,7 @@ import { LiveStore } from './lib/live-window.ts';
 import { cardsWithMessages, moveCursor, readCursor, startText } from './lib/start.ts';
 import { commitAfterSend } from './lib/commit-after-send.ts';
 import { blockSpec, committedSpecIndex, headSha, reviewSpec, type SpecIndex, unblockSpec } from './lib/spec-state.ts';
-import { DS_FILE_RE, MIME, STATIC } from './lib/server-static.ts';
+import { DS_FILE_RE, MIME, sendFile, STATIC } from './lib/server-static.ts';
 import { applyAnswer, type Ask, askLive, askRequest, asksLedgerPath, checkAnswer, createAsk, openAsks, readAsks } from './lib/asks.ts';
 import { unpark } from './lib/park.ts';
 import { checkAsk } from './lib/ask-rule.ts';
@@ -1668,32 +1668,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   if (req.method === 'GET' || req.method === 'HEAD') {
     if (STATIC[p]) {
       const file = path.join(PUBLIC, STATIC[p]);
-      try {
-        const data = fs.readFileSync(file); // not-board: UI files
-        res.writeHead(200, { 'Content-Type': MIME[file.split('.').pop()!] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...SECURITY_HEADERS });
-        return res.end(req.method === 'HEAD' ? undefined : data);
-      } catch { return send(res, 404, { error: 'not found' }); }
+      return sendFile(req, res, file, MIME[file.split('.').pop()!] || 'application/octet-stream', 'no-cache', SECURITY_HEADERS, () => send(res, 404, { error: 'not found' }));
     }
     const ds = DS_FILE_RE.exec(p);
     if (ds && !ds[1].includes('..')) {
       const file = path.join(PUBLIC, 'ds', ds[1]);
-      try {
-        const data = fs.readFileSync(file); // not-board: UI files
-        // Fonts never change under the same name (a font file changes only with a new kit version): a day.
-        const cache = file.endsWith('.woff2') ? 'public, max-age=86400' : 'no-cache';
-        res.writeHead(200, { 'Content-Type': MIME[file.split('.').pop()!], 'Cache-Control': cache, ...SECURITY_HEADERS });
-        return res.end(req.method === 'HEAD' ? undefined : data);
-      } catch { return send(res, 404, { error: 'not found' }); }
+      // Fonts never change under the same name (a font file changes only with a new kit version): a day.
+      const cache = file.endsWith('.woff2') ? 'public, max-age=86400' : 'no-cache';
+      return sendFile(req, res, file, MIME[file.split('.').pop()!] || 'application/octet-stream', cache, SECURITY_HEADERS, () => send(res, 404, { error: 'not found' }));
     }
     const pp = /^\/p\/([a-z0-9-]{1,24})\/?$/.exec(p);
     if (pp) {
       const projects = projectIds(board);
       if (!projects.includes(pp[1])) return send(res, 404, `no project "${pp[1]}" — try ${projects.map((a) => `/p/${a}`).join(' ')}\n`, 'text/plain; charset=utf-8');
-      try {
-        const data = fs.readFileSync(path.join(PUBLIC, 'index.html')); // not-board: UI files
-        res.writeHead(200, { 'Content-Type': MIME.html, 'Cache-Control': 'no-cache', ...SECURITY_HEADERS });
-        return res.end(req.method === 'HEAD' ? undefined : data);
-      } catch { return send(res, 404, { error: 'not found' }); }
+      return sendFile(req, res, path.join(PUBLIC, 'index.html'), MIME.html, 'no-cache', SECURITY_HEADERS, () => send(res, 404, { error: 'not found' }));
     }
     // Enforce card/project scope on ALL GET /api/* (except /api/health, /api/session, /api/whoami) before any read handler runs.
     if (TEAM_MODE && p.startsWith('/api/') && p !== '/api/health' && p !== '/api/session' && p !== '/api/whoami') {

@@ -91,13 +91,19 @@ export function stuckReport(board: Pick<Board, 'tasks'>, now = new Date(), opts:
     dependants.add(t.id);
     reverse.set(d, dependants);
   }
-  const unblockers = open.filter((t) => depsOf(t).every((d) => {
-    const dep = byId.get(d);
-    return dep !== undefined && isClosedStatus(dep.status);
-  })).map((t) => {
-    const seen = new Set([t.id]); const stack = [...(reverse.get(t.id) ?? [])];
-    while (stack.length) { const id = stack.pop()!; if (seen.has(id)) continue; seen.add(id); stack.push(...(reverse.get(id) ?? [])); }
-    return { id: t.id, title: t.title, unblocks: seen.size - 1 };
-  }).filter((t) => t.unblocks > 0).sort((a, b) => b.unblocks - a.unblocks || localeOrder(a.id, b.id)).slice(0, 3);
-  return { now: now.toISOString(), thresholds, total: items.length, items, counts, top, unblockers };
+  const unblockers: { id: string; title: string; unblocks: number }[] = [];
+  for (const t of open) {
+    const first = reverse.get(t.id);
+    if (!first || !first.size) continue;
+    const readyToUnblock = depsOf(t).every((d) => {
+      const dep = byId.get(d);
+      return dep !== undefined && isClosedStatus(dep.status);
+    });
+    if (!readyToUnblock) continue;
+    const seen = new Set([t.id]); const stack = [...first];
+    while (stack.length) { const id = stack.pop()!; if (seen.has(id)) continue; seen.add(id); const next = reverse.get(id); if (next) stack.push(...next); }
+    if (seen.size > 1) unblockers.push({ id: t.id, title: t.title, unblocks: seen.size - 1 });
+  }
+  unblockers.sort((a, b) => b.unblocks - a.unblocks || localeOrder(a.id, b.id));
+  return { now: now.toISOString(), thresholds, total: items.length, items, counts, top, unblockers: unblockers.slice(0, 3) };
 }

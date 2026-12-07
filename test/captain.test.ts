@@ -31,7 +31,7 @@ test('lease: a renewal never shortens it, so a long hold for a merge outlives a 
     assert.equal(l.take('captain@one', 30, a.lease_id, at(15)).expires_at, at(185).toISOString(), 'the heartbeat does not cut it back');
     assert.throws(() => l.take('captain@two', 30, undefined, at(60)), (e: any) => e.status === 409);
     assert.equal(l.take('captain@one', 30, a.lease_id, at(170)).expires_at, at(200).toISOString(), 'a later renewal extends it again');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('lease: one holder; a second gets 409 with the holder; renew needs the lease id; it runs out; release', () => {
@@ -57,7 +57,7 @@ test('lease: one holder; a second gets 409 with the holder; renew needs the leas
     assert.throws(() => c.post('user', 'x'.repeat(2001)), /at most/);
     c.post('user', 'one'); c.post('captain@two', 'two');
     assert.deepEqual(new CaptainChat(dir).since(1).map((m) => m.text), ['two']);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
   assert.deepEqual(harnessArgv('claude', 'P', '/f'), ['claude', 'P']);
   assert.deepEqual(harnessArgv('my-cli --system {prompt_file} --go', 'P', '/f'), ['my-cli', '--system', '/f', '--go']);
 });
@@ -129,7 +129,7 @@ test('lease over HTTP and the chat round trip: human writes, only the lease hold
     assert.equal((await post(s.url, '/api/captain/lease/release', 'captain@one', { lease_id: 'nope' })).status, 409);
     assert.equal((await post(s.url, '/api/captain/lease/release', 'captain@one', { lease_id: one.body.lease_id })).status, 200);
     assert.equal((await post(s.url, '/api/captain/lease', 'captain@two', {})).status, 200, 'free again');
-  } finally { await s.stop(); cleanup(); sec.cleanup(); fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); sec.cleanup(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('watch lines: REVIEW, BLOCKED, QUIET, IDLE from what changed since the last look', () => {
@@ -180,7 +180,7 @@ test('dasks-captain: first harness of the chain on PATH, lease held while it run
     assert.equal(code, 0, out);
     assert.match(out, /lease released/);
     assert.equal((await (await fetch(`${s.url}/api/captain`)).json()).lease, null);
-  } finally { await s.stop(); cleanup(); fs.rmSync(home, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 // ---------- dask captain-merge ----------
@@ -331,7 +331,7 @@ test('captain-merge: CI green on the head, a clean cross-family review of that h
     const t = await (await fetch(`${s.url}/api/tasks/beta.t-ok`)).json();
     assert.equal(t.status, 'done');
     assert.match(t.body, /merged by the captain at aaaaaaaaaaaa/);
-  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('risk-paths.txt globs: ** across folders, * within a name, a folder, a bare name anywhere, a leading / at the root', () => {
@@ -369,7 +369,7 @@ test('dask review-record: pass 1, then pass 2 (not clean says to block), a third
     assert.match(r.stderr, /already has its 2 review passes; there is no third/);
     const rows = (await (await fetch(`${s.url}/api/tasks/${card}/review-runs`)).json()).passes;
     assert.deepEqual(rows.map((x: any) => [x.pass, x.mode]), [[1, 'simple'], [2, 'simple']]);
-  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('captain-merge by default: a clean card goes to the human, whose merge OK at that head lets it merge', async () => {
@@ -403,7 +403,7 @@ test('captain-merge by default: a clean card goes to the human, whose merge OK a
     assert.equal(second.status, 0, second.stdout + second.stderr);
     assert.match(second.stdout, /the human approved this head on the board/);
     assert.match(fs.readFileSync(path.join(dir, 'gh.args'), 'utf8'), new RegExp(`^pr merge ${PR} --squash --match-head-commit ${HEAD}$`, 'm'));
-  } finally { await s.stop(); cleanup(); sec.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); sec.cleanup(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('captain-merge with auto_merge: a review from the builder\'s machine is refused, one from another machine merges', async () => {
@@ -438,7 +438,7 @@ test('captain-merge with auto_merge: a review from the builder\'s machine is ref
     assert.equal(r2.status, 0, r2.stdout + r2.stderr);
     assert.match(fs.readFileSync(path.join(dir, 'gh.args'), 'utf8'), new RegExp(`^pr merge ${PR} --squash --match-head-commit ${HEAD}$`, 'm'));
     assert.equal((await (await fetch(`${s.url}/api/tasks/${card}`)).json()).status, 'done');
-  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('captain-merge in hands-off mode: no merge OK is read or asked for; a clean card merges, a refusal stays with the captain', async () => {
@@ -477,7 +477,7 @@ test('captain-merge in hands-off mode: no merge OK is read or asked for; a clean
     t = await (await fetch(`${s.url}/api/tasks/${card}`)).json();
     assert.equal(t.status, 'done');
     assert.equal(t.needs_user ?? '', '', 'no merge OK was asked');
-  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('captain-merge: hands-off turned off during the checks means no merge without an OK', async () => {
@@ -507,5 +507,5 @@ test('captain-merge: hands-off turned off during the checks means no merge witho
     const t = await (await fetch(`${s.url}/api/tasks/${card}`)).json();
     assert.equal(t.status, 'review');
     assert.ok(String(t.needs_user).startsWith(`head ${HEAD} `), t.needs_user);
-  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { await s.stop(); cleanup(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

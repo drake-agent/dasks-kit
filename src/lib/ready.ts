@@ -11,10 +11,18 @@ import { type Board, isClosedStatus, localeOrder, type Task } from './schema.ts'
 import { DEFAULT_STUCK } from './config.ts';
 import { livePush, pushMarker, type Push } from './push.ts';
 
-export function depsOf(t: Pick<Task, 'depends_on'>): string[] {
-  return String(t.depends_on ?? '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+const EMPTY_DEPS: readonly string[] = Object.freeze([]);
+function depsOfRaw(t: Pick<Task, 'depends_on'>): readonly string[] {
+  const raw = t.depends_on;
+  if (!raw) return EMPTY_DEPS;
+  const s = String(raw).trim();
+  if (!s) return EMPTY_DEPS;
+  return s.split(/[\s,]+/).filter(Boolean);
 }
-const splitDeps = depsOf;
+export function depsOf(t: Pick<Task, 'depends_on'>): string[] {
+  const d = depsOfRaw(t);
+  return d.length ? [...d] : [];
+}
 
 export interface ReadyItem { id: string; title: string; goal: string; priority: string; lane: string; kind: string; owner: string; unblocks: number; unblocks_direct: number; depends_on: string[]; missing_ignored?: string[]; pushed?: Push; push_note?: string; spec_state?: string; spec_by?: string | null; milestone?: string; version_target?: string }
 /** Spec state and the current spec's writer of one task (lib/spec-state.ts). */
@@ -39,22 +47,24 @@ export function readyQueue(board: Pick<Board, 'tasks'>, opts: { goal?: string[] 
   const byId = new Map(board.tasks.map((t) => [t.id, t]));
   const open = board.tasks.filter((t) => !isClosedStatus(t.status));
   // each card's depends_on split once per queue (read for the edges, the cycle walk and the card itself)
-  const depsMemo = new Map<Task, string[]>();
-  const depsOf = (t: Task) => { let d = depsMemo.get(t); if (!d) depsMemo.set(t, d = splitDeps(t)); return d; };
+  const depsMemo = new Map<Task, readonly string[]>();
+  const getDeps = (t: Task) => { let d = depsMemo.get(t); if (!d) depsMemo.set(t, d = depsOfRaw(t)); return d; };
   // reverse edges: dep -> open tasks waiting on it
   const rev = new Map<string, string[]>();
-  for (const t of open) for (const d of depsOf(t)) { if (!rev.has(d)) rev.set(d, []); rev.get(d)!.push(t.id); }
-  const reach = (id: string): Set<string> => {
-    const seen = new Set<string>(); const st = [...(rev.get(id) ?? [])];
-    while (st.length) { const x = st.pop()!; if (seen.has(x) || x === id) continue; seen.add(x); st.push(...(rev.get(x) ?? [])); }
-    return seen;
+  for (const t of open) for (const d of getDeps(t)) { const arr = rev.get(d); if (arr) arr.push(t.id); else rev.set(d, [t.id]); }
+  const reachSize = (id: string): number => {
+    const first = rev.get(id);
+    if (!first || !first.length) return 0;
+    const seen = new Set<string>(); const st = [...first];
+    while (st.length) { const x = st.pop()!; if (seen.has(x) || x === id) continue; seen.add(x); const next = rev.get(x); if (next) st.push(...next); }
+    return seen.size;
   };
   // cycle detection (DFS over open tasks)
   const cycles: string[] = []; const color = new Map<string, number>();
   const dfs = (id: string, pathIds: string[]) => {
     color.set(id, 1);
     const t = byId.get(id);
-    for (const d of t ? depsOf(t) : []) {
+    for (const d of t ? getDeps(t) : EMPTY_DEPS) {
       const dt = byId.get(d); if (!dt || isClosedStatus(dt.status)) continue;
       if (color.get(d) === 1) cycles.push([...pathIds.slice(pathIds.indexOf(d)), d].join(' -> '));
       else if (!color.get(d)) { pathIds.push(d); dfs(d, pathIds); pathIds.pop(); } // one path array, not a copy per step
@@ -62,22 +72,31 @@ export function readyQueue(board: Pick<Board, 'tasks'>, opts: { goal?: string[] 
     color.set(id, 2);
   };
   for (const t of open) if (!color.get(t.id)) dfs(t.id, [t.id]);
-  const goalOk = (t: Task) => !opts.goal || opts.goal.includes(t.goal);
+  const goalSet = opts.goal ? new Set(opts.goal) : null;
   const ready: ReadyItem[] = []; const blocked: BlockedItem[] = [];
   for (const t of open) {
-    if (!goalOk(t)) continue;
-    const deps = depsOf(t);
-    const absent = deps.filter((d) => !byId.has(d));
-    const missingIgnored = taskAgeHours(t, now) >= missingHours ? absent : [];
-    const missing = missingIgnored.length ? [] : absent;
-    const waiting = deps.filter((d) => byId.has(d) && !isClosedStatus(byId.get(d)!.status));
-    const cancelled = deps.filter((d) => byId.get(d)?.status === 'cancelled');
-    if (missing.length || waiting.length || cancelled.length) { if (t.status === 'todo') blocked.push({ id: t.id, title: t.title, waiting_on: waiting, missing, cancelled }); continue; }
+    if (goalSet && !goalSet.has(t.goal)) continue;
+    const deps = getDeps(t);
+    let missingIgnored: string[] = [];
+    if (deps.length) {
+      const absent: string[] = [];
+      const waiting: string[] = [];
+      const cancelled: string[] = [];
+      for (const d of deps) {
+        const dt = byId.get(d);
+        if (!dt) absent.push(d);
+        else if (!isClosedStatus(dt.status)) waiting.push(d);
+        else if (dt.status === 'cancelled') cancelled.push(d);
+      }
+      missingIgnored = absent.length && taskAgeHours(t, now) >= missingHours ? absent : [];
+      const missing = missingIgnored.length ? [] : absent;
+      if (missing.length || waiting.length || cancelled.length) { if (t.status === 'todo') blocked.push({ id: t.id, title: t.title, waiting_on: waiting, missing, cancelled }); continue; }
+    }
     // spec-rework: the card's owner fixes the card first (src/lib/park.ts); a spec that turns ready or a reset puts it back.
     if (t.status !== 'todo' || t.claimed_by || t.lane === 'spec-rework') continue;
     const push = livePush(t);
     const spec = opts.spec?.(t);
-    ready.push({ id: t.id, title: t.title, goal: t.goal, priority: t.priority, lane: t.lane, kind: t.kind, owner: t.owner, unblocks: reach(t.id).size, unblocks_direct: (rev.get(t.id) ?? []).length, depends_on: deps,
+    ready.push({ id: t.id, title: t.title, goal: t.goal, priority: t.priority, lane: t.lane, kind: t.kind, owner: t.owner, unblocks: reachSize(t.id), unblocks_direct: (rev.get(t.id) ?? EMPTY_DEPS).length, depends_on: deps.length ? [...deps] : [],
       ...(missingIgnored.length ? { missing_ignored: missingIgnored } : {}),
       ...(push ? { pushed: push, push_note: pushMarker(push) } : {}), ...(spec ?? {}),
       milestone: t.milestone, ...(opts.versionTargets?.has(t.goal) ? { version_target: opts.versionTargets.get(t.goal) } : {}) });
