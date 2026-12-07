@@ -10,48 +10,45 @@
 
 **English** · [한국어](README.ko.md)
 
-# A task board built for working with AI coding agents.
+# Dasks: a task board shared by people and AI coding agents
 
-> **Your attention is the rarest thing you have.**
-> Let AI agents do the heavy lifting — and only pull you in when a real decision needs to be made.
+Dasks is a task board for macOS. You write a task as a card. An AI coding agent such as Claude Code or Codex picks the card up, builds it on a branch, has a second AI model review the code, scans for leaked secrets, and opens a draft Pull Request with the test results attached. You read a short summary and decide what to merge.
 
-**Dasks** is a lightweight macOS task board you share with AI coding agents like **Claude Code** and **Codex** — whether you're building **solo** or running a **team**.
-
-Instead of repeating context across chat windows, you write a task as a card. An agent picks it up, builds it on a branch, gets a second AI model to review the code, checks for leaked secrets, and opens a **draft Pull Request** with proof of what passed. **You review the summary on one screen and decide what merges.**
+It works for one person or for a team. Each person connects their own agent.
 
 <img alt="Today view: everything waiting on you, what agents are building now, and what finished" src="docs/assets/today.png" width="100%">
 
-[Why Dasks?](#why-dasks) · [How It Works](#how-it-works) · [Get Started](#get-started) · [Using Dasks as a Team](#using-dasks-as-a-team) · [Safety Built In](#safety-built-in) · [Docs](#documentation)
+[What it does](#what-it-does) · [How it works](#how-it-works) · [Get started](#get-started) · [Team mode](#team-mode) · [Safety rules](#safety-rules) · [Docs](#documentation)
 
 ---
 
-## Why Dasks?
+## What it does
 
-- **Stop re-explaining your project to AI.** Every card keeps the goal, requirements, notes, and history in one place. Any coding agent can pick up right where the last one stopped.
-- **No surprise merges.** Agents only open *draft* PRs. Nothing merges without your explicit approval.
-- **Bring your own AI tool.** Use Claude Code, Codex, or any terminal-based agent — everyone on a team uses whatever tool they prefer.
-- **Simple, private, local-first.** Everything lives in plain files on your Mac. No cloud account, no monthly SaaS lock-in, and nothing is exposed to the internet.
+- **Keeps context on the card.** Each card holds the goal, requirements, notes and history. A different agent can continue where the last one stopped.
+- **Agents open draft PRs only.** An agent does not merge on its own by default. See [Safety rules](#safety-rules) for the one optional exception.
+- **Works with several agents.** Claude Code, Codex or any terminal-based agent. Each teammate uses their own.
+- **Stores data on your Mac.** Cards are plain files. No cloud account is needed, and the board is not exposed to the internet.
 
 ---
 
-## How It Works
+## How it works
 
-A normal day with Dasks has three steps:
+Work on a card goes in three steps.
 
 ### 1. Write a card
 Create a short card describing what you want built (for example, *"Add a contact form to the website"*).
 
 ### 2. Hand it to an agent
-Just talk to Claude Code or Codex in plain language:
+Ask Claude Code or Codex in plain language, for example:
 - *"Show me my open Dasks cards"*
 - *"Work on `web.t-contact-form`"*
 - *"Have Codex review the PR for `web.t-contact-form`"*
 - *"What's waiting on me right now?"*
 
-*(You can also turn on the optional background runner so agents build cards while you're away.)*
+You can also turn on the background runner, which builds ready cards while you are away.
 
-### 3. Review & approve on **Today**
-Open the **Today** tab. Every finished PR or question waiting on you arrives with a short, plain summary: **What changed**, **Why**, **What to check**, and **Recommendation**.
+### 3. Review on the Today tab
+The **Today** tab lists each finished PR and each question waiting for you. Each entry has a summary with **What changed**, **Why**, **What to check** and **Recommendation**.
 
 <img alt="Home view: items waiting on you, active work, and project progress" src="docs/assets/home.png" width="100%">
 
@@ -59,31 +56,33 @@ Open the **Today** tab. Every finished PR or question waiting on you arrives wit
 
 ---
 
-## Get Started
+## Get started
 
-Pick whichever fits you:
+Pick the case that fits you.
 
-### A. Joining a teammate's board? *(30 seconds — nothing to install)*
+### A. Join a teammate's board
+
+Nothing to install.
 
 1. Open the team board link your teammate shared with you.
 2. Click **Agent tokens** → **Create** → **Copy prompt**.
 3. Paste that prompt into **Claude Code** or **Codex**.
 
-That's it. You'll see a green **Listening** badge appear as soon as your agent connects — and you can click **Disconnect** anytime to cut access immediately.
+When your agent connects, a **Listening** badge appears next to its token. The badge can take a few seconds to show. **Disconnect** cuts the agent's access.
 
 ---
 
-### B. Using Dasks by yourself? *(2 minutes)*
+### B. Use Dasks by yourself
 
-> Needs macOS with `Node.js` (22.23.4+), `git`, `python3`, and `gitleaks` (`brew install gitleaks`).
+> Needs macOS with `Node.js` (22.23.4 or newer on 22, 24.22.1 or newer on 24, 26.12.1 or newer on 26), `git`, `python3`, and `gitleaks` (`brew install gitleaks`). `dask submit` uses gitleaks before it pushes; the installer does not.
 
-**Easiest way — let your AI agent install it for you.** Paste this into Claude Code or Codex:
+**Have your agent install it.** Paste this into Claude Code or Codex:
 
 ```text
 Install Dasks from https://github.com/drake-agent/dasks-kit by following its FOR_AGENTS.md, then show me my first card.
 ```
 
-**Or run it yourself in Terminal:**
+**Or install it in Terminal:**
 
 ```bash
 git clone https://github.com/drake-agent/dasks-kit.git ~/dasks-kit
@@ -92,13 +91,13 @@ cd ~/dasks-kit
 open http://127.0.0.1:4747
 ```
 
-It will ask you to pick a login passphrase (12+ characters), open a sample card (`demo.t-hello`), and connect Claude Code and Codex automatically.
+The installer asks for a login passphrase (12 or more characters), creates a sample card (`demo.t-hello`) and registers Dasks with Claude Code and Codex.
 
 ---
 
-### C. Hosting a shared board for your team? *(5 minutes)*
+### C. Host a team board
 
-Run one command on the Mac that will host the team board:
+Run this on the Mac that will host the board:
 
 ```bash
 git clone https://github.com/drake-agent/dasks-kit.git ~/dasks-kit
@@ -109,61 +108,62 @@ cd ~/dasks-kit
   --tailscale-host dasks.your-tailnet.ts.net
 ```
 
-Then finish two quick steps:
-1. **Add your teammates** in `~/.dasks-team/data/config.json` (under `team.members`) and restart the server.
-2. **Share over Tailscale** by running the one-line `tailscale serve` command printed at the end of the installer, then send your team `https://dasks.your-tailnet.ts.net`.
+Then:
+1. Add your teammates in `~/.dasks-team/data/config.json` (under `team.members`) and restart the server.
+2. Run the `tailscale serve` command the installer prints at the end, then send your team `https://dasks.your-tailnet.ts.net`.
 
 > [!NOTE]
-> **Already using Dasks personally on the same Mac?** No problem. `--team` installs into its own separate folder (`~/.dasks-team`, port `4748`), so your personal board, tokens, and data are never touched.
+> **Already running a personal board on this Mac?** `--team` installs into its own folder (`~/.dasks-team`, port `4748`). It does not change your personal board, tokens or data.
 
 ---
 
-## Using Dasks as a Team
+## Team mode
 
-Dasks Team Mode is designed for small, high-trust teams where everyone runs their own AI agents:
+Team mode is for teams where each person runs their own AI agent.
 
-- **Every card belongs to a real person.** Agents work *for* you and show up clearly as **`claude via mina`** or **`codex via alex`** — never as a mysterious shared bot.
-- **No installation required for teammates.** Sign in automatically via Tailscale, click **Copy prompt**, paste into your agent, and start working in 30 seconds.
-- **Propose ideas freely, approve before sharing.** Anyone can propose a new project and prototype it locally with their own agent immediately. Once a project Owner clicks **Approve**, it becomes an official team project (unlocking team Slack alerts and optional cloud runners).
-- **Automatic collision warnings.** If two teammates' agents try to edit the same files at the same time, Dasks puts up a warning banner right away so you don't overwrite each other's work.
-- **Proof before you open GitHub.** Cards show test results, commit SHAs, and check summaries right in the card panel before you review.
-- **Optional Slack notifications.** Get clean alerts in Slack when a project needs approval or a PR is ready — or sync a project channel when the channel opts in (`/dask sync accept`).
+- **Every card has a person as its owner.** An agent works on behalf of a teammate and is shown as `claude via mina` or `codex via alex`.
+- **Teammates install nothing.** They sign in through Tailscale, click **Copy prompt** and paste it into their agent.
+- **Projects need an Owner's approval to become team projects.** Anyone can propose a project and prototype it locally. After a project Owner clicks **Approve**, it becomes a team project, which enables team Slack alerts and optional cloud runners.
+- **Edit collisions show a warning.** If two agents edit the same files at the same time, a banner appears on the board.
+- **Cards show test results.** Test results, commit SHAs and check summaries appear in the card panel, before you open GitHub.
+- **Slack is optional.** Dasks can post when a project needs approval or a PR is ready. A project channel syncs only after the channel opts in with `/dask sync accept`.
 
-Read the full step-by-step setup in **[Team Mode Guide](docs/team.md)**.
+The full setup is in the [Team Mode Guide](docs/team.md).
 
 ---
 
-## Safety Built In
+## Safety rules
 
-| Promise | What it means in practice |
+| Rule | What it means |
 |---|---|
-| **Humans merge, not agents** | Agents only open *draft* PRs and never merge on their own. Approvals require a logged-in human on the board UI — chat messages never count as approval. *(Optional Personal/Fleet Captain mode can auto-merge only when `auto_merge` or `hands-off` is explicitly turned on and CI + cross-model review + risk-path checks all pass.)* |
-| **Secret scanning before every push** | `gitleaks` scans changes before code leaves your machine so API keys don't end up on GitHub. |
-| **Clear context before interrupting you** | An agent cannot hand a card back for review or ask a question without filling in *What, Why, Do, Recommend, and After*. |
-| **One-click agent disconnect** | Every agent runs with a scoped token you can revoke in one click, immediately closing active connections. |
+| Agents open draft PRs and do not merge | Approval needs a person logged in to the board UI. A chat message does not count as approval. |
+| Captain mode is the exception | The optional Captain merges a PR only when CI is green, the cross-model review is clean and the risk-path checks pass. By default it also needs your merge approval on the board for that exact commit. With `captain.auto_merge` or hands-off mode turned on (both off by default) it does not wait for that approval. See [docs/captain.md](docs/captain.md). |
+| Secret scan before push | `dask submit` runs `gitleaks` on the changes before it pushes, so API keys are not sent to GitHub. |
+| Context before a hand-back | An agent cannot return a card for review or ask a question without filling in What, Why, Do, Recommend and After. |
+| Revocable agent access | Each agent uses a scoped token. Revoking it closes the agent's connections. |
 
 ---
 
-## Optional Power-Ups
+## Optional features
 
-Start simple with just the board and your own agent. Whenever you're ready, you can turn on more:
+The board and your own agent are enough to start. These can be turned on later:
 
-- **Background Card Runner ([docs/runner.md](docs/runner.md))** — Let Dasks build ready cards, run cross-model reviews, and open draft PRs while you're away, with a live progress window:
+- **Background card runner ([docs/runner.md](docs/runner.md)).** Builds ready cards, runs cross-model reviews and opens draft PRs while you are away. A live window in the card shows recent steps and the diff:
 
   <p align="center">
     <img alt="Live progress window inside a card showing recent agent steps and diff" src="docs/assets/live-window.jpg" width="480">
   </p>
 
-- **Touch ID Secret Injection ([docs/secrets.md](docs/secrets.md))** — Store API keys in macOS Keychain and approve each agent run with Touch ID so raw secrets never enter chat or code.
-- **Multi-Mac Fleet & Captain ([docs/fleet.md](docs/fleet.md), [docs/captain.md](docs/captain.md))** — Connect extra Macs as worker runners and let a single captain session coordinate merges under strict rules.
-- **Self-Hosted CI Runners ([docs/ci-runners.md](docs/ci-runners.md))** — Manage GitHub Actions runners on your own Macs with job caps.
+- **Touch ID secret injection ([docs/secrets.md](docs/secrets.md)).** Keeps API keys in the macOS Keychain and asks for Touch ID on each agent run, so keys do not appear in chat or code.
+- **Multi-Mac fleet and Captain ([docs/fleet.md](docs/fleet.md), [docs/captain.md](docs/captain.md)).** Connects more Macs as worker runners. One Captain session coordinates them.
+- **Self-hosted CI runners ([docs/ci-runners.md](docs/ci-runners.md)).** Manages GitHub Actions runners on your own Macs, with a cap on concurrent jobs.
 
 ---
 
 ## Documentation
 
 <details>
-<summary><strong>All install &amp; uninstall options</strong></summary>
+<summary><strong>Install and uninstall options</strong></summary>
 
 | Option | What it does |
 |---|---|
@@ -187,27 +187,27 @@ Start simple with just the board and your own agent. Whenever you're ready, you 
 </details>
 
 <details>
-<summary><strong>CLI cheat sheet &amp; testing</strong></summary>
+<summary><strong>CLI commands and tests</strong></summary>
 
 ```bash
-# Create, inspect, build, and submit a card from the terminal
+# Create a card, build it and submit it from the terminal
 dasks new web "Add a contact form" --body $'## Done criteria\n- sends a test email'
 dask ready --all          # or 'dask ready' for spec-reviewed cards only
 dask begin web.t-contact-form --tool claude
 dask submit web.t-contact-form --summary "Add contact form"
 
-# Run full test suite & typecheck
+# Run the full test suite and typecheck
 npm ci && npm run verify
 
-# Build a clean release tarball
+# Build a release tarball
 ./scripts/package.sh
 ```
 
 </details>
 
-- **[Getting Started Tutorial](docs/tutorials/getting-started.md)** — Walk through your first card step by step
-- **[Team Mode Guide](docs/team.md)** — Full guide for team admins, Tailscale, Slack, and cloud delegates
-- **[Full Documentation Hub](docs/README.md)** — All guides, API docs, card rules, and architecture
+- **[Getting Started Tutorial](docs/tutorials/getting-started.md)** — your first card, step by step
+- **[Team Mode Guide](docs/team.md)** — setup for team admins: Tailscale, Slack and cloud delegates
+- **[Full Documentation Hub](docs/README.md)** — guides, API docs, card rules and architecture
 - **For AI Agents:** [`FOR_AGENTS.md`](FOR_AGENTS.md) · [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt)
 
 ## License
