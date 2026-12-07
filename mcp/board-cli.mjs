@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { BoardError, client, envActor, machineName, IDEA_STATUSES, LESSON_STATUSES, STRUCTURES } from './board-client.mjs';
+import { BoardError, client, clientActor, envActor, machineName, IDEA_STATUSES, LESSON_STATUSES, STRUCTURES } from './board-client.mjs';
 
 const PROG = /^(gb|dasks)$/.test(process.env.DASKS_PROG || '') ? process.env.DASKS_PROG : 'dasks';
 
@@ -133,7 +133,7 @@ function printTask(t) {
 
 async function main() {
   const { pos, opt } = parse(process.argv.slice(2));
-  const actor = envActor() || defaultActor();
+  const actor = envActor() || clientActor() || defaultActor();
   const [cmd, ...args] = pos;
   if (!cmd || opt.help || cmd === 'help') {
     // Columns are laid out for a two-letter program name; a longer one eats into the gap so descriptions stay aligned.

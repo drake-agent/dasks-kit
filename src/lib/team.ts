@@ -146,21 +146,14 @@ export function isHumanActor(actor: string): boolean {
   return isHumanPrincipal(actor, activeTeam);
 }
 
-/** Resolve a Tailscale-User-Login (e.g. "mina@acme.com") to a registered member handle, or null. */
+/** Resolve a Tailscale-User-Login (e.g. "mina@acme.com") to a registered member handle, or null.
+ *  Matches only an exact configured `team.members.<handle>.login` (never local-part prefix guessing). */
 export function resolveMemberByLogin(login: string, cfg: TeamConfig = activeTeam): string | null {
   const clean = String(login || '').trim().toLowerCase();
   if (!clean || clean.includes('+') || /[^a-z0-9._@-]/.test(clean)) return null;
   if (cfg.mode !== 'team') return null;
-  // 1. Exact login match first
   for (const [handle, meta] of Object.entries(cfg.members)) {
     if (meta.login && meta.login.trim().toLowerCase() === clean) return handle;
-  }
-  // 2. Fallback: local-part before '@' matches a registered member/owner whose explicit login is not set to another email
-  const local = clean.includes('@') ? clean.slice(0, clean.indexOf('@')) : clean;
-  if (!MEMBER_RE.test(local)) return null;
-  if (isMember(local, cfg)) {
-    const explicit = cfg.members[local]?.login?.trim().toLowerCase();
-    if (!explicit || explicit === clean) return local;
   }
   return null;
 }
@@ -221,13 +214,27 @@ export function teamConfigErrors(t: TeamConfig): string[] {
   if (!t.members || typeof t.members !== 'object' || Array.isArray(t.members)) {
     e.push('team.members must be a map of member handle to profile');
   } else {
+    const seenLogins = new Map<string, string>();
     for (const [h, m] of Object.entries(t.members)) {
       if (!MEMBER_RE.test(h) || h === 'user') e.push(`team.members: invalid handle "${h}"`);
       if (!m || typeof m !== 'object' || Array.isArray(m)) { e.push(`team.members.${h} must be an object`); continue; }
       for (const k of ['login', 'name', 'slack_id', 'avatar'] as const) {
         if (m[k] !== undefined && typeof m[k] !== 'string') e.push(`team.members.${h}.${k} must be a string`);
       }
+      if (m.login) {
+        const norm = m.login.trim().toLowerCase();
+        if (!/^[^@\s]+@[^@\s]+$/.test(norm)) e.push(`team.members.${h}.login must be a full Tailscale login (e.g. alex@acme.com)`);
+        else if (seenLogins.has(norm)) e.push(`team.members: duplicate login "${norm}" on "${seenLogins.get(norm)}" and "${h}"`);
+        else seenLogins.set(norm, h);
+      }
       if (m.avatar && !/^https:\/\//.test(m.avatar)) e.push(`team.members.${h}.avatar must be an https:// URL`);
+    }
+    if (t.mode === 'team' && t.tailscale_host) {
+      const allHandles = new Set<string>([...(Array.isArray(t.owners) ? t.owners : []), ...Object.keys(t.members)]);
+      for (const h of allHandles) {
+        const login = t.members[h]?.login?.trim() || '';
+        if (!login) e.push(`team.members.${h}.login is required when team.tailscale_host is configured`);
+      }
     }
   }
   if (t.mode === 'team' && (!Array.isArray(t.owners) || t.owners.length === 0)) {

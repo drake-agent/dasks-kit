@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 import { loadConfig, projectsConfigErrors } from '../src/lib/config.ts';
 import { loadBoard } from '../src/lib/load.ts';
 import { check } from '../src/lib/check.ts';
@@ -314,26 +316,34 @@ test('init --team: creates an isolated SQLite team board that boots immediately 
   } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
-test('install.sh --team and uninstall.sh --team stay completely isolated from personal ~/.dasks', () => {
+test('install.sh --team and uninstall.sh --team preserve shared links/skills, custom ports, and re-issue revoked tokens', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-team-install-'));
   try {
-    // Fake personal ~/.dasks and codex CLI so we can verify dual-board isolation.
     const fakeBin = path.join(home, 'fake-bin');
     fs.mkdirSync(fakeBin, { recursive: true });
     fs.writeFileSync(path.join(fakeBin, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    fs.mkdirSync(path.join(home, '.dasks'), { recursive: true });
-    fs.writeFileSync(path.join(home, '.dasks/sentinel.txt'), 'personal-untouched');
-    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
-    fs.writeFileSync(path.join(home, '.codex/config.toml'), '# >>> dasks (managed by dasks install.sh) >>>\n[mcp_servers.dasks]\ncommand = "node"\n# <<< dasks <<<\n');
     const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DASKS?_|CLAUDE|CODEX)/.test(k)));
     const env = { ...clean, HOME: home, PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin:/opt/homebrew/bin` };
     const sh = (script: string, ...args: string[]) => spawnSync('bash', [path.join(ROOT, script), ...args], { env, encoding: 'utf8' });
 
-    const r = sh('install.sh', '--team', '--owner', 'alex', '--owner-login', 'alex@acme.com', '--tailscale-host', 'board.tailnet.ts.net', '--no-launchd', '--no-claude-mcp');
+    // 1. Install personal ~/.dasks first so shared ~/.local/bin/dask and ~/.claude/skills/dasks belong to personal too.
+    const pers = sh('install.sh', '--no-launchd', '--no-claude-mcp', '--port', '4794');
+    assert.equal(pers.status, 0, pers.stdout + pers.stderr);
+    fs.writeFileSync(path.join(home, '.dasks/sentinel.txt'), 'personal-untouched');
+
+    // 2. Reject incompatible --team --with-runner and missing --owner-login with --tailscale-host.
+    const badRunner = sh('install.sh', '--team', '--with-runner', '--no-launchd', '--no-claude-mcp');
+    assert.notEqual(badRunner.status, 0);
+    assert.match(badRunner.stderr, /--with-runner/);
+    const badLogin = sh('install.sh', '--team', '--owner', 'alex', '--tailscale-host', 'board.tailnet.ts.net', '--no-launchd', '--no-claude-mcp');
+    assert.notEqual(badLogin.status, 0);
+    assert.match(badLogin.stderr, /--owner-login/);
+
+    // 3. Install team board on custom port 4848.
+    const r = sh('install.sh', '--team', '--port', '4848', '--owner', 'alex', '--owner-login', 'alex@acme.com', '--tailscale-host', 'board.tailnet.ts.net', '--no-launchd', '--no-claude-mcp');
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.ok(fs.existsSync(path.join(home, '.dasks-team/store/board.db')), 'team SQLite DB created under ~/.dasks-team/store');
     assert.ok(!fs.existsSync(path.join(home, '.dasks/store/board.db')), 'personal ~/.dasks/store untouched');
-    assert.ok(fs.existsSync(path.join(home, '.dasks-team/client.json')), 'team client.json created');
     const teamClient = JSON.parse(fs.readFileSync(path.join(home, '.dasks-team/client.json'), 'utf8'));
     const teamTokRe = /^dsk_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/;
     assert.equal(teamClient.actor, 'claude--alex', 'team client.json binds claude--alex identity');
@@ -347,7 +357,18 @@ test('install.sh --team and uninstall.sh --team stay completely isolated from pe
     assert.match(toml, /DASKS_ACTOR = "codex--alex"/, 'team Codex MCP uses codex--alex actor');
     assert.match(toml, /DASKS_HOME = ".*\.dasks-team"/, 'team Codex MCP pinned to ~/.dasks-team');
 
-    // Extra env vars on plist helper work cleanly.
+    // 4. Revoke claude--alex token, then re-run install.sh --team WITHOUT --port: custom port 4848 must stay AND token must rotate.
+    const tokId = teamClient.token.split('_')[1];
+    const rev = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'revoke', tokId], { ...env, DASKS_ROOT: path.join(home, '.dasks-team/data') });
+    assert.equal(rev.status, 0, rev.stderr);
+    const rerun = sh('install.sh', '--team', '--no-launchd', '--no-claude-mcp');
+    assert.equal(rerun.status, 0, rerun.stdout + rerun.stderr);
+    const cfgAfter = JSON.parse(fs.readFileSync(path.join(home, '.dasks-team/data/config.json'), 'utf8'));
+    assert.equal(cfgAfter.server.port, 4848, 're-running --team preserves custom port 4848');
+    const clientAfter = JSON.parse(fs.readFileSync(path.join(home, '.dasks-team/client.json'), 'utf8'));
+    assert.notEqual(clientAfter.token, teamClient.token, 're-running --team re-issues revoked token');
+
+    // 5. Extra env vars on plist helper work cleanly.
     const plistOut = path.join(home, 'team.plist');
     const pr = spawnSync('python3', [
       path.join(ROOT, 'scripts/installer.py'), 'plist', plistOut, 'dev.dasks.team.server',
@@ -363,43 +384,70 @@ test('install.sh --team and uninstall.sh --team stay completely isolated from pe
     assert.equal(parsed.EnvironmentVariables.DASKS_HOME, path.join(home, '.dasks-team'));
     assert.equal(parsed.EnvironmentVariables.DASKS_SECRETS_DIR, path.join(home, '.dasks-team/secrets'));
 
-    // Uninstalling --team removes only dasks-team and leaves personal ~/.dasks + [mcp_servers.dasks] intact.
+    // 6. Uninstalling --team keeps shared CLI links & skills because personal ~/.dasks still uses them!
     const un = sh('uninstall.sh', '--team', '--no-claude-mcp');
     assert.equal(un.status, 0, un.stdout + un.stderr);
     const tomlAfter = fs.readFileSync(path.join(home, '.codex/config.toml'), 'utf8');
     assert.match(tomlAfter, /\[mcp_servers\.dasks\]/, 'personal Codex MCP still present');
     assert.ok(!/\[mcp_servers\.dasks-team\]/.test(tomlAfter), 'team Codex MCP removed');
+    assert.ok(fs.existsSync(path.join(home, '.local/bin/dask')), 'shared dask link preserved while personal profile exists');
+    assert.ok(fs.existsSync(path.join(home, '.claude/skills/dasks/SKILL.md')), 'shared dasks skill preserved while personal profile exists');
     assert.equal(fs.readFileSync(path.join(home, '.dasks/sentinel.txt'), 'utf8'), 'personal-untouched');
+
+    // 7. Removing the last remaining profile (personal) finally removes the shared links & skills.
+    const unPers = sh('uninstall.sh', '--no-claude-mcp');
+    assert.equal(unPers.status, 0, unPers.stdout + unPers.stderr);
+    assert.ok(!fs.existsSync(path.join(home, '.local/bin/dask')), 'shared dask link removed when last profile uninstalls');
+    assert.ok(!fs.existsSync(path.join(home, '.claude/skills/dasks')), 'shared dasks skill removed when last profile uninstalls');
   } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
-test('bin/dask works cleanly with Team Mode tokens (DASKS_ACTOR + client.json tokens map) without 403 mismatch', async () => {
+test('Team Mode CLI/security hardening: cross-origin token isolation, concurrent @sessions, dasks CLI, removed-member rejection, CLI revoke stream cut, and empty SQLite recovery', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-team-cli-'));
   const root = path.join(dir, 'data');
   const envBase = { HOME: dir, DASKS_HOME: dir, DASKS_SECRETS_DIR: path.join(dir, 'secrets') };
   try {
+    // 1. Interrupted empty SQLite DB recovery during init --team
     const init = node([path.join(ROOT, 'src/cli/init.ts'), '--root', root, '--team', '--owner', 'alex'], envBase);
     assert.equal(init.status, 0, init.stderr);
+    const dbPath = path.join(dir, 'store/board.db');
+    // Simulate an interrupted initial import before export.git was created (empty 0-byte DB file).
+    fs.rmSync(path.join(dir, 'store/export.git'), { recursive: true, force: true });
+    fs.writeFileSync(dbPath, '');
+    const recover = node([path.join(ROOT, 'src/cli/init.ts'), '--root', root, '--team', '--owner', 'alex'], envBase);
+    assert.equal(recover.status, 0, recover.stderr);
+    assert.ok(fs.statSync(dbPath).size > 0, 'init --team recovered interrupted empty SQLite DB');
+
     const clTok = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'issue', 'alex', 'claude', '--note', 'test'], { ...envBase, DASKS_ROOT: root });
     assert.equal(clTok.status, 0, clTok.stderr);
     const cxTok = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'issue', 'alex', 'codex', '--note', 'test'], { ...envBase, DASKS_ROOT: root });
     assert.equal(cxTok.status, 0, cxTok.stderr);
+    const removedTok = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'issue', 'former', 'claude', '--note', 'removed member'], { ...envBase, DASKS_ROOT: root });
+    assert.equal(removedTok.status, 0, removedTok.stderr);
+
     const rawCfg = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'));
     const { server: _s, ...cfgExtra } = rawCfg;
     const s = await serve(root, { ...envBase, DASKS_AUTH_MODE: '' }, undefined, cfgExtra);
     try {
-      // 1. Copy-prompt env flow: DASKS_URL + DASKS_TOKEN + DASKS_ACTOR=claude--alex
       const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DASKS?_|CLAUDE|CODEX)/.test(k)));
-      const daskEnv = { ...clean, HOME: dir, DASKS_URL: s.url, DASKS_TOKEN: clTok.stdout.trim(), DASKS_ACTOR: 'claude--alex' };
-      const claim = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'claim', 'demo.t-hello'], { env: daskEnv, encoding: 'utf8' });
-      assert.equal(claim.status, 0, claim.stdout + claim.stderr);
-      const t1 = await fetch(`${s.url}/api/tasks/demo.t-hello`, { headers: { Authorization: `Bearer ${clTok.stdout.trim()}` } }).then((r) => r.json());
-      assert.equal(t1.claimed_by, 'claude--alex', 'bin/dask respects DASKS_ACTOR for Team Mode claim');
 
-      const rel = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'release', 'demo.t-hello', '--note', 'handing off'], { env: daskEnv, encoding: 'utf8' });
+      // 2. Removed member's existing Bearer token is rejected 401
+      const formerRes = await fetch(`${s.url}/api/tasks/demo.t-hello`, { headers: { Authorization: `Bearer ${removedTok.stdout.trim()}` } });
+      assert.equal(formerRes.status, 401, 'token for a member not in cfg.team is rejected');
+
+      // 3. Copy-prompt env flow + concurrent @session separation
+      const daskEnv1 = { ...clean, HOME: dir, DASKS_URL: s.url, DASKS_TOKEN: clTok.stdout.trim(), DASKS_ACTOR: 'claude--alex', DASK_SESSION: 's1' };
+      const daskEnv2 = { ...clean, HOME: dir, DASKS_URL: s.url, DASKS_TOKEN: clTok.stdout.trim(), DASKS_ACTOR: 'claude--alex', DASK_SESSION: 's2' };
+      const claim1 = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'claim', 'demo.t-hello'], { env: daskEnv1, encoding: 'utf8' });
+      assert.equal(claim1.status, 0, claim1.stdout + claim1.stderr);
+      const t1 = await fetch(`${s.url}/api/tasks/demo.t-hello`, { headers: { Authorization: `Bearer ${clTok.stdout.trim()}` } }).then((r) => r.json());
+      assert.equal(t1.claimed_by, 'claude--alex@s1', 'bin/dask appends @session for concurrent Team Mode sessions');
+      const claim2 = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'claim', 'demo.t-hello'], { env: daskEnv2, encoding: 'utf8' });
+      assert.notEqual(claim2.status, 0, 'second session sees card claimed by claude--alex@s1 instead of silently sharing ownership');
+      const rel = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'release', 'demo.t-hello', '--note', 'handing off'], { env: daskEnv1, encoding: 'utf8' });
       assert.equal(rel.status, 0, rel.stdout + rel.stderr);
 
-      // 2. Profile client.json flow: tokens map selects codex--alex when DASK_TOOL=codex
+      // 4. Profile client.json: dasks CLI works without 403 mismatch, and DASK_TOOL=codex picks codex--alex
       fs.writeFileSync(path.join(dir, 'client.json'), JSON.stringify({
         url: s.url,
         machine: 'testmac',
@@ -407,11 +455,46 @@ test('bin/dask works cleanly with Team Mode tokens (DASKS_ACTOR + client.json to
         token: clTok.stdout.trim(),
         tokens: { 'claude--alex': clTok.stdout.trim(), 'codex--alex': cxTok.stdout.trim() },
       }), { mode: 0o600 });
-      const profileEnv = { ...clean, HOME: dir, DASKS_HOME: dir, DASK_TOOL: 'codex' };
+      const dasksCli = spawnSync(path.join(ROOT, 'bin/dasks'), ['tasks'], { env: { ...clean, HOME: dir, DASKS_HOME: dir }, encoding: 'utf8' });
+      assert.equal(dasksCli.status, 0, dasksCli.stdout + dasksCli.stderr);
+      assert.match(dasksCli.stdout, /demo\.t-hello/, 'dasks CLI works against Team Mode board using stored claude--alex actor');
+
+      const profileEnv = { ...clean, HOME: dir, DASKS_HOME: dir, DASK_TOOL: 'codex', DASK_SESSION: '' };
       const claimCx = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'claim', 'demo.t-hello'], { env: profileEnv, encoding: 'utf8' });
       assert.equal(claimCx.status, 0, claimCx.stdout + claimCx.stderr);
       const t2 = await fetch(`${s.url}/api/tasks/demo.t-hello`, { headers: { Authorization: `Bearer ${cxTok.stdout.trim()}` } }).then((r) => r.json());
       assert.equal(t2.claimed_by, 'codex--alex', 'bin/dask selects matching codex--alex actor & token from client.json');
+
+      // 5. Cross-origin DASKS_URL never leaks client.json's stored Bearer token (Node + Python)
+      const http = await import('node:http');
+      let leakedAuth = '';
+      const trap = http.createServer((req, res) => {
+        leakedAuth = String(req.headers.authorization || '');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ tasks: [] }));
+      });
+      await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+      try {
+        const trapPort = (trap.address() as any).port;
+        const trapUrl = `http://127.0.0.1:${trapPort}`;
+        await execFileAsync(path.join(ROOT, 'bin/dasks'), ['tasks'], { env: { ...clean, HOME: dir, DASKS_HOME: dir, DASKS_URL: trapUrl }, encoding: 'utf8' }).catch(() => {});
+        assert.equal(leakedAuth, '', 'Node client never sends stored token to a different DASKS_URL origin');
+        leakedAuth = '';
+        await execFileAsync('python3', [path.join(ROOT, 'bin/dask'), 'ready', '--all'], { env: { ...clean, HOME: dir, DASKS_HOME: dir, DASKS_URL: trapUrl }, encoding: 'utf8' }).catch(() => {});
+        assert.equal(leakedAuth, '', 'Python bin/dask never sends stored token to a different DASKS_URL origin');
+      } finally { await new Promise<void>((resolve) => trap.close(() => resolve())); }
+
+      // 6. Out-of-band CLI team revoke cuts active /api/wait listener on next board change with 401 revoked
+      const waitTok = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'issue', 'alex', 'claude', '--note', 'wait-test'], { ...envBase, DASKS_ROOT: root }).stdout.trim();
+      const waitId = waitTok.split('_')[1];
+      const waitPromise = fetch(`${s.url}/api/wait?timeout=10`, { headers: { Authorization: `Bearer ${waitTok}` } });
+      await new Promise((r) => setTimeout(r, 150));
+      const cliRev = node([path.join(ROOT, 'bin/dasks-tokens.ts'), 'team', 'revoke', waitId], { ...envBase, DASKS_ROOT: root });
+      assert.equal(cliRev.status, 0, cliRev.stderr);
+      // Trigger a board change so wakeWaiters() runs; the revoked listener must receive 401 instead of changed:true.
+      await fetch(`${s.url}/api/tasks/demo.t-hello`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cxTok.stdout.trim()}` }, body: JSON.stringify({ note: 'trigger wake' }) });
+      const waitRes = await waitPromise;
+      assert.equal(waitRes.status, 401, 'CLI-revoked /api/wait listener receives 401 instead of board change payload');
     } finally { await s.stop(); }
   } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

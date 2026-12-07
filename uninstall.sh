@@ -83,13 +83,21 @@ if [ -f "$HOME/.codex/config.toml" ]; then run python3 "$KIT/scripts/installer.p
 # ---------- 4. links, skills, hook ----------
 say "CLI links"
 recall links | while IFS= read -r l; do
-  if [ -L "$l" ]; then run rm -f "$l"; echo "   $l"; fi
+  if python3 "$KIT/scripts/installer.py" shared-in-other "$HOME" "$RECORD" links "$l"; then
+    echo "   $l (still used by another Dasks profile: kept)"
+  elif [ -L "$l" ]; then
+    run rm -f "$l"; echo "   $l"
+  fi
   forget links "$l"
 done
 
 say "Skills"
 recall skills | while IFS= read -r d; do
-  if [ -e "$d/.dasks-kit" ]; then run rm -rf "$d"; echo "   $d"; fi
+  if python3 "$KIT/scripts/installer.py" shared-in-other "$HOME" "$RECORD" skills "$d"; then
+    echo "   $d (still used by another Dasks profile: kept)"
+  elif [ -e "$d/.dasks-kit" ]; then
+    run rm -rf "$d"; echo "   $d"
+  fi
   forget skills "$d"
 done
 

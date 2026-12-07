@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { boardRoot, configFile } from '../lib/config.ts';
-import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.mjs';
+import { authHeader, boardToken, boardUrl, dasksHome, machineName, storedClientFor } from '../lib/connection.mjs';
 import { agentCommand, agentText, runnerConfig, type Tool } from '../lib/runner.ts';
 import { supervise, type Supervised } from '../lib/supervise.ts';
 import { cleanStaleCliViews, closeRepoView, openRepoView, otherTool, repoSource, specCacheDir, specLoop, specViewsDir, TOOL_NAME } from '../lib/spec-flow.ts';
@@ -36,12 +36,24 @@ async function main(): Promise<void> {
   const tool = opt('--tool') as Tool;
   if (tool !== 'claude' && tool !== 'codex') die('run it from a Claude Code or Codex session, or pass --tool claude|codex', 2);
   const machine = machineName();
-  const author = opt('--author') || `human-${tool}@${machine}`;
+  const url = boardUrl();
+  const stored = storedClientFor(url);
+  const teamActorFor = (t: Tool): string => {
+    const toks = stored.tokens && typeof stored.tokens === 'object' ? stored.tokens as Record<string, string> : null;
+    if (toks) {
+      const hit = Object.keys(toks).find((k) => k.startsWith(`${t}--`));
+      if (hit) return hit;
+    }
+    return '';
+  };
+  const isTeamClient = Boolean(stored.tokens && typeof stored.tokens === 'object' && Object.keys(stored.tokens).some((k) => k.includes('--')));
+  const author = opt('--author') || teamActorFor(tool) || `human-${tool}@${machine}`;
   const file = opt('--file');
   const preset = file !== undefined ? fs.readFileSync(file, 'utf8') : undefined;
-  const url = boardUrl();
   const api = async (method: string, route: string, body?: unknown, as?: string) => {
-    const r = await fetch(url + route, { method, signal: AbortSignal.timeout(60_000), headers: { 'X-Dasks-Actor': as ?? author, ...authHeader(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+    const who = as ?? author;
+    const tok = boardToken(who, url);
+    const r = await fetch(url + route, { method, signal: AbortSignal.timeout(60_000), headers: { 'X-Dasks-Actor': who, ...authHeader(tok), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
     const text = await r.text(); let j: any = text; try { j = JSON.parse(text); } catch { /* text */ }
     if (!r.ok) throw new BoardError(r.status, `${method} ${route} -> ${r.status} ${j?.error ?? text}${j?.reasons ? ': ' + j.reasons.join('; ') : ''}`, j);
     return j;
@@ -63,8 +75,19 @@ async function main(): Promise<void> {
   if (!src) die(`no repo for project ${t.goal}: pass --repo, run it inside the project's checkout, or set projects[].repo`);
   const families: Record<string, string> = doc.families && typeof doc.families === 'object' ? doc.families : {};
   const other = otherTool(tool);
-  const reviewerActor = `${other}@${machine}`;
-  const noReviewer = !which(other) ? `${TOOL_NAME[other]} is not installed here` : familyOf(reviewerActor, families) === familyOf(author, families) ? `${reviewerActor} is the same model family as ${author}` : '';
+  const teamReviewer = teamActorFor(other);
+  const reviewerActor = teamReviewer || `${other}@${machine}`;
+  const missingTeamReviewerToken = isTeamClient && !teamReviewer;
+  const noReviewer = !which(other)
+    ? `${TOOL_NAME[other]} is not installed here`
+    : missingTeamReviewerToken
+      ? `no Team Mode reviewer token for ${other} in client.json (re-run ./install.sh --team or issue a ${other}--<member> token before running cross-model spec review)`
+      : familyOf(reviewerActor, families) === familyOf(author, families)
+        ? `${reviewerActor} is the same model family as ${author}`
+        : '';
+  if (missingTeamReviewerToken) {
+    console.error(`dask spec: note: ${noReviewer}; draft will be stored without automated review`);
+  }
   const viewsDir = specViewsDir(dasksHome());
   for (const d of cleanStaleCliViews(viewsDir, alive)) console.log(`dask spec: removed a view a stopped run left: ${d}`);
   const view = openRepoView(src!, viewsDir, specCacheDir(dasksHome()), card, which('gh'), `cli-${process.pid}-`);

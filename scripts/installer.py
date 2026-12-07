@@ -166,6 +166,29 @@ def record(a):
         doc[key] = items
     write_atomic(path, json.dumps(doc, indent=1) + "\n", 0o600)
 
+def shared_in_other(a):
+    home, current_record, key, val = a[0], os.path.abspath(a[1]), a[2], a[3]
+    try:
+        entries = os.listdir(home)
+    except OSError:
+        sys.exit(1)
+    for name in entries:
+        if name != ".dasks" and not name.startswith(".dasks-"):
+            continue
+        rec = os.path.abspath(os.path.join(home, name, "install.json"))
+        if rec == current_record or not os.path.isfile(rec):
+            continue
+        try:
+            with open(rec) as f: doc = json.load(f) or {}
+        except Exception:
+            continue
+        items = doc.get(key)
+        if isinstance(items, list) and val in items:
+            sys.exit(0)
+        if isinstance(items, str) and items == val:
+            sys.exit(0)
+    sys.exit(1)
+
 if __name__ == "__main__":
     cmd, rest = sys.argv[1], sys.argv[2:]
-    {"plist": plist, "client": client, "has-token": has_token, "codex-mcp": codex_mcp, "gate": gate, "record": record}[cmd](rest)
+    {"plist": plist, "client": client, "has-token": has_token, "codex-mcp": codex_mcp, "gate": gate, "record": record, "shared-in-other": shared_in_other}[cmd](rest)

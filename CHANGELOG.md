@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.5.3 — 2026-12-07
+
+**Security, Isolation & Packaging Hardening (GPT 6.2 Sol Review Fixes)**
+
+- **Cross-origin credential isolation (`src/lib/connection.mjs`, `bin/dask`, `bin/dask-merge-gate`, `mcp/board-client.mjs`):**
+  when `DASKS_URL` points to a different origin than `client.json`'s `url`, stored tokens, CA paths, and default actors
+  are never sent to the other board.
+- **Strict Tailscale login binding (`src/lib/team.ts`, `src/cli/init.ts`, `install.sh`):** removed email local-part
+  prefix fallback in `resolveMemberByLogin`, rejected duplicate logins, and required explicit full `login` on all
+  members (and `--owner-login` in `install.sh --team --tailscale-host`) whenever Tailscale SSO is configured.
+- **Collision-free team session separator (`src/lib/team-tokens.ts`, `bin/dask`):** team tokens now allow only `@<label>`
+  (never `-<label>`) as a session suffix so `claude--alex@s1` can never collide with hyphenated member handles like
+  `claude--alex-west`; concurrent `bin/dask` sessions in Team Mode use `@<session>` so claim holders stay distinct.
+- **Active membership & live stream revocation (`src/server.ts`, `src/lib/team-tokens.ts`):** every team Bearer token
+  check now verifies the owner is still a current member of `cfg.team`, and `/api/wait` + `/api/events` listeners detect
+  out-of-band CLI revocation (`dasks-tokens.ts team revoke`) and disconnect immediately.
+- **Shared CLI/skill preservation on uninstall (`uninstall.sh`, `scripts/installer.py`):** `uninstall.sh --team` (or
+  personal `uninstall.sh`) keeps shared `~/.local/bin` links and skills while another `~/.dasks*` profile still uses them.
+- **Team CLI & spec client alignment (`mcp/board-cli.mjs`, `mcp/board-client.mjs`, `src/cli/spec.ts`):** `dasks` CLI
+  defaults to the stored Team Mode actor, `client({ actor })` passes `actor` into `boardToken(actor, url)`, and
+  `dask spec` selects matching `claude--<owner>` / `codex--<owner>` tokens (warning upfront if a reviewer token is absent).
+- **Installer idempotency & SQLite recovery (`install.sh`, `src/cli/init.ts`, `docs/team.md`):** re-running
+  `install.sh --team` preserves custom ports, applies explicit `--owner-login` / `--tailscale-host` updates, verifies
+  stored team tokens are still live, rejects incompatible `--with-runner`, recovers cleanly from interrupted empty
+  SQLite imports, and documents macOS `tailscaled` + `sudo tailscale serve --bg unix:...` requirements and SSO verification.
+- **Listener restart recovery & hardened Release workflow (`src/lib/agent-connect.ts`, `.github/workflows/release.yml`,
+  `test/docs-consistency.test.ts`):** One-Paste Connect instructs listeners to re-sync `/api/start` if `boot` changes;
+  `release.yml` verifies tags are on `main`, runs full `npm run verify` with read-only permissions, and publishes
+  immutable releases in a separate `contents: write` job; docs tests now verify exact live MCP tool counts.
+
 ## 1.5.2 — 2026-12-07
 
 **Resolve Rule & Workflow Conflicts Across Team Mode, CLI, Skills, and LLM Docs**

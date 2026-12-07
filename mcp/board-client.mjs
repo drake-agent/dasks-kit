@@ -1,9 +1,9 @@
 // Dasks HTTP client shared by the MCP server (dasks-mcp.mjs) and the `dasks` CLI (board-cli.mjs). Zero dependencies.
 // Board URL and token: src/lib/connection.mjs (env, else ~/.dasks/client.json). DASKS_ACTOR names the writer.
 import { randomUUID } from 'node:crypto';
-import { authHeader, boardToken, boardUrl, machineName, runHeader, trustBoardCa } from '../src/lib/connection.mjs';
+import { authHeader, boardToken, boardUrl, clientActor, machineName, runHeader, trustBoardCa } from '../src/lib/connection.mjs';
 
-export { authHeader, machineName };
+export { authHeader, clientActor, machineName };
 export const ACTOR_RE = /^[A-Za-z0-9._@-]{1,40}$/;
 export const STATUSES = ['todo', 'doing', 'review', 'blocked-on-user', 'done', 'cancelled'];
 export const CONTEXT_FIELDS = ['what', 'why', 'do', 'rec', 'after'];
@@ -49,12 +49,13 @@ export class BoardError extends Error {
 /** beta.i-foo -> beta */
 export const appOfId = (id) => String(id ?? '').split('.')[0];
 
-export function client({ url = boardUrl(), actor = envActor(), token = boardToken(), retryDelays = RETRY_DELAYS_MS } = {}) {
-  trustBoardCa(); // also when the caller passed the URL
+export function client({ url = boardUrl(), actor = envActor(), token, retryDelays = RETRY_DELAYS_MS } = {}) {
   const base = url.replace(/\/+$/, '');
+  trustBoardCa(base); // also when the caller passed the URL
+  const effToken = token !== undefined ? token : boardToken(actor, base);
   if (actor && !ACTOR_RE.test(actor)) throw new Error(`DASKS_ACTOR "${actor}" is invalid (letters, digits, . _ @ -, max 40)`);
   if (actor === 'user') throw new Error('DASKS_ACTOR "user" is reserved for the human in the board UI; use your own name, e.g. claude-code@my-mac');
-  const auth = authHeader(token); // checked once, up front: a bad value fails here, never inside fetch
+  const auth = authHeader(effToken); // checked once, up front: a bad value fails here, never inside fetch
 
   async function req(method, path, body, timeoutMs = 20_000) {
     const write = method !== 'GET';

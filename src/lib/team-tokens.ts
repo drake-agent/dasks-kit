@@ -221,7 +221,8 @@ export function checkTeamToken(
     const req = opts.requestedActor.trim();
     if (req === baseActor) {
       effectiveActor = baseActor;
-    } else if ((req.startsWith(`${baseActor}-`) || req.startsWith(`${baseActor}@`)) && LABEL_RE.test(req.slice(baseActor.length + 1))) {
+    } else if (req.startsWith(`${baseActor}@`) && LABEL_RE.test(req.slice(baseActor.length + 1))) {
+      // Only '@' is allowed as session separator: MEMBER_RE forbids '@', preventing collisions with hyphenated handles.
       effectiveActor = req;
     } else {
       return { ok: false, reason: 'mismatch' };
@@ -272,4 +273,14 @@ export function checkTeamToken(
     projectScope,
     expiresMs: row.expires_ms ? Number(row.expires_ms) : null,
   };
+}
+
+/** Fast DB check for live /api/wait & /api/events listeners: detects out-of-band CLI revocation or expiry. */
+export function isTeamTokenLive(root: string, id: string, nowMs = Date.now()): { live: boolean; ownerMember?: string; reason?: 'revoked' | 'expired' } {
+  const db = openDb(root, false);
+  if (!db) return { live: false, reason: 'revoked' };
+  const row = db.prepare('SELECT owner_member, revoked_ms, expires_ms FROM team_tokens WHERE id = ?').get(id) as any;
+  if (!row || row.revoked_ms) return { live: false, reason: 'revoked' };
+  if (row.expires_ms && Number(row.expires_ms) <= nowMs) return { live: false, reason: 'expired' };
+  return { live: true, ownerMember: String(row.owner_member) };
 }
