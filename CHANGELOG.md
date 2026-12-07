@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.1 — 2026-12-07
+
+- Rewrote `README.md` and `README.ko.md` in plain, human-friendly language: clear 3-step daily flow, screenshots up
+  front, jargon-free solo & team onboarding (30-sec zero-install teammate connect, 2-min solo, 5-min team host), and
+  collapsible advanced flags/CLI reference.
+
 ## 1.5.0 — 2026-12-07
 
 First full GitHub Release after `v1.3.0`, bundling **Team Mode**, **One-Paste Agent Connect**, **Golden-Path Formal
