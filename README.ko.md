@@ -74,7 +74,7 @@ Claude Code나 Codex에 평소 말투로 요청해요. 예를 들면 이래요.
 
 ### B. 혼자 쓰기
 
-> macOS, `Node.js`(22 계열은 22.23.4 이상), `git`, `python3`, `gitleaks`(`brew install gitleaks`)가 필요해요. `dask submit`은 푸시 전에 gitleaks를 쓰고, 설치 과정에서는 쓰지 않아요.
+> macOS, `Node.js`(22는 22.23.4 이상, 24는 24.22.1 이상, 26은 26.12.1 이상), `git`, `python3`, `gitleaks`(`brew install gitleaks`)가 필요해요. `dask submit`은 푸시 전에 gitleaks를 쓰고, 설치 과정에서는 쓰지 않아요.
 
 **에이전트에게 설치를 맡기기.** Claude Code나 Codex에 아래 문장을 붙여넣어요.
 
@@ -137,7 +137,7 @@ cd ~/dasks-kit
 | 규칙 | 내용 |
 |---|---|
 | 에이전트는 Draft PR만 열고 머지하지 않아요 | 승인은 보드 UI에 로그인한 사람만 할 수 있어요. 채팅 메시지는 승인으로 치지 않아요. |
-| 예외는 Captain 모드예요 | 선택 기능인 Captain은 `captain.auto_merge` 또는 hands-off 모드를 켠 경우에만, CI가 통과하고 교차 모델 리뷰가 깨끗하고 risk-path 검사를 통과한 PR을 머지해요. 둘 다 기본값은 꺼짐이에요. [docs/captain.md](docs/captain.md)를 보세요. |
+| 예외는 Captain 모드예요 | 선택 기능인 Captain은 CI가 통과하고 교차 모델 리뷰가 깨끗하고 risk-path 검사를 통과한 PR만 머지해요. 기본 설정에서는 그 커밋에 대한 보드의 머지 승인도 필요해요. `captain.auto_merge`나 hands-off 모드를 켜면(둘 다 기본값은 꺼짐) 이 승인을 기다리지 않아요. [docs/captain.md](docs/captain.md)를 보세요. |
 | 푸시 전 시크릿 검사 | `dask submit`이 푸시 전에 변경 내용에 `gitleaks`를 돌려서 API 키가 GitHub로 나가지 않게 해요. |
 | 넘기기 전에 맥락 작성 | 에이전트는 무엇·왜·할 일·추천·이후를 채워야 카드를 리뷰로 넘기거나 질문할 수 있어요. |
 | 에이전트 접근 해제 | 에이전트마다 권한이 제한된 토큰을 쓰고, 토큰을 해제하면 연결이 끊겨요. |

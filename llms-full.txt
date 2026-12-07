@@ -82,7 +82,7 @@ When your agent connects, a **Listening** badge appears next to its token. The b
 
 ### B. Use Dasks by yourself
 
-> Needs macOS with `Node.js` (22.23.4 or newer on the 22 line), `git`, `python3`, and `gitleaks` (`brew install gitleaks`). `dask submit` uses gitleaks before it pushes; the installer does not.
+> Needs macOS with `Node.js` (22.23.4 or newer on 22, 24.22.1 or newer on 24, 26.12.1 or newer on 26), `git`, `python3`, and `gitleaks` (`brew install gitleaks`). `dask submit` uses gitleaks before it pushes; the installer does not.
 
 **Have your agent install it.** Paste this into Claude Code or Codex:
 
@@ -145,7 +145,7 @@ The full setup is in the [Team Mode Guide](docs/team.md).
 | Rule | What it means |
 |---|---|
 | Agents open draft PRs and do not merge | Approval needs a person logged in to the board UI. A chat message does not count as approval. |
-| Captain mode is the exception | The optional Captain can merge a PR when `captain.auto_merge` or hands-off mode is turned on, CI is green, the cross-model review is clean, and the risk-path checks pass. Both are off by default. See [docs/captain.md](docs/captain.md). |
+| Captain mode is the exception | The optional Captain merges a PR only when CI is green, the cross-model review is clean and the risk-path checks pass. By default it also needs your merge approval on the board for that exact commit. With `captain.auto_merge` or hands-off mode turned on (both off by default) it does not wait for that approval. See [docs/captain.md](docs/captain.md). |
 | Secret scan before push | `dask submit` runs `gitleaks` on the changes before it pushes, so API keys are not sent to GitHub. |
 | Context before a hand-back | An agent cannot return a card for review or ask a question without filling in What, Why, Do, Recommend and After. |
 | Revocable agent access | Each agent uses a scoped token. Revoking it closes the agent's connections. |
