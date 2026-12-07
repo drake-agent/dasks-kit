@@ -4,23 +4,19 @@
 # Everything goes under $HOME. What it makes is listed in ~/.dasks/install.json; updates and uninstall.sh touch only that.
 #   ./install.sh [--dry-run] [--port N] [--passphrase-file F] [--no-launchd] [--no-claude-mcp] [--no-codex-mcp]
 #                [--with-merge-gate] [--with-runner] [--with-secrets]
+#                [--profile NAME] [--team [--owner HANDLE] [--owner-login EMAIL] [--tailscale-host FQDN]]
 #                [--listen ADDR] [--tls-cert F --tls-key F --ca-file F | --allow-plain-http]
-#   ./install.sh --join URL --token-file F [--machine NAME] [--ca-file F] [...]   this Mac joins a fleet: clients only
+#   ./install.sh --join URL --token-file F [--machine NAME] [--profile NAME] [--ca-file F] [...]   this Mac joins a fleet: clients only
 set -euo pipefail
 
 KIT=$(cd "$(dirname "$0")" && pwd)
-DASKS_HOME="$HOME/.dasks"
-DATA="$DASKS_HOME/data"
 BIN="$HOME/.local/bin"
 AGENTS="$HOME/Library/LaunchAgents"
-LABEL=dev.dasks.server
-RLABEL=dev.dasks.runner
-RECORD="$DASKS_HOME/install.json"
-CLIENT="$DASKS_HOME/client.json"
 PORT=""; PASSFILE=""; DRY=0; LAUNCHD=1; CLAUDE_MCP=1; CODEX_MCP=1; GATE=0; RUNNER=0; SECRETS=0; LISTEN=""; JOIN=""; TOKFILE_IN=""; MACHINE_IN=""
 TLS_CERT=""; TLS_KEY=""; CA_FILE=""; PLAIN_HTTP=0
+PROFILE=""; TEAM=0; TEAM_OWNER=""; TEAM_OWNER_LOGIN=""; TAILSCALE_HOST=""
 
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) DRY=1 ;;
@@ -32,6 +28,11 @@ while [ $# -gt 0 ]; do
     --with-merge-gate) GATE=1 ;;
     --with-runner) RUNNER=1 ;;
     --with-secrets) SECRETS=1 ;;
+    --profile) PROFILE=${2:?--profile needs a name}; shift ;;
+    --team) TEAM=1 ;;
+    --owner) TEAM_OWNER=${2:?--owner needs a member handle}; shift ;;
+    --owner-login) TEAM_OWNER_LOGIN=${2:?--owner-login needs an email/login}; shift ;;
+    --tailscale-host) TAILSCALE_HOST=${2:?--tailscale-host needs a Tailnet FQDN}; shift ;;
     --listen) LISTEN=${2:?--listen needs an address}; shift ;;
     --join) JOIN=${2:?--join needs the board URL}; shift ;;
     --token-file) TOKFILE_IN=${2:?--token-file needs a path}; shift ;;
@@ -45,6 +46,31 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ $TEAM = 1 ] && [ -z "$PROFILE" ]; then PROFILE=team; fi
+if [ -n "$PROFILE" ]; then
+  PROFILE=$(printf '%s' "$PROFILE" | tr '[:upper:]' '[:lower:]')
+  printf '%s' "$PROFILE" | grep -qE '^[a-z][a-z0-9-]{0,31}$' || { echo "install.sh: --profile must be lowercase letters, digits, and - (e.g. team)" >&2; exit 2; }
+  DASKS_HOME="$HOME/.dasks-$PROFILE"
+  LABEL="dev.dasks.$PROFILE.server"
+  RLABEL="dev.dasks.$PROFILE.runner"
+  MCP_NAME="dasks-$PROFILE"
+else
+  DASKS_HOME="$HOME/.dasks"
+  LABEL=dev.dasks.server
+  RLABEL=dev.dasks.runner
+  MCP_NAME=dasks
+fi
+DATA="$DASKS_HOME/data"
+SECRETS_DIR="$DASKS_HOME/secrets"
+RECORD="$DASKS_HOME/install.json"
+CLIENT="$DASKS_HOME/client.json"
+if [ $TEAM = 1 ] && [ -z "$PORT" ] && [ -z "$JOIN" ]; then PORT=4748; fi
+if [ -n "$TEAM_OWNER$TEAM_OWNER_LOGIN$TAILSCALE_HOST" ] && [ $TEAM = 0 ]; then
+  echo "install.sh: --owner, --owner-login, and --tailscale-host go with --team" >&2; exit 2
+fi
+if [ $TEAM = 1 ] && [ -n "$JOIN" ]; then
+  echo "install.sh: --team sets up a team board server; teammates connect via Copy prompt in the web UI or --join --profile team" >&2; exit 2
+fi
 case $PORT in ''|*[!0-9]*) [ -z "$PORT" ] || { echo "install.sh: --port must be a number" >&2; exit 2; } ;; esac
 if [ -n "$JOIN" ]; then
   [ -n "$TOKFILE_IN" ] || { echo "install.sh: --join needs --token-file (from dasks machine add <name> on the board's Mac)" >&2; exit 2; }
@@ -135,7 +161,13 @@ say "Board data in $DATA"
 run mkdir -p "$DASKS_HOME"
 run chmod 700 "$DASKS_HOME"
 INIT_ARGS=(--root "$DATA"); [ -n "$PORT" ] && INIT_ARGS+=(--port "$PORT")
-run "$NODE" --disable-warning=ExperimentalWarning "$KIT/src/cli/init.ts" "${INIT_ARGS[@]}"
+if [ $TEAM = 1 ]; then
+  INIT_ARGS+=(--team)
+  [ -n "$TEAM_OWNER" ] && INIT_ARGS+=(--owner "$TEAM_OWNER")
+  [ -n "$TEAM_OWNER_LOGIN" ] && INIT_ARGS+=(--owner-login "$TEAM_OWNER_LOGIN")
+  [ -n "$TAILSCALE_HOST" ] && INIT_ARGS+=(--tailscale-host "$TAILSCALE_HOST")
+fi
+run env DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" "$NODE" --disable-warning=ExperimentalWarning "$KIT/src/cli/init.ts" "${INIT_ARGS[@]}"
 if [ -z "$PORT" ]; then
   PORT=$("$NODE" -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).server?.port||4747)}catch{console.log(4747)}' "$DATA/config.json")
 fi
@@ -182,16 +214,18 @@ say "Board login passphrase ($PASS_OUT, mode 600)"
 if [ -n "$PASSFILE" ]; then
   [ -r "$PASSFILE" ] || fail "cannot read --passphrase-file $PASSFILE"
   if [ $DRY = 1 ]; then echo "   [dry-run] store the hash of the passphrase in $PASSFILE"; else
-    head -n1 "$PASSFILE" | DASKS_PASSPHRASE_FILE="$PASS_OUT" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-passphrase.ts" --stdin
+    head -n1 "$PASSFILE" | DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_PASSPHRASE_FILE="$PASS_OUT" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-passphrase.ts" --stdin
   fi
+elif [ $TEAM = 1 ] && [ -n "$TAILSCALE_HOST" ]; then
+  echo "   team mode with Tailscale ($TAILSCALE_HOST): teammates log in via Tailscale proxy (passphrase not required)"
 elif [ -s "$PASS_OUT" ]; then
-  echo "   already set (change it with: node $KIT/bin/dasks-passphrase.ts)"
+  echo "   already set (change it with: DASKS_HOME=\"$DASKS_HOME\" node $KIT/bin/dasks-passphrase.ts)"
 elif [ $DRY = 1 ]; then
   echo "   [dry-run] would ask for a passphrase (12+ characters) and store its hash"
 elif [ -t 0 ]; then
-  DASKS_PASSPHRASE_FILE="$PASS_OUT" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-passphrase.ts"
+  DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_PASSPHRASE_FILE="$PASS_OUT" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-passphrase.ts"
 else
-  echo "   skipped (no terminal): set it later with  node $KIT/bin/dasks-passphrase.ts"
+  echo "   skipped (no terminal): set it later with  DASKS_HOME=\"$DASKS_HOME\" node $KIT/bin/dasks-passphrase.ts"
 fi
 
 say "Agent token and connection ($CLIENT, mode 600)"
@@ -200,20 +234,24 @@ elif python3 "$KIT/scripts/installer.py" has-token "$CLIENT"; then
   helper client "$CLIENT" "$URL" "$MACHINE" "" "$CA_FILE"
 else
   TOKFILE=$(mktemp "$DASKS_HOME/.token.XXXXXX")
-  DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" issue '*' --note "install.sh: agents on $MACHINE" > "$TOKFILE"
+  DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" issue '*' --note "install.sh: agents on $MACHINE" > "$TOKFILE"
   helper client "$CLIENT" "$URL" "$MACHINE" "$TOKFILE" "$CA_FILE"
   rm -f "$TOKFILE"
 fi
 
 # ---------- 5. LaunchAgent ----------
 BASE_PATH="$(dirname "$NODE"):/usr/bin:/bin:/usr/sbin:/sbin"
+PLIST_EXTRA=()
+if [ -n "$PROFILE" ]; then
+  PLIST_EXTRA=("DASKS_HOME=$DASKS_HOME" "DASKS_SECRETS_DIR=$SECRETS_DIR" "DASKS_PASSPHRASE_FILE=$PASS_OUT")
+fi
 if [ $LAUNCHD = 1 ]; then
   say "LaunchAgent $LABEL (starts the board at login, restarts it if it stops)"
   PLIST="$AGENTS/$LABEL.plist"
   if [ -e "$PLIST" ] && ! recorded plists "$PLIST"; then
     echo "   $PLIST exists and was not made by this installer: left as it is"
   elif [ $DRY = 1 ]; then echo "   [dry-run] would write $PLIST and load it"; else
-    helper plist "$PLIST" "$LABEL" "$DATA" "$DASKS_HOME/server.log" "$BASE_PATH" "$DATA" "$HOME" -- "$NODE" --disable-warning=ExperimentalWarning "$KIT/src/server.ts"
+    helper plist "$PLIST" "$LABEL" "$DATA" "$DASKS_HOME/server.log" "$BASE_PATH" "$DATA" "$HOME" ${PLIST_EXTRA[@]+"${PLIST_EXTRA[@]}"} -- "$NODE" --disable-warning=ExperimentalWarning "$KIT/src/server.ts"
     remember plists "$PLIST"
     launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
     launchctl bootstrap "gui/$(id -u)" "$PLIST"
@@ -225,42 +263,57 @@ if [ $LAUNCHD = 1 ]; then
   fi
 else
   say "Skipping the LaunchAgent (--no-launchd). Start the board yourself:"
-  echo "   DASKS_ROOT=\"$DATA\" \"$KIT/bin/dasks-server\""
+  if [ -n "$PROFILE" ]; then
+    echo "   DASKS_HOME=\"$DASKS_HOME\" DASKS_ROOT=\"$DATA\" DASKS_SECRETS_DIR=\"$SECRETS_DIR\" \"$KIT/bin/dasks-server\""
+  else
+    echo "   DASKS_ROOT=\"$DATA\" \"$KIT/bin/dasks-server\""
+  fi
 fi
 fi
 note kit "$KIT"
+[ -n "$PROFILE" ] && note profile "$PROFILE"
 
 # ---------- 6. MCP for Claude Code and Codex ----------
 CLAUDE_ACTOR="claude-code@$MACHINE"; CODEX_ACTOR="codex@$MACHINE"
 MCP="$KIT/mcp/dasks-mcp.mjs"
 if [ $CLAUDE_MCP = 1 ] && command -v claude >/dev/null; then
-  say "Registering the dasks MCP for Claude Code (user scope, actor $CLAUDE_ACTOR)"
-  add_claude() { claude mcp add --scope user dasks -e DASKS_ACTOR="$1" -- "$2" "$3" >/dev/null; }
-  if [ $DRY = 1 ]; then echo "   [dry-run] claude mcp add --scope user dasks (only when absent or made by this installer)"
+  say "Registering the $MCP_NAME MCP for Claude Code (user scope, actor $CLAUDE_ACTOR)"
+  add_claude() {
+    if [ -n "$PROFILE" ]; then
+      claude mcp add --scope user "$MCP_NAME" -e DASKS_ACTOR="$1" -e DASKS_HOME="$DASKS_HOME" -- "$2" "$3" >/dev/null
+    else
+      claude mcp add --scope user "$MCP_NAME" -e DASKS_ACTOR="$1" -- "$2" "$3" >/dev/null
+    fi
+  }
+  if [ $DRY = 1 ]; then echo "   [dry-run] claude mcp add --scope user $MCP_NAME (only when absent or made by this installer)"
   elif recorded claude_mcp yes; then
     # Ours: replace it, and put the previous one back if the new one cannot be added.
     OLD_ACTOR=$(recall claude_mcp_actor); OLD_NODE=$(recall claude_mcp_node); OLD_MCP=$(recall claude_mcp_path)
-    claude mcp remove --scope user dasks >/dev/null 2>&1 || true
+    claude mcp remove --scope user "$MCP_NAME" >/dev/null 2>&1 || true
     if ! add_claude "$CLAUDE_ACTOR" "$NODE" "$MCP"; then
       add_claude "${OLD_ACTOR:-$CLAUDE_ACTOR}" "${OLD_NODE:-$NODE}" "${OLD_MCP:-$MCP}" || true
-      fail "claude mcp add failed; the previous dasks registration was put back"
+      fail "claude mcp add failed; the previous $MCP_NAME registration was put back"
     fi
     echo "   updated"
-  elif claude mcp get dasks >/dev/null 2>&1; then
-    echo "   Claude Code already has a dasks MCP this installer did not make: left as it is"
+  elif claude mcp get "$MCP_NAME" >/dev/null 2>&1; then
+    echo "   Claude Code already has a $MCP_NAME MCP this installer did not make: left as it is"
   else
     add_claude "$CLAUDE_ACTOR" "$NODE" "$MCP"
     note claude_mcp yes
     echo "   registered"
   fi
-  if recorded claude_mcp yes; then note claude_mcp_actor "$CLAUDE_ACTOR"; note claude_mcp_node "$NODE"; note claude_mcp_path "$MCP"; fi
+  if recorded claude_mcp yes; then note claude_mcp_actor "$CLAUDE_ACTOR"; note claude_mcp_node "$NODE"; note claude_mcp_path "$MCP"; note claude_mcp_name "$MCP_NAME"; fi
 else
   say "Claude Code MCP: skipped ($( [ $CLAUDE_MCP = 0 ] && echo '--no-claude-mcp' || echo 'claude CLI not found'))"
 fi
 if [ $CODEX_MCP = 1 ] && command -v codex >/dev/null; then
-  say "Registering the dasks MCP for Codex (~/.codex/config.toml, actor $CODEX_ACTOR)"
+  say "Registering the $MCP_NAME MCP for Codex (~/.codex/config.toml, actor $CODEX_ACTOR)"
   run mkdir -p "$HOME/.codex"
-  if helper codex-mcp add "$HOME/.codex/config.toml" "$NODE" "$MCP" "$CODEX_ACTOR"; then note codex_mcp yes; fi
+  if [ -n "$PROFILE" ]; then
+    if helper codex-mcp add "$HOME/.codex/config.toml" "$NODE" "$MCP" "$CODEX_ACTOR" "$MCP_NAME" "$DASKS_HOME"; then note codex_mcp yes; note codex_mcp_name "$MCP_NAME"; fi
+  else
+    if helper codex-mcp add "$HOME/.codex/config.toml" "$NODE" "$MCP" "$CODEX_ACTOR"; then note codex_mcp yes; note codex_mcp_name "$MCP_NAME"; fi
+  fi
 else
   say "Codex MCP: skipped ($( [ $CODEX_MCP = 0 ] && echo '--no-codex-mcp' || echo 'codex CLI not found'))"
 fi
@@ -355,7 +408,8 @@ if [ $RUNNER = 1 ]; then
       echo "   $RPLIST exists and was not made by this installer: left as it is"
     elif [ $DRY = 1 ]; then echo "   [dry-run] would write $RPLIST and load it (logs in $DASKS_HOME/runs/runner.log)"; else
       mkdir -p "$DASKS_HOME/runs"
-      helper plist "$RPLIST" "$RLABEL" "$DASKS_HOME" "$DASKS_HOME/runs/runner.log" "$RPATH" "$DATA" "$HOME" -- "$NODE" --disable-warning=ExperimentalWarning "$KIT/src/cli/runner.ts"
+      R_EXTRA=(); [ -n "$PROFILE" ] && R_EXTRA=("DASKS_HOME=$DASKS_HOME" "DASKS_SECRETS_DIR=$SECRETS_DIR")
+      helper plist "$RPLIST" "$RLABEL" "$DASKS_HOME" "$DASKS_HOME/runs/runner.log" "$RPATH" "$DATA" "$HOME" ${R_EXTRA[@]+"${R_EXTRA[@]}"} -- "$NODE" --disable-warning=ExperimentalWarning "$KIT/src/cli/runner.ts"
       remember plists "$RPLIST"
       launchctl bootout "gui/$(id -u)/$RLABEL" 2>/dev/null || true
       launchctl bootstrap "gui/$(id -u)" "$RPLIST"
@@ -381,12 +435,34 @@ $( [ $RUNNER = 1 ] && echo "  Runner:  dask runner status   (projects: $DASKS_HO
 EOF
 exit 0
 fi
+if [ $TEAM = 1 ]; then
+cat <<EOF
+
+Dasks Team Mode is installed (isolated profile: "$PROFILE").
+  Board:    $URL   (SQLite store; personal ~/.dasks untouched)
+  Data:     $DATA
+  Config:   $DATA/config.json   (add teammates under team.members, then restart: launchctl kickstart -k gui/\$(id -u)/$LABEL)
+$( [ -n "$TAILSCALE_HOST" ] && cat <<TS
+  Tailnet:  expose to teammates via dedicated Unix socket (no loopback spoofing):
+            tailscale serve --bg unix:$DATA/run/tailscale-proxy.sock
+            Then share: https://$TAILSCALE_HOST
+TS
+)
+  Teammate onboarding (30 sec, zero install):
+            1. Open the board URL -> click "Agent tokens" -> "Create" -> "Copy prompt"
+            2. Paste into Claude Code or Codex -> watch "Listening" turn green
+  Repo CLI: drop "profile=$PROFILE" into a repo's .dasks-board file so dask/dasks route here automatically
+  Guide:    $KIT/docs/team.md
+  Remove:   $KIT/uninstall.sh --profile $PROFILE   (keeps data; --purge deletes $DASKS_HOME)
+EOF
+exit 0
+fi
 cat <<EOF
 
 Dasks is installed.
   Board:   $URL   (log in with your passphrase to approve or answer cards)
   Data:    $DATA  (a git repo: every change is a commit)
-  Agents:  ask Claude Code or Codex "list my Dasks cards" (MCP: dasks); CLI: dasks tasks, dask ready
+  Agents:  ask Claude Code or Codex "list my Dasks cards" (MCP: $MCP_NAME); CLI: dasks tasks, dask ready
 $( [ $RUNNER = 1 ] && echo "  Runner:  dask runner status   (stop: launchctl bootout gui/\$(id -u)/$RLABEL)" )
-  Remove:  $KIT/uninstall.sh   (keeps your data; --purge deletes it)
+  Remove:  $KIT/uninstall.sh$( [ -n "$PROFILE" ] && echo " --profile $PROFILE" )   (keeps your data; --purge deletes it)
 EOF

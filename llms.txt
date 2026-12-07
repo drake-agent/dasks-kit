@@ -1,10 +1,11 @@
 # Dasks
 
-> Dasks is a local macOS task board shared by a developer and their coding agents (Claude Code and Codex). Its database is a plain git repository of YAML and Markdown files (with an optional SQLite store), accessed through one HTTP API, a 39-tool MCP server, and thin CLIs.
+> Dasks is a macOS task board for solo developers and high-agency teams working with coding agents (Claude Code, Codex, or any shell-capable agent). Its database is a plain git repository of YAML and Markdown files (with a WAL SQLite store for Team Mode), accessed through one HTTP API, a 39-tool MCP server, One-Paste Agent Connect prompts, and thin CLIs.
 
 Key operational facts:
 - Platform: macOS (`Darwin`), Node.js `22.23.4+` / `24.22.1+` / `26.12.1+`, `git`, `python3`, `gitleaks`, `gh`.
-- Default board URL: `http://127.0.0.1:4747` (connection and bearer token stored in `~/.dasks/client.json`, mode `600`).
+- Default board URL: `http://127.0.0.1:4747` (solo, `~/.dasks/client.json`) or `http://127.0.0.1:4748` / Tailnet HTTPS (`./install.sh --team`, isolated under `~/.dasks-team`).
+- Team onboarding: zero-install via web UI **Agent tokens → Copy prompt** (`/api/start` + live `/api/wait` Listening + instant Disconnect), or `.dasks-board` (`profile=team`) for CLI/MCP.
 - Data directory: `~/.dasks/data` (`config.json`, `data/`, untracked `run/`).
 - MCP server: `mcp/dasks-mcp.mjs` (`bin/dasks-mcp`) exposes 39 tools (15 read-only with `DASKS_MCP_READONLY=1`).
 - Primary CLIs: `dask` (card workflow inside repos) and `dasks` / `gb` (board queries and admin).

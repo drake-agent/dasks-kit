@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.5.0 — 2026-12-07
+
+First full GitHub Release after `v1.3.0`, bundling **Team Mode**, **One-Paste Agent Connect**, **Golden-Path Formal
+Guards**, **Diátaxis Docs + `llms.txt`**, **4x Sharded CI**, and **1-Command Team Packaging & Handoff**.
+
+**1-Command Team Packaging & Handoff**
+
+- Isolated Team Mode installer (`install.sh --team`, `uninstall.sh --team`, `--profile <name>`): stands up an isolated
+  team board under `~/.dasks-team` (port `4748`, LaunchAgent `dev.dasks.team.server`, MCP `dasks-team`) without touching
+  personal `~/.dasks` data, tokens, or ledgers.
+- Auto-SQLite team bootstrap (`src/cli/init.ts --team --owner <handle> --owner-login <email> --tailscale-host <fqdn>`):
+  writes a ready-to-boot `store.mode: "sqlite"` + `team.mode: "team"` config and automatically runs
+  `bin/board-store.ts import` so `dasks-server` starts on the first try.
+- Upgraded `README.md`, `README.ko.md`, `docs/team.md`, `FOR_AGENTS.md`, `docs/reference/index.md`, and `llms.txt` with
+  a 5-minute Team Admin setup, 30-second zero-install Teammate One-Paste Connect flow, and Team Handoff Checklist.
+- Automated GitHub Release workflow (`.github/workflows/release.yml`): every `v*` tag automatically verifies version
+  parity, runs typecheck, packages `dist/dasks-kit-<version>.tar.gz` + `.sha256`, and publishes the GitHub Release.
+
+**Server Performance, Formal Guards & CI Speedup**
+
+- Static asset caching (`src/lib/server-static.ts`, `src/server.ts`): stat-validated in-memory cache with weak ETag
+  (`304`) and lazy level-1 gzip for UI files.
+- Board read hotpaths (`src/lib/ready.ts`, `src/lib/check.ts`, `src/lib/stuck.ts`): O(1) enum `Set`s, zero-allocation
+  empty `depends_on` fast path, and skipped empty-dependant unblocker traversals.
+- Golden-path formal guards (`contract/golden-paths.json`, `scripts/golden-paths-lock.ts`,
+  `test/formal-state-machines.test.ts`, `test/fuzz-boundaries.test.ts`, `test/guard-lock.test.ts`): SHA-256 drift lock,
+  formal state-machine proofs, anti-tampering guard, and boundary fuzzing.
+- 4x sharded macOS CI (`.github/workflows/ci.yml`, `scripts/run-parallel.ts`) + retry-hardened `rmSync` cleanups in
+  `test/captain.test.ts` (eliminates macOS `ENOTEMPTY` teardown flakes).
+- Diátaxis documentation suite (`docs/README.md`, `docs/tutorials/`, `docs/how-to/`, `docs/reference/`,
+  `docs/explanation/`, `llms.txt`, `llms-full.txt`).
+
 ## 1.4.1 — 2026-12-06
 
 **One-Paste Agent Connect (Team Mode)**

@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-  <img alt="Dasks: a local task board for you and your coding agents" src="docs/assets/banner-light.svg" width="100%">
+  <img alt="Dasks: a local & team task board for you and your coding agents" src="docs/assets/banner-light.svg" width="100%">
 </picture>
 
 [![CI](https://github.com/drake-agent/dasks-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/drake-agent/dasks-kit/actions/workflows/ci.yml)
@@ -14,27 +14,91 @@
 > **Attention is limited and the most valuable thing you have.**
 > Agents carry the work, and every question that reaches you earns its place.
 
-Dasks is a local macOS task board shared by you and your coding agents (Claude Code and Codex). Write a card, let an agent build and cross-review it into a draft PR, and decide what merges.
+Dasks is a macOS task board built for **solo developers** and **high-agency teams** working with coding agents (Claude Code, Codex, or any shell-capable agent). Write a card, let an agent build and cross-review it into a draft PR with structured verification evidence, and decide what merges.
 
-The board database is a plain git repository of YAML and Markdown files (with an optional SQLite store). Every change is a readable, reversible commit, and nothing listens beyond `127.0.0.1` unless you enable a [multi-Mac fleet](#captain-and-fleet).
+Every board change lives in a plain git repository of YAML and Markdown files (with an optional WAL SQLite store for multi-user teams). Nothing listens beyond `127.0.0.1` unless you explicitly expose a [Team Mode Tailnet board](#team-mode-5-minute-handoff) or a [multi-Mac fleet](#captain-and-fleet).
 
-[Install](#install) · [See it](#see-it) · [Documentation](#documentation) · [What you get](#what-you-get) · [Use it](#use-it) · [Runner](#runner) · [Captain and fleet](#captain-and-fleet) · [Testing](#testing) · [Uninstall](#uninstall)
+[Quick Start](#quick-start) · [Team Mode](#team-mode-5-minute-handoff) · [See It](#see-it) · [Documentation](#documentation) · [What You Get](#what-you-get) · [Use It](#use-it) · [Runner](#runner) · [Captain & Fleet](#captain-and-fleet) · [Uninstall](#uninstall)
 
-## How It Works
+## Quick Start
+
+Pick your path:
+
+| Mode | Who it's for | Time | Command / Flow |
+|---|---|---|---|
+| **Teammate (Joining a Team Board)** | Joining an existing team board | **30 sec** (zero install) | Open team URL → **Agent tokens** → **Copy prompt** → paste into Claude Code / Codex |
+| **Team Admin (Hosting for a Team)** | Hosting a shared Tailnet board | **5 min** | `./install.sh --team --owner <you> --tailscale-host <fqdn>` + `tailscale serve` |
+| **Solo (Personal Mac)** | Personal local board on your Mac | **2 min** | `./install.sh` → `open http://127.0.0.1:4747` |
+
+> [!TIP]
+> **Running both Solo and Team on the same Mac?** `--team` installs completely isolated under `~/.dasks-team` (port `4748`, SQLite store, LaunchAgent `dev.dasks.team.server`, MCP `dasks-team`). Your personal `~/.dasks` board, tokens, and ledgers are never touched.
+
+## Team Mode (5-Minute Handoff)
+
+Team Mode follows a simple principle: **each teammate brings their own agent (BYO-Agent), humans stay card owners, and shared team resources unlock once an Owner approves a project.**
 
 ```mermaid
 flowchart LR
-  You["You (Browser + Login)"] -->|Decisions & Merge OK| Board["Board Server (127.0.0.1)"]
-  Board <-->|YAML & Markdown Commits| Data[("Data Repo (~/.dasks/data)")]
-  Agents["Claude Code / Codex"] -->|39 MCP Tools + dask CLI| Board
-  Runner["Card Runner (Optional)"] -->|Claim, Build, Review| Board
-  Runner -->|Build & Cross-Review| Agents
-  Agents -->|Draft PR| GitHub[("GitHub")]
-  Runner -->|Draft PR| GitHub
-  You -->|Merge| GitHub
+  subgraph Team["Teammates (Any Mac / Tailnet)"]
+    M1["Alex + Claude Code\n(claude via alex)"]
+    M2["Mina + Codex\n(codex via mina)"]
+    M3["Jun + Any Agent\n(agent via jun)"]
+  end
+  TS["tailscale serve\n(0600 Unix Socket SSO)"] --> Board["Team Board Server\n(SQLite + ~/.dasks-team)"]
+  Team -->|Browser SSO + One-Paste Token| TS
+  Board -->|Project Approval & Alerts| Slack["Slack (Zero-Dep\nNotify / Socket Mode)"]
+  Team -->|Draft PR + Evidence| GH[("GitHub")]
 ```
 
-## Install
+### Step 1 — Team Admin (5 minutes, once)
+
+Requires **macOS**, **Node.js** (`22.23.4+`, `24.22.1+`, or `26.12.1+`), **git**, **python3**, and **Tailscale** (optional for Tailnet SSO).
+
+```bash
+git clone https://github.com/drake-agent/dasks-kit.git ~/dasks-kit
+cd ~/dasks-kit
+./install.sh --team \
+  --owner alex \
+  --owner-login alex@acme.com \
+  --tailscale-host dasks.tailnet.ts.net
+```
+
+1. **Add your teammates** in `~/.dasks-team/data/config.json` under `team.members` (handle → Tailscale login, display name, optional Slack user ID), then reload:
+   ```bash
+   launchctl kickstart -k gui/$(id -u)/dev.dasks.team.server
+   ```
+2. **Expose on your Tailnet** via the dedicated `0600` Unix domain socket (never trusts `Tailscale-User-Login` on loopback TCP):
+   ```bash
+   tailscale serve --bg unix:$HOME/.dasks-team/data/run/tailscale-proxy.sock
+   ```
+3. **Share the URL** (`https://dasks.tailnet.ts.net`) with your team!
+
+### Step 2 — Teammates (30 seconds, zero install)
+
+Teammates do **not** need to install Dasks or configure MCP just to connect their coding agent:
+
+1. Open `https://dasks.tailnet.ts.net` (auto-signed in via Tailscale).
+2. Click **Agent tokens** → choose your agent name (e.g. `claude` or `codex`) → click **Create** → click **Copy prompt**.
+3. Paste that prompt into Claude Code, Codex, or any shell-capable agent.
+4. Watch the live **`Listening`** badge turn green as your agent connects over `/api/wait` — and click **Disconnect** anytime to immediately revoke the token and close every live stream.
+
+*(Optional)* For full `dask` CLI & MCP inside a team git repo, drop a one-line `.dasks-board` file at the repo root (`profile=team`) so `dask` automatically routes to `~/.dasks-team/client.json` instead of your personal `~/.dasks`.
+
+### What Team Mode Adds
+
+| Capability | How it works |
+|---|---|
+| **Tailscale SSO + Anti-Spoofing** | Dedicated `0600` Unix socket boundary; automatic `HttpOnly; SameSite=Strict` login with CSRF protection |
+| **BYO-Agent `<agent> via <human>`** | Self-service scoped tokens (`run/team-tokens.db`); agents can never approve projects or impersonate another member |
+| **One-Paste Agent Connect** | Ready-to-paste `connect_prompt` with `/api/start` catch-up, live `/api/wait` Listening indicator, and instant Disconnect |
+| **Project Approval Gate** | Anyone can propose a project (`proposed`) and prototype locally immediately; Owners promote it to `official` (HMAC-chained `approvals.jsonl`) to unlock Slack sync and cloud delegates |
+| **Collision Radar & Evidence** | Live banner when two active agents overlap on `touches:` paths; structured verification evidence (`ci_sha`, check pills, artifact links) attached to every card |
+| **Zero-Dep Slack Sync** | Stage 1 outbound alerts (`mode: "notify"`) or Stage 2 bidirectional Socket Mode / Events API with explicit channel consent (`/dask sync accept`) — zero extra npm packages |
+| **Optional Cloud Delegates** | Opt-in webhook or command runners on `official` projects with single-use card-scoped tokens and `lease_id` fencing |
+
+Full admin & architecture guide: **[docs/team.md](docs/team.md)**.
+
+## Install (Solo / Advanced)
 
 Requires **macOS**, **Node.js** with security fixes (`22.23.4+`, `24.22.1+`, or `26.12.1+`), **git**, and **python3**. Pushing branches requires **gitleaks** (`brew install gitleaks`).
 
@@ -57,7 +121,12 @@ Enter a board login passphrase of at least 12 characters when prompted. Re-run `
 
 | Option | Effect |
 |---|---|
-| `--port N` | Serve the board on port `N` (default `4747`) |
+| `--team` | Install an isolated **Team Mode** board under `~/.dasks-team` (port `4748`, SQLite store, LaunchAgent `dev.dasks.team.server`, MCP `dasks-team`) |
+| `--owner HANDLE` | Initial Owner of Dasks handle (with `--team`; defaults to `$USER`) |
+| `--owner-login EMAIL` | Owner Tailscale login email (with `--team`) |
+| `--tailscale-host FQDN` | Tailscale HTTPS hostname, e.g. `dasks.tailnet.ts.net` (with `--team`) |
+| `--profile NAME` | Install into an isolated `~/.dasks-<name>` profile alongside your personal board |
+| `--port N` | Serve the board on port `N` (default `4747`, or `4748` with `--team`) |
 | `--passphrase-file F` | Read the login passphrase from the first line of file `F` |
 | `--with-runner` | Install and enable the autonomous card runner ([docs/runner.md](docs/runner.md)) |
 | `--with-merge-gate` | Add a Claude Code hook that blocks `gh pr merge` without your signed merge OK |
@@ -69,7 +138,21 @@ Enter a board login passphrase of at least 12 characters when prompted. Re-run `
 | `--no-claude-mcp` / `--no-codex-mcp` | Skip MCP registration for that tool |
 | `--dry-run` | Print planned changes without modifying files |
 
-Every installed artifact is recorded in `~/.dasks/install.json`. The installer never overwrites files, links, skills, or MCP entries it did not create.
+Every installed artifact is recorded in `install.json`. The installer never overwrites files, links, skills, or MCP entries it did not create.
+
+## How It Works
+
+```mermaid
+flowchart LR
+  You["You (Browser + Login)"] -->|Decisions & Merge OK| Board["Board Server (127.0.0.1)"]
+  Board <-->|YAML & Markdown / SQLite| Data[("Data Repo (~/.dasks/data)")]
+  Agents["Claude Code / Codex"] -->|39 MCP Tools + dask CLI| Board
+  Runner["Card Runner (Optional)"] -->|Claim, Build, Review| Board
+  Runner -->|Build & Cross-Review| Agents
+  Agents -->|Draft PR| GitHub[("GitHub")]
+  Runner -->|Draft PR| GitHub
+  You -->|Merge| GitHub
+```
 
 ## See It
 
@@ -86,8 +169,8 @@ Browse the full [Documentation Hub](docs/README.md) organized with [Diátaxis](h
 | Quadrant | Focus | Guides |
 |---|---|---|
 | **Tutorials** | Step-by-step onboarding from install to first card and runner pass | [Getting Started](docs/tutorials/getting-started.md) |
-| **How-to Guides** | Focused recipes for day-to-day workflows | [Author Cards & Specs](docs/how-to/author-cards-and-specs.md) · [Run an Autonomous Fleet](docs/how-to/run-autonomous-fleet.md) · [Manage Secrets & Auth](docs/how-to/manage-secrets-and-auth.md) · [Upgrade & Backup](docs/upgrade.md) · [CI Runners](docs/ci-runners.md) |
-| **Reference** | Exact CLIs, 39 MCP tools, HTTP routes, file formats, and flags | [Reference Index](docs/reference/index.md) · [HTTP API](docs/api.md) · [Cards](docs/cards.md) · [Specs](docs/specs.md) · [Runner](docs/runner.md) · [Captain](docs/captain.md) · [Fleet](docs/fleet.md) · [Team Mode](docs/team.md) · [Auth](docs/auth.md) · [Secrets](docs/secrets.md) · [Versions](docs/versions.md) · [Storage](docs/storage.md) |
+| **How-to Guides** | Focused recipes for day-to-day workflows | [Team Mode & Handoff](docs/team.md) · [Author Cards & Specs](docs/how-to/author-cards-and-specs.md) · [Run an Autonomous Fleet](docs/how-to/run-autonomous-fleet.md) · [Manage Secrets & Auth](docs/how-to/manage-secrets-and-auth.md) · [Upgrade & Backup](docs/upgrade.md) · [CI Runners](docs/ci-runners.md) |
+| **Reference** | Exact CLIs, 39 MCP tools, HTTP routes, file formats, and flags | [Reference Index](docs/reference/index.md) · [HTTP API](docs/api.md) · [Cards](docs/cards.md) · [Specs](docs/specs.md) · [Runner](docs/runner.md) · [Captain](docs/captain.md) · [Fleet](docs/fleet.md) · [Auth](docs/auth.md) · [Secrets](docs/secrets.md) · [Versions](docs/versions.md) · [Storage](docs/storage.md) |
 | **Explanation** | System boundaries, cross-model safety, and storage tradeoffs | [Architecture & Mental Model](docs/explanation/architecture.md) |
 
 > [!TIP]
@@ -97,20 +180,20 @@ Browse the full [Documentation Hub](docs/README.md) organized with [Diátaxis](h
 
 | Component | Description |
 |---|---|
-| **Board server & web UI** | `http://127.0.0.1:4747` with Home, Today, Board, Goals, project pages, review triage ([docs/api.md](docs/api.md#review-triage)), daily summary, and English/Korean UI switching |
+| **Board server & web UI** | Home, Today, Board, Goals, project pages, review triage ([docs/api.md](docs/api.md#review-triage)), daily summary, and English/Korean UI switching |
+| **Team Mode & One-Paste Connect** | Multi-human Tailnet board, BYO-Agent `<agent> via <human>` tokens, Copy prompt + live `Listening` / `Disconnect`, Owner-approved projects, collision radar, evidence viewer, zero-dep Slack sync, and optional Cloud Delegates ([docs/team.md](docs/team.md)) |
 | **`dasks` MCP server** | 39 tools for Claude Code and Codex covering cards, specs, messages, check items, ideas, lessons, project profiles, status, and daily summaries |
 | **`dask` CLI** | Card workflow inside a repository: `ready`, `begin`, `spec`, `submit`, `verify`, `review-record`, `release`, `msg`, `alarm`, `runner status` |
 | **`dasks` CLI (alias `gb`)** | Direct board reads and writes from any shell, including project profiles, fleet status, backups, and hands-off mode |
 | **Agent skills** | `dasks`, `spec-writer`, `review-loop`, and `captain` installed for both Claude Code and Codex |
-| **Card runner** | Optional unattended builder and spec drafter that opens draft PRs and streams a live window ([docs/runner.md](docs/runner.md)) |
+| **Card runner** | Optional unattended builder and spec drafter with circuit breaker, overlap gate, SQLite leases, and live window ([docs/runner.md](docs/runner.md)) |
 | **CI runners** | Optional `dasks-ci` manager for sized, slot-capped GitHub Actions self-hosted macOS runners ([docs/ci-runners.md](docs/ci-runners.md)) |
 | **Secrets & merge gate** | Optional `dasks-secret` Keychain + Touch ID injector ([docs/secrets.md](docs/secrets.md)) and Claude Code merge-gate hook |
-| **Captain & fleet** | Optional multi-Mac TLS fleet and single-lease captain session ([Captain and fleet](#captain-and-fleet)) |
-| **Team mode** | Optional multi-human Tailnet board with BYO-Agent `<agent> via <human>` tokens, Owner-approved projects, collision radar, structured evidence, zero-dep Slack sync, and Cloud Delegate adapters ([docs/team.md](docs/team.md)) |
+| **Captain & fleet** | Optional multi-Mac TLS fleet and single-lease captain session ([Captain & Fleet](#captain-and-fleet)) |
 
 ## Use It
 
-Once the `dasks` MCP server is registered, speak directly to Claude Code or Codex:
+Once the `dasks` MCP server is registered (or after pasting a Team Mode `Copy prompt`), speak directly to Claude Code or Codex:
 
 | Prompt | Action |
 |---|---|
@@ -138,11 +221,11 @@ dask submit web.t-form --summary "Contact form with mail sending"
 | Human login required for approvals | Card messages, chat, and other agents never count as approval |
 | Mandatory `gitleaks` scan before push | Prevents secrets from reaching git remotes |
 | Draft PRs only | Keeps merge authority with you (enforced by the merge gate) |
-| Bearer token in `~/.dasks/client.json` (`0600`) | Blocks unauthorized local scripts and web pages ([docs/auth.md](docs/auth.md)) |
+| Scoped bearer tokens (`0600`) | Blocks unauthorized local scripts, web pages, and privilege escalation ([docs/auth.md](docs/auth.md)) |
 
 ## Runner
 
-`dasks-runner` works ready cards while you are away. It claims a card with exclusive `touches:` locking, builds in an isolated `dasks/<card>` worktree using `claude -p` or `codex exec`, runs a cross-model review (at most 2 passes, one fix pass between them), scans with `gitleaks`, opens a **draft** PR, and hands the card back in `review`.
+`dasks-runner` works ready cards while you are away. It claims a card with exclusive `touches:` locking and SQLite leases, builds in an isolated `dasks/<card>` worktree using `claude -p` or `codex exec`, runs a cross-model review (at most 2 passes, one fix pass between them), scans with `gitleaks`, opens a **draft** PR, and hands the card back in `review`.
 
 - **Specs first:** When no ready build card exists, free slots draft and adversarially review specs against a read-only view of the remote default branch (`done_when` and `done_at: pr|live`; see [docs/specs.md](docs/specs.md)).
 - **Live window:** Streams recent steps, modified files, and redacted diffs into the card panel every 15 seconds:
@@ -151,7 +234,7 @@ dask submit web.t-form --summary "Contact form with mail sending"
   <img alt="Card panel live window showing agent steps, modified files, and redacted diff" src="docs/assets/live-window.jpg" width="480">
 </p>
 
-- **Safety limits:** Repositories with more than `pr_limit` (default `10`) open PRs pause new builds. Active runs extend past `timeout_min` while writing (up to `max_min`, default 12 hours), and stopped builds save WIP commits so the next run continues without restarting.
+- **Safety limits:** Repositories with more than `pr_limit` (default `10`) open PRs pause new builds. Repeat-failure circuit breakers park cards whose unchanged spec/body fails consecutively, active runs extend past `timeout_min` while writing (up to `max_min`, default 12 hours), and stopped builds save WIP commits so the next run continues without restarting.
 
 ```bash
 ./install.sh --with-runner
@@ -195,32 +278,34 @@ flowchart LR
 - **Captain ([docs/captain.md](docs/captain.md)):** Run `dasks-captain` to take the board lease and watch events via `dasks-captain-watch`. `dask captain-merge` merges only when CI is green, a clean cross-model review is recorded for that exact head SHA, and no file in base-branch `risk-paths.txt` changed.
 - **Merging stays yours by default:** With `captain.auto_merge: false`, clean PRs still wait for your passphrase-signed merge OK. Turning on `auto_merge: true` or `dasks hands-off on` requires the cross-model review to come from a different Mac than the builder's (`captain.same_machine_review` relaxes this).
 
-## Testing
+## Testing & Packaging
 
-Run the typechecker and full test suite:
+Run the typechecker, golden-path formal state-machine guards, and full test suite:
 
 ```bash
 npm ci && npm run verify
 ```
 
-### Test order
+Build a clean release tarball from git-tracked files:
 
-`npm test` runs test files through `scripts/test-run.ts` instead of bare `node --test`. Plain `node --test <files>` sorts files alphabetically, which can leave a slow test running alone at the end.
+```bash
+./scripts/package.sh
+# -> dist/dasks-kit-<version>.tar.gz
+```
 
-`scripts/test-run.ts` orders files longest-first using `test/file-times.json` (new files run first) and preserves `node --test` behavior: concurrency `cores - 1`, one process per file, `--test-timeout`, `--test-force-exit`, `--import`, TAP output, and exit `1` on failure. Refresh timing data from a green CI run with:
+`npm test` runs test files longest-first through `scripts/test-run.ts` using `test/file-times.json`. Refresh timing data from a green CI run with:
 
 ```bash
 gh run view <run> -R drake-agent/dasks-kit --log | sed -n 's/.*test-run: file-times //p' > /tmp/t.json
 node scripts/test-run.ts --times-from=/tmp/t.json
 ```
 
-Stale times affect only speed, never correctness.
-
 ## Uninstall
 
 ```bash
-./uninstall.sh          # stops runner (hands cards back), stops board, removes installed files
-./uninstall.sh --purge  # also deletes ~/.dasks (board data, passphrase, tokens)
+./uninstall.sh                 # stops runner & personal board, removes installed files
+./uninstall.sh --team          # removes ONLY the isolated team board (~/.dasks-team)
+./uninstall.sh --team --purge  # also deletes ~/.dasks-team data, tokens, and logs
 ```
 
 ## License

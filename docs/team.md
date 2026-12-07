@@ -9,12 +9,53 @@ Team mode lets a small high-agency team share one Dasks board while keeping indi
 
 ---
 
-## 1. Dual-Board Isolation (Personal + Team on One Mac)
+## 0. Fast 5-Minute Setup (`./install.sh --team`)
 
-Keep personal and team boards completely separated by profile:
+The fastest, safest way to stand up a team board — even on a Mac that already runs a personal `~/.dasks` board — is `./install.sh --team`:
 
 ```bash
-# Server (team board)
+git clone https://github.com/drake-agent/dasks-kit.git ~/dasks-kit
+cd ~/dasks-kit
+./install.sh --team \
+  --owner alex \
+  --owner-login alex@acme.com \
+  --tailscale-host dasks.tailnet.ts.net
+```
+
+What this single command does automatically:
+1. Isolates everything under `~/.dasks-team` (`data/`, `store/board.db`, `secrets/`, `client.json`, `install.json`) — **personal `~/.dasks` is never touched**.
+2. Initializes `config.json` with `store.mode: "sqlite"`, `team.mode: "team"`, port `4748`, and runs `bin/board-store.ts import` automatically so the SQLite store boots immediately.
+3. Registers an isolated LaunchAgent (`dev.dasks.team.server`) with `DASKS_HOME` / `DASKS_SECRETS_DIR` pinned, plus isolated MCP entries (`dasks-team`).
+
+### Team Handoff Checklist
+
+1. **Add teammates:** Edit `~/.dasks-team/data/config.json` → `team.members` (handle, Tailscale login, display name, optional `slack_id`), then restart:
+   ```bash
+   launchctl kickstart -k gui/$(id -u)/dev.dasks.team.server
+   ```
+2. **Expose on Tailscale:** Proxy your Tailnet hostname onto the dedicated `0600` Unix socket:
+   ```bash
+   tailscale serve --bg unix:$HOME/.dasks-team/data/run/tailscale-proxy.sock
+   ```
+3. **Send teammates the URL (`https://dasks.tailnet.ts.net`):**
+   - Teammates open the URL (Tailscale SSO signs them in automatically).
+   - Click **Agent tokens** → **Create** → **Copy prompt** → paste into Claude Code or Codex.
+   - Zero local install required! Watch the **`Listening`** badge turn green, and click **Disconnect** anytime to revoke.
+4. *(Optional)* Add a `.dasks-board` file (`profile=team`) to shared team git repos so teammates using the `dask` CLI route to `~/.dasks-team/client.json` automatically.
+5. *(Optional)* Configure Slack credentials (`~/.dasks-team/secrets/slack.json`) for project approval alerts and channel sync (§5 below).
+
+---
+
+## 1. Dual-Board Isolation (Manual / Custom Profile)
+
+If you run the server manually without `install.sh --team`, keep personal and team boards separated by profile and initialize the SQLite store once before first start:
+
+```bash
+# 1. Initialize the SQLite store once (required when store.mode is "sqlite")
+DASKS_HOME=~/.dasks-team \
+node bin/board-store.ts import --root ~/.dasks-team/data
+
+# 2. Start the team board server
 DASKS_HOME=~/.dasks-team \
 DASKS_ROOT=~/.dasks-team/data \
 DASKS_SECRETS_DIR=~/.dasks-team/secrets \
