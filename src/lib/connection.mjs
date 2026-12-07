@@ -107,8 +107,16 @@ export function boardUrl() {
 }
 
 /** The agent token for writes ('' = none). A malformed value throws without quoting it: Node's header error would. */
-export function boardToken() {
-  const t = String(process.env.DASKS_TOKEN ?? readClient().token ?? '').trim();
+export function boardToken(actor = process.env.DASKS_ACTOR) {
+  if (process.env.DASKS_TOKEN !== undefined) {
+    const t = String(process.env.DASKS_TOKEN).trim();
+    if (t && !TOKEN_RE.test(t)) throw new Error('the Dasks token (DASKS_TOKEN or ~/.dasks/client.json) is malformed; its value is not shown');
+    return t;
+  }
+  const c = readClient();
+  const a = String(actor || '').trim();
+  const mapped = a && c.tokens && typeof c.tokens === 'object' ? c.tokens[a] : undefined;
+  const t = String(mapped ?? c.token ?? '').trim();
   if (t && !TOKEN_RE.test(t)) throw new Error('the Dasks token (DASKS_TOKEN or ~/.dasks/client.json) is malformed; its value is not shown');
   return t;
 }

@@ -192,7 +192,7 @@ Dasks 팀 모드는 각자 자기 에이전트를 자유롭게 쓰는 소규모 
 ```bash
 # 터미널에서 카드 생성 → 조회 → 작업 시작 → PR 제출
 dasks new web "문의 폼 추가" --body $'## Done criteria\n- 테스트 메일이 정상 발송된다'
-dask ready
+dask ready --all          # 스펙 리뷰가 끝난 카드만 보려면 'dask ready'
 dask begin web.t-contact-form --tool claude
 dask submit web.t-contact-form --summary "문의 폼 추가"
 

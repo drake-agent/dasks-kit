@@ -228,10 +228,23 @@ else
   echo "   skipped (no terminal): set it later with  DASKS_HOME=\"$DASKS_HOME\" node $KIT/bin/dasks-passphrase.ts"
 fi
 
+TEAM_OWNER_EFF=""
+if [ $TEAM = 1 ]; then
+  TEAM_OWNER_EFF=$([ $DRY = 1 ] && printf '%s' "${TEAM_OWNER:-admin}" || "$NODE" -e 'try{const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log((c.team?.owners?.[0]||"").trim())}catch{}' "$DATA/config.json")
+  TEAM_OWNER_EFF=${TEAM_OWNER_EFF:-${TEAM_OWNER:-admin}}
+fi
+
 say "Agent token and connection ($CLIENT, mode 600)"
 if [ $DRY = 1 ]; then echo "   [dry-run] issue an agent token (if none is stored) and write $CLIENT for $URL"
 elif python3 "$KIT/scripts/installer.py" has-token "$CLIENT"; then
   helper client "$CLIENT" "$URL" "$MACHINE" "" "$CA_FILE"
+elif [ $TEAM = 1 ]; then
+  TOKFILE_CL=$(mktemp "$DASKS_HOME/.token-cl.XXXXXX")
+  TOKFILE_CX=$(mktemp "$DASKS_HOME/.token-cx.XXXXXX")
+  DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" team issue "$TEAM_OWNER_EFF" claude --note "install.sh --team: claude on $MACHINE" > "$TOKFILE_CL"
+  DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" team issue "$TEAM_OWNER_EFF" codex --note "install.sh --team: codex on $MACHINE" > "$TOKFILE_CX"
+  helper client "$CLIENT" "$URL" "$MACHINE" "$TOKFILE_CL" "$CA_FILE" "actor=claude--$TEAM_OWNER_EFF" "token:claude--$TEAM_OWNER_EFF=$TOKFILE_CL" "token:codex--$TEAM_OWNER_EFF=$TOKFILE_CX"
+  rm -f "$TOKFILE_CL" "$TOKFILE_CX"
 else
   TOKFILE=$(mktemp "$DASKS_HOME/.token.XXXXXX")
   DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" issue '*' --note "install.sh: agents on $MACHINE" > "$TOKFILE"
@@ -274,7 +287,11 @@ note kit "$KIT"
 [ -n "$PROFILE" ] && note profile "$PROFILE"
 
 # ---------- 6. MCP for Claude Code and Codex ----------
-CLAUDE_ACTOR="claude-code@$MACHINE"; CODEX_ACTOR="codex@$MACHINE"
+if [ $TEAM = 1 ]; then
+  CLAUDE_ACTOR="claude--$TEAM_OWNER_EFF"; CODEX_ACTOR="codex--$TEAM_OWNER_EFF"
+else
+  CLAUDE_ACTOR="claude-code@$MACHINE"; CODEX_ACTOR="codex@$MACHINE"
+fi
 MCP="$KIT/mcp/dasks-mcp.mjs"
 if [ $CLAUDE_MCP = 1 ] && command -v claude >/dev/null; then
   say "Registering the $MCP_NAME MCP for Claude Code (user scope, actor $CLAUDE_ACTOR)"

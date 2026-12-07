@@ -19,8 +19,9 @@ import os from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { aclLs, MACHINE_RE, newToken, parseAclLs, parseTokenStore, storePathProblem, tokenActorOk, tokenStoreConfig, UNSAFE_OWN_TOKENS, type StoreKind, type TokenRecord } from '../src/lib/auth.ts';
 import { boardRoot, loadConfig } from '../src/lib/config.ts';
+import { issueTeamToken, listTeamTokens, revokeTeamToken } from '../src/lib/team-tokens.ts';
 
-const usage = 'usage: dasks-tokens.ts issue <actor>[,<actor>...] [--labels] [--note T] | list | revoke <id> | machine add <name> | machine list | machine revoke <name>';
+const usage = 'usage: dasks-tokens.ts issue <actor>[,<actor>...] [--labels] [--note T] | list | revoke <id> | machine add <name> | machine list | machine revoke <name> | team issue <member> <agent> [--note T] | team list [<member>] | team revoke <id>';
 const fail = (msg: string): never => { console.error(msg); process.exit(1); };
 const { O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
 
@@ -305,4 +306,27 @@ if (cmd === 'issue') {
       });
     }
   } else fail(`usage: dasks-tokens.ts machine add <name> | list | revoke <name> (name: 1-16 lowercase letters, digits, -)`);
+} else if (cmd === 'team') {
+  const root = boardRoot();
+  const [sub, ...rest] = args;
+  if (sub === 'issue') {
+    const [member, agent, ...opts] = rest;
+    if (!member || !agent || member.startsWith('--') || agent.startsWith('--')) fail('usage: dasks-tokens.ts team issue <member> <agent> [--note T]');
+    let note = '';
+    for (let i = 0; i < opts.length; i++) {
+      if (opts[i] === '--note' && opts[i + 1] !== undefined) note = opts[++i];
+      else fail(`unknown option ${opts[i]}; usage: dasks-tokens.ts team issue <member> <agent> [--note T]`);
+    }
+    const made = issueTeamToken(root, { ownerMember: member, agentName: agent, scopes: ['read', 'write'], note });
+    process.stdout.write(made.token + '\n');
+    console.error(`issued team token ${made.record.id} for ${made.record.actor}; it is shown only this once`);
+  } else if (sub === 'list') {
+    const rows = listTeamTokens(root, rest[0] || undefined).map((r) => [r.id, r.actor, r.owner_member, r.scopes.join(','), r.created, r.revoked_at ?? '-', r.note]);
+    process.stdout.write(['id\tactor\towner\tscopes\tcreated\trevoked\tnote', ...rows.map((r) => r.join('\t'))].join('\n') + '\n');
+  } else if (sub === 'revoke') {
+    const id = rest[0];
+    if (!id) fail('usage: dasks-tokens.ts team revoke <id>');
+    const rec = revokeTeamToken(root, id, '', true);
+    console.error(`revoked team token ${rec.id} (${rec.actor})`);
+  } else fail('usage: dasks-tokens.ts team issue <member> <agent> [--note T] | team list [<member>] | team revoke <id>');
 } else fail(usage);

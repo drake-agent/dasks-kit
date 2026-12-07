@@ -64,7 +64,23 @@ def client(a):
     if token and not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", token): sys.exit("client: the new token is malformed")
     # ca: the CA file of an https board (install.sh --ca-file); kept from the old file when not given.
     ca = os.path.abspath(a[4]) if len(a) > 4 and a[4] else old.get("ca", "")
-    doc = {"url": url, "machine": machine, **({"token": token} if token else {}), **({"ca": ca} if ca else {})}
+    actor = old.get("actor", "")
+    tokens = dict(old.get("tokens")) if isinstance(old.get("tokens"), dict) else {}
+    for extra in a[5:]:
+        if extra.startswith("actor="):
+            actor = extra[len("actor="):].strip()
+        elif extra.startswith("token:") and "=" in extra:
+            k, tf = extra[len("token:"):].split("=", 1)
+            with open(tf) as f: tv = f.read().strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", tv): sys.exit("client: extra token is malformed")
+            tokens[k.strip()] = tv
+    doc = {
+        "url": url, "machine": machine,
+        **({"actor": actor} if actor else {}),
+        **({"token": token} if token else {}),
+        **({"tokens": tokens} if tokens else {}),
+        **({"ca": ca} if ca else {}),
+    }
     write_atomic(path, json.dumps(doc, indent=1) + "\n", 0o600)
     print("   " + path + (" (token stored)" if token else " (no token)"))
 
