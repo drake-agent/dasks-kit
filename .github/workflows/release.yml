@@ -6,12 +6,12 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,7 +22,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Verify tag matches package.json version
+      - name: Verify tag is on main and matches package.json version
         run: |
           TAG="${GITHUB_REF_NAME}"
           PKG_VERSION="v$(node -p 'require("./package.json").version')"
@@ -30,43 +30,64 @@ jobs:
             echo "Tag $TAG does not match package.json version $PKG_VERSION" >&2
             exit 1
           fi
+          git fetch origin main --depth=50
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "Refusing release: tag $TAG ($(git rev-parse HEAD)) is not on origin/main" >&2
+            exit 1
+          fi
 
-      - name: Typecheck
+      - name: Install and run full verification (typecheck + tests)
         run: |
           npm ci --no-audit --no-fund --prefer-offline
-          npm run typecheck
+          npm run verify
 
-      - name: Build release tarball and checksum
+      - name: Build release tarball, checksum, and changelog notes
         run: |
           ./scripts/package.sh
           VERSION=$(node -p 'require("./package.json").version')
-          (cd dist && sha256sum "dasks-kit-$VERSION.tar.gz" > "dasks-kit-$VERSION.tar.gz.sha256")
-          ls -lh dist/
-
-      - name: Extract changelog notes
-        run: |
-          VERSION=$(node -p 'require("./package.json").version')
+          (cd dist && shasum -a 256 "dasks-kit-$VERSION.tar.gz" > "dasks-kit-$VERSION.tar.gz.sha256")
           node -e '
             const fs = require("fs");
             const ver = process.argv[1];
             const text = fs.readFileSync("CHANGELOG.md", "utf8");
             const re = new RegExp(`^## ${ver.replace(/\./g, "\\.")}\\b[^\\n]*\\n([\\s\\S]*?)(?=^## \\d|(?![\\s\\S]))`, "m");
             const m = re.exec(text);
-            if (m && m[1].trim()) fs.writeFileSync("/tmp/release-notes.md", m[1].trim() + "\n");
+            if (m && m[1].trim()) fs.writeFileSync("dist/release-notes.md", m[1].trim() + "\n");
           ' "$VERSION"
+          ls -lh dist/
 
-      - name: Publish GitHub Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/
+          retention-days: 7
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Publish immutable GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          VERSION=$(node -p 'require("./package.json").version')
+          VERSION="${TAG#v}"
           TAR="dist/dasks-kit-$VERSION.tar.gz"
           SUM="dist/dasks-kit-$VERSION.tar.gz.sha256"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TAR" "$SUM" --clobber
-          elif [ -s /tmp/release-notes.md ]; then
-            gh release create "$TAG" "$TAR" "$SUM" --title "Dasks $VERSION" --notes-file /tmp/release-notes.md
+            echo "Release $TAG already exists; refusing to overwrite published release assets." >&2
+            exit 1
+          fi
+          if [ -s dist/release-notes.md ]; then
+            gh release create "$TAG" "$TAR" "$SUM" --title "Dasks $VERSION" --notes-file dist/release-notes.md
           else
             gh release create "$TAG" "$TAR" "$SUM" --title "Dasks $VERSION" --generate-notes
           fi

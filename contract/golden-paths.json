@@ -77,8 +77,8 @@
     "src/lib/slack.ts": "e1cca1f765b3d3f8a3f1ed612fb94d462ebd5b157f7eb8450c6b5139cb9d1f39",
     "src/lib/sync-store.ts": "9380000a52d6942407230aa7718da8fcef33bb9ed092f9a3708bec6d77dc88c8",
     "src/lib/team-approvals.ts": "17d0995389c93a891130e60b68fbc78763b95057a12caa3618c495c591a5b432",
-    "src/lib/team-tokens.ts": "2be9b10eac1cf8973e8b8abdde6f03a3a340f5e2f117326a15b9f9c34adc0ce7",
-    "src/lib/team.ts": "db92031d2f4a3b56eb632e720475104ec53127e289bf4599d85c816497f96b53",
+    "src/lib/team-tokens.ts": "0f7ef1ed435606c7b0bcb186e9120c6354f0d68fd4ac30f6070bb75d11291817",
+    "src/lib/team.ts": "0121a0efadd3c2cb72a4287179db192eb2120108299f8c3ff17742cc251cc7bf",
     "src/lib/transitions.ts": "d0a99e1b3b83d534aa927f33ba5f743f04ba823d060b9de8d61ef649fb6288cb"
   }
 }

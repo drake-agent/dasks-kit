@@ -64,12 +64,19 @@ DATA="$DASKS_HOME/data"
 SECRETS_DIR="$DASKS_HOME/secrets"
 RECORD="$DASKS_HOME/install.json"
 CLIENT="$DASKS_HOME/client.json"
-if [ $TEAM = 1 ] && [ -z "$PORT" ] && [ -z "$JOIN" ]; then PORT=4748; fi
+# Only default port 4748 for a brand-new --team board; re-running --team preserves an existing config.json port.
+if [ $TEAM = 1 ] && [ -z "$PORT" ] && [ -z "$JOIN" ] && [ ! -f "$DATA/config.json" ]; then PORT=4748; fi
 if [ -n "$TEAM_OWNER$TEAM_OWNER_LOGIN$TAILSCALE_HOST" ] && [ $TEAM = 0 ]; then
   echo "install.sh: --owner, --owner-login, and --tailscale-host go with --team" >&2; exit 2
 fi
+if [ $TEAM = 1 ] && [ -n "$TAILSCALE_HOST" ] && [ -z "$TEAM_OWNER_LOGIN" ] && [ ! -f "$DATA/config.json" ]; then
+  echo "install.sh: --owner-login <email> is required with --team --tailscale-host so Tailscale SSO binds strictly to the Owner's full login" >&2; exit 2
+fi
 if [ $TEAM = 1 ] && [ -n "$JOIN" ]; then
-  echo "install.sh: --team sets up a team board server; teammates connect via Copy prompt in the web UI or --join --profile team" >&2; exit 2
+  echo "install.sh: --team sets up a team board server; teammates connect via Copy prompt in the web UI (zero install) or a repo .dasks-board file" >&2; exit 2
+fi
+if [ $TEAM = 1 ] && [ $RUNNER = 1 ]; then
+  echo "install.sh: --with-runner is for personal/fleet boards (runner@<machine>); Team Mode uses per-member BYO-Agent tokens or Cloud Delegates (docs/team.md)" >&2; exit 2
 fi
 case $PORT in ''|*[!0-9]*) [ -z "$PORT" ] || { echo "install.sh: --port must be a number" >&2; exit 2; } ;; esac
 if [ -n "$JOIN" ]; then
@@ -236,15 +243,35 @@ fi
 
 say "Agent token and connection ($CLIENT, mode 600)"
 if [ $DRY = 1 ]; then echo "   [dry-run] issue an agent token (if none is stored) and write $CLIENT for $URL"
+elif [ $TEAM = 1 ]; then
+  # Verify existing team tokens are still present and live in run/team-tokens.db; re-issue any missing or revoked ones.
+  TEAM_TOKENS_OK=$("$NODE" --disable-warning=ExperimentalWarning --input-type=module -e '
+    import fs from "node:fs";
+    import { pathToFileURL } from "node:url";
+    const [modPath, clientPath, root, owner] = process.argv.slice(1);
+    const { checkTeamToken } = await import(pathToFileURL(modPath).href);
+    try {
+      const c = JSON.parse(fs.readFileSync(clientPath, "utf8"));
+      const clActor = `claude--${owner}`, cxActor = `codex--${owner}`;
+      const clTok = c.tokens?.[clActor] || "";
+      const cxTok = c.tokens?.[cxActor] || "";
+      const okCl = clTok && checkTeamToken(root, clTok, { requestedActor: clActor }).ok;
+      const okCx = cxTok && checkTeamToken(root, cxTok, { requestedActor: cxActor }).ok;
+      process.exit(okCl && okCx && c.actor === clActor ? 0 : 1);
+    } catch { process.exit(1); }
+  ' "$KIT/src/lib/team-tokens.ts" "$CLIENT" "$DATA" "$TEAM_OWNER_EFF" && echo 1 || echo 0)
+  if [ "$TEAM_TOKENS_OK" = 1 ]; then
+    helper client "$CLIENT" "$URL" "$MACHINE" "" "$CA_FILE" "actor=claude--$TEAM_OWNER_EFF"
+  else
+    TOKFILE_CL=$(mktemp "$DASKS_HOME/.token-cl.XXXXXX")
+    TOKFILE_CX=$(mktemp "$DASKS_HOME/.token-cx.XXXXXX")
+    DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" team issue "$TEAM_OWNER_EFF" claude --note "install.sh --team: claude on $MACHINE" > "$TOKFILE_CL"
+    DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" team issue "$TEAM_OWNER_EFF" codex --note "install.sh --team: codex on $MACHINE" > "$TOKFILE_CX"
+    helper client "$CLIENT" "$URL" "$MACHINE" "$TOKFILE_CL" "$CA_FILE" "actor=claude--$TEAM_OWNER_EFF" "token:claude--$TEAM_OWNER_EFF=$TOKFILE_CL" "token:codex--$TEAM_OWNER_EFF=$TOKFILE_CX"
+    rm -f "$TOKFILE_CL" "$TOKFILE_CX"
+  fi
 elif python3 "$KIT/scripts/installer.py" has-token "$CLIENT"; then
   helper client "$CLIENT" "$URL" "$MACHINE" "" "$CA_FILE"
-elif [ $TEAM = 1 ]; then
-  TOKFILE_CL=$(mktemp "$DASKS_HOME/.token-cl.XXXXXX")
-  TOKFILE_CX=$(mktemp "$DASKS_HOME/.token-cx.XXXXXX")
-  DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" team issue "$TEAM_OWNER_EFF" claude --note "install.sh --team: claude on $MACHINE" > "$TOKFILE_CL"
-  DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" team issue "$TEAM_OWNER_EFF" codex --note "install.sh --team: codex on $MACHINE" > "$TOKFILE_CX"
-  helper client "$CLIENT" "$URL" "$MACHINE" "$TOKFILE_CL" "$CA_FILE" "actor=claude--$TEAM_OWNER_EFF" "token:claude--$TEAM_OWNER_EFF=$TOKFILE_CL" "token:codex--$TEAM_OWNER_EFF=$TOKFILE_CX"
-  rm -f "$TOKFILE_CL" "$TOKFILE_CX"
 else
   TOKFILE=$(mktemp "$DASKS_HOME/.token.XXXXXX")
   DASKS_HOME="$DASKS_HOME" DASKS_SECRETS_DIR="$SECRETS_DIR" DASKS_ROOT="$DATA" "$NODE" --disable-warning=ExperimentalWarning "$KIT/bin/dasks-tokens.ts" issue '*' --note "install.sh: agents on $MACHINE" > "$TOKFILE"
@@ -460,9 +487,12 @@ Dasks Team Mode is installed (isolated profile: "$PROFILE").
   Data:     $DATA
   Config:   $DATA/config.json   (add teammates under team.members, then restart: launchctl kickstart -k gui/\$(id -u)/$LABEL)
 $( [ -n "$TAILSCALE_HOST" ] && cat <<TS
-  Tailnet:  expose to teammates via dedicated Unix socket (no loopback spoofing):
-            tailscale serve --bg unix:$DATA/run/tailscale-proxy.sock
-            Then share: https://$TAILSCALE_HOST
+  Tailnet:  expose to teammates via dedicated 0600 Unix socket (no loopback spoofing):
+            sudo tailscale serve --bg unix:$DATA/run/tailscale-proxy.sock
+            Note (macOS): Unix socket Serve requires root + open-source tailscaled (Mac App Store /
+            Standalone sandboxed Tailscale apps cannot proxy Unix sockets; see docs/team.md).
+            Verify SSO after exposing: open https://$TAILSCALE_HOST/api/whoami
+            (confirm it returns your member handle, then share https://$TAILSCALE_HOST)
 TS
 )
   Teammate onboarding (30 sec, zero install):

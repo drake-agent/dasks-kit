@@ -137,7 +137,7 @@ Read the full step-by-step setup in **[Team Mode Guide](docs/team.md)**.
 
 | Promise | What it means in practice |
 |---|---|
-| **Humans merge, not agents** | Agents only open *draft* PRs. Approvals require a real logged-in human — chat messages never count as approval. |
+| **Humans merge, not agents** | Agents only open *draft* PRs and never merge on their own. Approvals require a logged-in human on the board UI — chat messages never count as approval. *(Optional Personal/Fleet Captain mode can auto-merge only when `auto_merge` or `hands-off` is explicitly turned on and CI + cross-model review + risk-path checks all pass.)* |
 | **Secret scanning before every push** | `gitleaks` scans changes before code leaves your machine so API keys don't end up on GitHub. |
 | **Clear context before interrupting you** | An agent cannot hand a card back for review or ask a question without filling in *What, Why, Do, Recommend, and After*. |
 | **One-click agent disconnect** | Every agent runs with a scoped token you can revoke in one click, immediately closing active connections. |

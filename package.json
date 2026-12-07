@@ -1,6 +1,6 @@
 {
   "name": "dasks",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "private": true,
   "type": "module",
   "description": "Dasks: goal-first work board for solo developers and high-agency teams working with coding agents",

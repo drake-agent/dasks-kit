@@ -99,14 +99,28 @@ def _client():
         with open(os.path.join(DASKS_HOME_DIR, "client.json")) as f: j = json.load(f)
         return j if isinstance(j, dict) else {}
     except Exception: return {}
+def _url_origin(raw):
+    try:
+        u = urllib.parse.urlsplit(str(raw or "").strip())
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return ""
+        port = u.port or (443 if u.scheme == "https" else 80)
+        return "%s://%s:%d" % (u.scheme.lower(), u.hostname.lower(), port)
+    except Exception:
+        return ""
+
 CLIENT = _client()
 _EXPLICIT_BOARD = os.environ.get("DASKS_URL") or CLIENT.get("url")
 if not _EXPLICIT_BOARD and DASKS_HOME_DIR != DEFAULT_HOME_DIR:
     sys.stderr.write(f"dask: no board URL configured in {os.path.join(DASKS_HOME_DIR, 'client.json')} (refusing to fall back to personal board http://127.0.0.1:4747)\n")
     sys.exit(2)
 BOARD = (_EXPLICIT_BOARD or "http://127.0.0.1:4747").rstrip("/")
-# An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file).
-CA = os.environ.get("DASKS_CA_FILE") or CLIENT.get("ca") or ""
+# Never send a stored profile's token, CA, or actor to a different board origin when DASKS_URL overrides client.json.
+_STORED_ORIGIN = _url_origin(CLIENT.get("url"))
+_BOARD_ORIGIN = _url_origin(BOARD)
+CLIENT_CRED = CLIENT if (not _STORED_ORIGIN or not _BOARD_ORIGIN or _STORED_ORIGIN == _BOARD_ORIGIN) else {}
+# An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file) for matching origin.
+CA = os.environ.get("DASKS_CA_FILE") or CLIENT_CRED.get("ca") or ""
 if CA:
     import ssl
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CA))))
@@ -141,13 +155,13 @@ ACTOR_OK = re.compile(r"^[A-Za-z0-9._@-]{1,40}$")
 
 def _team_client_actor(tool):
     """When client.json holds team-mode actor/tokens (e.g. claude--alex, codex--alex), pick the matching identity."""
-    toks = CLIENT.get("tokens")
+    toks = CLIENT_CRED.get("tokens")
     if isinstance(toks, dict) and tool in ("claude", "codex"):
         pref = tool + "--"
         for k in toks:
             if isinstance(k, str) and k.startswith(pref) and ACTOR_OK.match(k):
                 return k
-    stored = str(CLIENT.get("actor") or "").strip()
+    stored = str(CLIENT_CRED.get("actor") or "").strip()
     if stored and ACTOR_OK.match(stored) and stored != "user":
         return stored
     return ""
@@ -156,12 +170,17 @@ def base_actor(tool): return ("human-%s@%s" % (tool, MACHINE) if tool != "human"
 
 def actor(tool):
     """The board identity of this session: explicit $DASKS_ACTOR (e.g. Team Mode claude--alex), else stored team
-    client.json actor, else base_actor with -<session label> before the @ when there is one (≤40 chars)."""
+    client.json actor (+ @<session> when SESSION is set so concurrent CLI sessions stay distinct), else
+    human-<tool>[-<session>]@<machine> (≤40 chars)."""
     env_a = os.environ.get("DASKS_ACTOR", "").strip()
     if env_a and ACTOR_OK.match(env_a) and env_a != "user":
+        if "--" in env_a and "@" not in env_a and SESSION and len(env_a) + 1 + len(SESSION) <= 40:
+            return "%s@%s" % (env_a, SESSION)
         return env_a
     ta = _team_client_actor(tool)
     if ta:
+        if "--" in ta and "@" not in ta and SESSION and len(ta) + 1 + len(SESSION) <= 40:
+            return "%s@%s" % (ta, SESSION)
         return ta
     b = base_actor(tool)
     if not SESSION: return b
@@ -169,12 +188,13 @@ def actor(tool):
     return "%s-%s@%s" % (pre[:40 - 2 - len(SESSION) - len(host)], SESSION, host)
 
 def board_token(who=None):
-    """The agent token: $DASKS_TOKEN, else client.json tokens[who] / token (docs/auth.md). Malformed exits 1 without showing it."""
+    """The agent token: $DASKS_TOKEN, else matching-origin client.json tokens[who|base] / token (docs/auth.md)."""
     if os.environ.get("DASKS_TOKEN"):
         value = str(os.environ.get("DASKS_TOKEN")).strip()
     else:
-        toks = CLIENT.get("tokens") if isinstance(CLIENT.get("tokens"), dict) else {}
-        value = str((toks.get(who) if who else None) or CLIENT.get("token") or "").strip()
+        toks = CLIENT_CRED.get("tokens") if isinstance(CLIENT_CRED.get("tokens"), dict) else {}
+        base_who = who.split("@", 1)[0] if (who and "--" in who and "@" in who) else who
+        value = str((toks.get(who) if who else None) or (toks.get(base_who) if base_who else None) or CLIENT_CRED.get("token") or "").strip()
     if value and not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value):
         die("the Dasks token is malformed (letters, digits, _ and - only, at most 200); nothing was sent")
     return value

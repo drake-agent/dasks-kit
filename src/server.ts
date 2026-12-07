@@ -63,7 +63,7 @@ import { resolveRunnerConfig } from './lib/runner-config.ts';
 import { appendDecision, CHOICES, type Decision, decisionRequest, entryId, findDecision, ledgerPath, readLedger, sha256, verifiedEntries, WITNESS_REL, witnessContent, witnessProblem } from './lib/decisions.ts';
 import { mergeOkAt, SHA40_RE } from './lib/merge-ok.ts';
 import { displayActor, isHumanActor, isMember, isOwner, isTeamMode, resolveMemberByLogin } from './lib/team.ts';
-import { checkTeamToken, closeTeamTokensDb, issueTeamToken, listTeamTokens, revokeTeamToken, TEAM_TOKEN_RE } from './lib/team-tokens.ts';
+import { checkTeamToken, closeTeamTokensDb, isTeamTokenLive, issueTeamToken, listTeamTokens, revokeTeamToken, TEAM_TOKEN_RE, type TeamTokenCheck } from './lib/team-tokens.ts';
 import { buildAgentConnectPrompt, resolveBoardPublicUrl } from './lib/agent-connect.ts';
 import { approvalEntryId, approvalsLedgerPath, commitPreparedApproval, prepareTeamApproval, recordTeamApproval, teamMergeLedgerEntries, verifyApprovalsLedger, withLedgerLock } from './lib/team-approvals.ts';
 import { approveProject, archiveProject, assertOfficialForSharedResource, listProjects, projectPromoteScope, proposeProject, readProject } from './lib/projects.ts';
@@ -368,11 +368,28 @@ function waitTasksPayload(project: string, card: string) {
     version: t.version,
   }));
 }
+function checkActiveTeamToken(bearer: string | null, opts: Parameters<typeof checkTeamToken>[2]): TeamTokenCheck {
+  const tr = checkTeamToken(ROOT, bearer, opts);
+  if (tr.ok && !isMember(tr.ownerMember, cfg.team)) {
+    return { ok: false, reason: 'revoked' };
+  }
+  return tr;
+}
+function teamListenerAlive(tokenId: string | null, now: number): 'ok' | 'revoked' | 'expired' {
+  if (!tokenId) return 'ok';
+  const st = isTeamTokenLive(ROOT, tokenId, now);
+  if (!st.live) return st.reason ?? 'revoked';
+  if (st.ownerMember && !isMember(st.ownerMember, cfg.team)) return 'revoked';
+  return 'ok';
+}
 function wakeWaiters() {
   const now = Date.now();
   for (const h of [...waitHandles]) {
-    if (h.expiresMs && now >= h.expiresMs) h.expire();
-    else h.wake();
+    if (h.expiresMs && now >= h.expiresMs) { h.expire(); continue; }
+    const live = teamListenerAlive(h.tokenId, now);
+    if (live === 'revoked') { h.revoke(); continue; }
+    if (live === 'expired') { h.expire(); continue; }
+    h.wake();
   }
 }
 
@@ -406,6 +423,9 @@ function announce() {
   for (const c of [...clients]) {
     const entry = sseEntryByRes.get(c);
     if (entry?.expiresMs && now >= entry.expiresMs) { entry.expire(); continue; }
+    const live = entry?.tokenId ? teamListenerAlive(entry.tokenId, now) : 'ok';
+    if (live === 'revoked') { disconnectTokenListeners(entry!.tokenId!); continue; }
+    if (live === 'expired') { entry!.expire(); continue; }
     try { c.write(msg); } catch { clients.delete(c); }
   }
   wakeWaiters();
@@ -497,7 +517,18 @@ if (STORE_MODE === 'git') try { // sqlite: cards are not under data/; nothing ed
   const sweep = setInterval(() => { if (stopping) clearInterval(sweep); else sweepData(); }, SWEEP_MS);
   sweep.unref();
 } catch (e) { console.error('file watcher unavailable; falling back to polling', e); setInterval(reload, 5000); }
-setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000).unref();
+setInterval(() => {
+  const now = Date.now();
+  for (const c of [...clients]) {
+    const entry = sseEntryByRes.get(c);
+    if (entry?.tokenId) {
+      const live = teamListenerAlive(entry.tokenId, now);
+      if (live === 'revoked') { disconnectTokenListeners(entry.tokenId); continue; }
+      if (live === 'expired') { entry.expire(); continue; }
+    }
+    try { c.write(': ping\n\n'); } catch { clients.delete(c); }
+  }
+}, 25_000).unref();
 
 // ---------- fleet and captain (docs/fleet.md, docs/captain.md) ----------
 const fleet = new Fleet(ROOT);
@@ -1157,12 +1188,15 @@ function remoteGate(req: http.IncomingMessage, p: string, url?: URL): { status: 
     const target = extractTokenTarget(p, isRead ? url : undefined);
     const isWhoami = isRead && p === '/api/whoami';
     const reqScope = isWhoami ? undefined : (isRead ? 'read' : 'write');
-    const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: reqScope });
+    const tr = checkActiveTeamToken(bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: reqScope });
     if (tr.ok) {
       tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id); tokenExpiresMs.set(req, tr.expiresMs);
       if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
       if (tr.projectScope) tokenProjectScope.set(req, tr.projectScope);
       return null;
+    }
+    if (tr.reason === 'revoked' || tr.reason === 'expired') {
+      return { status: 401, body: { error: AUTH_ERROR['revoked'], rule: 'auth', reason: tr.reason } };
     }
     if (tr.reason === 'mismatch' || tr.reason === 'scope-denied') {
       return { status: 403, body: { error: AUTH_ERROR['mismatch'], rule: 'auth', reason: tr.reason } };
@@ -1245,7 +1279,7 @@ function resolveToken(req: http.IncomingMessage, p: string, actor: string): { st
   const bearer = bearerOf(req);
   if (TEAM_MODE && bearer) {
     const target = extractTokenTarget(p);
-    const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: 'write' });
+    const tr = checkActiveTeamToken(bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: 'write' });
     if (tr.ok) {
       tokenActor.set(req, tr.actor);
       tokenOwnerMember.set(req, tr.ownerMember);
@@ -1690,7 +1724,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         const raw = req.headers['x-dasks-actor'];
         const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
         const target = extractTokenTarget(p, url);
-        const tr = checkTeamToken(ROOT, bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, requiredScope: 'read' });
+        const tr = checkActiveTeamToken(bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, requiredScope: 'read' });
         if (tr.ok) {
           tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id); tokenExpiresMs.set(req, tr.expiresMs);
           if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
@@ -1713,7 +1747,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
         const bearer = bearerOf(req);
         // /api/whoami only returns the caller's own identity, so scoped tokens may inspect themselves.
-        const tr = TEAM_MODE ? checkTeamToken(ROOT, bearer, { requestedActor: header }) : null;
+        const tr = TEAM_MODE ? checkActiveTeamToken(bearer, { requestedActor: header }) : null;
         if (tr?.ok) {
           tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id); tokenExpiresMs.set(req, tr.expiresMs);
           if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
@@ -2164,7 +2198,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
         done: false,
         expireTimer: null,
         timer: setTimeout(() => {
-          if (handleObj.expiresMs && Date.now() >= handleObj.expiresMs) { handleObj.expire(); return; }
+          const now = Date.now();
+          if (handleObj.expiresMs && now >= handleObj.expiresMs) { handleObj.expire(); return; }
+          const live = teamListenerAlive(handleObj.tokenId, now);
+          if (live === 'revoked') { handleObj.revoke(); return; }
+          if (live === 'expired') { handleObj.expire(); return; }
           if (!cleanup(handleObj, true)) return;
           send(res, 200, { ok: true, version, boot: BOOT, changed: false, timeout: true });
         }, timeoutSec * 1000),

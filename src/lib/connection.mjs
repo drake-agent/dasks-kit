@@ -69,20 +69,57 @@ export function readClient() {
   } catch { return {}; }
 }
 
-/** The CA file that signed an https board's certificate ('' = the system's CAs only): DASKS_CA_FILE, else client.json
- *  `ca` (install.sh --ca-file). */
-export function boardCa() {
-  return String(process.env.DASKS_CA_FILE || readClient().ca || '');
+/** Normalized URL origin (scheme + host + port), or '' if unparseable. */
+export function urlOrigin(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.origin.toLowerCase() : '';
+  } catch { return ''; }
 }
 
-let caTrusted = false;
-/** Add boardCa() to this process's trusted CAs (fetch included), once. Every client gets the URL through boardUrl(),
- *  so it runs before the first request. */
-export function trustBoardCa() {
-  if (caTrusted) return;
-  caTrusted = true;
-  const file = boardCa();
-  if (!file) return;
+/** Resolve raw board URL without touching TLS CA yet. */
+function rawBoardUrl(explicitUrl) {
+  const explicit = explicitUrl || process.env.DASKS_URL || readClient().url;
+  if (!explicit) {
+    const resolvedHome = path.resolve(dasksHome());
+    const defaultHome = path.resolve(path.join(os.homedir(), '.dasks'));
+    if (resolvedHome !== defaultHome) {
+      throw new Error(`no board URL configured in ${clientFile()} (refusing to fall back to personal board ${DEFAULT_URL})`);
+    }
+  }
+  return String(explicit || DEFAULT_URL).replace(/\/+$/, '');
+}
+
+/** Return client.json only when the effective board URL shares the same origin as client.json's url.
+ *  Prevents leaking a profile's stored Bearer token, CA, or actor to a different board when DASKS_URL is overridden. */
+export function storedClientFor(effectiveUrl) {
+  const c = readClient();
+  if (!c.url) return c;
+  const eff = effectiveUrl || process.env.DASKS_URL || c.url;
+  const oEff = urlOrigin(eff);
+  const oStored = urlOrigin(c.url);
+  if (oEff && oStored && oEff !== oStored) return {};
+  return c;
+}
+
+/** Stored default actor for this connection (e.g. Team Mode `claude--alex`), or ''. */
+export function clientActor(effectiveUrl) {
+  const c = storedClientFor(effectiveUrl);
+  return typeof c.actor === 'string' ? c.actor.trim() : '';
+}
+
+/** The CA file that signed an https board's certificate ('' = the system's CAs only): DASKS_CA_FILE, else client.json
+ *  `ca` (install.sh --ca-file) when targeting the stored board origin. */
+export function boardCa(effectiveUrl) {
+  return String(process.env.DASKS_CA_FILE || storedClientFor(effectiveUrl).ca || '');
+}
+
+let caTrusted = '';
+/** Add boardCa() to this process's trusted CAs (fetch included), once per CA file. */
+export function trustBoardCa(effectiveUrl) {
+  const file = boardCa(effectiveUrl);
+  if (!file || caTrusted === file) return;
+  caTrusted = file;
   let pem;
   try { pem = fs.readFileSync(file, 'utf8'); } catch (e) { throw new Error(`the board's CA file ${file} is unreadable (${e.code || e.message})`); }
   if (typeof tls.setDefaultCACertificates !== 'function') throw new Error('a board CA file (DASKS_CA_FILE / client.json ca) needs Node 22.19 or newer');
@@ -93,29 +130,26 @@ export function trustBoardCa() {
  *  When a named profile (DASKS_PROFILE or .dasks-board) is active without DASKS_URL or client.json, refuse to fall
  *  back silently to the personal board on :4747. */
 export function boardUrl() {
-  trustBoardCa();
-  const explicit = process.env.DASKS_URL || readClient().url;
-  if (!explicit) {
-    const resolvedHome = path.resolve(dasksHome());
-    const defaultHome = path.resolve(path.join(os.homedir(), '.dasks'));
-    if (resolvedHome !== defaultHome) {
-      throw new Error(`no board URL configured in ${clientFile()} (refusing to fall back to personal board ${DEFAULT_URL})`);
-    }
-  }
-  const u = explicit || DEFAULT_URL;
-  return String(u).replace(/\/+$/, '');
+  const u = rawBoardUrl();
+  trustBoardCa(u);
+  return u;
 }
 
-/** The agent token for writes ('' = none). A malformed value throws without quoting it: Node's header error would. */
-export function boardToken(actor = process.env.DASKS_ACTOR) {
+/** The agent token for writes ('' = none). Never leaks a stored profile token to a different board origin. */
+export function boardToken(actor = process.env.DASKS_ACTOR, effectiveUrl) {
   if (process.env.DASKS_TOKEN !== undefined) {
     const t = String(process.env.DASKS_TOKEN).trim();
     if (t && !TOKEN_RE.test(t)) throw new Error('the Dasks token (DASKS_TOKEN or ~/.dasks/client.json) is malformed; its value is not shown');
     return t;
   }
-  const c = readClient();
+  const c = storedClientFor(effectiveUrl);
   const a = String(actor || '').trim();
-  const mapped = a && c.tokens && typeof c.tokens === 'object' ? c.tokens[a] : undefined;
+  const baseA = a.includes('--') && a.includes('@') ? a.slice(0, a.indexOf('@')) : a;
+  let mapped;
+  if (c.tokens && typeof c.tokens === 'object') {
+    if (a && Object.hasOwn(c.tokens, a)) mapped = c.tokens[a];
+    else if (baseA && Object.hasOwn(c.tokens, baseA)) mapped = c.tokens[baseA];
+  }
   const t = String(mapped ?? c.token ?? '').trim();
   if (t && !TOKEN_RE.test(t)) throw new Error('the Dasks token (DASKS_TOKEN or ~/.dasks/client.json) is malformed; its value is not shown');
   return t;

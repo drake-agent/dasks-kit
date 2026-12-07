@@ -23,6 +23,7 @@ import {
   issueTeamToken,
   revokeTeamToken,
 } from '../src/lib/team-tokens.ts';
+import { DEFAULT_TEAM, resolveMemberByLogin, teamConfigErrors } from '../src/lib/team.ts';
 import {
   findTeamApprovals,
   recordTeamApproval,
@@ -161,6 +162,20 @@ test('Model 2 [team-identity-and-tokens]: BFS proof + broken counterexamples + r
     // Wrong card scope fails closed
     const cWrongCard = checkTeamToken(tmp, issued.token, { cardId: 'dash.t-other', requiredScope: 'write', nowMs: now + 1000 });
     assert.equal(cWrongCard.ok, false);
+    // Session separator: '@' allowed, '-' refused (prevents collision with hyphenated handles like drake-west)
+    const cAt = checkTeamToken(tmp, issued.token, { requestedActor: 'claude--drake@s1', cardId: 'dash.t-alpha', requiredScope: 'write', nowMs: now + 1000 });
+    assert.equal(cAt.ok, true);
+    if (cAt.ok) assert.equal(cAt.actor, 'claude--drake@s1');
+    const cDash = checkTeamToken(tmp, issued.token, { requestedActor: 'claude--drake-west', cardId: 'dash.t-alpha', requiredScope: 'write', nowMs: now + 1000 });
+    assert.equal(cDash.ok, false);
+    if (!cDash.ok) assert.equal(cDash.reason, 'mismatch');
+    // Tailscale login resolution: strict full-login match only (no local-part prefix guessing)
+    const teamCfg = { ...DEFAULT_TEAM, mode: 'team' as const, owners: ['alex'], members: { alex: { name: 'Alex' } }, tailscale_host: 'board.tailnet.ts.net' };
+    assert.equal(resolveMemberByLogin('alex@evil.com', teamCfg), null, 'missing login never falls back to local-part match');
+    assert.ok(teamConfigErrors(teamCfg).some((e) => /login is required/.test(e)), 'tailscale_host requires explicit login on every member');
+    const teamWithLogin = { ...teamCfg, members: { alex: { login: 'alex@acme.com', name: 'Alex' } } };
+    assert.equal(resolveMemberByLogin('alex@acme.com', teamWithLogin), 'alex');
+    assert.equal(resolveMemberByLogin('alex@evil.com', teamWithLogin), null);
     // Non-owner member cannot revoke drake's token (403)
     assert.throws(() => revokeTeamToken(tmp, issued.record.id, 'mina', false, now + 2000), (e: unknown) => e instanceof HttpError && e.status === 403);
     // Expired fails closed

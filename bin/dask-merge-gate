@@ -61,13 +61,26 @@ def _client():
         return (j if isinstance(j, dict) else {}), home, named_profile
     except Exception: return {}, home, named_profile
 
+def _url_origin(raw):
+    try:
+        u = urllib.parse.urlsplit(str(raw or "").strip())
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return ""
+        port = u.port or (443 if u.scheme == "https" else 80)
+        return "%s://%s:%d" % (u.scheme.lower(), u.hostname.lower(), port)
+    except Exception:
+        return ""
+
 CLIENT, CLIENT_HOME, NAMED_PROFILE = _client()
 if not os.environ.get("DASKS_URL") and not CLIENT.get("url") and NAMED_PROFILE:
     BOARD = ""
 else:
     BOARD = (os.environ.get("DASKS_URL") or CLIENT.get("url") or "http://127.0.0.1:4747").rstrip("/")
-# An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file).
-CA = os.environ.get("DASKS_CA_FILE") or CLIENT.get("ca") or ""
+_STORED_ORIGIN = _url_origin(CLIENT.get("url"))
+_BOARD_ORIGIN = _url_origin(BOARD)
+CLIENT_CRED = CLIENT if (not _STORED_ORIGIN or not _BOARD_ORIGIN or _STORED_ORIGIN == _BOARD_ORIGIN) else {}
+# An https board signed by its own CA: $DASKS_CA_FILE, else client.json "ca" (install.sh --ca-file) for matching origin.
+CA = os.environ.get("DASKS_CA_FILE") or CLIENT_CRED.get("ca") or ""
 if CA:
     import ssl
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CA))))

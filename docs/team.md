@@ -29,20 +29,23 @@ What this single command does automatically:
 
 ### Team Handoff Checklist
 
-1. **Add teammates:** Edit `~/.dasks-team/data/config.json` → `team.members` (handle, Tailscale login, display name, optional `slack_id`), then restart:
+1. **Add teammates:** Edit `~/.dasks-team/data/config.json` → `team.members` (every member **must** have a unique full `login`, e.g. `mina@acme.com`, when `tailscale_host` is enabled — Dasks never guesses by email prefix), then restart:
    ```bash
    launchctl kickstart -k gui/$(id -u)/dev.dasks.team.server
    ```
 2. **Expose on Tailscale:** Proxy your Tailnet hostname onto the dedicated `0600` Unix socket:
    ```bash
-   tailscale serve --bg unix:$HOME/.dasks-team/data/run/tailscale-proxy.sock
+   sudo tailscale serve --bg unix:$HOME/.dasks-team/data/run/tailscale-proxy.sock
    ```
-3. **Send teammates the URL (`https://dasks.tailnet.ts.net`):**
+   > **macOS Tailscale requirement:** Per [Tailscale Serve docs](https://tailscale.com/docs/features/tailscale-serve), proxying a Unix domain socket requires `root` (`sudo`) and the open-source `tailscaled` daemon (e.g. `brew install tailscale` + `sudo brew services start tailscale`). The sandboxed Mac App Store / Standalone GUI Tailscale apps do not support `unix:` Serve targets, and Dasks refuses `Tailscale-User-Login` on plain TCP listeners to prevent loopback spoofing.
+3. **Verify SSO before sharing:** Open `https://dasks.tailnet.ts.net/api/whoami` in your browser and confirm the JSON response shows your member handle (`"member": "alex"`).
+4. **Send teammates the URL (`https://dasks.tailnet.ts.net`):**
    - Teammates open the URL (Tailscale SSO signs them in automatically).
    - Click **Agent tokens** → **Create** → **Copy prompt** → paste into Claude Code or Codex.
    - Zero local install required! Watch the **`Listening`** badge turn green, and click **Disconnect** anytime to revoke.
-4. *(Optional)* Add a `.dasks-board` file (`profile=team`) to shared team git repos so teammates using the `dask` CLI route to `~/.dasks-team/client.json` automatically.
-5. *(Optional)* Configure Slack credentials (`~/.dasks-team/secrets/slack.json`) for project approval alerts and channel sync (§5 below).
+5. **Removing a teammate:** Remove their entry from `team.members` in `config.json`, restart the board, and revoke their tokens (UI **Disconnect** or `DASKS_ROOT=~/.dasks-team/data node bin/dasks-tokens.ts team revoke <id>`). Removed members' existing Bearer tokens are rejected immediately (`401`) even before explicit revocation.
+6. *(Optional)* Add a `.dasks-board` file (`profile=team`) to shared team git repos so teammates using the `dask` CLI route to `~/.dasks-team/client.json` automatically.
+7. *(Optional)* Configure Slack credentials (`~/.dasks-team/secrets/slack.json`) for project approval alerts and channel sync (§5 below).
 
 ---
 

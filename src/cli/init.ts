@@ -10,6 +10,7 @@ import { serializeTask } from '../lib/write.ts';
 import { loadBoard } from '../lib/load.ts';
 import { check, formatIssues } from '../lib/check.ts';
 import { loadConfig, storeDbPath } from '../lib/config.ts';
+import { closeSqliteBoard, fileCount, openSqliteBoard } from '../lib/board-sqlite.ts';
 import { schemaContent, SCHEMA_REL, SCHEMA_VERSION } from '../lib/migrate.ts';
 import { FQDN_RE, MEMBER_RE } from '../lib/team.ts';
 
@@ -41,26 +42,72 @@ if (teamMode && tailscaleHost && !FQDN_RE.test(tailscaleHost)) {
   console.error(`--tailscale-host "${tailscaleHost}" must be a valid FQDN (e.g. dasks.tailnet.ts.net)`);
   process.exit(2);
 }
+if (teamMode && tailscaleHost && !ownerLogin) {
+  console.error('--owner-login is required when --tailscale-host is set (e.g. --owner-login alex@acme.com)');
+  process.exit(2);
+}
+if (teamMode && ownerLogin && !/^[^@\s]+@[^@\s]+$/.test(ownerLogin)) {
+  console.error(`--owner-login "${ownerLogin}" must be a full Tailscale login email (e.g. alex@acme.com)`);
+  process.exit(2);
+}
 
 const KIT_ROOT = path.resolve(import.meta.dirname, '../..');
 const ensureSqliteImported = (boardRoot: string) => {
   const cfg = loadConfig(boardRoot);
   if (cfg.store.mode !== 'sqlite') return;
   const dbPath = storeDbPath(cfg);
-  if (fs.existsSync(dbPath)) return; // not-board: check sqlite db presence
+  if (fs.existsSync(dbPath)) { // not-board: check sqlite db integrity & completeness
+    let complete = false;
+    let emptyIncomplete = false;
+    try {
+      openSqliteBoard(boardRoot, dbPath, { create: false });
+      complete = fileCount() > 0;
+    } catch (e: any) {
+      const msg = String(e?.message || '');
+      const zeroByte = (() => { try { return fs.statSync(dbPath).size === 0; } catch { return false; } })();
+      // Recover only when the DB is 0-byte or an interrupted initial import (unimported/empty), never another board's DB.
+      if (zeroByte || /not been imported|empty/i.test(msg)) emptyIncomplete = true;
+      else throw e;
+    } finally { closeSqliteBoard(); }
+    if (complete) return;
+    if (emptyIncomplete || !complete) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        try { fs.rmSync(dbPath + suffix, { force: true }); } catch { /* best effort */ }
+      }
+    }
+  }
   execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(KIT_ROOT, 'bin/board-store.ts'), 'import', '--root', boardRoot], { stdio: 'pipe' });
 };
 
 const cfgFile = path.join(root, 'config.json');
 if (fs.existsSync(path.join(root, 'data', 'northstar.yaml'))) { // not-board: init builds a new git board
-  if (portArg !== undefined) {
-    const cfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {}; // not-board: init builds a new git board
-    if (cfg.server?.port !== port) {
-      cfg.server = { ...(cfg.server ?? {}), port };
-      fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + '\n'); // not-board: init builds a new git board
-      console.log(`board exists at ${root}; server.port set to ${port}`);
-    } else console.log(`board exists at ${root}; left as it is`);
-  } else console.log(`board exists at ${root}; left as it is`);
+  const cfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {}; // not-board: init builds a new git board
+  const updates: string[] = [];
+  if (portArg !== undefined && cfg.server?.port !== port) {
+    cfg.server = { ...(cfg.server ?? {}), port };
+    updates.push(`server.port=${port}`);
+  }
+  if (teamMode && cfg.team && typeof cfg.team === 'object') {
+    if (tailscaleHost && cfg.team.tailscale_host !== tailscaleHost) {
+      cfg.team.tailscale_host = tailscaleHost;
+      updates.push(`team.tailscale_host=${tailscaleHost}`);
+    }
+    const targetOwner = (ownerArg ? ownerArg.trim().toLowerCase() : (Array.isArray(cfg.team.owners) && cfg.team.owners[0]) || owner);
+    if (ownerLogin) {
+      cfg.team.members = { ...(cfg.team.members ?? {}) };
+      const cur = cfg.team.members[targetOwner] ?? { name: targetOwner.charAt(0).toUpperCase() + targetOwner.slice(1) };
+      if (cur.login !== ownerLogin) {
+        cfg.team.members[targetOwner] = { ...cur, login: ownerLogin };
+        updates.push(`team.members.${targetOwner}.login=${ownerLogin}`);
+      }
+    }
+  }
+  if (updates.length) {
+    fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + '\n'); // not-board: init updates config fields only
+    console.log(`board exists at ${root}; updated ${updates.join(', ')}`);
+  } else {
+    console.log(`board exists at ${root}; left as it is`);
+  }
   ensureSqliteImported(root);
   process.exit(0);
 }
