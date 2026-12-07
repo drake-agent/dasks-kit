@@ -77,17 +77,19 @@ jobs:
       - name: Publish immutable GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           TAR="dist/dasks-kit-$VERSION.tar.gz"
           SUM="dist/dasks-kit-$VERSION.tar.gz.sha256"
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          (cd dist && sha256sum -c "dasks-kit-$VERSION.tar.gz.sha256")
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Release $TAG already exists; refusing to overwrite published release assets." >&2
             exit 1
           fi
           if [ -s dist/release-notes.md ]; then
-            gh release create "$TAG" "$TAR" "$SUM" --title "Dasks $VERSION" --notes-file dist/release-notes.md
+            gh release create "$TAG" "$TAR" "$SUM" -R "${GITHUB_REPOSITORY}" --verify-tag --title "Dasks $VERSION" --notes-file dist/release-notes.md
           else
-            gh release create "$TAG" "$TAR" "$SUM" --title "Dasks $VERSION" --generate-notes
+            gh release create "$TAG" "$TAR" "$SUM" -R "${GITHUB_REPOSITORY}" --verify-tag --title "Dasks $VERSION" --generate-notes
           fi
