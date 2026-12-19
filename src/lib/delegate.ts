@@ -20,15 +20,12 @@ import net from 'node:net';
 import path from 'node:path';
 import { createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { createRequire } from 'node:module';
-import type { DatabaseSync } from 'node:sqlite';
 import { secretsDir } from './auth.ts';
 import { sameBytes } from './same-bytes.ts';
 import { redact } from './redact.ts';
 import { displayActor, isSafeDelegateUrl, type DelegateProviderConfig, type TeamConfig } from './team.ts';
 import { HttpError } from './write.ts';
-
-const sqliteModule = () => createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+import { runtimeDb } from './runtime-db.ts';
 
 export type DelegateRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export const ACTIVE_DELEGATE_STATUSES = new Set<DelegateRunStatus>(['queued', 'running']);
@@ -92,51 +89,15 @@ CREATE INDEX IF NOT EXISTS delegate_runs_card ON delegate_runs (card_id, created
 CREATE INDEX IF NOT EXISTS delegate_runs_member ON delegate_runs (requested_by, created_ms DESC);
 `;
 
-const dbs = new Map<string, DatabaseSync>();
-
-function dbPath(root: string): string {
-  return path.join(root, 'run', 'delegates.db');
-}
-
-function openDb(root: string, create: boolean): DatabaseSync | null {
-  const file = dbPath(root);
-  const existing = dbs.get(file);
-  if (existing) {
-    if (fs.existsSync(file)) return existing; // not-board: run/ delegates.db
-    try { existing.close(); } catch { /* ignore */ }
-    dbs.delete(file);
-  }
-  if (!create && !fs.existsSync(file)) return null; // not-board: run/ delegates.db
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); // not-board: run/ delegates.db
-  const { DatabaseSync: Db } = sqliteModule();
-  const db = new Db(file);
-  db.exec(SCHEMA);
+const { openDb, close: closeDelegatesDb } = runtimeDb('delegates.db', SCHEMA, (db) => {
   // Migrate pre-existing delegates.db without expires_ms cleanly and backfill NULL active rows.
   const cols = (db.prepare('PRAGMA table_info(delegate_runs)').all() as Array<{ name: string }>).map((c) => c.name);
   if (!cols.includes('expires_ms')) {
     db.exec('ALTER TABLE delegate_runs ADD COLUMN expires_ms INTEGER');
   }
   db.exec("UPDATE delegate_runs SET expires_ms = created_ms + 1800000 WHERE expires_ms IS NULL AND status IN ('queued','running')");
-  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
-  dbs.set(file, db);
-  return db;
-}
-
-export function closeDelegatesDb(root?: string): void {
-  if (root) {
-    const file = dbPath(root);
-    const db = dbs.get(file);
-    if (db) {
-      try { db.close(); } catch { /* ignore */ }
-      dbs.delete(file);
-    }
-    return;
-  }
-  for (const [k, db] of dbs) {
-    try { db.close(); } catch { /* ignore */ }
-    dbs.delete(k);
-  }
-}
+});
+export { closeDelegatesDb };
 
 function toRecord(row: any): DelegateRunRecord {
   return {

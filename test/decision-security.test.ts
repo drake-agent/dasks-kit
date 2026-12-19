@@ -1,4 +1,5 @@
 // Only a logged-in human can record a decision.
+import { appSource } from './app-source.ts';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -490,7 +491,7 @@ test('adversarial 24: one user write cannot change what was approved and move th
 });
 
 test('adversarial 25: the board UI signs only the scope it displayed, never a newer one it fetched', async () => {
-  const src = fs.readFileSync(path.resolve(import.meta.dirname, '../public/app.js'), 'utf8');
+  const src = appSource;
   const fn = src.slice(src.indexOf('async function decideFirst(x, choice)'), src.indexOf('async function setStatus(id, status)'));
   const decideFirst = vm.runInNewContext(`(${fn.trim()})`, {
     t: (k: string) => k,

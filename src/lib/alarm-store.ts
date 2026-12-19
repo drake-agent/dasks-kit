@@ -3,7 +3,7 @@
 // the alarm operations, which write cards themselves.
 import fs from 'node:fs';
 import path from 'node:path';
-import { HttpError } from './write.ts';
+import { HttpError } from './write-commit.ts';
 import { loadConfig } from './config.ts';
 import { type Task } from './schema.ts';
 

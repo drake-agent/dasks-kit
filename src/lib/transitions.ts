@@ -1,5 +1,5 @@
 import { ALLOWED_TRANSITIONS, type Status, type Task } from './schema.ts';
-import { HttpError } from './write.ts';
+import { HttpError } from './write-commit.ts';
 
 export function isEvidence(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 2000 && !/[\r\n]/.test(value) &&

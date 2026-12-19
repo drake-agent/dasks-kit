@@ -1,4 +1,5 @@
 // The card panel's live window (public/app.js liveHtml in a vm with a stub DOM).
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const APP = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
+const APP = appSource;
 const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const NOW = Date.parse('2026-10-23T12:00:00+09:00');
 

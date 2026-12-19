@@ -1,14 +1,9 @@
 // Dedicated SQLite store for Slack sync state: <root>/run/slack-sync.db (completely separate from board.db).
 // Implements the vercel/board Inbox + Outbox + Receipt + Channel Consent model with idempotency, retry backoff,
 // and crash recovery so Slack failures never block board writes.
-import fs from 'node:fs';
-import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { createRequire } from 'node:module';
-import type { DatabaseSync } from 'node:sqlite';
 import { HttpError } from './write.ts';
-
-const sqliteModule = () => createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+import { runtimeDb } from './runtime-db.ts';
 
 export type ChannelSyncState = 'pending' | 'active' | 'paused';
 
@@ -113,39 +108,8 @@ CREATE TABLE IF NOT EXISTS sync_receipts (
 );
 `;
 
-const dbs = new Map<string, DatabaseSync>();
-
-function dbPath(root: string): string {
-  return path.join(root, 'run', 'slack-sync.db');
-}
-
-function openDb(root: string, create: boolean): DatabaseSync | null {
-  const file = dbPath(root);
-  const existing = dbs.get(file);
-  if (existing) {
-    if (fs.existsSync(file)) return existing;
-    try { existing.close(); } catch { /* ignore */ }
-    dbs.delete(file);
-  }
-  if (!create && !fs.existsSync(file)) return null;
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const { DatabaseSync: Db } = sqliteModule();
-  const db = new Db(file);
-  db.exec(SCHEMA);
-  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
-  dbs.set(file, db);
-  return db;
-}
-
-export function closeSyncDb(root?: string): void {
-  if (root) {
-    const file = dbPath(root);
-    const db = dbs.get(file);
-    if (db) { try { db.close(); } catch { /* ignore */ } dbs.delete(file); }
-    return;
-  }
-  for (const [k, db] of dbs) { try { db.close(); } catch { /* ignore */ } dbs.delete(k); }
-}
+const { openDb, close: closeSyncDb } = runtimeDb('slack-sync.db', SCHEMA);
+export { closeSyncDb };
 
 const toSyncRow = (r: any): ChannelSyncRow => ({
   id: String(r.id),

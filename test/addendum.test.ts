@@ -1,4 +1,5 @@
 // Goals from data files, per-project structure, ideas for later and per-language titles.
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -194,7 +195,7 @@ test('lock: nested withRepoLock in the same process runs inside the outer one', 
 
 // ---------- UI dictionary ----------
 const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
-const APP_SRC = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
+const APP_SRC = appSource;
 const HTML_SRC = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
 const DICT: Record<string, Record<string, string>> = vm.runInNewContext(`${DICT_SRC}; DICT`);
 

@@ -55,6 +55,7 @@
         "src/lib/board-files.ts",
         "src/lib/board-sqlite.ts",
         "src/lib/sync-store.ts",
+        "src/lib/runtime-db.ts",
         "src/lib/slack.ts"
       ],
       "specTest": "test/formal-state-machines.test.ts",
@@ -66,7 +67,7 @@
   ],
   "ownerHashes": {
     "src/lib/auth.ts": "4b6896b423e402b555fa2ea22138a6ad94f8ac7493872dabc6b041a71310906c",
-    "src/lib/board-files.ts": "4d3687d24e0174e91be45cb8200592af8923c97d24dd043ad6569305662fccec",
+    "src/lib/board-files.ts": "bfc4f2df9e8d4beca6d8c43bedc4eed462779680a944ce0fb87829564d5266b2",
     "src/lib/board-sqlite.ts": "d48586ac5f7e6d3bdb8fc93f2a10e58954a18f12220788054540aea056ce87f8",
     "src/lib/claim-guard.ts": "554d2c2d594dfe3fc5eb28c209129b63bd2c68a630f08b101ba2f449c34f7f2f",
     "src/lib/decisions.ts": "5d9e4c91b7f57810abc91cda22add159968f72d01fee2fceaf3d6c756a5c1efb",
@@ -74,11 +75,12 @@
     "src/lib/leases-store.ts": "46a61a55a50d27d3c33ae56e906a4116d1df33170b0a7027335af9044975c1f8",
     "src/lib/ledger-head.ts": "fb4a94afcf7c72c3e5f5f0855ffd0115b138ac8ad49ead409eb339642400c3b5",
     "src/lib/merge-ok.ts": "83f13eb464f8edbd46ea54526dd799899030f354073c78d7e47f4897c623a2e9",
+    "src/lib/runtime-db.ts": "3f6d30729ef97fd38bae23c95a3b29ac6a2fc9df4955ac073ba67b4507f339cb",
     "src/lib/slack.ts": "a7a5571cfc6282b2ab55b3293a2d62b20981681b5276ae0c94901d751dcc27e7",
-    "src/lib/sync-store.ts": "9380000a52d6942407230aa7718da8fcef33bb9ed092f9a3708bec6d77dc88c8",
+    "src/lib/sync-store.ts": "2999f9760d7b77032d1f47192f1632a828ca4214d3a887cf4e512f6c668cf09b",
     "src/lib/team-approvals.ts": "bd52dda485c0f79e0586c7ab3874120ed0e6f9050660fcdc3c8e3d19957e0ec0",
     "src/lib/team-tokens.ts": "0f7ef1ed435606c7b0bcb186e9120c6354f0d68fd4ac30f6070bb75d11291817",
     "src/lib/team.ts": "08de02525eb0f0e49c3ead8698b445a5b3a6519bdbd604c6e3901e56df3bb812",
-    "src/lib/transitions.ts": "d0a99e1b3b83d534aa927f33ba5f743f04ba823d060b9de8d61ef649fb6288cb"
+    "src/lib/transitions.ts": "aac723922d2b5f3e880b971c7ebe843aec0997400148001d4e48e58c8e1b9015"
   }
 }

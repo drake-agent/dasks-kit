@@ -1,3 +1,4 @@
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -66,7 +67,7 @@ test('the user can mark a capped card done from Today; an agent still cannot', a
 });
 
 test('board UI and MCP expose reset-attempts for a capped card', () => {
-  const app = fs.readFileSync(path.resolve('public/app.js'), 'utf8');
+  const app = appSource;
   assert.match(app, /x\.lane === 'failed-terminal' \? btn\('reset', 'btn\.reset'\)/);
   assert.match(app, /\/reset-attempts`/);
   const i18n = fs.readFileSync(path.resolve('public/i18n.js'), 'utf8');

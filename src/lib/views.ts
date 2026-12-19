@@ -4,7 +4,7 @@
 import path from 'node:path';
 import { type Board, type Issue, ACTOR_RE, GOAL_ID_RE, goalIdsOf } from './schema.ts';
 import { loadGoals } from './load.ts';
-import { HttpError, commitFiles, isoLocal, withRepoLock } from './write.ts';
+import { HttpError, commitFiles, isoLocal, withRepoLock } from './write-commit.ts';
 import { type Activity, MAX_ACTIVITY } from './collab.ts';
 import {
   MAX_VIEW_BYTES, defaultStructure, defaultView, validateStructure, validateView,

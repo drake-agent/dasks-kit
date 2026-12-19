@@ -6,7 +6,7 @@
 // the limit gets its own rethink, up to `runner.rethinks` in one line of cards; past that the line waits for a human.
 // When a rethink card is done, a later look closes the old card's open PR with a comment (the branch is kept), cancels
 // the old card as superseded and points its dependents at the rethink card.
-import { BoardError, type FlowEnv } from './run-flow.ts';
+import { BoardError, type FlowEnv } from './flow-env.ts';
 import { depsOf } from './ready.ts';
 import { runBounded, why } from './proc.ts';
 import { cardPr } from './pr-status.ts';

@@ -1,4 +1,5 @@
 // The folding kanban board page (public/app.js in a vm with a stub DOM).
+import { appScripts, appSource as APP } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,7 +8,6 @@ import vm from 'node:vm';
 import { task } from './helpers.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const APP = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
 const CSS = fs.readFileSync(path.join(ROOT, 'public/style.css'), 'utf8');
 const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const NOW = Date.parse('2026-10-23T12:00:00+09:00');
@@ -39,8 +39,9 @@ function loadApp(saved: Record<string, string> = {}) {
   ctx.__missing = (n: string) => assert.fail(`${n} is not defined in app.js`);
   vm.createContext(ctx);
   vm.runInContext(DICT_SRC, ctx);
+  for (const { name, source } of appScripts) vm.runInContext(source, ctx, { filename: name });
   const names = ['S', 't', 'viewBoard', 'enumLabel', 'stLabel'];
-  const app = vm.runInContext(`${APP}\n;({ ${names.map((n) => `${n}: typeof ${n} === 'undefined' ? () => __missing('${n}') : ${n}`).join(', ')} })`, ctx);
+  const app = vm.runInContext(`({ ${names.map((n) => `${n}: typeof ${n} === 'undefined' ? () => __missing('${n}') : ${n}`).join(', ')} })`, ctx);
   return { app, DICT: vm.runInContext('DICT', ctx) };
 }
 

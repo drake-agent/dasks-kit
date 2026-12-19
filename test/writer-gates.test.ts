@@ -1,3 +1,4 @@
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -71,7 +72,7 @@ test('finish without status: plain result -> review, log path -> done, PR -> rev
 });
 
 test('board UI: reopen on done -> todo/doing and cancelled -> anything, and a refused move shows the server reason', () => {
-  const app = fs.readFileSync(path.resolve('public/app.js'), 'utf8');
+  const app = appSource;
   const setStatus = app.slice(app.indexOf('async function setStatus'), app.indexOf('document.addEventListener(\'click\''));
   // every move out of cancelled is a reopen
   assert.match(setStatus, /if \(x\.status === 'cancelled' \|\| \(x\.status === 'done' && \['todo', 'doing'\]\.includes\(status\)\)\) body\.reopen = true/);

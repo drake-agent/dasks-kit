@@ -6,6 +6,10 @@ import { acceptsGzip, etagMatches } from './task-reads.ts';
 
 export const STATIC: Record<string, string> = {
   '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/i18n.js': 'i18n.js', '/style.css': 'style.css',
+  '/app-home.js': 'app-home.js',
+  '/app-panel.js': 'app-panel.js',
+  '/app-board.js': 'app-board.js',
+  '/app-project.js': 'app-project.js',
   '/chrome.js': 'chrome.js', '/chrome.css': 'chrome.css', '/done-ticker.js': 'done-ticker.js',
   '/manifest.webmanifest': 'manifest.webmanifest', '/icon.svg': 'icon.svg',
   '/asks': 'asks.html', '/asks.js': 'asks.js', '/user-ask.js': 'user-ask.js', '/asks.css': 'asks.css',

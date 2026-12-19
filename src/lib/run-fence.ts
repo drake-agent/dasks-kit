@@ -4,7 +4,7 @@
 // (runFence) and again under the repo lock in updateTask (assertRunCurrent), so a claim that lands in between still
 // fences the older run.
 import type http from 'node:http';
-import { HttpError } from './write.ts';
+import { HttpError } from './write-commit.ts';
 
 export const RUN_HEADER = 'X-Dasks-Run';
 export const STALE_RUN = 'stale-run';
