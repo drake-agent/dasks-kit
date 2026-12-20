@@ -1,3 +1,4 @@
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -16,7 +17,7 @@ test('the More menu has the login button next to the language switch, hidden unt
 });
 
 test('app: state from GET /api/session, label log in / log out, click logs in or out, language switch relabels', () => {
-  const app = read('public/app.js');
+  const app = appSource;
   assert.match(app, /async function refreshAuth\(\) \{\s*try \{\s*const r = await fetch\('\/api\/session'/);
   assert.match(app, /b\.textContent = t\(AUTH\.in \? 'auth\.logout' : 'auth\.login'\)/);
   // logout: re-checks the real state first, never asks for the passphrase, says "logged out" only when it is

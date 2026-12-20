@@ -1,4 +1,5 @@
 // Design system files, theme attributes, ordering, the title check and stats.
+import { appScripts, appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -15,7 +16,7 @@ import { tempRepo } from './helpers.ts';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const PUB = path.join(ROOT, 'public');
 const HTML = fs.readFileSync(path.join(PUB, 'index.html'), 'utf8');
-const APP = fs.readFileSync(path.join(PUB, 'app.js'), 'utf8');
+const APP = appSource;
 const SERVER = path.join(ROOT, 'src/server.ts');
 const status = (fn: () => unknown) => { try { fn(); return 0; } catch (e) { return e instanceof HttpError ? e.status : -1; } };
 
@@ -68,6 +69,12 @@ test('live: /ds/ assets load (no 404) with the right types; nothing outside publ
   const { url, proc } = await startServer(root);
   try {
     const type = { css: 'text/css', woff2: 'font/woff2', txt: 'text/plain' } as Record<string, string>;
+    for (const { name, source } of appScripts) {
+      const r = await fetch(`${url}/${name}`);
+      assert.equal(r.status, 200, name);
+      assert.match(r.headers.get('content-type') ?? '', /javascript/, name);
+      assert.equal(await r.text(), source, name);
+    }
     for (const f of dsFiles()) {
       const r = await fetch(`${url}/ds/${f}`);
       assert.equal(r.status, 200, f);

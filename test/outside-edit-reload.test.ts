@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createTask, serializeTask } from '../src/lib/write.ts';
 import { tempRepo, task } from './helpers.ts';
-import { dataStamps, unwatched } from '../src/lib/data-sweep.ts';
+import { dataStamps, unwatched } from '../src/lib/board-files.ts';
 
 const SERVER = path.resolve(import.meta.dirname, '../src/server.ts');
 const DROP_WATCH = path.resolve(import.meta.dirname, 'drop-watch-preload.ts');

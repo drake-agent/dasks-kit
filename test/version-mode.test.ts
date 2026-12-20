@@ -1,4 +1,5 @@
 // Version mode: a goal's version_target, who starts, version status, launch_gate and the one gate card.
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -13,7 +14,7 @@ import { checkAsk } from '../src/lib/ask-rule.ts';
 import { pickCards, pickSpecCards, type Candidate, type PickInput, type SpecPickInput } from '../src/lib/runner.ts';
 import { createTask, createTaskOrIdea, HttpError, updateNode, updateTask } from '../src/lib/write.ts';
 import { gateCard, gateCardId, gateOf, versionHolds, versionRows, versionStatus, versionTargets, type VersionStatus } from '../src/lib/version-mode.ts';
-import { gatesDue, makeGate } from '../src/lib/version-gate.ts';
+import { gatesDue, makeGate } from '../src/lib/write.ts';
 import { DEFAULT_INTAKE } from '../src/lib/config.ts';
 import { task, tempRepo } from './helpers.ts';
 import { serve, until } from './state-support.ts';
@@ -228,7 +229,7 @@ test('gate: two callers at once make one card; a client posting the same id gets
   const { root, cleanup } = tempRepo([done('a')]);
   try {
     setTarget(root, V);
-    const script = `import { makeGate } from ${JSON.stringify(path.join(ROOT, 'src/lib/version-gate.ts'))}; console.log(makeGate(process.argv[1], 'beta')?.id ?? 'none');`;
+    const script = `import { makeGate } from ${JSON.stringify(path.join(ROOT, 'src/lib/write.ts'))}; console.log(makeGate(process.argv[1], 'beta')?.id ?? 'none');`;
     const run = () => new Promise<string>((resolve) => {
       const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script, root], { stdio: ['ignore', 'pipe', 'inherit'] });
       let out = ''; p.stdout.on('data', (d) => { out += d; });
@@ -289,7 +290,7 @@ test('server: /api/ready and /api/versions, then the tick makes one gate card wh
 });
 
 test('web: the Goals page shows the version, in English and Korean', () => {
-  const app = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
+  const app = appSource;
   const i18n = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
   assert.match(app, /gr\.version\.ready \? 'version\.ready' : 'version\.progress'/);
   assert.equal(i18n.match(/'version\.ready': /g)!.length, 2);

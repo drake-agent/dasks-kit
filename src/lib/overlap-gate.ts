@@ -1,30 +1,13 @@
 import { importPairs } from './codemap/overlap.ts';
 import type { MapView } from './codemap/map.ts';
 
+import { segmentHasGlob } from './touches.ts';
+export { segmentHasGlob, isBracketRouteSegment } from './touches.ts';
+
 const WHOLE_REPO = new Set(['', '.', './', '**', './**']);
 const RE_META = /[.+^${}()|\\]/g;
 
-export function isBracketRouteSegment(seg: string): boolean {
-  if (!seg.startsWith('[') || !seg.endsWith(']')) return false;
-  if (/^\[\[\.{3}[A-Za-z0-9_-]+\]\]$/.test(seg) || /^\[\.{3}[A-Za-z0-9_-]+\]$/.test(seg)) return true;
-  const inner = seg.slice(1, -1);
-  if (!inner) return false;
-  if (inner.startsWith('!') || inner.startsWith('^')) return false;
-  if (/^(?:[a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9]|_)+$/.test(inner)) return false;
-  if (inner === 'id' || inner.includes('-') || inner.includes('_') || /[A-Z]/.test(inner) || inner.length >= 3) {
-    return /^[A-Za-z][A-Za-z0-9_-]*$/.test(inner);
-  }
-  return false;
-}
-
-export function segmentHasGlob(seg: string): boolean {
-  if (/[*?{}]/.test(seg)) return true;
-  if (seg.includes('[') && seg.includes(']')) {
-    return !isBracketRouteSegment(seg);
-  }
-  return false;
-}
-
+/** Normalize relative paths and decode literal escapes before comparing planned touches with PR files. */
 function cleanRel(p: string): string {
   const s = p.trim().replace(/^(\.\/)+/, '').replace(/\/+/g, '/');
   return s.replace(/\\(.)/g, '$1');
@@ -105,6 +88,7 @@ export function plannedDirCoversFile(planned: string, file: string): boolean {
   return false;
 }
 
+/** Open PR files are repository-relative paths from GitHub. */
 export interface OpenPrEntry {
   number: number;
   url?: string;

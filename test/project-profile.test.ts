@@ -1,4 +1,5 @@
 // Project profile.
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -80,7 +81,7 @@ test('board check reports a hand-edited bad profile', () => {
 
 test('a project page view may place the profile widget; the page shows it after the stat cards otherwise', () => {
   assert.equal(validateView('beta', { widgets: [{ type: 'profile' }] }, new Set()).widgets[0].type, 'profile');
-  const app = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
+  const app = appSource;
   assert.match(app, /g\?\.profile && !widgets\.some\(\(w\) => w\.type === 'profile'\)/);
   assert.match(app, /^ {2}profile\(w, g\) \{/m, 'the widget renders');
   const dict = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');

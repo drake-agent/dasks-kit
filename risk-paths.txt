@@ -1,5 +1,11 @@
 # High-risk paths for dasks-kit (personal + team mode).
 src/server.ts
+src/routes/**
+src/lib/runtime-db.ts
+src/lib/write-commit.ts
+src/lib/task-fields.ts
+src/lib/touches.ts
+test/app-source.ts
 src/lib/auth.ts
 src/lib/team.ts
 src/lib/team-tokens.ts

@@ -4,7 +4,7 @@
 // moves the work stages (building, reviewing, waiting-ci, merging); anyone may say `merged` (a merger, the captain).
 // stage_at moves only when the stage changes, never on a heartbeat: the holder's alive beat moves claim_seen, so "alive"
 // and "progressing" stay apart, and a live session stuck in one stage shows stage_stall_min.
-import { HttpError, isoLocal } from './write.ts';
+import { HttpError, isoLocal } from './write-commit.ts';
 import { isClosedStatus, STAGES, type Stage, type Task } from './schema.ts';
 import { writesAsHolder } from './lease.ts';
 import { isHumanActor } from './team.ts';

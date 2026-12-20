@@ -2,7 +2,7 @@
 // card changes imports (or is imported by) a file the other changes. Only a warning: it never holds a claim or a start.
 // The touch lists can be the planned `touches:` or any other list of repo paths. Pure.
 import { normPath, touchesOverlap } from '../touches.ts';
-import { segmentHasGlob } from '../overlap-gate.ts';
+import { segmentHasGlob } from '../touches.ts';
 import type { CodeMap, MapView } from './map.ts';
 
 function literalFilePath(raw: string): string {

@@ -1,4 +1,5 @@
 // Dependency graph on project pages (public/app.js in a vm with a stub DOM).
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,7 @@ import { task } from './helpers.ts';
 import { validateView } from '../src/lib/views.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const APP = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
+const APP = appSource;
 const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const CSS = fs.readFileSync(path.join(ROOT, 'public/style.css'), 'utf8');
 

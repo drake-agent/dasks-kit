@@ -1,19 +1,15 @@
-// One card run of the runner, as one state flow: claim -> recovery record -> worktree -> build -> review pass 1 -> fix ->
-// review pass 2 -> scan, push, draft PR -> hand back (and a block when pass 2 is not clean). Every way out goes through settle(): the outcome (when the attempt counts) is recorded
-// for this run before the claim is released, the release names the run so it cannot touch a later one, and the
-// recovery record stays until the board has confirmed it. Nothing here assumes one machine: the board URL, the machine
-// name and the token come from the caller (the stored connection).
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { MERGE_DIFFS, scannedClean } from './gitleaks-output.ts';
 import {
-  agentCommand, agentText, attemptVerdict, continuePrompt, countStart, fixPrompt, prBody, RATE_LIMITED, readCodeReview, readParkKey, recheckPrompt, resumeLine, resultLine, reviewPrompt, runnerRules, followUpsEdit,
-  type HistoryRow, type Picked, type RunnerConfig, type RunnerState, type RunRecord, type Tool,
+  agentCommand, agentText, attemptVerdict, continuePrompt, countStart, fixPrompt, prBody, RATE_LIMITED, readCodeReview,
+  readParkKey, recheckPrompt, resumeLine, resultLine, reviewPrompt, runnerRules, followUpsEdit, type HistoryRow,
+  type Picked, type RunnerConfig, type RunRecord, type Tool,
 } from './runner.ts';
 import { REVIEW_PASSES } from './review-runs.ts';
-import { supervise, worktreeStamp, type Supervised } from './supervise.ts';
+import { supervise, worktreeStamp } from './supervise.ts';
 import { humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { closeRepoView, openRepoView, repoSource, specLoop, TOOL_NAME as SPEC_TOOL_NAME, type AgentRun } from './spec-flow.ts';
 import { keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
@@ -23,49 +19,15 @@ import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
 import { claimWarnings } from './codemap/overlap.ts';
 import { livePusher } from './live-push.ts';
 import { redact } from './redact.ts';
-import type { MapView } from './codemap/map.ts';
 import { alarmOf } from './alarm-park.ts';
+import { BoardError, type FlowEnv } from './flow-env.ts';
+export { BoardError, type FlowEnv } from './flow-env.ts';
 
-export class BoardError extends Error {
-  status: number; body: any;
-  constructor(status: number, msg: string, body?: any) { super(msg); this.status = status; this.body = body; }
-}
-
-export interface FlowEnv {
-  kit: string;
-  runsDir: string;
-  worktreesDir: string;
-  machine: string;
-  actor: string;
-  boardUrl: string;
-  /** Extra environment for every agent and helper the run starts (board URL, machine). */
-  agentEnv: NodeJS.ProcessEnv;
-  /** A board call as `actor`, or as `as` (another name on this machine: the build tool when claiming, the reviewer when
-   *  recording its review). */
-  api: (method: string, route: string, body?: unknown, as?: string) => Promise<any>;
-  update: (fn: (s: RunnerState) => void) => RunnerState;
-  log: (line: string) => void;
-  which: (cmd: string) => string | null;
-  tickMs: number;
-  graceMs: number;
-  stopping: () => boolean;
-  /** The agent running for a card right now (null when none), so a stop signal can end it. */
-  track: (card: string, agent: Supervised | null) => void;
-  /** How often a running card's worktree is checked for changes (ms). */
-  activityMs?: number;
-  /** runner.rethinks: rethink cards one line of cards may get at the review limit (0 = off; unset = 0). */
-  rethinks?: number;
-  /** The code map of a clone (null = none yet): a claimed card one import from a doing card gets a warning. */
-  codemap?: (repo: string) => MapView | null;
-  /** How often a build, review or fix phase posts the card's live window (ms; unset or 0 = never). */
-  liveMs?: number;
-  /** True once the board refused a write of this run (`runId`) as stale (409 stale-run): another run owns the card. */
-  fenced?: (card: string, runId: string) => boolean;
-  /** Card alarms (src/lib/alarm-park.ts): park a Claude build that ended with `RESULT: alarm <id>`; true = parked. */
-  park?: (run: { card: string; session: string; record: RunRecord; title: string; resumes?: number }, result: string) => Promise<boolean>;
-  onFailure?: (card: string, reason: string, elapsedMs: number) => Promise<void>;
-  onSuccess?: (card: string) => Promise<void>;
-}
+// One card run of the runner, as one state flow: claim -> recovery record -> worktree -> build -> review pass 1 -> fix ->
+// review pass 2 -> scan, push, draft PR -> hand back (and a block when pass 2 is not clean). Every way out goes through settle(): the outcome (when the attempt counts) is recorded
+// for this run before the claim is released, the release names the run so it cannot touch a later one, and the
+// recovery record stays until the board has confirmed it. Nothing here assumes one machine: the board URL, the machine
+// name and the token come from the caller (the stored connection).
 
 /** A parked run woken by its card alarm (src/lib/alarm-park.ts): the same session, worktree and claim. */
 export interface Wake { card: string; record: RunRecord; session: string; prompt: string; resumes: number }

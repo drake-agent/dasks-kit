@@ -1,5 +1,6 @@
 // Steps only the human can do: the line form, the prompts that carry the rule, and the daily summary's list (the data,
 // the text and the page in English and Korean). The run itself is in test/runner.test.ts (e2e human step).
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -110,7 +111,7 @@ function page(lang: string) {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8'), ctx);
-  const app = vm.runInContext(`${fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8')}\n;({ S, SUM, renderSummary })`, ctx);
+  const app = vm.runInContext(`${appSource}\n;({ S, SUM, renderSummary })`, ctx);
   return (s: unknown) => { app.S.summary = s; app.SUM.open = true; app.renderSummary(); return String(box.innerHTML); };
 }
 

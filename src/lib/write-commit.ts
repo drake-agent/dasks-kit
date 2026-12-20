@@ -1,0 +1,512 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { loadConfig } from './config.ts';
+import { ACTOR_RE } from './schema.ts';
+import * as boardFiles from './board-files.ts';
+import * as sqliteStore from './board-sqlite.ts';
+
+// All writes go through here: validate → atomic file write → `git commit -m "<actor>: <change>"`.
+// A repo-wide lock (.git/dasks.lock) serializes writers across processes (server, seed, digest).
+export class HttpError extends Error {
+  status: number;
+  data?: Record<string, unknown>;
+  constructor(status: number, message: string, data?: Record<string, unknown>) { super(message); this.status = status; this.data = data; }
+}
+
+export function isoLocal(d = new Date()): string {
+  const off = -d.getTimezoneOffset();
+  const sign = off >= 0 ? '+' : '-';
+  const p = (n: number) => String(Math.floor(Math.abs(n))).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${sign}${p(off / 60)}:${p(off % 60)}`;
+}
+
+/** Actor for commits and the activity log. A client that sends no (or a bad) X-Dasks-Actor is labelled "dasks", an
+ *  unattributed caller. Known callers send a real actor. */
+export function sanitizeActor(a: unknown, fallback = 'dasks'): string {
+  const s = typeof a === 'string' ? a.trim() : '';
+  return ACTOR_RE.test(s) ? s : fallback;
+}
+
+/** One-line, length-capped text for commit messages. */
+export function oneLine(s: string, max = 72): string {
+  const t = s.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return t.length > max ? t.slice(0, max - 1) + '…' : t;
+}
+
+// ---------- lock ----------
+const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Remove an abandoned lock dir, but only while holding a breaker mutex and only if isAbandoned() still says so, so a
+ *  successor's fresh lock is never removed. */
+export function breakIfOwner(target: string, isAbandoned: () => boolean): boolean {
+  const breaker = `${target}.dasks-break`;
+  for (let i = 0; ; i++) {
+    try { fs.mkdirSync(breaker); break; } catch (e: any) { // not-board: lock folder
+      if (e.code !== 'EEXIST') return false;
+      try { if (Date.now() - fs.statSync(breaker).mtimeMs > 30_000) { fs.rmSync(breaker, { recursive: true, force: true }); continue; } } catch { continue; } // not-board: lock folder
+      if (i > 100) return false;
+      sleep(20);
+    }
+  }
+  try {
+    if (!isAbandoned()) return false;
+    fs.rmSync(target, { recursive: true, force: true }); // not-board: lock folder
+    return true;
+  } finally { try { fs.rmdirSync(breaker); } catch { /* gone */ } }
+}
+
+export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === 'EPERM'; }
+}
+
+/** Run a transition/evidence check. gates "enforce": a refusal is thrown (409). gates "warn": the write goes through, the
+ *  writer gets the reason as a warning, and the refusal is logged to run/gate-warnings.jsonl so a switch to enforce can be
+ *  checked against real traffic first. Other errors always throw. */
+export function gate(root: string, id: string, actor: string, warnings: string[] | undefined, check: () => void): void {
+  try { check(); } catch (e) {
+    if (!(e instanceof HttpError) || e.data?.rule !== 'transition' || loadConfig(root).gates === 'enforce') throw e;
+    warnings?.push(`not enforced yet (gates: warn): ${e.message}`);
+    try {
+      const f = path.join(root, 'run', 'gate-warnings.jsonl');
+      fs.mkdirSync(path.dirname(f), { recursive: true }); // not-board: run/ log
+      fs.appendFileSync(f, JSON.stringify({ at: new Date().toISOString(), id, actor, from: e.data.from ?? null, to: e.data.to ?? null, reason: e.message }) + '\n'); // not-board: run/ log
+    } catch { /* the log is best effort; the write itself must not fail on it */ }
+  }
+}
+/** The repo lock is a directory with an `owner` file ("<pid> <boot minute> <start second>"). It is only broken if that
+ *  owner is gone: the pid is dead, it is from an earlier boot (pids are reused after a reboot), its pid now belongs to a
+ *  later process, or it is this very process without holding it. */
+export function withRepoLock<T>(root: string, fn: () => T, timeoutMs = 15000): T {
+  // sqlite store (docs/storage.md): one server process and every write one synchronous transaction, so no lock folder,
+  // journal or recovery; nesting stays allowed as before.
+  if (boardFiles.storeHead(root) !== null) return fn();
+  const lock = path.join(gitCommonDir(root), 'dasks.lock');
+  const outer = !held.has(lock);
+  return withDirLock(lock, () => {
+    // First thing after taking the lock, before anything is read: put back an earlier write that could not be rolled
+    // back (its journal is still here). If that fails (git busy), nothing is written now: 503, try again.
+    if (outer && fs.existsSync(journalPath(root))) { // not-board: git journal
+      try { const r = recoverJournal(root); if (r) console.error(`recovery: ${r}`); }
+      catch (e: any) { throw new HttpError(503, `an earlier unfinished write could not be undone yet (${String(e.message).split('\n')[0]}); try again`, { retry_after: 2 }); }
+    }
+    if (outer) { const kept = corruptJournals(root); if (kept.length) throw new HttpError(503, corruptJournalHelp(root, kept), { rule: 'corrupt-journal' }); }
+    return fn();
+  }, timeoutMs);
+}
+
+/** A git index.lock older than maxAgeMs while we hold the repo lock was left by a killed git (a live commit holds it for
+ *  far less): remove it. Returns true when one was removed. */
+export function clearStaleIndexLock(root: string, maxAgeMs = 30_000): boolean {
+  let idx = '';
+  try { idx = path.resolve(root, git(root, ['rev-parse', '--git-path', 'index.lock']).trim()); } catch { return false; }
+  try { if (Date.now() - fs.statSync(idx).mtimeMs > maxAgeMs) { fs.rmSync(idx, { force: true }); console.error(`recovery: removed a stale ${idx}`); return true; } } catch { /* none */ } // not-board: .git
+  return false;
+}
+
+/** The repo's shared git dir: <root>/.git, or for a linked worktree (where .git is a file) the main repo's git dir. */
+export function gitCommonDir(root: string): string {
+  const dotgit = path.join(root, '.git');
+  try {
+    if (fs.statSync(dotgit).isFile()) { // not-board: .git
+      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotgit, 'utf8')); // not-board: .git
+      if (m) {
+        const gd = path.resolve(root, m[1].trim());
+        try { return path.resolve(gd, fs.readFileSync(path.join(gd, 'commondir'), 'utf8').trim()); } catch { return gd; } // not-board: .git
+      }
+    }
+  } catch { /* no .git yet: fall through */ }
+  return dotgit;
+}
+
+/** This boot, to the minute (os.uptime drifts by well under a minute). */
+const bootMinute = (): number => Math.round((Date.now() - os.uptime() * 1000) / 60000);
+/** This process's start, to the second: with the pid it tells the owner from a later process that got the same pid. */
+const ownStart = Math.round((Date.now() - process.uptime() * 1000) / 1000);
+const ownerLine = (): string => `${process.pid} ${bootMinute()} ${ownStart}`;
+/** Parse an owner file: pid, boot minute (0 = not written, pid only) and the owner's start in seconds (0 = not written). */
+function parseOwner(s: string): { pid: number; boot: number; start: number } {
+  const [p, b, st] = s.trim().split(/\s+/);
+  return { pid: Number(p) || 0, boot: Number(b) || 0, start: Number(st) || 0 };
+}
+/** When a process started (epoch seconds, from `ps`), or 0 when unknown. */
+function procStartSec(pid: number): number {
+  try { const t = Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 }).trim()); return Number.isNaN(t) ? 0 : Math.round(t / 1000); } catch { return 0; }
+}
+/** A lock owner that cannot be holding it any more. */
+function ownerGone(o: { pid: number; boot: number }, lock: string): boolean {
+  if (o.pid <= 0) return false;
+  if (o.boot && Math.abs(o.boot - bootMinute()) > 2) return true; // written before this boot
+  if (o.pid === process.pid) return !held.has(lock);          // ours, but no call of ours holds it (left by a crash path)
+  return !pidAlive(o.pid);
+}
+
+/** A live pid that is not the owner: the holder crashed and the OS gave its pid to a process that started later. Asked
+ *  only of a lock older than 30 s (one `ps`); a lock without a recorded start is never judged this way. */
+const reusedSeen = new Map<string, { at: number; reused: boolean }>(); // pid + start → answer, asked again after 10 s
+const pidReused = (o: { pid: number; start: number }, age: number) => {
+  if (o.pid <= 0 || o.pid === process.pid || !o.start || age < 30_000) return false;
+  const k = `${o.pid} ${o.start}`; const c = reusedSeen.get(k);
+  if (c && Date.now() - c.at < 10_000) return c.reused;
+  const now = procStartSec(o.pid); const reused = now > 0 && Math.abs(now - o.start) > 5;
+  reusedSeen.set(k, { at: Date.now(), reused });
+  return reused;
+};
+
+/** Locks this process holds right now. Writes are synchronous, so a nested withDirLock on the same lock (e.g. promoting
+ *  an idea creates a task) simply runs inside the outer one instead of waiting for itself. */
+export const held = new Map<string, number>();
+
+export function withDirLock<T>(lock: string, fn: () => T, timeoutMs = 15000): T {
+  const depth = held.get(lock) ?? 0;
+  if (depth > 0) {
+    held.set(lock, depth + 1);
+    try { return fn(); } finally { held.set(lock, held.get(lock)! - 1); }
+  }
+  fs.mkdirSync(path.dirname(lock), { recursive: true }); // not-board: lock folder
+  const owner = path.join(lock, 'owner');
+  const start = Date.now();
+  for (;;) {
+    try { fs.mkdirSync(lock); fs.writeFileSync(owner, ownerLine()); break; } catch (e: any) { // not-board: lock folder
+      if (e.code !== 'EEXIST') throw e;
+      try {
+        const age = Date.now() - fs.statSync(lock).mtimeMs; // not-board: lock folder
+        let raw = ''; try { raw = fs.readFileSync(owner, 'utf8'); } catch { /* being created */ } // not-board: lock folder
+        const o = parseOwner(raw);
+        // Reclaim only when the owner is verifiably gone, or the lock never got an owner (crash during creation).
+        // Re-verified under a breaker mutex so a successor's fresh lock is never removed.
+        const abandoned = () => {
+          let now = ''; try { now = fs.readFileSync(owner, 'utf8'); } catch { /* none */ } // not-board: lock folder
+          let a = 0; try { a = Date.now() - fs.statSync(lock).mtimeMs; } catch { return false; } // not-board: lock folder
+          const c = parseOwner(now);
+          return now.trim() === raw.trim() && (ownerGone(c, lock) || (c.pid === 0 && a > 5000) || pidReused(c, a));
+        };
+        if ((ownerGone(o, lock) || (o.pid === 0 && age > 5000) || pidReused(o, age)) && breakIfOwner(lock, abandoned)) continue;
+      } catch { continue; }
+      if (Date.now() - start > timeoutMs) throw new HttpError(503, 'repo is busy (lock held), try again', { retry_after: 1 });
+      sleep(50);
+    }
+  }
+  held.set(lock, 1);
+  try { return fn(); } finally {
+    held.delete(lock);
+    try { if (parseOwner(fs.readFileSync(owner, 'utf8')).pid === process.pid) fs.rmSync(lock, { recursive: true, force: true }); } catch { /* already gone */ } // not-board: lock folder
+  }
+}
+
+// ---------- recovery ----------
+/** The git blob id of these bytes (what `git hash-object` prints), without running git. */
+const blobId = (content: string | Buffer): string => { const b = Buffer.isBuffer(content) ? content : Buffer.from(content); return createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex'); };
+/** A timed-out lookup is not "no HEAD": it throws, so no caller undoes a write it cannot see. */
+const hasHead = (root: string) => { try { git(root, ['rev-parse', '-q', '--verify', 'HEAD']); return true; } catch (e: any) { if (e?.code === 'ETIMEDOUT') throw e; return false; } };
+const realRoot = (root: string) => { try { return fs.realpathSync(root); } catch { return path.resolve(root); } }; // not-board: the checkout root
+
+/** Put the files of this checkout's unfinished write back to HEAD (copy of what was found kept in the git dir).
+ *  Caller holds the repo lock. Returns a log line, or '' when there was nothing to do. */
+export function recoverJournal(root: string): string {
+  const journal = journalPath(root);
+  let txn: { rels?: string[]; message?: string; root?: string; head?: string; written?: Record<string, string> } | null = null;
+  let text: string;
+  try { text = fs.readFileSync(journal, 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return ''; throw e; } // not-board: git journal
+  try {
+    txn = JSON.parse(text);
+    if (!txn || typeof txn !== 'object' || Array.isArray(txn) || !Array.isArray(txn.rels)) throw new Error('not a write journal');
+  } catch (e: any) {
+    // It names files a write left half done; without it nobody knows which. Kept, never deleted: writes stop until a
+    // human has looked (corruptJournals, `dasks check`).
+    const aside = `${journal}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    fs.renameSync(journal, aside); // not-board: git journal
+    return `the write journal is unreadable (${String(e.message).split('\n')[0].slice(0, 120)}): kept as ${aside}; writes are stopped until it is resolved (dasks check)`;
+  }
+  if (txn?.root && txn.root !== realRoot(root)) return `journal belongs to ${txn.root}, not this checkout: left alone`;
+  const rels = (txn?.rels ?? []).filter((r) => typeof r === 'string' && /^data\//.test(r) && !r.includes('..'));
+  clearStaleIndexLock(root);
+  // The commit may have landed after all (the process died, or the journal could not be removed, after `git commit`):
+  // a commit after the journal's parent (head; '' = the repo had none) holds exactly the bytes this write wrote, even if a
+  // later commit changed them again. Then there is nothing to undo; putting the before-images back would revert it.
+  if (typeof txn?.head === 'string' && txn.written && rels.length && hasHead(root)) {
+    const landed = writeLanded(root, txn.head, rels, txn.written);
+    if (landed === null) throw new Error('git could not tell whether that write was committed; the journal stays');
+    if (landed) {
+      fs.rmSync(journal, { force: true }); // not-board: git journal
+      return `a finished write left its journal ("${String(txn.message ?? '').slice(0, 80)}"): already committed, nothing undone`;
+    }
+  }
+  const keep = path.join(path.dirname(journal), 'dasks-recovered', new Date().toISOString().replace(/[:.]/g, '-'));
+  const before: Record<string, string | null> | undefined = (txn as any)?.before;
+  for (const rel of rels) {
+    const abs = path.join(root, rel);
+    if (fs.existsSync(abs)) { fs.mkdirSync(path.dirname(path.join(keep, rel)), { recursive: true }); fs.copyFileSync(abs, path.join(keep, rel)); } // not-board: git journal
+    // Index back to HEAD (git errors propagate: the journal then stays and the next lock taker tries again).
+    if (hasHead(root)) git(root, ['reset', '-q', '--', rel]);
+    if (before && Object.hasOwn(before, rel)) {
+      // Exactly what was there before the write (including someone's unstaged edit), or nothing.
+      if (before[rel] === null) fs.rmSync(abs, { force: true }); else atomicWrite(abs, Buffer.from(before[rel]!, 'base64')); // not-board: git journal
+    } else {
+      // No before-image for this path (only a damaged journal lacks one): HEAD is the safe state.
+      let inHead = true;
+      try { git(root, ['cat-file', '-e', `HEAD:${rel}`]); } catch { inHead = false; }
+      if (inHead) git(root, ['checkout', '-q', 'HEAD', '--', rel]); else fs.rmSync(abs, { force: true }); // not-board: git journal
+    }
+  }
+  fs.rmSync(journal, { force: true }); // not-board: git journal
+  return rels.length ? `undid an unfinished write ("${String(txn?.message ?? '').slice(0, 80)}"): ${rels.join(', ')}; the files as found are in ${keep}` : '';
+}
+
+/** Did a commit after `head` ('' = the repo had none) land exactly these blobs (rel -> git blob id)? A later commit may
+ *  have changed the files again; one commit holding all of them is enough. null = git could not tell. */
+function writeLanded(root: string, head: string, rels: string[], written: Record<string, string>): boolean | null {
+  try {
+    if (!hasHead(root)) return false;
+    let commits: string[];
+    try { commits = git(root, ['log', '--format=%H', head ? `${head}..HEAD` : 'HEAD', '--', ...rels]).split('\n').filter(Boolean); }
+    catch (e: any) { if (e?.code === 'ETIMEDOUT') return null; return false; } // a parent that is gone: nothing of ours landed
+    return commits.some((c) => rels.every((rel) => {
+      let blob = ''; try { blob = git(root, ['rev-parse', '-q', '--verify', `${c}:${rel}`]).trim(); } catch (e: any) { if (e?.code === 'ETIMEDOUT') throw e; }
+      return written[rel] === blob;
+    }));
+  } catch { return null; }
+}
+
+/** Unreadable write journals kept aside by recoverJournal (absolute paths). While one is there, no write runs. */
+export function corruptJournals(root: string): string[] {
+  if (boardFiles.storeHead(root) !== null) return []; // sqlite store: no git write journal (one left from git mode is not this store's)
+  const j = journalPath(root), dir = path.dirname(j), base = path.basename(j) + '.corrupt-';
+  try { return fs.readdirSync(dir).filter((f) => f.startsWith(base)).sort().map((f) => path.join(dir, f)); } catch { return []; } // not-board: git journal
+}
+/** What a human does about a kept journal (shared by the write refusal, /api/health and `dasks check`). */
+export function corruptJournalHelp(root: string, kept: string[]): string {
+  return `a write journal could not be read and is kept at ${kept.join(', ')}; writes are stopped until a human resolves it: `
+    + `look at \`git -C ${root} status -- data\` and restore or commit any half-written file, then delete the kept journal`;
+}
+
+/** Startup tidy-up after a crash mid-write (server start, before serving), under the repo lock:
+ *  - the files of this checkout's unfinished write (journal) go back to HEAD; what was on disk is kept next to the journal
+ *    in dasks-recovered/<time>/ (half a multi-file write must not be committed later by someone else);
+ *  - a git index.lock older than 30 seconds is removed; our stray temp files are deleted.
+ *  Paths staged by anyone else are left alone. Returns what it did, for the log. */
+export function recoverRepo(root: string): string[] {
+  const done: string[] = [];
+  try {
+    // The plain lock (not withRepoLock): recovery is done here, step by step, so the log can say what happened.
+    withDirLock(path.join(gitCommonDir(root), 'dasks.lock'), () => {
+      if (clearStaleIndexLock(root)) done.push('removed a stale index.lock');
+      const r = recoverJournal(root);
+      if (r) done.push(r);
+      const dirty = git(root, ['status', '--porcelain', '--', 'data']).split('\n').filter(Boolean);
+      if (dirty.length) done.push(`uncommitted data not written by the server (left alone): ${dirty.slice(0, 10).join(' | ')}`);
+      const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { // not-board: git recovery
+        const f = path.join(d, e.name);
+        if (e.isDirectory()) walk(f);
+        else if (/^\..+\.\d+\.[0-9a-f]{12}\.tmp$/.test(e.name) && Date.now() - fs.statSync(f).mtimeMs > 60_000) { fs.rmSync(f, { force: true }); done.push(`removed temp file ${path.relative(root, f)}`); } // not-board: git recovery
+      } };
+      try { walk(path.join(root, 'data')); } catch { /* no data dir */ }
+    }, 30_000);
+  } catch (e: any) { done.push(`skipped (${e.message})`); }
+  return done;
+}
+
+// ---------- git ----------
+/** Every git the board runs is bounded. Writes stay synchronous (the repo lock, the journal and "nothing else runs between
+ *  the check and the append" all rest on that), so a hung git would stop the whole server: it is killed after this long
+ *  instead (SIGKILL: a git stuck in I/O may ignore SIGTERM, and execFileSync waits for the exit). To the write that ran
+ *  it, that is one more git failure: rolled back, or its journal left for recovery, and a 503. DASKS_GIT_TIMEOUT_MS. */
+export const GIT_TIMEOUT_MS = Number(process.env.DASKS_GIT_TIMEOUT_MS) || 15_000;
+export const GIT_BOUND = { timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' } as const;
+/** A git killed by GIT_BOUND says so (its own stderr is empty): the 503 then names the cause. */
+export function gitTimeoutNamed(e: any, args: readonly string[]): never {
+  if (e?.code === 'ETIMEDOUT') { e.message = `git ${args.find((a) => !a.startsWith('-') && a !== '-C') ?? ''} did not finish in ${GIT_TIMEOUT_MS / 1000} s and was stopped`; e.stderr = e.message; }
+  throw e;
+}
+
+export function git(root: string, args: string[], input?: string): string {
+  try { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, ...GIT_BOUND }); }
+  catch (e) { return gitTimeoutNamed(e, args); }
+}
+
+/** The paths of this process's latest commit (the server uses it to tell its own file events from anyone else's). */
+export let lastCommitted: { files: Map<string, string>; at: number } = { files: new Map(), at: 0 };
+/** Every path this process committed since the server's last reload (it re-reads just these after a write). */
+export const committedSinceReload = new Set<string>();
+/** Is this file (repo-relative) exactly what this process last committed? Then a watcher event for it is our own echo. */
+export function isOwnEcho(root: string, rel: string): boolean {
+  const h = lastCommitted.files.get(rel);
+  if (!h) return false;
+  try { return createHash('sha1').update(boardFiles.readFileSync(path.join(root, rel))).digest('hex') === h; } catch { return false; }
+}
+
+/** The files of the write in progress, so a restart after a crash mid-write knows exactly which paths were ours. */
+/** Per worktree (git's own dir for this checkout, not the shared one): recovery must only ever touch this checkout. */
+export const journalPath = (root: string) => {
+  const dotgit = path.join(root, '.git');
+  try { if (fs.statSync(dotgit).isDirectory()) return path.join(dotgit, 'dasks-txn.json'); } catch { /* worktree or no repo */ } // not-board: git journal
+  try { return path.resolve(root, git(root, ['rev-parse', '--git-path', 'dasks-txn.json']).trim()); } catch { return path.join(dotgit, 'dasks-txn.json'); }
+};
+
+/** Test-only fault injection (test/crash-recovery.test.ts): DASKS_TEST_CRASH_AT=<point> SIGKILLs the process there; inert otherwise. */
+function crashPoint(point: 'before-commit' | 'after-commit'): void {
+  if (process.env.DASKS_TEST_CRASH_AT === point) process.kill(process.pid, 'SIGKILL');
+}
+
+const OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+/** Fast HEAD commit id from ref files (no git spawn); returns null on anything unusual so callers fall back to git. */
+function fastHeadSha(root: string): string | null {
+  try {
+    const common = gitCommonDir(root);
+    const dotgit = path.join(root, '.git');
+    const own = fs.statSync(dotgit).isFile() // not-board: git refs
+      ? path.resolve(root, /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotgit, 'utf8'))![1].trim()) // not-board: git refs
+      : dotgit;
+    let v = fs.readFileSync(path.join(own, 'HEAD'), 'utf8').trim(); // not-board: git refs
+    for (let hop = 0; hop < 8; hop++) {
+      if (OID_RE.test(v)) return v;
+      const ref = /^ref:\s*(.+)$/.exec(v)?.[1];
+      if (!ref) return null;
+      let next: string | undefined;
+      try { next = fs.readFileSync(path.join(common, ref), 'utf8').trim(); } catch { /* packed */ } // not-board: git refs
+      if (next === undefined) {
+        let packed = ''; try { packed = fs.readFileSync(path.join(common, 'packed-refs'), 'utf8'); } catch { /* none */ } // not-board: git refs
+        next = packed.split('\n').find((l) => l.endsWith(' ' + ref))?.split(' ')[0];
+      }
+      if (next === undefined) return null;
+      v = next;
+    }
+  } catch { /* fall back */ }
+  return null;
+}
+
+/** `expect`: repo-relative path -> the bytes the caller read and based its change on. If the file differs now (e.g. a
+ *  hand commit landed meanwhile), nothing is written: 409. */
+/** Atomically write files and commit exactly those paths. Rolls back on any failure before the commit lands. */
+export function commitFiles(root: string, files: { rel: string; content: string }[], message: string, expect: Record<string, Buffer | string | null> = {}): string {
+  if (boardFiles.storeHead(root) !== null) return commitToStore(root, files, message, expect);
+  const backups = files.map((f) => {
+    const abs = safeAbs(root, f.rel);
+    return { ...f, abs, old: fs.existsSync(abs) ? fs.readFileSync(abs) : null }; // not-board: git store write
+  });
+  const rels = backups.map((f) => f.rel);
+  for (const f of backups) if (Object.hasOwn(expect, f.rel) && (expect[f.rel] === null ? f.old !== null : !(f.old && f.old.equals(Buffer.from(expect[f.rel]!)))))
+    throw new HttpError(409, `${f.rel} changed on disk while this write was prepared; re-read it and retry`);
+  // Refuse rather than clobber someone else's staged-but-uncommitted edits to the same paths.
+  try { git(root, ['diff', '--cached', '--quiet', '--', ...rels]); }
+  catch (e: any) { if (e.status === 1) throw new HttpError(409, `staged changes pending on ${rels.join(', ')}; commit or unstage them first`); }
+  let committed = false;
+  const journal = journalPath(root);
+  // (A journal left by an earlier failed rollback was already undone when the repo lock was taken, before any read.)
+  if (fs.existsSync(journal)) throw new HttpError(503, 'an earlier unfinished write is still being undone; try again', { retry_after: 2 }); // not-board: git store write
+  const kept = corruptJournals(root);
+  if (kept.length) throw new HttpError(503, corruptJournalHelp(root, kept), { rule: 'corrupt-journal' });
+  let consistent = false; // committed, or fully rolled back
+  let head = '';
+  let written: Record<string, string> = {};
+  try {
+    // The journal keeps each file's bytes from before this write (null = did not exist): recovery restores exactly
+    // those, so an unrelated unstaged edit that was there is not lost either.
+    const before = Object.fromEntries(backups.map((f) => [f.rel, f.old === null ? null : f.old.toString('base64')]));
+    // head + written (git blob ids): recovery can tell a commit that landed from one that did not
+    head = fastHeadSha(root) ?? '';
+    if (!head) { try { head = git(root, ['rev-parse', '-q', '--verify', 'HEAD']).trim(); } catch { /* first commit */ } }
+    written = Object.fromEntries(backups.map((f) => [f.rel, blobId(f.content)]));
+    atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, written }) + '\n');
+    for (const f of backups) atomicWrite(f.abs, f.content);
+    try { git(root, ['add', '--', ...rels]); }
+    catch (e: any) { if (/index\.lock/.test(String(e.stderr)) && clearStaleIndexLock(root)) git(root, ['add', '--', ...rels]); else throw e; }
+    // Every server write is validated in-process first (task schema + references, views, ideas, nodes), so the commit
+    // skips the whole-board pre-commit hook: one bad file elsewhere must not block every writer. The hook still guards
+    // commits made by hand.
+    crashPoint('before-commit');
+    // cheat-ok: Board writes validate their own files before commit, independently of unrelated manual edits.
+    try { git(root, ['commit', '-q', '--no-verify', '-m', message, '--', ...rels]); }
+    catch (e) {
+      // git can fail after the commit landed: a post-commit hook that is slow and gets the
+      // git killed by the timeout, or fails. Then the write is done; putting the old files back would leave HEAD and the
+      // files apart. Undecidable: the journal stays and writes stop until recovery can tell.
+      const landed = writeLanded(root, head, rels, written);
+      if (landed === null) { consistent = false; throw Object.assign(new HttpError(503, 'commit state unknown: the journal is kept and the next write recovers it first', { retry_after: 2 }), { undecided: true }); }
+      if (!landed) throw e;
+      console.error(`commit of "${message}" landed although git failed after it (${String((e as any).message).split('\n')[0]})`);
+    }
+    crashPoint('after-commit');
+    committed = true; consistent = true;
+    lastCommitted = { files: new Map(backups.map((f) => [f.rel.split(path.sep).join('/'), createHash('sha1').update(f.content).digest('hex')])), at: Date.now() };
+    for (const rel of lastCommitted.files.keys()) committedSinceReload.add(rel);
+  } catch (e: any) {
+    if (!committed && !e.undecided) {
+      try {
+        for (const f of backups) {
+          if (f.old === null) { try { fs.unlinkSync(f.abs); } catch (u: any) { if (u.code !== 'ENOENT') throw u; } } else atomicWrite(f.abs, f.old); // not-board: git store write
+        }
+        if (hasHead(root)) git(root, ['reset', '-q', '--', ...rels]); // index back to HEAD (it was clean for these paths)
+        consistent = true; // files and index put back; otherwise the journal stays for recovery
+      } catch (r: any) { console.error(`rollback of "${message}" incomplete (${String(r.message).split('\n')[0]}); the journal stays for recovery`); }
+    }
+    if (e instanceof HttpError) throw e;
+    // Not a conflict with another writer but git itself failing (index.lock, disk, …): 503, so clients do not
+    // "re-read and retry" a version conflict that is not there.
+    const detail = String(e.stderr || e.stdout || e.message).trim().split('\n').slice(-8).join('\n');
+    throw new HttpError(503, `commit failed: ${detail}`, { retry_after: 2 });
+  } finally {
+    // Committed or fully rolled back: consistent again. Otherwise the journal stays, and the next write (or a restart)
+    // puts those files back to HEAD before anything else happens.
+    if (consistent) try { fs.rmSync(journal, { force: true }); } catch { /* gone */ } // not-board: git store write
+  }
+  const sha = fastHeadSha(root);
+  if (sha) return sha;
+  try { return git(root, ['rev-parse', 'HEAD']).trim(); } catch { return ''; }
+}
+
+/** commitFiles in sqlite mode: the same path rule (under data/, not the ledger), one store transaction and the same
+ *  reload bookkeeping; no git, journal or lock files. Returns `sqlite:<seq>`. */
+function commitToStore(root: string, files: { rel: string; content: string }[], message: string, expect: Record<string, Buffer | string | null>): string {
+  for (const f of files) if (f.rel.split('/').some((s) => s === '..' || s === '.' || s === '') || sqliteStore.relOf(path.join(root, f.rel)) !== f.rel || f.rel === 'data')
+    throw new HttpError(400, 'path outside data/');
+  let seq: number;
+  try { seq = sqliteStore.commit(files, message, expect); }
+  catch (e) { if (e instanceof sqliteStore.StoreConflict) throw new HttpError(409, e.message); throw new HttpError(503, `store write failed: ${(e as Error).message}`, { retry_after: 2 }); }
+  lastCommitted = { files: new Map(files.map((f) => [f.rel, createHash('sha1').update(f.content).digest('hex')])), at: Date.now() };
+  for (const rel of lastCommitted.files.keys()) committedSinceReload.add(rel);
+  return `sqlite:${seq}`;
+}
+
+/** Resolve a repo-relative path and make sure it (and every existing ancestor, symlinks resolved) stays inside data/. */
+export function safeAbs(root: string, rel: string): string {
+  const dataReal = fs.realpathSync(path.resolve(root, 'data')); // not-board: git store write
+  const abs = path.resolve(root, rel);
+  if (!abs.startsWith(path.resolve(root, 'data') + path.sep)) throw new HttpError(400, 'path outside data/');
+  try { if (fs.lstatSync(abs).isSymbolicLink()) throw new HttpError(400, 'refusing to write through a symlink'); } catch (e) { if (e instanceof HttpError) throw e; } // not-board: git store write
+  let dir = path.dirname(abs);
+  while (!fs.existsSync(dir)) dir = path.dirname(dir); // not-board: git store write
+  const real = fs.realpathSync(dir); // not-board: git store write
+  if (real !== dataReal && !real.startsWith(dataReal + path.sep)) throw new HttpError(400, 'path escapes data/ via a symlink');
+  return abs;
+}
+
+/** Write via a temp file and rename, durable across a power loss, not only a process crash: the temp file's bytes are
+ *  fsynced before the rename (else the new name can point at an empty file), and the directory after it (else the rename
+ *  itself can be lost). */
+export function atomicWrite(abs: string, content: string | Buffer): void {
+  const dir = path.dirname(abs);
+  fs.mkdirSync(dir, { recursive: true }); // not-board: git store write
+  const tmp = path.join(dir, `.${path.basename(abs)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  let fd = -1;
+  try {
+    fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644); // not-board: git store write
+    fs.writeFileSync(fd, content); // not-board: git store write
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = -1;
+    fs.renameSync(tmp, abs); // not-board: git store write
+    fsyncDir(dir);
+  } catch (e) {
+    if (fd >= 0) try { fs.closeSync(fd); } catch { /* closed */ }
+    try { fs.unlinkSync(tmp); } catch { /* none */ } // not-board: git store write
+    throw e;
+  }
+}
+
+export function fsyncDir(dir: string): void {
+  const fd = fs.openSync(dir, fs.constants.O_RDONLY); // not-board: git store write
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}

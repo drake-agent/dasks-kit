@@ -262,7 +262,7 @@ test('/api/ready is strict by default; ?all=1 and ?require_spec_ready=0 give the
 });
 
 test('/api/intake counts todo by goal, owner, id_family and spec_state', async () => {
-  const { intakeReport } = await import('../src/lib/intake.ts');
+  const { intakeReport } = await import('../src/lib/task-fields.ts');
   const now = new Date('2026-10-29T12:00:00+09:00');
   const t = (id: string, o: Record<string, unknown> = {}) => ({ id, goal: id.split('.')[0], status: 'todo', owner: 'delta-lead', created: '2026-10-29T08:00:00+09:00', ...o });
   const r = intakeReport({ tasks: [

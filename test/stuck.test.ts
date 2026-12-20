@@ -1,3 +1,4 @@
+import { appSource } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -164,7 +165,7 @@ test('UI: badges name the reason and age, escape dependency ids, and render noth
     assert.ok(dict.ko[`stuck.${reason}`]);
     assert.ok(dict.en[`stuck.${reason}`]);
   }
-  const app = fs.readFileSync(path.resolve('public/app.js'), 'utf8');
+  const app = appSource;
   const esc = app.split('\n').find((l) => l.startsWith('const esc = '));
   assert.ok(esc);
   const badge = app.slice(app.indexOf('function stuckBadge('), app.indexOf('function taskRow('));

@@ -1,7 +1,7 @@
 // Now line (docs/cards.md "Now line"): one plain line on a card saying what its agent is doing right now.
 // Pure helpers: normNow (the write rule), lintNow (a log pasted in the line), ago (its age).
 import { MAX_NOW_CHARS } from './schema.ts';
-import { HttpError } from './write.ts';
+import { HttpError } from './write-commit.ts';
 
 /** One line, whitespace runs collapsed, ≤120 characters after that. Refused, never cut. '' (or only spaces) clears. */
 export function normNow(v: string): string {

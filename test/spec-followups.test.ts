@@ -85,8 +85,7 @@ const health = async (c: Ctx) => {
   return r.body as { ok: boolean; version: number; spec_index: { ok: boolean; attempts: number } };
 };
 
-/** Another process commits a block on `id` with plumbing (no data/ file event, HEAD moves once),
- *  then that commit's task blob goes missing. Returns restore(). */
+/** Publish the broken tree in one HEAD update so a background reload cannot cache the intact blob. */
 function breakBlob(root: string, id: string): () => void {
   const [g, slug] = id.split(/\.(.*)/s);
   const rel = `data/tasks/${g}/${slug}.md`;
@@ -94,10 +93,12 @@ function breakBlob(root: string, id: string): () => void {
   assert.match(blocked, /spec_state: blocked/);
   const oid = execFileSync('git', ['-C', root, 'hash-object', '-w', '--stdin'], { input: blocked, encoding: 'utf8' }).trim();
   execFileSync('git', ['-C', root, 'update-index', '--cacheinfo', `100644,${oid},${rel}`]);
-  execFileSync('git', ['-C', root, 'commit', '-qm', 'other process: block']);
+  const tree = execFileSync('git', ['-C', root, 'write-tree'], { encoding: 'utf8' }).trim();
+  const commit = execFileSync('git', ['-C', root, 'commit-tree', tree, '-p', 'HEAD', '-m', 'other process: block'], { encoding: 'utf8' }).trim();
   const obj = path.join(root, '.git/objects', oid.slice(0, 2), oid.slice(2));
   const saved = fs.readFileSync(obj);
   fs.rmSync(obj);
+  execFileSync('git', ['-C', root, 'update-ref', 'HEAD', commit]);
   return () => { fs.mkdirSync(path.dirname(obj), { recursive: true }); fs.writeFileSync(obj, saved); };
 }
 

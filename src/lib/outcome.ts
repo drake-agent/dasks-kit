@@ -2,123 +2,22 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HttpError, isoLocal, readTask, updateTask, withRepoLock, type UpdateOpts, atomicWrite } from './write.ts';
 import { loadConfig } from './config.ts';
-import { isEvidence } from './transitions.ts';
 import { cardOwner, isClosedStatus, type Task, type Status } from './schema.ts';
 import { parseContext } from './collab.ts';
 import { askLive, planAsk, readAsks } from './asks.ts';
 import { parkNote, parkRoute } from './park.ts';
-import { hasKeyShape } from './secret-shapes.ts';
 import { buildStage, handsOffNote, handsOffOn, personOnly } from './hands-off.ts';
-import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
+import {
+  type OutcomeKind, type OutcomeInput, type OutcomeRecord, type Route, parseOutcome, ledgerRel, allOutcomes, taskOutcomes,
+  withHandoff, failedRuns, causedRuns, infraRuns, assertRetryAllowed,
+} from './outcome-history.ts';
+export {
+  type OutcomeKind, OUTCOME_CAUSES, type OutcomeCause, type OutcomeInput, type OutcomeRecord, looksLikeToken, parseLines,
+  parseOutcome, allOutcomes, taskOutcomes, handoffOf, failedRuns, causedRuns, infraRuns, retryAllowed, assertRetryAllowed,
+} from './outcome-history.ts';
 
-function isLogPath(value: string): boolean { return !!value.trim() && value.length <= 2000 && !/[\r\n\0]/.test(value); }
-
-// needs-spec: the card itself must change (spec, scope, a review cap): todo in the spec-rework lane, for the card's owner.
-const OUTCOME_STATES = ['done', 'failed', 'needs-review', 'needs-user', 'needs-spec'] as const;
-export type OutcomeKind = typeof OUTCOME_STATES[number];
-/** Why a run failed, when it was not the work's fault: model quota or rate limits. Such failures are recorded but do not
- *  count toward retry_cap (a quota outage must not lock healthy cards); quota_retry_cap bounds them instead. */
-export const OUTCOME_CAUSES = ['quota', 'rate-limit', 'infra'] as const;
-export type OutcomeCause = typeof OUTCOME_CAUSES[number];
-/** ask: a needs-user outcome's decision for the user, in the /api/asks shape (options and a recommendation). */
-export interface OutcomeInput { state: OutcomeKind; note: string; evidence: string[]; job?: string; handoff?: string; run_id?: string; attempt?: number; cause?: OutcomeCause; decisions?: string[]; learned?: string[]; ask?: Record<string, unknown> }
-/** as_state / as_cause: what the board did with a needs-user outcome that carried no real decision (src/lib/park.ts). The
- *  record keeps the job's own state, so a replay of the same outcome still matches it. */
-/** status_kept: the card was done/cancelled when this outcome landed; it was recorded but moved nothing (no route, no ask). */
-export interface OutcomeRecord extends OutcomeInput { id: string; job: string; at: string; actor: string; version: number; route?: Route; reset_epoch?: number; response?: Task; as_state?: OutcomeKind; as_cause?: OutcomeCause; status_kept?: 'done' | 'cancelled'; fallback?: true }
-interface Route { kind: 'reviewer' | 'fix' | 'retry' | 'failed-terminal' | 'needs-user' | 'spec-rework'; job: string; next_owner: string; at: string }
-
-// `Decision:` and `Learned:` lines from a job's RESULT.md. Short single lines, capped, and never anything shaped like a
-// credential: they are stored on the board and shown to other agents.
-const LINES_MAX = 12, LINE_MAX = 240;
-const TOKEN_LIKE: RegExp[] = [
-  // the shared vendor shapes (secret-shapes.ts) are checked first; these are outcome lines' own looser rules
-  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
-  /\b(?:bearer|token|secret|password|passwd|api[_-]?key|access[_-]?key)\s*[:=]\s*\S{8,}/i, /\bbearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
-  // Opaque runs with upper, lower and digits (base64-ish keys, `+` included). Slashes, dots and hyphens split a run, so paths such as
-  // data/job-outcomes/2026-10-18/RESULT.md and hyphenated ids pass; lowercase hex such as a git SHA is not one either.
-  /(?=[A-Za-z0-9_+]*[A-Z])(?=[A-Za-z0-9_+]*[a-z])(?=[A-Za-z0-9_+]*\d)[A-Za-z0-9_+]{32,}/,
-];
-export function looksLikeToken(text: string): boolean { return hasKeyShape(text) || TOKEN_LIKE.some((re) => re.test(text)); }
-export function parseLines(value: unknown, field: string): string[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length > LINES_MAX) throw new HttpError(400, `${field} must be an array of at most ${LINES_MAX} lines`);
-  const lines = value.map((line, i) => {
-    if (typeof line !== 'string' || !line.trim() || line.length > LINE_MAX || /[\u0000-\u001f\u007f]/.test(line)) throw new HttpError(400, `${field}[${i}] must be one nonempty line of at most ${LINE_MAX} characters`);
-    if (looksLikeToken(line)) throw new HttpError(400, `${field}[${i}] looks like a credential; remove it`, { rule: 'token-like' });
-    return line.trim();
-  });
-  return lines.length ? lines : undefined;
-}
-
-export function parseOutcome(body: Record<string, unknown>): OutcomeInput {
-  const allowed = ['state', 'note', 'evidence', 'job', 'handoff', 'expected_version', 'run_id', 'attempt', 'cause', 'decisions', 'learned', 'ask'];
-  if (Object.keys(body).some((k) => !allowed.includes(k))) throw new HttpError(400, 'unknown outcome field');
-  const state = OUTCOME_STATES.find((x) => x === body.state);
-  if (!state) throw new HttpError(400, 'state must be done, failed, needs-review, needs-user or needs-spec');
-  if (typeof body.note !== 'string' || !body.note.trim() || body.note.length > 1500 || /[\r\n]/.test(body.note)) throw new HttpError(400, 'note must be one line');
-  const evidence = body.evidence ?? [];
-  if (!Array.isArray(evidence) || evidence.length > 20 || !evidence.every((e) => typeof e === 'string' && (state === 'failed' || state === 'needs-spec' ? isLogPath(e) : isEvidence(e)))) throw new HttpError(400, 'evidence must contain PR URLs, log paths or RESULT.md paths');
-  if (['done', 'needs-review'].includes(state) && !evidence.length) throw new HttpError(400, 'done/needs-review requires evidence');
-  if (body.job !== undefined && (typeof body.job !== 'string' || !body.job.trim() || body.job.length > 240 || /[\r\n]/.test(body.job))) throw new HttpError(400, 'job must be a nonempty single-line id');
-  if (body.handoff !== undefined && (typeof body.handoff !== 'string' || body.handoff.replace(/\r\n/g, '\n').trimEnd().split('\n').length > 40 || body.handoff.length > 8000 || body.handoff.includes('dasks-handoff'))) throw new HttpError(400, 'handoff must be markdown of at most 40 lines and 8000 characters');
-  if (body.run_id !== undefined && (typeof body.run_id !== 'string' || !body.run_id.trim() || body.run_id.length > 240 || /[\r\n\0]/.test(body.run_id))) throw new HttpError(400, 'run_id must be a nonempty single-line id');
-  if (body.attempt !== undefined && (!Number.isSafeInteger(body.attempt) || Number(body.attempt) < 1 || body.run_id === undefined)) throw new HttpError(400, 'attempt must be a positive integer paired with run_id');
-  const cause = body.cause === undefined ? undefined : OUTCOME_CAUSES.find((c) => c === body.cause);
-  if (body.cause !== undefined && (!cause || state !== 'failed')) throw new HttpError(400, `cause must be ${OUTCOME_CAUSES.join(' or ')}, and only on a failed outcome`);
-  const decisions = parseLines(body.decisions, 'decisions'), learned = parseLines(body.learned, 'learned');
-  if (body.ask !== undefined) {
-    if (state !== 'needs-user') throw new HttpError(400, 'ask is only for a needs-user outcome');
-    const errs = validateAsk(body.ask);
-    if (errs.length) throw new HttpError(400, `ask is not the decision shape: ${errs.join('; ')}`, { reasons: errs });
-  }
-  return { ...(body.ask !== undefined ? { ask: body.ask as Record<string, unknown> } : {}), ...(decisions ? { decisions } : {}), ...(learned ? { learned } : {}), ...(typeof body.run_id === 'string' ? { run_id: body.run_id.trim() } : {}), ...(typeof body.attempt === 'number' ? { attempt: body.attempt } : {}), state, note: body.note.trim(), evidence: evidence.map(String), ...(typeof body.job === 'string' ? { job: body.job.trim() } : {}), ...(typeof body.handoff === 'string' ? { handoff: body.handoff.trimEnd() } : {}), ...(cause ? { cause } : {}) };
-}
-const ledgerRel = (job: string) => `data/outcomes/${createHash('sha256').update(job).digest('hex')}.json`;
-export function allOutcomes(root: string): OutcomeRecord[] {
-  const dir = path.join(root, 'data/outcomes');
-  if (!boardFiles.existsSync(dir)) return [];
-  return boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(boardFiles.readFileSync(path.join(dir, f), 'utf8'))).sort((a: OutcomeRecord, b: OutcomeRecord) => a.at.localeCompare(b.at) || a.version - b.version);
-}
-export function taskOutcomes(root: string, id: string) { return allOutcomes(root).filter((o) => o.id === id); }
-const HANDOFF_BLOCK = /(?:^|\n)## Handoff[ \t]*\n<!-- dasks-handoff -->\n([\s\S]*?)\n<!-- \/dasks-handoff -->/;
-export function handoffOf(body: string): string {
-  return HANDOFF_BLOCK.exec(body)?.[1] ?? /(?:^|\n)## Handoff[ \t]*\n([\s\S]*?)(?=\n## (?!#)|$)/.exec(body)?.[1].trimEnd() ?? '';
-}
-function withHandoff(body: string, handoff: string): string {
-  const rest = body.replace(HANDOFF_BLOCK, '').replace(/(?:^|\n)## Handoff[ \t]*\n[\s\S]*?(?=\n## (?!#)|$)/g, '');
-  return `${rest.trimEnd()}\n\n## Handoff\n<!-- dasks-handoff -->\n${handoff}\n<!-- /dasks-handoff -->\n`;
-}
-/** Failed runs that count toward retry_cap in the current reset epoch: quota / rate-limit / infra failures do not. */
-export function failedRuns(root: string, t: Task): number {
-  return countFailedRuns(root, t, (c) => !c);
-}
-/** Quota / rate-limit failed runs in the current reset epoch (bounded by quota_retry_cap). */
-export function causedRuns(root: string, t: Task): number {
-  return countFailedRuns(root, t, (c) => !!c && c !== 'infra');
-}
-/** Infra failed runs in the current reset epoch (bounded by infra_retry_cap), rerouted needs-user outcomes included. */
-export function infraRuns(root: string, t: Task): number {
-  return countFailedRuns(root, t, (c) => c === 'infra');
-}
-function countFailedRuns(root: string, t: Task, which: (cause: OutcomeCause | undefined) => boolean): number {
-  const epoch = Number(t.reset_epoch || 0);
-  // An infra run that hit infra_retry_cap is stored as needs-spec (as_cause infra): it still counts, so the cap holds.
-  const failed = (o: OutcomeRecord) => (o.as_state ?? o.state) === 'failed' || (o.as_state === 'needs-spec' && o.as_cause === 'infra');
-  return new Set(taskOutcomes(root, t.id).filter((o) => failed(o) && which(o.as_cause ?? o.cause) && (o.reset_epoch ?? 0) === epoch).map((o) => o.run_id ?? o.job)).size;
-}
-/** False when the card is capped in its reset epoch: the terminal lane, or retry_cap, quota_retry_cap or infra_retry_cap
- *  reached. */
-export function retryAllowed(root: string, t: Task): boolean {
-  const cfg = loadConfig(root);
-  return !(t.lane === 'failed-terminal' || failedRuns(root, t) >= cfg.retry_cap || causedRuns(root, t) >= cfg.quota_retry_cap || infraRuns(root, t) >= cfg.infra_retry_cap);
-}
-export function assertRetryAllowed(root: string, t: Task): void {
-  if (!retryAllowed(root, t))
-    throw new HttpError(409, 'retry cap reached: the user or the card\'s owner must reset the attempts', { rule: 'retry-cap' });
-}
 export function resetAttempts(root: string, id: string, reason: unknown, actor: string, opts: UpdateOpts = {}): Task {
   return withRepoLock(root, () => {
     const cur = readTask(root, id);
