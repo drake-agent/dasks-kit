@@ -1031,7 +1031,7 @@ The **board Mac** is the Mac that hosts the board. Its settings are in `~/.dasks
    tail -f ~/.dasks/runs/runner.log
    ```
 
-**To stop the runner,** unload the LaunchAgent. The runner tries to save unfinished work as a WIP commit, then releases its cards. A card goes back to `todo`, or to `review` if its PR is open and ready for review. The card's notes say what could not be saved or pushed:
+**To stop the runner,** unload the LaunchAgent. The runner tries to save unfinished work as a WIP commit, then releases its cards. A card goes to `review` if the board can confirm that its PR is open and ready for review, and back to `todo` otherwise. The card's notes say what could not be saved or pushed:
 
 ```bash
 launchctl bootout gui/$(id -u)/dev.dasks.runner
@@ -1106,7 +1106,7 @@ Do steps 1â€“3 on each **joining Mac**.
 After a Mac joins:
 
 - **Updates:** when `runner.update` is `true` (the default on joined Macs), the runner updates its kit checkout between cards.
-- **Lost Macs:** if the Mac sends no heartbeat for `fleet.dead_min` minutes (default `15`), the board releases the `doing` cards its runner holds, so another Mac can resume them. A card whose PR is open and ready for review goes to `review` instead.
+- **Lost Macs:** if the Mac sends no heartbeat for `fleet.dead_min` minutes (default `15`), the board releases the `doing` cards its runner holds, so another Mac can resume them. A card goes to `review` instead if the board can confirm that its PR is open and ready for review.
 
 See [docs/fleet.md](../fleet.md) for all fleet routes and heartbeat states.
 
@@ -1154,15 +1154,15 @@ The captain is a session that monitors events, answers captain chat on **More â†
 - **Auto-merge (`auto_merge: true`).** `dask captain-merge` merges automatically when all of these are true:
   - CI is green.
   - No file matching `risk-paths.txt` changed.
-  - The latest review of the exact head SHA is clean, and it came from a different model family than the one that built the card.
+  - The latest review of the exact head SHA is clean, and it came from a model family that did not build any of the card. Reviews the captain sends do not count.
   - That review was sent with the machine token of a **different Mac** that did not build the card. Setting `same_machine_review: true` drops this machine check.
-- **Hands-off mode.** Run `dasks hands-off on` on the board Mac; no restart is needed. A card that stops while being built then goes back to `spec-rework`, a card in review stays there, and `dask captain-merge` applies the auto-merge rules above without asking you for a merge OK on each PR. Spec questions, taste picks, money, data deletion, credentials, devices, and UI decisions still reach you. The board recognizes most of these by keyword, so it can miss one that is worded differently.
+- **Hands-off mode.** Run `dasks hands-off on` on the board Mac; no restart is needed. When a card being built stops to ask for you, it then goes back to `spec-rework`; a card in review stays there, and `dask captain-merge` applies the auto-merge rules above without asking you for a merge OK on each PR. Spec questions, taste picks, money, data deletion, credentials, devices, and UI decisions still reach you. The board recognizes most of these by keyword, so it can miss one that is worded differently.
 
 See [docs/captain.md](../captain.md) and [`skills/captain/SKILL.md`](../../skills/captain/SKILL.md) for captain rules and watch events.
 
 ## 5. Add Self-Hosted GitHub Actions Runners (Optional)
 
-Run your private repositories' GitHub Actions jobs on your own Macs. Runners are sized automatically from cores and RAM, and the runners on one Mac share a slot cap (`~/.dasks/ci-slots/`). A job that waits 30 minutes for a slot runs anyway.
+Run your private repositories' GitHub Actions jobs on your own Macs. Runners are sized automatically from cores and RAM, and the runners on one Mac share a slot cap (`~/.dasks/ci-slots/`). A job that gets no slot within the wait time (default 30 minutes) runs anyway.
 
 1. Before you start, check that:
    - `gh` is logged in with admin rights on the repository.
