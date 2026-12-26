@@ -4,25 +4,30 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { until } from './state-support.ts';
 import { ROOT, world } from './runner-rig.ts';
 
 describe('runner-e2e-2', { concurrency: 2 }, () => {
 test('e2e --once: heartbeats go on while a card builds, so a long build is never released as dead', async () => {
-  const w = await world({ FAKE_AGENT: 'hang', DASKS_HEARTBEAT_MS: '300' });
+  const w = await world({ FAKE_AGENT: 'slowclaim', DASKS_HEARTBEAT_MS: '300' });
+  const runner = w.runnerProc('--once');
+  const exited = once(runner, 'exit');
   try {
+    // The card timeout includes setup. Keep the fake build alive until we observe three heartbeats.
+    await until(() => w.read('claude.args') !== '', 30_000);
     const seen = new Set<string>();
-    let done = false;
-    const run = w.runner('--once').finally(() => { done = true; });
-    while (!done) {
+    await until(async () => {
       const m = (await (await fetch(`${w.url}/api/fleet`)).json()).machines[0];
-      if (m && (await w.get()).claimed_by === 'runner@testbox') seen.add(m.last_seen);
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    const r = await run;
-    assert.equal(r.status, 0, r.out);
-    assert.ok(seen.size >= 3, `heartbeats while the card was held: ${seen.size}`);
-  } finally { await w.stop(); }
+      if (m?.cards.includes(w.card) && (await w.get()).claimed_by === 'runner@testbox') seen.add(m.last_seen);
+      return seen.size >= 3;
+    }).catch(() => assert.fail(`heartbeats while the card was held: ${seen.size}`));
+  } finally {
+    runner.kill('SIGTERM');
+    await exited;
+    await w.stop();
+  }
+  assert.equal(runner.exitCode, 0);
 });
 
 test('e2e no commits: card released with a note naming the reason and the log, one attempt counted', async () => {
