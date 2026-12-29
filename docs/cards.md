@@ -185,9 +185,10 @@ card before it is still the last agent. Blockers are open dependencies, a blocke
 failed check items, a failed last run, and every failed CI check of the evidence bundle by name (`evidence_failed`). A
 decision carries its `id`, so two answers of one person at one version can be told apart. A card in review points back to
 the builder when findings are open, a check failed, or a human rejected/retried it, and otherwise waits for review (merge
-eligibility stays owned by the board's merge gates). A dependency your token may not read is `restricted`,
-whatever its state, and the `unblocked` entry that would tell it is done is left out of the activity too. Both are
-information only: no gate reads them.
+eligibility stays owned by the board's merge gates). Reviews and evidence belong to the PR linked when they were recorded,
+or to the first one linked after them: replacing or unlinking that PR sets them aside, whichever write did it. A
+dependency your token may not read is `restricted`, whatever its state, and the `unblocked` entry that would tell it is
+done is left out of the activity too. Both are information only: no gate reads them.
 
 In the card panel, runs of routine agent steps (now lines, plain notes and edits, claims, renames) fold into one line that
 opens to every entry. Anything from a person, and every question, answer, decision, blocker and failure, keeps its own line.

@@ -18,6 +18,7 @@ import { cardOwner, isClosedStatus, type Task, TASK_ID_RE } from './schema.ts';
 import { isoLocal } from './write-commit.ts';
 import { displayActor, getTeamConfig, isHumanPrincipal, parseAgentActor, type TeamConfig } from './team.ts';
 import * as boardFiles from './board-files.ts';
+import { samePr } from './pr-status.ts';
 
 // ---------- shapes ----------
 export interface CommitRef { sha: string; source: 'touches_sha' | 'evidence' | 'review_run' }
@@ -30,9 +31,9 @@ export interface DecisionRef { id: string; source: 'approval' | 'ask'; choice: s
 export interface HumanDecisions { state: 'verified' | 'unverified'; entries: DecisionRef[] }
 
 /** The parts of an evidence bundle (evidence.ts) read here. */
-export interface EvidenceFacts { card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string }
+export interface EvidenceFacts { card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string; card_pr?: unknown; pr_replaced?: unknown }
 /** The parts of a stored review row (review-runs.ts) read here. */
-export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown }
+export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; pr_replaced?: unknown }
 /** The parts of an ask (asks.ts) read here. */
 export interface AskFacts { id: string; kind?: string; wants?: string; asked_by?: string; asked_at?: string; options?: { key: string; text: string }[]; answer?: { choice: string; effect: string; at: string; entry: string } }
 /** The parts of a card message read here (the routes pass messages in; no module under src/lib/ reads them itself). */
@@ -203,11 +204,11 @@ const readEarlier = (reviewRuns: ReviewFacts[], sha: string) => reviewRuns.slice
 /** The commit the card is at: the later of its touches_sha and the evidence's commit, by time, or because the summary or
  *  an older review already knew the card at touches_sha. A review of another commit moves it only when an earlier pass
  *  read the one named so far and nothing named that one again since: a late review of an old commit moves nothing. */
-function latestCommit(t: Pick<Task, 'touches_sha' | 'pr' | 'version'>, log: Activity[], evidence: EvidenceFacts | null, reviewRuns: ReviewFacts[], anchor: SummaryAnchor | null): CommitRef | null {
+function latestCommit(t: Task, log: Activity[], evidence: EvidenceFacts | null, reviewRuns: ReviewFacts[], anchor: SummaryAnchor | null): CommitRef | null {
   const a = anchor?.cleared ? null : anchor;
   const news = a ? sinceAnchor(a, evidence, reviewRuns) : { evidence: false, review: false };
-  const row = reviewRuns.at(-1), r = row && !prChangedSinceReview(t, log, row) ? reviewRef(row) : null;
-  const activeEv = evidenceForOldPr(t, log, evidence, reviewRuns, a) ? null : evidence;
+  const row = reviewRuns.at(-1), r = row && !reviewForOldPr(t, log, row) ? reviewRef(row) : null;
+  const activeEv = liveEvidence(t, log, evidence, a);
   const evidenceSec = secOf(activeEv?.recorded_at) ?? 0;
   // In the same second the evidence counts as later, so a check of another commit is never missed.
   const reviewIsLater = news.review !== news.evidence ? news.review : (secOf(r?.at) ?? 0) > evidenceSec;
@@ -226,38 +227,50 @@ function latestCommit(t: Pick<Task, 'touches_sha' | 'pr' | 'version'>, log: Acti
   return !sameSha(at.sha, r.head) && later && readEarlier(reviewRuns, at.sha) ? { sha: r.head, source: 'review_run' } : at;
 }
 
-/** Was the card's PR replaced after review r? Creating the first PR after a review (card_pr === '') is the normal runner
- *  flow, not a replacement; replacing an existing PR (either known via card_pr or an edit:pr after a prior PR/finish/review
- *  or with a different/cleared commit) makes the earlier review belong to the old PR. */
-function prChangedSinceReview(t: Pick<Task, 'pr' | 'touches_sha'>, log: Activity[], r: ReviewFacts): boolean {
-  if (typeof r.card_pr === 'string' && r.card_pr) return r.card_pr !== (t.pr ?? '');
-  return log.some((a, k) => wrote(a, 'pr') && rowAfterReview(log, k, r) && (
-    log.some((prev, j) => j < k && (wrote(prev, 'pr') || ((prev.action === 'finish' || prev.to === 'review') && rowAfterReview(log, j, r))))
-    || !t.touches_sha || !r.head || !sameSha(t.touches_sha, r.head)
-  ));
+/** The PR a review or an evidence bundle was recorded on, stamped by the board: the card's link then, and how many PRs the
+ *  card had dropped by then. */
+export interface PrStamp { card_pr: string; pr_replaced: number }
+export const prStamp = (t: Pick<Task, 'pr' | 'pr_replaced'>): PrStamp => ({ card_pr: t.pr ?? '', pr_replaced: Number(t.pr_replaced || 0) });
+
+/** Was this record made for a PR the card has since dropped? With a link, by the link. Without one it was made for the
+ *  next PR to be linked, so it goes when that one is dropped: when the card's count moved on. A record from before the
+ *  board stamped them is older than anything it counted; `byLog` tells what the log knows of swaps before the count. */
+function madeForOldPr(t: Pick<Task, 'pr' | 'pr_replaced'>, record: { card_pr?: unknown; pr_replaced?: unknown }, byLog: () => boolean): boolean {
+  if (typeof record.card_pr === 'string' && record.card_pr.trim()) return !samePr(record.card_pr, t.pr);
+  const then = parseOptionalVersion(record.pr_replaced);
+  return (parseOptionalVersion(t.pr_replaced) ?? 0) > (then ?? 0) || (then === null && byLog());
+}
+/** Uncounted swaps, from the log alone: the last edit of the PR link that comes after a row which may have linked one
+ *  (a finish does not say). `from`: rows before it are known to have left the card without a PR. */
+function swapRow(log: Activity[], from = 0): number | null {
+  const first = log.findIndex((a, k) => k >= from && (wrote(a, 'pr') || a.action === 'finish' || a.to === 'review'));
+  const last = log.findLastIndex((a) => wrote(a, 'pr'));
+  return first >= 0 && last > first ? last : null;
 }
 
-/** Does this evidence bundle belong to a PR that has since been replaced? Uses row-level lower version bounds so later
- *  writes (like `now` updates) never falsely demote evidence recorded in the same second as the new PR. */
-function evidenceForOldPr(t: Pick<Task, 'pr' | 'touches_sha' | 'version'>, log: Activity[], evidence: EvidenceFacts | null, reviewRuns: ReviewFacts[], anchor: SummaryAnchor | null = null): boolean {
-  if (!evidence) return false;
-  const evSec = secOf(evidence.recorded_at), evVer = parseOptionalVersion(evidence.card_version);
-  const sRow = anchor ? summaryRow(t as Task, anchor, log) : null;
-  const { low } = versionBounds(log, rowVersions(log, versionOf(t), anchor, sRow), versionOf(t), new Map());
-  const beforeRow = (k: number) => {
-    const rowSec = secOf(log[k]?.at);
-    if (evSec !== null && rowSec !== null && evSec !== rowSec) return evSec < rowSec;
-    return evVer !== null && evVer < low[k];
-  };
-  const rRow = reviewRuns.at(-1);
-  if (rRow && prChangedSinceReview(t, log, rRow)) {
-    const prRow = log.findLastIndex((a) => wrote(a, 'pr'));
-    if (prRow >= 0) return beforeRow(prRow);
-    if (evidence.ci_sha && rRow.head && sameSha(evidence.ci_sha, rRow.head) && (!t.touches_sha || !sameSha(t.touches_sha, evidence.ci_sha))) return true;
-  }
-  const prRows = log.flatMap((a, k) => (wrote(a, 'pr') ? [k] : []));
-  const replaced = prRows.length >= 2 ? prRows.at(-1)! : prRows.findLast((k) => log.some((prev, j) => j < k && (prev.action === 'finish' || prev.to === 'review')));
-  return replaced !== undefined && beforeRow(replaced);
+function reviewForOldPr(t: Pick<Task, 'pr' | 'pr_replaced' | 'touches_sha'>, log: Activity[], r: ReviewFacts): boolean {
+  return madeForOldPr(t, r, () => {
+    if (t.touches_sha && r.head && sameSha(t.touches_sha, r.head)) return false; // the commit it read is still the card's
+    const after = log.findIndex((_, k) => rowAfterReview(log, k, r));
+    const swap = r.card_pr !== '' ? swapRow(log) : after < 0 ? null : swapRow(log, after);
+    return swap !== null && rowAfterReview(log, swap, r);
+  });
+}
+
+/** The evidence bundle, unless it was recorded for a PR the card has since dropped. Judged on its own: a review of the new
+ *  PR says nothing about whose evidence this is. */
+function liveEvidence(t: Task, log: Activity[], evidence: EvidenceFacts | null, anchor: SummaryAnchor | null): EvidenceFacts | null {
+  if (!evidence) return null;
+  const old = madeForOldPr(t, evidence, () => {
+    const swap = swapRow(log);
+    if (swap === null) return false;
+    const at = secOf(evidence.recorded_at), rowAt = secOf(log[swap].at), v = parseOptionalVersion(evidence.card_version);
+    if (at !== null && rowAt !== null && at !== rowAt) return at < rowAt;
+    // In the same second the row's lowest possible version decides, so a later write never demotes the new PR's evidence.
+    const { low } = versionBounds(log, rowVersions(log, versionOf(t), anchor, anchor ? summaryRow(t, anchor, log) : null), versionOf(t), new Map());
+    return v !== null && v < low[swap];
+  });
+  return old ? null : evidence;
 }
 
 /** The anchor file to commit with the write that leaves the card as `next`. activityText: the activity log as that write
@@ -369,7 +382,7 @@ function reviewCoverage({ t, log, a, reviewRuns, reviewWhen, when, flag }: Facts
   const covered = a ? a.covered.review : reviewRef(reviewRuns.findLast((r) => when(r.ts ?? r.at) === 'before'));
   if (!covered && !current) return { status: 'absent', covered: null, current: null };
   if (!current) return { status: 'stale', covered, current: null, reason: flag('review', 'review_gone', `review pass ${covered!.pass} is no longer on the card`) };
-  if (row && prChangedSinceReview(t, log, row)) return { status: 'stale', covered, current, reason: flag('review', 'review_pr', `review pass ${current.pass} was for another PR`) };
+  if (row && reviewForOldPr(t, log, row)) return { status: 'stale', covered, current, reason: flag('review', 'review_pr', `review pass ${current.pass} was for another PR`) };
   if (reviewWhen === 'after') return { status: 'stale', covered, current, reason: flag('review', covered ? 'review_newer' : 'review_added', `review pass ${current.pass} (${current.verdict}) was recorded after the summary`) };
   if (head && current.head && !sameSha(current.head, head.sha)) return { status: 'stale', covered, current, reason: flag('review', 'review_head', `review pass ${current.pass} read ${short(current.head)}; the card is at ${short(head.sha)}`) };
   if (reviewWhen === 'unknown') return { status: 'unlinked', covered: null, current, reason: 'no record of whether the summary was written after this review' };
@@ -659,10 +672,10 @@ function blockersOf({ task: t, anchor, activity, evidence, reviewRuns, items, la
   }
   if (t.spec_state === 'blocked') out.push({ kind: 'spec_blocked', detail: `spec blocked${t.blocked_by ? ` by ${displayActor(t.blocked_by)}` : ''}${t.block_note ? `: ${oneLine(t.block_note)}` : ''}`, ...(t.block_note ? { note: oneLine(t.block_note) } : {}) });
   if (t.lane === 'failed-terminal') out.push({ kind: 'retry_cap', detail: 'retry cap reached: its attempts must be reset' });
-  const rRow = reviewRuns.at(-1), r = rRow && !prChangedSinceReview(t, activity, rRow) ? reviewRef(rRow) : null;
+  const rRow = reviewRuns.at(-1), r = rRow && !reviewForOldPr(t, activity, rRow) ? reviewRef(rRow) : null;
   if (r?.verdict === 'open') out.push({ kind: 'review_open', pass: r.pass, open: r.open, detail: `review pass ${r.pass} left ${r.open} open finding${r.open === 1 ? '' : 's'}` });
   for (const it of items) if (it.state === 'failed') { const note = `${oneLine(it.text)}${it.result ? ` (${oneLine(it.result)})` : ''}`; out.push({ kind: 'check_failed', item: it.n, note, detail: `check ${it.n} failed: ${note}` }); }
-  const activeEv = evidenceForOldPr(t, activity, evidence, reviewRuns, anchor?.cleared ? null : anchor) ? null : evidence;
+  const activeEv = liveEvidence(t, activity, evidence, anchor?.cleared ? null : anchor);
   for (const c of failedChecks(activeEv)) {
     const name = oneLine(c.name), note = oneLine(c.detail);
     out.push({ kind: 'evidence_failed', name, ...(note ? { note } : {}), detail: `CI check "${name}" failed${note ? `: ${note}` : ''}` });
@@ -715,8 +728,8 @@ function nextOf(i: HandoffDeltaInput, versions: (number | null)[], team: TeamCon
   if (ask || t.status === 'blocked-on-user') return to(person, 'answer', 'an open question waits for a person', 'human');
   if (t.spec_state === 'blocked') return to(owner, 'spec_blocked', 'the spec is blocked: its owner writes it again', 'owner');
   if (t.status === 'review') {
-    const rRow = reviewRuns.at(-1), r = rRow && !prChangedSinceReview(t, i.activity, rRow) ? rRow : undefined;
-    const activeEv = evidenceForOldPr(t, i.activity, evidence, reviewRuns, i.anchor?.cleared ? null : i.anchor) ? null : evidence;
+    const rRow = reviewRuns.at(-1), r = rRow && !reviewForOldPr(t, i.activity, rRow) ? rRow : undefined;
+    const activeEv = liveEvidence(t, i.activity, evidence, i.anchor?.cleared ? null : i.anchor);
     const builder = t.claimed_by || r?.builders?.at(-1) || '';
     const back = (code: string, reason: string) => (builder ? to(builder, code, reason) : to(owner, code, reason, 'owner'));
     if (r?.verdict === 'open') return back('fix_findings', 'the last review left open findings');

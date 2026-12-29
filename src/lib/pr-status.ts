@@ -25,6 +25,12 @@ export function cardPr(v: unknown): string | null {
   return m ? `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}` : null;
 }
 
+/** Do two `pr` values name the same PR (or both none)? By cardPr; any other text by its own words. */
+export function samePr(a: unknown, b: unknown): boolean {
+  const id = (v: unknown) => cardPr(v) ?? String(v ?? '').trim();
+  return id(a) === id(b);
+}
+
 export const PR_READY_TIMEOUT_MS = 10_000;
 /** Is the PR open and ready for review (not a draft)? 'ready', 'not' (a draft, closed or merged) or 'unknown' (no gh,
  *  gh failed or timed out, an answer without state): callers treat 'unknown' like 'not'. */

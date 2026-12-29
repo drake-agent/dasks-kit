@@ -8,6 +8,7 @@ import { hasKeyShape } from './secret-shapes.ts';
 import { redact } from './redact.ts';
 import { activeLeaseFor, assertLeaseHeld } from './leases-store.ts';
 import { isHumanActor } from './team.ts';
+import { type PrStamp, prStamp } from './card-handoff.ts';
 import * as boardFiles from './board-files.ts';
 
 function looksLikeSecret(text: string): boolean {
@@ -62,6 +63,12 @@ export function evidenceRelPath(cardId: string): string {
   return path.join('data', 'evidence', m[1], `${m[2]}.json`);
 }
 
+/** The stored bundle without the PR it was recorded on: that is for card-handoff.ts, and may name a PR the card dropped. */
+function withoutPrStamp(stored: EvidenceBundle & Partial<PrStamp>): EvidenceBundle {
+  const { card_pr: _pr, pr_replaced: _count, ...bundle } = stored;
+  return bundle;
+}
+
 export function readEvidence(root: string, cardId: string): EvidenceBundle | null {
   let rel: string;
   try { rel = evidenceRelPath(cardId); } catch { return null; }
@@ -69,7 +76,7 @@ export function readEvidence(root: string, cardId: string): EvidenceBundle | nul
   if (!boardFiles.existsSync(abs)) return null;
   try {
     const j = JSON.parse(boardFiles.readFileSync(abs, 'utf8'));
-    if (j && typeof j === 'object' && j.card === cardId && Array.isArray(j.checks)) return j as EvidenceBundle;
+    if (j && typeof j === 'object' && j.card === cardId && Array.isArray(j.checks)) return withoutPrStamp(j);
     return null;
   } catch { return null; }
 }
@@ -141,7 +148,7 @@ export function writeEvidence(
     if (opts.requireLease || input.lease_id || existingLease) {
       assertLeaseHeld(root, 'card', cardId, actor, String(input.lease_id || ''));
     }
-    const bundle: EvidenceBundle = {
+    const bundle: EvidenceBundle & PrStamp = {
       card: cardId,
       card_version: curVer,
       ...(ciSha ? { ci_sha: ciSha.toLowerCase() } : {}),
@@ -150,8 +157,9 @@ export function writeEvidence(
       summary,
       recorded_by: actor,
       recorded_at: isoLocal(opts.now),
+      ...prStamp(cur),
     };
     commitFiles(root, [{ rel, content: JSON.stringify(bundle, null, 2) + '\n' }], `${actor}: ${cardId} evidence recorded`);
-    return bundle;
+    return withoutPrStamp(bundle);
   });
 }

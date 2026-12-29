@@ -18,7 +18,7 @@ import {
   parseOptionalVersion, readAnchor, readCardFacts, type ReviewFacts, sameSha, type SummaryAnchor, summaryAnchorFile,
 } from '../src/lib/card-handoff.ts';
 import { appendDecision, decisionRequest, entryId, WITNESS_REL, witnessContent } from '../src/lib/decisions.ts';
-import { writeEvidence } from '../src/lib/evidence.ts';
+import { readEvidence, writeEvidence } from '../src/lib/evidence.ts';
 import { appendReviewRun, parseReviewRun } from '../src/lib/review-runs.ts';
 import { type Task } from '../src/lib/schema.ts';
 import { recordTeamApproval } from '../src/lib/team-approvals.ts';
@@ -894,6 +894,113 @@ test('work_summary: a late review of an old commit never rewinds commit coverage
   // todo card with unmet dependency is waiting on dependencies, never "pickup"
   const depBlocked = delta(world({ task: card({ status: 'todo', lane: 'codex' as any, depends_on: 'atlas.t-dep' }) }), { card: () => ({ closed: false, cancelled: false, status: 'doing', title: 'Dep' }) });
   assert.deepEqual([depBlocked.next_responsible.role, depBlocked.next_responsible.code], ['none', 'blocked_dep']);
+});
+
+/** A card on a real board: every step goes through the board's own writers, all in one second unless told otherwise. */
+function written(create: Record<string, unknown> = {}) {
+  const { root, cleanup } = tempRepo();
+  const now = new Date('2026-12-01T01:00:00Z'), actor = 'claude-code@laptop';
+  const CTX = { what: 'a', why: 'b', do: 'c', rec: 'd', after: 'e' };
+  const id = createTask(root, { goal: 'beta', title: 'Linked', ...create }, 'user').id;
+  return {
+    root, id, cleanup,
+    edit: (patch: Record<string, string>) => updateTask(root, id, patch, actor, { now, context: CTX }),
+    finish: (patch: Record<string, string> = {}) => updateTask(root, id, { status: 'review', result: 'see logs/run.log', ...patch }, actor, { now, context: CTX, action: 'finish' }),
+    evidence: (sha = A) => writeEvidence(root, id, { ci_sha: sha, checks: [{ name: 'unit', status: 'fail' }] }, actor, { now }),
+    review: (n: number, sha = A, more: Record<string, unknown> = { verdict: 'open', open: 1 }) => appendReviewRun(root, id, parseReviewRun(pass(n, sha, more)), 'codex@laptop', now),
+    read: () => {
+      const t = readTask(root, id), f = readCardFacts(root, id);
+      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, id), evidence: f.evidence, reviewRuns: f.reviewRuns, decisions: VERIFIED() };
+      const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: SOLO });
+      return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base) };
+    },
+  };
+}
+const PR = (n: number) => ({ pr: `https://github.com/acme/app/pull/${n}`, pr_summary: `PR ${n}` });
+const BOTH = ['review_open', 'evidence_failed'];
+
+test('real writes: the first PR linked by an edit or a finish keeps the review and the evidence recorded before it', () => {
+  for (const how of ['edit', 'finish'] as const) for (const finishedFirst of [true, false]) {
+    const c = written();
+    try {
+      if (finishedFirst) c.finish(); // a result, no PR yet
+      c.review(1); c.evidence();
+      if (!finishedFirst) c.finish(); // finishing without a PR links none, so what follows is still the first one
+      c[how]({ ...PR(1), summary: 'Opened the PR.' });
+      const x = c.read();
+      assert.deepEqual([x.blockers, x.next], [BOTH, 'fix_findings'], `${how} ${finishedFirst}`);
+      assert.equal(x.summary.coverage.review.status, 'current');
+      // the same PR by another address, or sent again, is no replacement
+      c.edit({ pr: `${PR(1).pr}/files` }); c.finish(PR(1));
+      assert.deepEqual(c.read().blockers, BOTH);
+    } finally { c.cleanup(); }
+  }
+});
+
+test('real writes: a PR replaced by any write leaves the old one\'s review and evidence behind, and a later clean review never brings them back', () => {
+  for (const how of ['edit', 'finish'] as const) for (const reviewed of ['before any PR', 'on the first PR'] as const) for (const tested of ['before any PR', 'on the first PR'] as const) {
+    const c = written(), name = `${how}, reviewed ${reviewed}, tested ${tested}`;
+    try {
+      if (reviewed === 'before any PR') c.review(1);
+      if (tested === 'before any PR') c.evidence();
+      c.finish(PR(1));
+      if (reviewed !== 'before any PR') c.review(1);
+      if (tested !== 'before any PR') c.evidence();
+      assert.deepEqual(c.read().blockers, BOTH, name);
+      c[how]({ ...PR(2), summary: 'Replaced the PR.' });
+      const moved = c.read();
+      assert.deepEqual([moved.blockers, moved.next], [[], 'review'], name);
+      assert.deepEqual([moved.summary.coverage.review.status, codes(moved.summary), moved.summary.coverage.commit.status], ['stale', ['review_pr'], 'absent'], name);
+      c.review(2, B, { verdict: 'clean', open: 0 });
+      const clean = c.read();
+      assert.deepEqual([clean.blockers, clean.next], [[], 'review'], name);
+      assert.equal(clean.summary.coverage.commit.current!.sha, B, 'not the old evidence\'s commit');
+      c.evidence(B); assert.deepEqual(c.read().blockers, ['evidence_failed'], 'the new PR\'s own failure counts');
+    } finally { c.cleanup(); }
+  }
+});
+
+test('real writes: a PR given at creation, one unlinked first, and a log that forgot the swap', () => {
+  const c = written({ ...PR(1), pr_summary: 'PR 1' });
+  try {
+    c.finish(); c.review(1); c.evidence();
+    c.edit({ pr: '', pr_summary: '' }); assert.deepEqual(c.read().blockers, [], 'unlinked');
+    c.edit(PR(1)); assert.deepEqual(c.read().blockers, BOTH, 'the same PR linked again');
+    c.edit({ pr: '', pr_summary: '' }); c.review(2); c.evidence(); // work between two PRs goes with the next one
+    c.edit(PR(2)); assert.deepEqual(c.read().blockers, BOTH);
+    c.edit(PR(3)); assert.deepEqual(c.read().blockers, []);
+    for (let i = 0; i < MAX_ACTIVITY; i++) updateTask(c.root, c.id, { now: `step ${i}` }, 'claude-code@laptop');
+    assert.ok(!readActivity(c.root, c.id).some((a) => /\bpr\b/.test(a.note ?? '')));
+    assert.deepEqual(c.read().blockers, []);
+  } finally { c.cleanup(); }
+});
+
+test('real writes: records from before the board counted PR swaps still belong to the PR they were made on', () => {
+  const strip = (r: any) => { delete r.card_pr; delete r.pr_replaced; delete r.card_version; delete r.activity_count; return r; };
+  const c = written();
+  try {
+    c.finish(PR(1)); c.review(1); c.evidence();
+    const ev = path.join(c.root, 'data/evidence', ...c.id.split('.')) + '.json', rr = path.join(c.root, 'data/review-runs', ...c.id.split('.')) + '.jsonl';
+    for (const f of [ev, rr]) fs.writeFileSync(f, JSON.stringify(strip(JSON.parse(fs.readFileSync(f, 'utf8')))) + '\n');
+    assert.deepEqual(c.read().blockers, BOTH);
+    c.finish(PR(2)); assert.deepEqual(c.read().blockers, []);
+    c.review(2, B, { verdict: 'clean', open: 0 }); assert.deepEqual(c.read().blockers, []);
+  } finally { c.cleanup(); }
+  // nothing but the log to go by: the first row that can have linked a PR replaces none
+  const first = world({ task: card({ status: 'review', pr: PR(1).pr }), log: [row('09:00:00', 'alex', 'create', { to: 'todo' }), row('10:00:00', 'claude--alex', 'edit', { note: 'pr, pr_summary, summary' })], evidence: failing(A, '09:50:00') });
+  for (const more of [{}, { card_pr: '' }]) assert.deepEqual(delta({ ...first, reviewRuns: [review(1, A, '09:40:00', { verdict: 'open', open: 1, ...more })] }).blockers.map((b) => b.kind), BOTH);
+});
+
+test('the PR a record was made on stays on the board: clients cannot set the swap count, and evidence replies leave the link out', () => {
+  const c = written();
+  try {
+    c.finish(PR(1));
+    assert.throws(() => c.edit({ pr_replaced: '9' }), /not editable/);
+    assert.throws(() => parseReviewRun(pass(1, A, { pr_replaced: 0 })), /unknown field/);
+    for (const e of [c.evidence(), readEvidence(c.root, c.id)]) assert.doesNotMatch(JSON.stringify(e), /pull|pr_replaced|card_pr/);
+    c.finish(PR(2));
+    assert.doesNotMatch(JSON.stringify([readActivity(c.root, c.id), c.read()]), /pull\/1/, 'the old link is told nowhere');
+  } finally { c.cleanup(); }
 });
 
 test('activity folding: HUMAN-STEP notes in English and Korean stay visible as human requests', () => {

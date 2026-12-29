@@ -9,12 +9,13 @@
 // every actor that ever claimed the card with theirs (builders, builder_families, from the claim history), and the
 // machine whose token sent it (reviewer_machine; '' = not a fleet machine token, i.e. the board's own Mac), and where the
 // card stood (card_version, activity_count; `ts` has whole seconds, too coarse to order a review and a write) and its PR
-// (card_pr: a review of a PR since replaced says nothing about the new one). Rows from before that lack those three. Declared
+// (card_pr, pr_replaced: a review of a PR since replaced says nothing about the new one). Older rows lack those. Declared
 // `reviewer` and `impl` are the reviewer's own words; `dask captain-merge` trusts only the board's fields.
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HttpError, commitFiles, readTask, withRepoLock } from './write.ts';
 import { readActivity } from './collab.ts';
+import { type PrStamp, prStamp } from './card-handoff.ts';
 import { TASK_ID_RE, isTaskId } from './schema.ts';
 import { isoNow } from './specs.ts';
 import { familyOf, readClaimHistory } from './spec-state.ts';
@@ -144,8 +145,8 @@ function readLines(root: string, id: string): { rows: ReviewRow[]; lines: string
 
 /** The card's version, activity rows and PR right now (under the repo lock). A card file that cannot be read is no reason to
  *  lose a review: its row then goes without, which readers take as unknown. */
-function cardPosition(root: string, id: string): { card_version?: number; activity_count?: number; card_pr?: string } {
-  try { const t = readTask(root, id); return { card_version: Number(t.version || 0), activity_count: readActivity(root, id).length, card_pr: t.pr ?? '' }; } catch { return {}; }
+function cardPosition(root: string, id: string): { card_version?: number; activity_count?: number } & Partial<PrStamp> {
+  try { const t = readTask(root, id); return { card_version: Number(t.version || 0), activity_count: readActivity(root, id).length, ...prStamp(t) }; } catch { return {}; }
 }
 
 const withoutAnswer = (r: ReviewRow) => { const { answer, ...rest } = r; return rest; };
