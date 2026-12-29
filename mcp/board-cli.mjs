@@ -115,6 +115,41 @@ function line(t) {
   return `${t.status.padEnd(15)} ${t.priority} ${t.id}${claim}  ${t.title}`;
 }
 
+/** A version for people: v0 is a version, null is one nobody recorded. */
+const ver = (v) => (v === null || v === undefined ? 'unknown' : `v${v}`);
+const when = (at) => (at ? `${String(at).slice(5, 16).replace('T', ' ')} ` : '');
+const covRef = (k, r) => (k === 'commit' ? `${r.sha.slice(0, 10)}` : k === 'review' ? `pass ${r.pass} ${r.verdict}` : `${r.choice}${r.id ? ` (${r.id})` : ''}${r.who ? ` by ${r.who}` : ''}`);
+
+/** work_summary as lines: one per evidence row, then why it is stale. */
+function summaryLines(w) {
+  const row = ([k, c]) => {
+    const ref = c.covered ?? c.current;
+    return `    ${k.padEnd(9)} ${c.status}${ref ? `  ${covRef(k, ref)}` : ''}${c.reason ? `  (${c.reason})` : ''}`;
+  };
+  const shown = new Set(Object.values(w.coverage).map((c) => c.reason));
+  return [
+    `Work summary: ${w.state}${w.present ? ` · covers ${ver(w.covered_version)}, card at ${ver(w.current_version)}` : ''}`,
+    ...(w.present ? [...w.text.split('\n').map((l) => `    ${l}`), `    by ${w.display_by || '?'}${w.at ? ` ${w.at.slice(0, 16).replace('T', ' ')}` : ''}`] : []),
+    ...Object.entries(w.coverage).map(row),
+    ...w.stale_reasons.filter((r) => !shown.has(r.detail)).map((r) => `    stale: ${r.detail}`),
+  ];
+}
+const changeLine = (c) => `    ${when(c.at)}${c.display_actor || '?'} ${c.kind === 'review' ? `review pass ${c.pass} ${c.verdict}${c.open ? ` (${c.open} open)` : ''}`
+  : c.kind === 'evidence' ? `evidence${c.head ? ` at ${c.head.slice(0, 10)}` : ''}${c.checks_failed ? `, ${c.checks_failed} failed` : ''}`
+    : c.kind === 'decision' && c.choice ? `decided ${c.choice}${c.id ? ` (${c.id})` : ''}${c.verified ? '' : ' (unverified)'}` : c.kind === 'message' ? `${c.action} #${c.seq}` : c.action}${c.from || c.to ? ` ${c.from || '·'} -> ${c.to || '·'}` : ''}${c.note ? ` — ${c.note}` : ''}`;
+
+/** handoff_delta as lines: since whom, what changed, what is in the way, who is next. */
+function deltaLines(d) {
+  const a = d.last_agent, since = d.changes_since_last_agent, own = d.last_agent_changes;
+  return [
+    `Handoff: ${a ? `last agent ${a.display_actor}, ${when(a.at)}(${a.action})` : 'no agent has worked on this yet'} · ${ver(d.from_version)} -> ${ver(d.to_version)}`,
+    ...(since.length ? [`  changed since:${d.changes_omitted ? ` (${d.changes_omitted} earlier not shown)` : ''}`, ...since.map(changeLine)] : own.length ? ['  nothing since; its last turn:', ...own.map(changeLine)] : []),
+    ...(d.blockers.length ? ['  blockers:', ...d.blockers.map((b) => `    ${b.detail}`)] : []),
+    ...(d.questions.length ? ['  open questions:', ...d.questions.map((q) => `    ${q.seq ? `#${q.seq} ` : ''}${q.display_from ? `${q.display_from}: ` : ''}${q.text}`)] : []),
+    `  next: ${d.next_responsible.display_actor || d.next_responsible.role} — ${d.next_responsible.reason}`,
+  ];
+}
+
 function printTask(t) {
   const out = [`${t.id}  (v${t.version ?? 0})`, `  ${t.title}`, `  status ${t.status} · owner ${t.owner} · lane ${t.lane} · ${t.kind} · ${t.priority}`];
   if (t.claimed_by) out.push(`  claimed by ${t.claimed_by} at ${t.claimed_at}`);
@@ -124,6 +159,8 @@ function printTask(t) {
   if (t.pr) out.push(`  PR ${t.pr}`);
   if (t.needs_user) out.push(`  needs you: ${t.needs_user}`);
   if (t.result) out.push(`  result: ${t.result.split('\n')[0]}`);
+  if (t.work_summary) out.push('', ...summaryLines(t.work_summary)); // only a single-card read carries these two
+  if (t.handoff_delta) out.push('', ...deltaLines(t.handoff_delta));
   if (t.body?.trim()) out.push('', t.body.trim());
   if (t.activity?.length) out.push('', 'Activity:', ...t.activity.slice(-10).map((a) => `  ${a.at.slice(5, 16).replace('T', ' ')} ${a.actor} ${a.action}${a.from || a.to ? ` ${a.from || '·'} -> ${a.to || '·'}` : ''}${a.note ? ` — ${a.note}` : ''}`));
   if (t.lessons?.length) out.push('', 'Lessons from earlier cards:', ...t.lessons.map((l) => `  ${l.status === 'confirmed' ? '✓' : '?'} ${l.text}${l.files?.length ? ` (${l.files.join(', ')})` : ''}`));

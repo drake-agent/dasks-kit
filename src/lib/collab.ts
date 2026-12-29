@@ -34,6 +34,21 @@ export function parseContext(body: string): (Context & { pr_summary?: string }) 
   return out;
 }
 
+const signedLine = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim() || '—';
+/** What a decision on the card is about, one `label: text` line each: the signed scope (decisions.ts decisionRequest) is
+ *  the card id, revision and status, then these. A line that reads differently later is a card nobody approved. */
+export function decisionLines(t: Pick<Task, 'title' | 'approvals' | 'pr' | 'pr_summary' | 'needs_user' | 'body'>): string[] {
+  const ctx = parseContext(t.body) ?? {};
+  return [
+    `title: ${signedLine(t.title)}`,
+    `asks: approve, reject or retry${t.approvals && t.approvals !== 'none' ? ` (${t.approvals})` : ''}`,
+    `pr: ${signedLine(t.pr)}`,
+    `summary: ${signedLine(t.pr_summary)}`,
+    `needs: ${signedLine(t.needs_user)}`,
+    ...CONTEXT_FIELDS.map((k) => `${CONTEXT_LABEL[k]}: ${signedLine(ctx[k])}`),
+  ];
+}
+
 /** Pick context fields out of a request body. Throws a message for non-string values. */
 export function pickContext(input: Record<string, unknown>): Context | undefined {
   let found = false;

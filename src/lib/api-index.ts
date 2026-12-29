@@ -3,7 +3,7 @@
 export const API_ROUTES: readonly (readonly [string, string, string])[] = [
   ['GET', '/api/board', 'the whole board: north star, goals, tasks, links, roll-up, milestones, stuck report'],
   ['GET', '/api/tasks', 'tasks; ?status=open|all, goal, milestone, lane, kind, owner, project, fields=slim, limit, cursor'],
-  ['GET', '/api/tasks/<id>', 'one task with its activity, handoff, lessons; ?log=N'],
+  ['GET', '/api/tasks/<id>', 'one task with its activity, handoff (work_summary, handoff_delta), lessons; ?log=N'],
   ['GET', '/api/tasks/<id>/spec', 'the card spec; ?version=N'],
   ['GET', '/api/tasks/<id>/messages', 'card messages; /messages/wait long-polls'],
   ['GET', '/api/tasks/<id>/items', 'check items; ?history=1'],

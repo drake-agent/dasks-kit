@@ -24,8 +24,9 @@ import { holderSeenAt } from './lease.ts';
 import { applyStage } from './stage.ts';
 import { claimHeldByAlarm } from './alarm-store.ts';
 import { assertRunCurrent } from './run-fence.ts';
-import { cardPr } from './pr-status.ts';
+import { cardPr, samePr } from './pr-status.ts';
 import { cleanProfileInput } from './profile.ts';
+import { summaryAnchorFile } from './card-handoff.ts';
 import { gateCard, versionRows, versionStatus, versionTarget, type VersionStatus } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor, isTeamMode } from './team.ts';
@@ -97,7 +98,8 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // Clearing a list the card does not have changes nothing (no version bump).
     for (const k of TOUCHES_FIELDS) if (fields[k] === '' && !(cur as any)[k]) delete fields[k];
     // A new PR link drops the old PR's file list: it described another head.
-    if (fields.pr !== undefined && fields.pr !== (cur.pr ?? '') && fields.touches_actual === undefined && (cur.touches_actual || cur.touches_sha)) { fields.touches_actual = ''; fields.touches_sha = ''; }
+    const otherPr = fields.pr !== undefined && !samePr(fields.pr, cur.pr);
+    if (otherPr && fields.touches_actual === undefined && (cur.touches_actual || cur.touches_sha)) { fields.touches_actual = ''; fields.touches_sha = ''; }
     const next: Task = { ...cur, ...fields } as Task;
     const holder = holderOf(cur);
     // A claim lease: a claimed task with no update for staleHours (default 6) is up for grabs without force — its
@@ -164,6 +166,11 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     for (const [k, v] of Object.entries(opts.specFields ?? {})) {
       (next as any)[k] = v;
       (next as any).__present = v === undefined ? (next as any).__present.filter((x: string) => x !== k) : [...new Set([...(next as any).__present, k])];
+    }
+    // Reviews and evidence so far were for the PR this write drops (src/lib/card-handoff.ts). A first PR drops none.
+    if (otherPr && cur.pr?.trim()) {
+      next.pr_replaced = String(Number(cur.pr_replaced || 0) + 1);
+      (next as any).__present = [...new Set([...(next as any).__present, 'pr_replaced'])];
     }
     // The handoff summary carries who wrote it and when; only the server sets these. Same text again keeps the stamp.
     if (fields.summary !== undefined && fields.summary !== (cur.summary || '')) {
@@ -261,9 +268,13 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     const serialized = serializeTask(next);
     const prepared = taskFromParsed(parseFrontmatter(serialized), cur.file, Buffer.byteLength(serialized));
     const extraFiles = typeof opts.extraFiles === 'function' ? opts.extraFiles(prepared) : opts.extraFiles ?? [];
+    const activity = beatOnly ? '' : activityContent(root, id, entry);
+    // A write that carries the handoff summary also records what the card stood on then (src/lib/card-handoff.ts).
+    const anchor = fields.summary !== undefined && (next.summary || cur.summary) ? summaryAnchorFile(root, next, activity, actor, entry.at, opts.decisionSnapshot) : null;
     commitFiles(root, [
       { rel: cur.file, content: serialized },
-      ...(beatOnly ? [] : [{ rel: activityRelPath(id), content: activityContent(root, id, entry) }]),
+      ...(beatOnly ? [] : [{ rel: activityRelPath(id), content: activity }]),
+      ...(anchor ? [anchor] : []),
       ...(archive ? [archive] : []),
       ...(claimHistory ? [claimHistory] : []),
       ...extraFiles,

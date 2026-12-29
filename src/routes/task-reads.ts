@@ -3,24 +3,56 @@ import { jobOutcomes } from '../lib/job-outcome.ts';
 import http from 'node:http';
 import { digestText } from '../lib/digest.ts';
 import { closeIds } from '../lib/task-reads.ts';
-import { readActivity } from '../lib/collab.ts';
+import { type Activity, readActivity } from '../lib/collab.ts';
+import { buildHandoffDelta, buildWorkSummary, dependencies, HIDDEN_ROW, readAnchor, readCardFacts } from '../lib/card-handoff.ts';
 import { cardAlarms } from '../lib/alarms.ts'; // card alarms (docs/cards.md "Alarms")
-import { isTaskId } from '../lib/schema.ts';
+import { goalOf, isClosedStatus, isTaskId, type Task } from '../lib/schema.ts';
 import { assertProject, readView, readViewActivity, viewSummaries } from '../lib/views.ts';
 import { filterMessages, parseFilter, parseTimeout, participants, readMessages, touch, waitMessages } from '../lib/messages.ts'; // card messages (informational; no gate reads them)
 import { DEFAULT_RELEVANT, LESSON_STATUSES, lessonFiles, MAX_TASK_FILES, lessonSummaries, readLessons, relevantLessons } from '../lib/lessons.ts';
 import { ideaSummaries, IDEA_STATUSES, readIdeaActivity, readIdeas } from '../lib/ideas.ts';
 import { parseVersionParam, readSpec } from '../lib/specs.ts';
 import { readReviewRuns } from '../lib/review-runs.ts';
-import { itemsProgress } from '../lib/items.ts';
+import { itemsProgress, itemsView } from '../lib/items.ts';
 import {
   ROOT, tokenIdOf, tokenExpiresMs, headOf, board, version, BOOT, clients, liveWindows, MAX_LISTENERS, MAX_TOKEN_LISTENERS,
   MAX_LISTENERS_PER_TOKEN, MAX_TIMEOUT_MS, type SseEntry, type WaitHandle, type MsgWaitEntry, waitHandles, sseEntryByRes,
   tokenSseMap, tokenWaitMap, tokenMsgWaitMap, tokenLastHeard, tokenOpenCount, totalTokenListeners, markTokenHeard,
-  waitTasksPayload, teamListenerAlive, lessonsForTask, publicTask, asksDoc, asksMarkdown,
+  waitTasksPayload, teamListenerAlive, lessonsForTask, liveAsk, publicTask, asksDoc, asksMarkdown,
 } from './runtime.ts';
 import { send, SECURITY_HEADERS, safeDecode } from './http.ts';
+import { humanDecisions } from './human-decisions.ts';
 import { rawActor, AUTH_ERROR, tokenProjectScope, tokenCardScope } from './access.ts';
+
+/** May this token read that card? Asked before the board is: a scoped token must not learn even whether a card outside its
+ *  scope exists. */
+function mayRead(req: http.IncomingMessage, id: string): boolean {
+  const project = tokenProjectScope.get(req), only = tokenCardScope.get(req);
+  return (!project || goalOf(id) === project) && (!only || id === only);
+}
+/** The card's activity log as this caller may see it. An `unblocked` row says that every dependency is done and which one
+ *  was last, so it is hidden when any of them is outside the token's scope. */
+function visibleActivity(req: http.IncomingMessage, t: Task): Activity[] {
+  const blind = dependencies(t).some((id) => !mayRead(req, id));
+  const hidden = (a: Activity) => a.action === 'unblocked' && (blind || (String(a.note ?? '').match(/[a-z0-9]+\.t-[a-z0-9-]+/g) ?? []).some((id) => !mayRead(req, id)));
+  return readActivity(ROOT, t.id).map((a) => (hidden(a) ? HIDDEN_ROW : a));
+}
+/** What the next one on the card needs (src/lib/card-handoff.ts): the summary against its evidence, and the delta since
+ *  the last agent. `t` carries the spec fields as committed. Messages are read here and passed in as information only. */
+function cardHandoff(req: http.IncomingMessage, t: Task, activity: Activity[], lastOutcome: ReturnType<typeof taskOutcomes>[number] | null) {
+  const { evidence, reviewRuns } = readCardFacts(ROOT, t.id);
+  const base = { task: t, anchor: readAnchor(ROOT, t), activity, evidence, reviewRuns, decisions: humanDecisions(t.id) };
+  return {
+    work_summary: buildWorkSummary(base),
+    handoff_delta: buildHandoffDelta({ ...base, messages: readMessages(ROOT, t.id), ask: liveAsk(t), lastOutcome,
+      items: (() => { try { return itemsView(ROOT, t.id).items; } catch { return []; } })(), // an unreadable store: the items route says so
+      card: (id) => {
+        if (!mayRead(req, id)) return { restricted: true };
+        const d = board.tasks.find((x) => x.id === id);
+        return d ? { closed: isClosedStatus(d.status), cancelled: d.status === 'cancelled', status: d.status, title: d.title } : null;
+      } }),
+  };
+}
 
 let digestCache: { key: string; text: string } | null = null;
 export async function taskReads(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
@@ -148,11 +180,13 @@ export async function taskReads(req: http.IncomingMessage, res: http.ServerRespo
     // ?log=N: only the newest N activity entries (agents read the summary plus these; MCP get_task asks for 8).
     const logQ = url.searchParams.get('log');
     if (logQ !== null && !/^\d{1,2}$/.test(logQ)) return send(res, 400, { error: 'log must be 0..50' });
-    const all = readActivity(ROOT, id);
+    const log = visibleActivity(req, t), all = log.filter((a) => a !== HIDDEN_ROW);
     const n = logQ === null ? 50 : Math.min(Number(logQ), 50);
     const activity = n ? all.slice(-n) : [];
     const items_progress = itemsProgress(ROOT, id); // only when the card has items
-    return send(res, 200, { ...publicTask(t), activity, activity_total: all.length, activity_omitted: all.length - activity.length, outcomes: taskOutcomes(ROOT, id), routes: taskOutcomes(ROOT, id).flatMap((o) => o.route ? [o.route] : []), handoff, lessons: lessonsForTask(t.goal, handoff), ...(items_progress ? { items_progress } : {}), alarms: (() => { try { return cardAlarms(ROOT, id); } catch { return []; } })() });
+    const card = publicTask(t), outcomes = taskOutcomes(ROOT, id);
+    return send(res, 200, { ...card, ...cardHandoff(req, { ...t, spec_state: card.spec_state, blocked_by: card.blocked_by, block_note: card.block_note }, log, outcomes.at(-1) ?? null),
+      activity, activity_total: all.length, activity_omitted: all.length - activity.length, outcomes, routes: outcomes.flatMap((o) => o.route ? [o.route] : []), handoff, lessons: lessonsForTask(t.goal, handoff), ...(items_progress ? { items_progress } : {}), alarms: (() => { try { return cardAlarms(ROOT, id); } catch { return []; } })() });
   }
   const jo = /^\/api\/jobs\/([^/]+)\/outcomes$/.exec(p);
   if (jo) return send(res, 200, jobOutcomes(ROOT, safeDecode(jo[1])));

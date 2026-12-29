@@ -108,7 +108,7 @@ export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goal
   for (const k of ['created', 'updated'] as const) if (!isValidTimestamp(t[k] ?? '')) e.push(`bad ${k} "${t[k]}"`);
   if (t.started_at && !isValidTimestamp(t.started_at)) e.push(`bad started_at "${t.started_at}"`);
   if (t.lane === 'failed-terminal' && t.status !== 'blocked-on-user') e.push('failed-terminal requires blocked-on-user');
-  for (const k of ['attempt', 'reset_epoch'] as const) if (t[k] && !DIGITS_RE.test(t[k])) e.push(`bad ${k} "${t[k]}"`);
+  for (const k of ['attempt', 'reset_epoch', 'pr_replaced'] as const) if (t[k] && !DIGITS_RE.test(t[k])) e.push(`bad ${k} "${t[k]}"`);
   if (t.run_id && (!UUID_RE.test(t.run_id) || !t.attempt || Number(t.attempt) < 1)) e.push('run_id requires a server id and positive attempt');
   if (t.version && !DIGITS_RE.test(t.version)) e.push(`bad version "${t.version}"`);
   if (t.claimed_at && !isValidTimestamp(t.claimed_at)) e.push(`bad claimed_at "${t.claimed_at}"`);

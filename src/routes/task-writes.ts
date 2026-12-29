@@ -41,6 +41,7 @@ import {
 } from './runtime.ts';
 import { send, safeDecode } from './http.ts';
 import { fleet, lease, chat, releasePr, backup, backupNow, alarmCtx, slackBridge } from './services.ts';
+import { humanDecisions } from './human-decisions.ts';
 import {
   setWarningHeader, writeOpts, bool, whoOf, assertCardLeaseAllowsWrite, requireBoardHuman, rawActor, tokenActor,
   tokenStore, AUTH_STATUS, AUTH_ERROR, remoteReq, tokenMachine, noteTokenUse, taskOrThrow, unparkWrite, askRuleWrite,
@@ -378,6 +379,7 @@ export async function taskWrites(req: http.IncomingMessage, res: http.ServerResp
     }
     // The handoff summary (≤5 lines) rides along with a finish or a release: the next agent reads it first.
     if (summary !== undefined) fields.summary = summary;
+    opts.decisionSnapshot = () => humanDecisions(id);
     opts.appendNote = note;
     if (isHumanActor(actor) && !TEAM_MODE) opts.statusGate = needsReceipt;
     opts.specGate = specIndexGuard(res); // updateTask calls it under the lock, after the task is read (claims only)
@@ -426,6 +428,7 @@ export async function taskWrites(req: http.IncomingMessage, res: http.ServerResp
     const { if_status, body: newBody, note, append_block, housekeeping, reopen, job_end, push, sweep, fields } = parseTaskPatch(rest);
     // status → doing takes the card like a claim: updateTask runs the same spec-index guard under the lock.
     opts.specGate = specIndexGuard(res);
+    opts.decisionSnapshot = () => humanDecisions(id);
     // job_end (a runner's finish): the run's outcome is the one status change of a job end. If it is already
     // recorded the close keeps the status; otherwise this write moves the card and leaves a marker so a late outcome
     // for the same run does not move it again.

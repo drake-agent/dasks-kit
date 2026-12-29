@@ -131,7 +131,7 @@ const TOOLS = [
   },
   {
     name: 'get_task',
-    description: `Get one task with its handoff summary (summary, summary_by, summary_at: read it first), now, body (context, done criteria, notes), version, claim, the last ${GET_TASK_LOG} activity entries (activity_omitted = how many older ones were left out; pass log for more) and lessons: what earlier cards on this project learned (closest to the Handoff files first). Read them before you start.`,
+    description: `Get one task: handoff summary (read it first), work_summary (does it still hold: commit, review, decision), handoff_delta (changes since the last agent, blockers, questions, who is next; null version = unknown), now, body, version, claim, the last ${GET_TASK_LOG} activity entries (activity_omitted = older ones; log for more) and lessons from earlier cards here. Read before you start.`,
     inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'task id, e.g. demo.t-hello' }, log: { type: 'integer', minimum: 0, maximum: 50, description: `newest activity entries to return (default ${GET_TASK_LOG}, max 50)` } }, required: ['id'], additionalProperties: false },
     annotations: { readOnlyHint: true },
     run: (a) => board.task(a.id, { log: a.log ?? GET_TASK_LOG }),

@@ -14,6 +14,7 @@ import { normTouchesValue, SHA_RE } from './touches-actual.ts';
 import { launchGateOf } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
+import { type HumanDecisions } from './card-handoff.ts';
 import { HttpError } from './write-commit.ts';
 
 // ---------- tasks ----------
@@ -92,6 +93,9 @@ export interface UpdateOpts {
   beat?: boolean;
   /** Was this PR seen merged (the PR status cache)? On a move to done the card stage becomes merged (lib/stage.ts). */
   prMerged?: (pr: string) => boolean;
+  /** The card's human decisions, checked against the signed ledgers; read only when the write carries a summary, for its
+   *  anchor (lib/card-handoff.ts). The server passes it; without it the answered asks stand in, unverified. */
+  decisionSnapshot?: () => HumanDecisions;
 }
 
 /** Milestone -> goal and the known goal ids, read from disk (callers hold the repo lock). */
