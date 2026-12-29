@@ -4,7 +4,8 @@ Board and token: $DASKS_URL / $DASKS_TOKEN, else ~/.dasks/client.json (written b
 board body while a card has no spec yet. Needs only python3 (and git + gh for begin/submit).
   dask ready [--app A] [--all]            launchable cards: open, unclaimed, deps done; spec ready (--all: every todo card); your pushes, then bug fixes, first
   dask card <card>                        print the card spec (board spec, else the board body)
-  dask status <card>                      board status, claim, PR, spec state, now line, handoff summary
+  dask status <card>                      board status, claim, PR, spec state, now line, handoff summary and what it is still based
+                                          on, what changed since the last agent, blockers, who is next
   dask start <card> [--tool T] [--no-copy]   paste-ready prompt for an agent session (also copied to the clipboard)
   dask claim <card> [--tool T] [--force]  card -> doing, lock "claim: #human-<tool>-<stamp> open"
   dask begin <card> [--tool T] [--worktree] [--force] [--no-copy]   claim + branch human/<card> from the default branch
@@ -291,6 +292,59 @@ def cmd_status(a):
     if t.get("now"): print("  now: " + one_line(t["now"], 120))
     if t.get("summary"): print("  handoff:\n" + "\n".join("    " + l for l in t["summary"].splitlines()))
     if t.get("needs_user"): print("  needs you: " + one_line(t["needs_user"], 300))
+    for l in handoff_lines(t): print("  " + l)
+
+def ver(v): return "unknown" if v is None else "v%s" % v  # v0 is a version; None is one nobody recorded
+
+def cov_ref(kind, r):
+    """One piece of evidence in a few words: a short commit, a review pass, a decision."""
+    if kind == "commit": return str(r.get("sha") or "?")[:10]
+    head = " at " + r["head"][:10] if r.get("head") else ""
+    if kind == "review": return "pass %s %s%s%s" % (r.get("pass"), r.get("verdict") or "?", " (%s open)" % r["open"] if r.get("open") else "", head)
+    return "%s%s%s%s" % (r.get("choice"), " (%s)" % r["id"] if r.get("id") else "", " by " + r["who"] if r.get("who") else "", " at " + ver(r["revision"]) if r.get("revision") is not None else "")
+
+def cov_line(kind, c):
+    """What the summary covers and, when that moved on, what the card has now; None when the card has none."""
+    was, now = c.get("covered"), c.get("current")
+    a, b = cov_ref(kind, was) if was else "", cov_ref(kind, now) if now else ""
+    ref = "%s, now %s" % (a or "none", b or "none") if c.get("status") == "stale" and a != b else a or b
+    why = c.get("reason") if c.get("status") in ("unlinked", "unverified") else ""  # a stale one says why in its stale: line
+    return "  %s: %s" % (kind, " — ".join(x for x in (ref, one_line(why, 200)) if x)) if ref or why else None
+
+def change_line(c):
+    """One change: when, who, what."""
+    k = c.get("kind")
+    if k == "review": what = "review " + cov_ref("review", c)
+    elif k == "evidence": what = "evidence%s%s" % (" at " + c["head"][:10] if c.get("head") else "", ", %s failed" % c["checks_failed"] if c.get("checks_failed") else "")
+    elif k == "decision" and c.get("choice"): what = "decided %s%s%s" % (c["choice"], " (%s)" % c["id"] if c.get("id") else "", "" if c.get("verified") else " (unverified)")
+    elif k == "message": what = "%s #%s" % (c.get("action"), c.get("seq"))
+    else: what = c.get("action") or "?"
+    move = " %s -> %s" % (c.get("from") or "·", c.get("to") or "·") if c.get("from") or c.get("to") else ""
+    return "    %s %s %s%s%s" % (str(c.get("at") or "")[5:16].replace("T", " "), c.get("display_actor") or "?", what, move, " — " + one_line(c["note"], 160) if c.get("note") else "")
+
+def handoff_lines(t):
+    """The card's work_summary and handoff_delta in a few lines; [] from a board that does not send them yet."""
+    out, w, d = [], t.get("work_summary"), t.get("handoff_delta")
+    if isinstance(w, dict):
+        cov = w.get("coverage") or {}
+        out.append("summary: %s%s · %s" % (w.get("state"), " (covers %s, card at %s)" % (ver(w.get("covered_version")), ver(w.get("current_version"))) if w.get("present") else "",
+                                           ", ".join("%s %s" % (k, (cov.get(k) or {}).get("status", "?")) for k in ("commit", "review", "decision"))))
+        out += [l for l in (cov_line(k, cov.get(k) or {}) for k in ("commit", "review", "decision")) if l]
+        out += ["  stale: " + one_line(r.get("detail"), 200) for r in w.get("stale_reasons") or []]
+    if isinstance(d, dict):
+        a, since = d.get("last_agent"), d.get("changes_since_last_agent") or []
+        omitted = int(d.get("changes_omitted") or 0)
+        n = len(since) + omitted
+        out.append("last agent: %s · %s -> %s · %d change%s since" % (a.get("display_actor") if a else "none yet", ver(d.get("from_version")), ver(d.get("to_version")), n, "" if n == 1 else "s"))
+        if omitted: out.append("    ... +%d older" % omitted)
+        out += [change_line(c) for c in since]
+        own = d.get("last_agent_changes") or []
+        if not n and own: out += ["  its last turn:"] + [change_line(c) for c in own]
+        out += ["  blocked: " + one_line(b.get("detail"), 200) for b in d.get("blockers") or []]
+        out += ["  question: " + one_line("%s%s" % (q["display_from"] + ": " if q.get("display_from") else "", q.get("text")), 200) for q in d.get("questions") or []]
+        nx = d.get("next_responsible") or {}
+        out.append("next: %s — %s" % (nx.get("display_actor") or nx.get("role") or "?", nx.get("reason") or ""))
+    return out
 
 def cmd_ready(app, show_all):
     r = api("GET", "/api/ready" + ("?all=1" if show_all else "") + (("&" if show_all else "?") + "goal=" + urllib.parse.quote(app, safe=",") if app else "")) or {}

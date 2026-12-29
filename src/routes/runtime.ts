@@ -16,7 +16,7 @@ import {
   type Authenticator, LoginLimiter, loadKey, PassphraseAuth, passphraseFile, secretsDir, Sessions, sessionTtlMs,
   UNSAFE_OWN_PASSPHRASE,
 } from '../lib/auth.ts';
-import { type Decision, decisionRequest, ledgerPath, verifiedEntries, WITNESS_REL } from '../lib/decisions.ts';
+import { type Decision, decisionRequest, ledgerPath, verifiedEntries, WITNESS_REL, witnessProblem } from '../lib/decisions.ts';
 import { isMember, isTeamMode } from '../lib/team.ts';
 import { checkTeamToken, isTeamTokenLive, revokeTeamToken, type TeamTokenCheck } from '../lib/team-tokens.ts';
 import { approvalsLedgerPath } from '../lib/team-approvals.ts';
@@ -588,20 +588,21 @@ export function asksMarkdown(d: ReturnType<typeof asksDoc>): string {
 
 // ---------- verified ledger (merge OK reads, decisions) ----------
 /** The ledger's entries when it verifies (chain, HMACs, head, git witness), else null. No ledger file = no decisions yet,
- *  without touching the key (a board that only serves agents never creates key files). Recomputed when the ledger, its
+ *  without touching the key (a board that only serves agents never creates key files), unless the git witness vouches for
+ *  some: then the ledger was deleted. Recomputed when the ledger, its
  *  head or the witness file changes, and at least once a minute. */
 let verifiedCache: { key: string; entries: Decision[] | null } | null = null;
 export function verifiedLedger(fresh = false): Decision[] | null {
-  if (!fs.existsSync(LEDGER)) return []; // not-board: the gitignored ledger
   const k = [statKey(LEDGER), statKey(ledgerHead()), statKey(path.join(ROOT, WITNESS_REL)), Math.floor(Date.now() / 60_000)].join('|');
   if (fresh || verifiedCache?.key !== k) {
-    const key = humanSecrets()?.ledgerKey;
-    verifiedCache = { key: k, entries: key ? verifiedEntries(ROOT, LEDGER, key, ledgerHead()) : null };
+    const none = !fs.existsSync(LEDGER); // not-board: the gitignored ledger
+    const key = none ? null : humanSecrets()?.ledgerKey;
+    verifiedCache = { key: k, entries: none ? (witnessProblem(ROOT, LEDGER) ? null : []) : key ? verifiedEntries(ROOT, LEDGER, key, ledgerHead()) : null };
   }
   return verifiedCache.entries;
 }
 
-const statKey = (f: string) => { try { const s = boardFiles.statSync(f); return `${s.mtimeMs}:${s.size}`; } catch { return 'none'; } };
+export const statKey = (f: string) => { try { const s = boardFiles.statSync(f); return `${s.mtimeMs}:${s.size}`; } catch { return 'none'; } };
 export const ledgerHead = () => path.join(secretsDir(), 'ledger.head');
 
 export let stopping = false;

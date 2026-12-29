@@ -617,11 +617,42 @@ dialog.login .login-err { color: var(--ds-color-status-danger); }
 
 /* Activity: status moves as two pills; repeated notes folded */
 .act-move { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.act-fold > details > summary { cursor: pointer; list-style: none; }
+.act-fold > details > summary { position: relative; padding-right: 20px; cursor: pointer; list-style: none; }
 .act-fold > details > summary::-webkit-details-marker { display: none; }
-.act-fold > details > summary::after { content: ""; display: inline-block; width: 12px; height: 12px; margin-left: 4px; vertical-align: -1px; background: var(--faint); -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E"); }
-.act-fold > details[open] > summary::after { content: " ⌄"; }
+.act-fold > details > summary::after { content: ""; position: absolute; top: 4px; right: 0; width: 12px; height: 12px; transition: transform var(--ds-duration-fast, .15s); background: var(--faint); -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E"); }
+.act-fold > details[open] > summary::after { transform: rotate(90deg); }
 .act-fold .acts { margin: 4px 0 0 var(--ds-space-3); }
+/* Entries that never fold (people, questions, answers, decisions, blockers, failures): a thin edge in their tone */
+.acts li.act-sig { padding-left: var(--ds-space-2); border-left: 2px solid var(--sig, var(--line)); }
+.act-sig[data-sig="ask"], .act-sig[data-sig="blocker"] { --sig: var(--ds-color-status-warning); }
+.act-sig[data-sig="answer"], .act-sig[data-sig="decision"] { --sig: var(--ds-color-status-success); }
+.act-sig[data-sig="failure"] { --sig: var(--ds-color-status-danger); }
+.act-sig[data-sig="human"] { --sig: var(--ds-color-status-info); }
+
+/* Handoff (card panel): the summary against its evidence, and the changes since the last agent */
+.ho-by, .ho-why { font-size: var(--ds-type-caption-size); color: var(--muted); overflow-wrap: anywhere; }
+.ho-by { margin: 4px 0 0; }
+.ho-why { flex-basis: 100%; }
+.ho-ver { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: var(--ds-weight-regular, 400); }
+.ho-cov { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px var(--ds-space-4); margin: var(--ds-space-2) 0 0; font-size: var(--ds-type-label-size); }
+.ho-row { display: contents; }
+.ho-row dt { color: var(--muted); }
+.ho-row dd { margin: 0; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; overflow-wrap: anywhere; }
+.ho-row code { font-family: var(--mono); font-size: var(--ds-type-caption-size); font-variant-numeric: tabular-nums; }
+.ho-row[data-status="absent"] dd { color: var(--faint); }
+.ho-delta h4 { margin: var(--ds-space-3) 0 4px; font-size: var(--ds-type-label-size); font-weight: var(--ds-weight-semibold); }
+.ho-list { list-style: none; margin: var(--ds-space-2) 0 0; padding: 0; display: grid; gap: 4px; font-size: var(--ds-type-label-size); }
+.ho-delta h4 + .ho-list { margin-top: 0; }
+.ho-list li { padding: 4px 0 4px var(--ds-space-2); border-left: 2px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+.ho-list[data-tone="warning"] li { border-left-color: var(--ds-color-status-warning); }
+.ho-list .ho-why { display: block; }
+.ho-more > summary { cursor: pointer; padding: 6px 0; font-size: var(--ds-type-label-size); color: var(--muted); transition: color var(--ds-duration-fast, .15s); }
+.ho-more > summary:hover { color: var(--text); }
+@media (max-width: 1023.98px) {
+  .act-fold > details > summary, .ho-more > summary { min-height: 44px; }
+  .ho-list a { display: inline-block; padding: 6px 0; }
+}
+@media (max-width: 480px) { .ho-cov { grid-template-columns: minmax(0, 1fr); gap: 2px; } .ho-row dd { margin-bottom: var(--ds-space-2); } }
 
 .pv-legend i { display: inline-block; width: 12px; height: 6px; border-radius: 2px; }
 .pv-box { overflow-x: auto; }

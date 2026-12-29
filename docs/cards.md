@@ -158,6 +158,40 @@ carries `stage_stall_min`, shown amber in the card panel with the holder's last 
 One line, at most 120 characters, saying what the agent on a card is doing right now (`dask now <card> "<line>"`).
 Moving the card to done clears it.
 
+## Handoff
+
+A card's `summary` (at most 5 lines) is what the last agent leaves for the next one. The write that carries it also stores
+what the card stood on at that moment, in `data/handoffs/<project>/t-<slug>.json`: the card version, the commit, the latest
+review pass and the latest human decision. A single-card read (`GET /api/tasks/<id>`, MCP `get_task`, `dasks show`,
+`dask status`, the card panel) compares that with the card now.
+
+`work_summary` says whether the summary still holds. Its `state` is `current`, `partial` (some evidence is missing or
+cannot be linked), `stale` or `missing`, and commit, review and decision each have a status:
+
+| Status | Meaning |
+|---|---|
+| `current` | the summary was written with this in view, and it still holds |
+| `stale` | something newer exists: another commit, a later review pass or decision, or a card that changed after its approval |
+| `absent` | the card has none |
+| `unlinked` | it exists, but nothing proves the summary was written after it (cards from before this was recorded) |
+| `unverified` | the decision ledger does not verify or was deleted, or an answer has no signed entry; it is never shown as an approval |
+
+A note, edit or status move after the summary makes it stale too; renames, translations, the now line and picking the card
+up do not. `covered_version` is `null` when it is unknown; `0` is a real version.
+
+`handoff_delta` says what changed since the last agent (or, right after a handoff, what that agent did), what blocks the
+card, which questions are unanswered, and who is next with the reason. A claim hands nothing off, so whoever worked on the
+card before it is still the last agent. Blockers are open dependencies, a blocked spec, the retry cap, open review findings,
+failed check items, a failed last run, and every failed CI check of the evidence bundle by name (`evidence_failed`). A
+decision carries its `id`, so two answers of one person at one version can be told apart. A card in review points back to
+the builder when findings are open, a check failed, or a human rejected/retried it, and otherwise waits for review (merge
+eligibility stays owned by the board's merge gates). A dependency your token may not read is `restricted`,
+whatever its state, and the `unblocked` entry that would tell it is done is left out of the activity too. Both are
+information only: no gate reads them.
+
+In the card panel, runs of routine agent steps (now lines, plain notes and edits, claims, renames) fold into one line that
+opens to every entry. Anything from a person, and every question, answer, decision, blocker and failure, keeps its own line.
+
 ## Lessons
 
 Agents propose lessons for the next card on a project (`dask lesson add`, MCP `add_lesson`); you confirm or retire them

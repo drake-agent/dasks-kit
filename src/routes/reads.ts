@@ -369,6 +369,7 @@ export async function readRoutes(req: http.IncomingMessage, res: http.ServerResp
       const teamExtra = TEAM_MODE ? {
         team_mode: true,
         owners: cfg.team.owners,
+        members: Object.keys(cfg.team.members), // handles only: never a login, name or chat id
         collisions: boardCollisions(ROOT, board.tasks, cfg.projects, board.goals),
       } : {};
       return JSON.stringify({ version: v0, now: now.toISOString(), ...rest, projects: projectsPayload, ...teamExtra, hands_off: handsOff, stuck: stuckReport(board, now, cfg.stuck, replaced) });
