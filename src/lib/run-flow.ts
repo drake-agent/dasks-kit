@@ -25,7 +25,7 @@ import { livePusher } from './live-push.ts';
 import { redact } from './redact.ts';
 import { alarmOf } from './alarm-park.ts';
 import { BoardError, type FlowEnv } from './flow-env.ts';
-import { fieldsOf, messageOf } from './unknown.ts';
+import { fieldsOf, messageOf, parseJson } from './unknown.ts';
 import { cardReply, claimReply, isJudged, isRefusal, isVersionConflict, readSpec, refusalOf, rowsIn, runOnCard, saysNone, showsReleased } from './board-replies.ts';
 import { samePr } from './pr-status.ts';
 import { editedSince, handBackFields, type HandBackFields, isWholeCard } from './hand-back-fields.ts';
@@ -335,7 +335,12 @@ export async function recordPrFiles(env: Pick<FlowEnv, 'api' | 'log'>, card: str
   if (!route) return;
   const head = () => {
     const v = spawnSync('gh', ['pr', 'view', pr, '--json', 'headRefOid,changedFiles'], { encoding: 'utf8', timeout: 60_000 });
-    try { const j = JSON.parse(v.stdout); return v.status === 0 ? { sha: String(j.headRefOid).toLowerCase(), count: Number(j.changedFiles) } : null; } catch { return null; }
+    if (v.status !== 0) return null;
+    try {
+      const { headRefOid, changedFiles } = fieldsOf(parseJson(v.stdout));
+      if (typeof headRefOid !== 'string' || typeof changedFiles !== 'number' || !Number.isSafeInteger(changedFiles) || changedFiles < 0) return null;
+      return { sha: headRefOid.toLowerCase(), count: changedFiles };
+    } catch { return null; }
   };
   const before = head();
   // A rename changes two paths: its new name and the one it had.
