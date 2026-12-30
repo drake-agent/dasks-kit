@@ -676,18 +676,22 @@ test('a write that changes the PR keeps no half of the file list of the old one'
 });
 
 test('one GitHub PR under any letter case or sub page is one PR; another number, repo or owner is not', () => {
-  const same = ['https://github.com/acme/app/pull/1', 'https://github.com/Acme/App/pull/1', 'https://github.com/ACME/app/pull/1/files', ' https://github.com/acme/APP/pull/1?w=1#x '];
+  const same = ['https://github.com/acme/app/pull/1', 'https://github.com/Acme/App/pull/1', 'https://github.com/ACME/app/pull/1/files', ' https://github.com/acme/APP/pull/1?w=1#x ', 'https://GITHUB.COM/Acme/App/pull/1/files', 'HttpS://GitHub.com/acme/app/pull/1'];
   for (const a of same) for (const b of same) assert.ok(samePr(a, b), `${a} ${b}`);
-  for (const other of [PR(2), PR(11), 'https://github.com/acme/app2/pull/1', 'https://github.com/other/app/pull/1', '', 'RESULT.md']) assert.ok(!samePr(same[1], other), other);
+  for (const other of [PR(2), PR(11), 'https://github.com/acme/app2/pull/1', 'https://github.com/other/app/pull/1', 'https://GITHUB.COM.example.com/acme/app/pull/1', 'https://gitlab.com/acme/app/pull/1', 'http://github.com/acme/app/pull/1', '', 'RESULT.md']) assert.ok(!samePr(same[1], other), other);
   assert.ok(!samePr('RESULT.md', 'result.md'), 'only GitHub ignores case');
-  assert.equal(cardPr(same[2]), PR(1));
+  for (const v of same) assert.equal(cardPr(v), PR(1), v);
+  assert.equal(cardPr('https://GITLAB.COM/acme/app/pull/1'), null);
 
   const b = board();
   try {
     b.finish(PR(1)); b.review(); b.evidence();
     updateTask(b.root, ID, { touches_actual: 'src/a.ts', touches_sha: A }, AGENT);
-    b.link('https://github.com/Acme/App/pull/1/files');
-    assert.deepEqual([b.read().blockers, readTask(b.root, ID).touches_sha], [BOTH, A], 'the same PR keeps its file list too');
+    for (const link of ['https://github.com/Acme/App/pull/1/files', 'https://GITHUB.COM/Acme/App/pull/1/files', 'HttpS://GitHub.com/acme/app/pull/1']) {
+      b.link(link);
+      const t = readTask(b.root, ID);
+      assert.deepEqual([b.read().blockers, t.touches_actual, t.touches_sha], [BOTH, 'src/a.ts', A], `${link}: the same PR keeps its file list too`);
+    }
     b.link('https://github.com/Acme/App/pull/2'); assert.deepEqual(b.read().blockers, []);
   } finally { b.cleanup(); }
 });
