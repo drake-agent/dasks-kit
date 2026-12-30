@@ -74,6 +74,8 @@ export function writeBenchBoard(n: number, now: Date, dir = fs.mkdtempSync(path.
   }
   const g = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { stdio: 'pipe' });
   g('init', '-q', '-b', 'main'); g('config', 'user.name', 'bench'); g('config', 'user.email', 'bench@example.invalid');
+  // A detached repack can race the explicit gc below or recreate .git/objects during fixture cleanup.
+  g('config', 'maintenance.auto', 'false');
   g('add', '-A'); g('commit', '-qm', 'bench board'); g('gc', '-q'); // packed: a local clone (the store import) then copies one pack
   return dir;
 }
