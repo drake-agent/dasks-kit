@@ -17,7 +17,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Depth 2: the UI guard compares a pull request with its base, the merge commit's first parent.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: UI guard
+        run: python3 -B scripts/ui-guard.py --base auto
       - uses: actions/setup-node@v4
         with:
           node-version: 22
