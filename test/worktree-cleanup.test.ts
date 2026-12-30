@@ -1021,3 +1021,76 @@ test('clones as build tools make them go with the worktree, with what a build le
     assert.deepEqual([note, kept(w), fs.existsSync(w.dir)], ['', [], false]);
   } finally { w.done(); }
 });
+
+// Real case: a developer merged a local topic branch, or handed a fix from one clone to another, inside vendor/. Git writes that
+// down as a fetch, or as a branch of a remote, though the commit never left the folder that is cleaned up.
+test('a commit that came from a repo in the same folder is not taken for one that is saved elsewhere', async () => {
+  const cases: Record<string, (w: IgnoredWorld, at: string) => string> = {
+    'pulled from its own branch': (_w, at) => { git(at, 'checkout', '-q', '-b', 'topic'); const sha = commitIn(at); git(at, 'checkout', '-q', '-'); git(at, 'pull', '-q', '--ff-only', '.', 'topic'); return sha; },
+    'pulled from a clone beside it that is gone': (w, at) => { const other = w.clone('vendor/other'); git(other, 'checkout', '-q', '-b', 'topic'); const sha = commitIn(other); git(at, 'pull', '-q', '--ff-only', other, 'topic'); fs.rmSync(other, { recursive: true }); return sha; },
+    'pushed to a mirror beside it': (w, at) => { const sha = commitIn(at); git(at, 'remote', 'add', 'near', w.clone('vendor/near.git', '--bare')); git(at, 'push', '-q', 'near', 'HEAD:topic'); return sha; },
+    'pushed there by the push address of its remote': (w, at) => { const sha = commitIn(at); git(at, 'remote', 'set-url', '--push', 'origin', w.clone('vendor/near.git', '--bare')); git(at, 'push', '-q', 'origin', 'HEAD:topic'); return sha; },
+  };
+  for (const [what, make] of Object.entries(cases)) for (const where of what.startsWith('pushed to') ? ['vendor/dep', 'sub'] : ['vendor/dep']) {
+    const w = withIgnored(), told = `${what}, in ${where}`;
+    try {
+      const sha = make(w, where === 'sub' ? w.sub : w.clone(where));
+      if (where === 'sub') { git(w.sub, 'checkout', '-q', '--detach'); git(w.dir, 'add', 'sub'); git(w.dir, 'commit', '-qm', 'pin'); }
+      const note = await w.clear();
+      assert.equal(kept(w).length, 1, `${told}: ${note}`);
+      assert.equal(git(path.join(kept(w)[0], where), 'cat-file', '-t', sha), 'commit', told);
+    } finally { w.done(); }
+  }
+});
+
+/** A clone at `at` whose git folder is at `meta` (`git clone --separate-git-dir`). */
+const cloneApart = (w: IgnoredWorld, at: string, meta: string) => { for (const p of [at, meta]) fs.mkdirSync(path.dirname(p), { recursive: true }); git(w.tmp, 'clone', '-q', `--separate-git-dir=${meta}`, w.bare, at); };
+
+// Real case: a developer keeps the git data of a dependency apart from its files, both under vendor/.
+test('a clone with its git folder apart keeps its work and goes when it has none', async () => {
+  const works: Record<string, (at: string) => (() => void)> = {
+    staged: (at) => { const old = fs.readFileSync(path.join(at, 'README.md')); write(at, 'README.md', 'mine'); git(at, 'add', 'README.md'); fs.writeFileSync(path.join(at, 'README.md'), old); return () => assert.equal(git(at, 'show', ':README.md'), 'mine'); },
+    edited: (at) => { write(at, 'README.md', 'mine'); return () => assert.equal(fs.readFileSync(path.join(at, 'README.md'), 'utf8'), 'mine'); },
+    committed: (at) => { const sha = commitIn(at); return () => assert.equal(git(at, 'rev-parse', 'HEAD'), sha); },
+  };
+  for (const [what, make] of Object.entries(works)) {
+    const w = withIgnored(), at = path.join(w.dir, 'vendor/dep');
+    try {
+      cloneApart(w, at, path.join(w.dir, 'vendor/meta'));
+      const check = make(at);
+      for (const run of [() => w.clear(), () => keepLocal(w.repo, w.dir, 'box'), () => w.clear()]) {
+        const note = await run();
+        assert.match(note, /It stays at /, what); // its two halves name each other by path: git would not find one after a move
+        check();
+      }
+      assert.deepEqual(kept(w), [], what);
+    } finally { w.done(); }
+  }
+  const w = withIgnored();
+  try {
+    cloneApart(w, path.join(w.dir, 'vendor/dep'), path.join(w.dir, 'vendor/meta'));
+    assert.equal(await w.clear(), '');
+    assert.equal(fs.existsSync(w.dir), false);
+  } finally { w.done(); }
+});
+
+// Real case: the git data of a checkout elsewhere was put in a dependency cache under vendor/; nothing in it names that checkout.
+test('the git folder of a checkout elsewhere keeps the worktree, or the spec view, in place', async () => {
+  for (const meta of ['vendor/meta', 'vendor/cache/.git', 'told by its config']) {
+    const w = withIgnored(), view = path.join(w.tmp, 'views', 'view-1'), named = meta.startsWith('told') ? 'vendor/meta' : meta;
+    try {
+      git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
+      const outs = [w.dir, view].map((top, i) => { const out = path.join(w.tmp, `outside-${i}`); cloneApart(w, out, path.join(top, named)); if (named !== meta) git(out, 'config', 'core.worktree', out); w.stage(out); return out; });
+      const intact = (told: string) => { for (const out of outs) assert.deepEqual([git(out, 'show', ':README.md'), fs.readFileSync(path.join(out, 'README.md'), 'utf8')], ['staged', 'on disk'], `${meta}: ${told}`); };
+      for (const run of [() => w.clear(), () => keepLocal(w.repo, w.dir, 'box'), () => w.clear()]) { const note = await run(); intact(note); }
+      assert.match(await w.clear(), /vendor.* It stays at |outside-0.* It stays at /, meta);
+      closeRepoView(w.repo, view); closeRepoView('', view);
+      git(w.repo, 'worktree', 'prune');
+      intact('view');
+      for (const top of [w.dir, view]) fs.rmSync(path.join(top, 'vendor'), { recursive: true });
+      assert.equal(await w.clear(), '', meta);
+      closeRepoView(w.repo, view);
+      assert.deepEqual([fs.existsSync(w.dir), fs.existsSync(view)], [false, false], meta);
+    } finally { w.done(); }
+  }
+});
