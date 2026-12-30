@@ -171,7 +171,7 @@ function completed(root: string, id: string, log: PrLog, card: StoredCard, curre
   // While the stored versions cannot be read, only the log tells what waits: for a read, a link and a commit named now alike.
   const waits = !past && waitsAt(card.version, { ...log, end: log.links.at(-1) }), unproven = !past && !waits && !!card.sha && loggedFor(log, card.sha) === '';
   const listedFor = current && log.listed !== undefined ? log.listedFor : unproven ? UNKNOWN_PR : listedElsewhere(log, card, past);
-  let links = past ? mergedLinks(log, past) : log.links, heads = past ? mergedHeads(log, past, links) : headsAt(log.heads, card.pr, waits);
+  let links = past ? mergedLinks(log, past) : log.links, heads = past ? mergedHeads(log, past, links) : headsAt(log.heads, card.pr, waits), found = false;
   if (!current) {
     // Entries past the card's own version are from a file that was put back since.
     links = links.filter((l) => l.version <= card.version);
@@ -186,10 +186,12 @@ function completed(root: string, id: string, log: PrLog, card: StoredCard, curre
       if (k >= 0) links = links.toSpliced(k + 1, 0, { version, pr: '', gap: true });
     }
     // A file list the log does not know is newer than all it does, also where no stored version places it.
-    if (card.sha && !listedFor && log.links.length && (log.whole || log.listed !== undefined) && !listsHead(log, card) && !heads.some((h) => isPlaced(h) && isHead(h, card.pr, card.sha)))
+    if (card.sha && !listedFor && log.links.length && (log.whole || log.listed !== undefined) && !listsHead(log, card) && !heads.some((h) => isPlaced(h) && isHead(h, card.pr, card.sha))) {
       heads = headNamed(heads, { pr: card.pr, sha: card.sha, source: 'touches_sha', version: card.version });
+      found = !past && !card.pr; // the card shows that it waits now; older ones that may not are out already
+    }
   }
-  return { ...log, links, heads, whole: !!past, listedFor, ...(waits ? { seen: card.version } : {}) };
+  return { ...log, links, heads, whole: !!past, listedFor, ...(waits || found ? { seen: card.version } : {}) };
 }
 
 /** The commits the card's PR was at, in no known order, as its file list and last checks name them: those not in the log yet. */
@@ -217,7 +219,8 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   if (next !== card && !head && !leaves && now.sha === after.sha && (!stored.links.length || (endsAt(stored, now) && (!!was || (!stored.listedFor && stored.heads.every((h) => h.pr)))))) return [];
   const old = reconciled(root, id, stored, now, { leaves });
   const links = distinctLinks([...old.links, { version: now.version, pr: was }, { version: after.version, pr }]);
-  let heads = head || leaves ? [...headsBefore(root, card, old), ...old.heads] : old.heads;
+  // A log that starts on a card without a PR, or goes on from format 1, also notes what waits for one.
+  let heads = head || leaves || (!was && stored.listed === undefined) ? [...headsBefore(root, card, old), ...old.heads] : old.heads;
   const own = heads.filter((h) => samePr(h.pr, was)), stood = leaves && own.length && !own.some(isPlaced) ? standing() : null;
   if (stood) heads = headNamed(heads, { pr: was, ...stood, version: now.version });
   // Work without a PR goes with this one: only what is proven to wait is left.
@@ -226,7 +229,7 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   const kept = after.sha === now.sha && !(head && next !== card) ? old.listedFor ?? was : pr; // whose the file list is after this write
   // A commit named now, with none waiting before it, waits as of this write, whatever is unknown of the time before.
   // What was seen to wait at the card's version still does after the board's own write, also when the history cannot be read now.
-  const first = !!head && !pr && old.heads.every((h) => h.pr), seen = first || old.seen === now.version ? after.version : old.seen;
+  const first = !pr && heads.some((h) => !h.pr) && old.heads.every((h) => h.pr), seen = first || old.seen === now.version ? after.version : old.seen;
   const elsewhere = !!after.sha && !!kept && !samePr(kept, pr);
   const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha, named: (stored.named ?? 0) + (head ? 1 : 0), checked: (stored.checked ?? 0) + (at ? 1 : 0),
     ...(elsewhere ? { listedFor: kept } : {}), ...(elsewhere || (!pr && heads.some((h) => !h.pr)) ? { seen } : {}) });
