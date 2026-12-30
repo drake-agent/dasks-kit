@@ -117,7 +117,7 @@ test('login state: a read overtaken by a later read or a logout changes nothing;
   let online = false;
   const app = await loadUi(pageGlobals('/', { fetch: (u: string, init?: { method?: string }) => {
     if (!online) return new Promise(() => {});
-    if (init?.method === 'POST') return Promise.resolve(new Response('{}')); // the logout
+    if (init?.method === 'POST') return Promise.resolve(new Response('{"ok":true}')); // the logout
     return new Promise((r) => { answers.push((status, body = {}) => r(new Response(JSON.stringify(body), { status }))); });
   } }));
   online = true;

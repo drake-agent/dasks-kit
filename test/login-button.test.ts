@@ -23,13 +23,13 @@ test('app: state from GET /api/session, label log in / log out, click logs in or
   // logout: re-checks the real state first, never asks for the passphrase, says "logged out" only when it is
   assert.match(app, /async function authClick\(\) \{\s*await refreshAuth\(\);/);
   assert.match(app, /fetch\('\/api\/session\/logout'/);
-  assert.match(app, /if \(status === 200 \|\| status === 401\) \{ loggedOut\(\); store\(LEFT_KEY, String\(Date\.now\(\)\)\); toast\(t\('auth\.out'\)\); \} else toast\(t\('auth\.outfail'\), true\);/);
+  assert.match(app, /if \(out\) \{ loggedOut\(\); store\(LEFT_KEY, String\(Date\.now\(\)\)\); toast\(t\('auth\.out'\)\); \} else toast\(t\('auth\.outfail'\), true\);/);
   assert.match(app, /async function load\(\) \{\n  refreshAuth\(\);/);
   assert.match(app, /try \{ await login\(\); toast\(t\('auth\.ok'\)\); \}/);
   assert.match(app, /if \(a === 'auth'\) \{/);
   assert.match(app, /applyStatic\(\); renderAuth\(\); render\(\);/);
   // a login from any path (the up-front button or the 401 retry) updates the button
-  assert.match(app, /if \(r\.ok\) \{ settled = asked; CSRF = data\.csrf \|\| ''; setAuth\(\{ known: true, in: true/);
+  assert.match(app, /if \(r\.ok && data\.ok === true && data\.csrf\) \{ settled = asked; CSRF = data\.csrf; setAuth\(\{ known: true, in: true/);
   const i18n = read('public/i18n.js');
   for (const k of ['auth.login', 'auth.logout', 'auth.in', 'auth.ok', 'auth.out', 'auth.outfail']) assert.equal(i18n.split(`'${k}'`).length - 1, 2, k);
 });

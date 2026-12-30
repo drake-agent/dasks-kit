@@ -143,7 +143,7 @@ function render() {
 let CSRF = '';
 async function csrf() {
   if (CSRF) return CSRF;
-  try { const r = await fetch('/api/session', { credentials: 'same-origin' }); if (r.ok) CSRF = (await r.json()).csrf || ''; } catch { /* asked again on 401 */ }
+  try { const r = await fetch('/api/session', { credentials: 'same-origin' }); if (r.ok) CSRF = (await r.json())?.csrf || ''; } catch { /* asked again on 401 */ }
   return CSRF;
 }
 function login() {
@@ -162,10 +162,10 @@ function login() {
       let r; let data = {};
       try {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: input.value }) });
-        data = await r.json().catch(() => ({}));
+        data = (await r.json().catch(() => null)) ?? {};
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok) { CSRF = data.csrf || ''; return done(true); }
-      err.textContent = r.status === 401 ? tr('login.bad') : (data.error || tr('asks.offline')); err.hidden = false; input.value = ''; input.focus();
+      if (r.ok && data.ok === true && data.csrf) { CSRF = data.csrf; return done(true); }
+      err.textContent = r.status === 401 ? tr('login.bad') : r.ok ? tr('login.failed') : (data.error || tr('asks.offline')); err.hidden = false; input.value = ''; input.focus();
     });
     d.showModal(); input.focus();
   });

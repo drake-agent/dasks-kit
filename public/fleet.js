@@ -25,7 +25,7 @@ document.querySelector('#login-form input').placeholder = tr('fleet.chat.pass');
 let csrf = '', seq = 0;
 async function session() {
   const r = await fetch('/api/session', { credentials: 'same-origin' });
-  csrf = r.ok ? (await r.json()).csrf || '' : '';
+  csrf = r.ok ? (await r.json().catch(() => null))?.csrf || '' : '';
   $('login-form').hidden = !!csrf; $('chat-form').hidden = !csrf;
 }
 async function get(path) {
@@ -76,7 +76,8 @@ $('login-form').addEventListener('submit', async (ev) => {
   const err = $('chat-err');
   const r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: ev.target.passphrase.value }) });
   ev.target.passphrase.value = '';
-  if (!r.ok) { const d = await r.json().catch(() => ({})); err.textContent = tr('fleet.chat.err', { e: d.error || r.status }); err.hidden = false; return; }
+  const d = await r.json().catch(() => null);
+  if (!r.ok || d?.ok !== true || !d.csrf) { err.textContent = r.ok ? tr('login.failed') : tr('fleet.chat.err', { e: d?.error || r.status }); err.hidden = false; return; }
   err.hidden = true;
   await session(); await refresh();
 });

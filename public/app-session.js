@@ -9,7 +9,7 @@ let CSRF = '';
 async function csrfToken() {
   if (CSRF) return CSRF;
   const r = await fetch('/api/session', { credentials: 'same-origin' });
-  if (r.ok) CSRF = (await r.json().catch(() => ({}))).csrf || '';
+  if (r.ok) CSRF = (await r.json().catch(() => null))?.csrf || '';
   return CSRF;
 }
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -76,7 +76,8 @@ export async function refreshAuth() {
   let next, csrf = '';
   try {
     const r = await fetch('/api/session', { credentials: 'same-origin' });
-    const d = await r.json().catch(() => ({}));
+    const d = (await r.json().catch(() => null)) ?? {};
+    if (r.ok && d.logged_in !== true) throw new Error('not an answer of the board'); // says nothing: what was known stays
     next = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '', member: d.member || '', role: d.role || '', teamMode: d.team_mode === true };
     csrf = d.csrf;
   } catch { next = { ...AUTH, known: false }; }
@@ -99,9 +100,12 @@ export async function authClick() {
   await refreshAuth(); // the session may be gone meanwhile (server restart, expiry): act on the real state
   if (AUTH.in) {
     // Not through api(): a 401 here means "already logged out", never "ask for the passphrase".
-    let status = 0;
-    try { status = (await fetch('/api/session/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': CSRF }, body: '{}' })).status; } catch { status = 0; }
-    if (status === 200 || status === 401) { loggedOut(); store(LEFT_KEY, String(Date.now())); toast(t('auth.out')); } else toast(t('auth.outfail'), true);
+    let out = false;
+    try {
+      const r = await fetch('/api/session/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': CSRF }, body: '{}' });
+      out = r.status === 401 || (r.ok && (await r.json())?.ok === true);
+    } catch { out = false; }
+    if (out) { loggedOut(); store(LEFT_KEY, String(Date.now())); toast(t('auth.out')); } else toast(t('auth.outfail'), true);
   } else {
     try { await login(); toast(t('auth.ok')); } catch { /* closed */ }
   }
@@ -127,9 +131,10 @@ function login() {
       let r; let data = {};
       try {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: form.passphrase.value }) });
-        data = await r.json().catch(() => ({}));
+        data = (await r.json().catch(() => null)) ?? {};
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok) { settled = asked; CSRF = data.csrf || ''; setAuth({ known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', teamMode: !!data.team_mode }); return done(true); }
+      // Only the board's own yes, with the session's token, is a login: a proxy's page answers 200 too.
+      if (r.ok && data.ok === true && data.csrf) { settled = asked; CSRF = data.csrf; setAuth({ known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', teamMode: !!data.team_mode }); return done(true); }
       err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : (data.error || t('login.failed'));
       err.hidden = false; form.passphrase.value = ''; form.passphrase.focus();
     });

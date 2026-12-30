@@ -1,7 +1,7 @@
 // Browser tests (npm run test:browser): the real board server on a throwaway repo, driven in Chromium at two sizes.
 import { defineConfig, devices } from '@playwright/test';
 
-const SHARED = ['board.spec.ts', 'team.spec.ts', 'replies.spec.ts', 'fixture.spec.ts'];
+const SHARED = ['board.spec.ts', 'team.spec.ts', 'replies.spec.ts', 'session-replies.spec.ts', 'fixture.spec.ts'];
 
 export default defineConfig({
   testDir: 'test/browser',
