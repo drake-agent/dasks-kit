@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { clearWorktree, pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
+import { clearWorktree, keepLocal, pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
 import { BoardError, settle, storedPasses, type FlowEnv } from '../src/lib/run-flow.ts';
 import { emptyState, type RunRecord } from '../src/lib/runner-state.ts';
 
@@ -530,6 +530,52 @@ for (const [how, fix] of Object.entries(FIXED)) {
     } finally { w.done(); }
   });
 }
+
+const clear = (w: ReturnType<typeof world>) => ({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' });
+const locks = (w: ReturnType<typeof world>) => w.g(w.repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('locked'));
+
+// Real case: the Mac restarts during a cleanup; the kept files must be named in the card's note by whichever step comes first.
+test('saveWork and keepLocal: a move the runner did not live to end is ended, and the note says where the files are', async () => {
+  for (const next of ['saveWork', 'keepLocal'] as const) {
+    const w = world();
+    try {
+      w.worktree();
+      stage(w, 'staged', 'further edits');
+      const aside = `${w.dir}.kept-1`;
+      w.g(w.repo, 'worktree', 'lock', '--reason', 'dasks runner: setting this worktree aside', w.dir);
+      fs.renameSync(w.dir, aside);
+      const note = next === 'saveWork' ? await saveWork(w.input()) : await keepLocal(w.repo, w.dir, 'box');
+      assert.ok(note.includes(`The uncommitted files stay on box at ${aside}.`), note);
+      assert.equal(await clearWorktree(clear(w)), '', 'said once');
+      assert.deepEqual([w.g(aside, 'show', ':README.md'), locks(w)], ['staged', []]);
+      w.g(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: a cleanup stopped right after its lock, and the files were committed or thrown away before the next one.
+test('clearWorktree: the lock of a move that never began does not hold a worktree with nothing to keep; a person\'s does', async () => {
+  for (const reason of ['dasks runner: setting this worktree aside', 'on a USB disk']) {
+    const w = world();
+    try {
+      w.worktree();
+      w.g(w.repo, 'worktree', 'lock', '--reason', reason, w.dir);
+      const note = await clearWorktree(clear(w)), person = reason === 'on a USB disk';
+      assert.equal(fs.existsSync(w.dir), person, note);
+      if (person) { assert.match(note, /could not be removed: .*lock/); assert.deepEqual(locks(w), [`locked ${reason}`]); }
+    } finally { w.done(); }
+  }
+});
+
+test('clearWorktree: a move that fails leaves the worktree on its branch, without a lock', async () => {
+  const w = stuckWorld();
+  try {
+    w.worktree();
+    stage(w, 'staged', 'further edits');
+    assert.match(await clearWorktree(clear(w)), /could not be set aside .* It stays at /);
+    assert.deepEqual([w.g(w.dir, 'symbolic-ref', 'HEAD'), w.g(w.dir, 'show', ':README.md'), locks(w)], [`refs/heads/${BRANCH}`, 'staged', []]);
+  } finally { w.done(); }
+});
 
 test('clearWorktree: after a WIP commit an index that holds nothing more frees the worktree; a staged file gone from disk does not', async () => {
   const cases: [string, boolean, (w: ReturnType<typeof world>) => void][] = [
