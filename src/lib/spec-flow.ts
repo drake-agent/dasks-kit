@@ -62,8 +62,9 @@ const recordPath = (viewsDir: string, name: string) => path.join(path.dirname(pa
 
 /** A read-only view of the project at its default branch: `git fetch`, then a detached worktree of origin/<default> under
  *  viewsDir with every file read-only. Never the user's working tree (which may be dirty or on another branch). A GitHub
- *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). */
-export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = ''): RepoView {
+ *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). `opening` is told the repo and the place
+ *  before git makes anything there: the runner's note of a view, as a hook can outlast the run before this answers. */
+export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = '', opening: (repo: string, dir: string) => void = () => {}): RepoView {
   let repo: string, note = '';
   if (src.kind === 'github') {
     repo = path.join(cacheDir, ...src.name.split('/'));
@@ -93,6 +94,7 @@ export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string
   const side = path.join(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').out, 'worktrees', path.basename(dir));
   const record = CLI_VIEW_RE.test(path.basename(dir)) ? recordPath(viewsDir, path.basename(dir)) : '';
   if (record) { fs.mkdirSync(path.dirname(record), { recursive: true }); fs.writeFileSync(record, JSON.stringify({ repo, side, dir } satisfies ViewRecord) + '\n', { flag: 'wx' }); }
+  opening(repo, dir);
   // Marked as ours before its files come, which can take a while: a run killed meanwhile leaves one that the next can remove.
   let w = git(repo, 'worktree', 'add', '-q', '--no-checkout', '--lock', '--reason', VIEW_LOCK, '--detach', dir, sha);
   if (!w.ok && record && !fs.existsSync(side) && !fs.existsSync(dir)) fs.rmSync(record);

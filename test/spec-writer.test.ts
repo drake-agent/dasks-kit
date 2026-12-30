@@ -726,6 +726,25 @@ test('spec views: a note is no proof by itself: what is not surely that view is 
   } finally { w.done(); }
 });
 
+// Real case: the Mac lost power in a slow hook of the project while the runner set up a view, and a cleaner then deleted the views.
+test('e2e spec pass: a view whose set-up was killed and whose folder is gone is told by the next runner, with where git has its staged work', async () => {
+  const w = await world(), views = path.join(w.home, '.dasks/spec-views'), pid = path.join(w.fake, 'hook.pid'), hook = path.join(w.proj, '.git/hooks/post-checkout');
+  try {
+    w.g(w.proj, 'pull', '-q', '--ff-only');
+    w.g(w.proj, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', w.bare, 'sub'); w.g(w.proj, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'sub'); w.g(w.proj, 'push', '-q', 'origin', 'HEAD');
+    fs.writeFileSync(hook, `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncase "$PWD" in *spec-views*/sub) ;; *spec-views*) git -c protocol.file.allow=always submodule --quiet update --init && echo mine > sub/staged.ts && git -C sub add staged.ts && echo $$ > "${pid}" && exec sleep 60 ;; esac\n`, { mode: 0o755 });
+    const killed = spawn(process.execPath, [path.join(ROOT, 'src/cli/runner.ts'), '--once'], { cwd: ROOT, env: { ...w.env }, stdio: 'ignore', detached: true }), ended = new Promise((r) => killed.once('exit', r));
+    await until(() => fs.existsSync(pid) && !!fs.readFileSync(pid, 'utf8').trim(), 30000);
+    process.kill(-killed.pid!, 'SIGKILL'); await ended;
+    fs.rmSync(hook); execFileSync('chmod', ['-R', 'u+w', views]); fs.rmSync(views, { recursive: true });
+    const { out } = await w.runner('--once');
+    w.g(w.proj, 'worktree', 'prune', '--expire', 'now');
+    const all = path.join(w.proj, '.git/worktrees'), [side] = fs.readdirSync(all);
+    assert.equal(w.g(w.proj, '--git-dir', path.join(all, side, 'modules/sub'), '--work-tree', w.proj, 'show', ':staged.ts').trim(), 'mine');
+    assert.ok(out.includes(`Git keeps its part of it, locked, at ${fs.realpathSync(path.join(all, side))}.`), out);
+  } finally { await w.stop(); }
+});
+
 // Real case: the same hook, and the runner writes the spec: its history is what a person reads later.
 test('e2e spec pass: the runner history says where a view that must stay is', async () => {
   const w = await world();
