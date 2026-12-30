@@ -84,11 +84,12 @@ function recordsIn(file: 'reviews' | 'evidence', text: string | null): { key: Re
   });
 }
 
-/** What a stored log holds: its commits in order, and how many writes named one, each then the last, and recorded checks. 0 for none told. */
-function countsIn(text: string | null): { named: number; heads: PrHead[]; checked: number } {
+/** What a stored log holds: its commits in order, and how many writes named one, each then the last, and recorded checks. 0 for none told.
+ *  waits: the version from which on the card had no PR, when the log ends so. */
+function countsIn(text: string | null): { named: number; heads: PrHead[]; checked: number; waits?: number } {
   try {
-    const log: { named?: unknown; checked?: unknown; heads?: PrHead[] } = JSON.parse(text ?? '{}');
-    return { named: parseOptionalVersion(log.named) ?? 0, heads: Array.isArray(log.heads) ? log.heads : [], checked: parseOptionalVersion(log.checked) ?? 0 };
+    const log: { named?: unknown; checked?: unknown; heads?: PrHead[]; links?: PrLink[] } = JSON.parse(text ?? '{}'), end = Array.isArray(log.links) ? log.links.at(-1) : undefined;
+    return { named: parseOptionalVersion(log.named) ?? 0, heads: Array.isArray(log.heads) ? log.heads : [], checked: parseOptionalVersion(log.checked) ?? 0, ...(end && !end.pr ? { waits: end.version } : {}) };
   } catch { return { named: 0, heads: [], checked: 0 }; }
 }
 
@@ -174,10 +175,13 @@ class CardPast {
     this.name({ pr, sha, ...(alone && version !== null ? { source: 'evidence', version, at } : {}) });
   }
 
-  /** A history cut off before this log: the log tells the commits from before it, and orders those the cut-off version only shows. */
-  private takeIn(logged: PrHead[]): void {
+  /** A history cut off before this log: the log tells the commits from before it, and orders those the cut-off version only shows.
+   *  A card linked since the log was written took those without a PR, when no version came between; else whose they are is unknown. */
+  private takeIn(held: PrHead[], waits?: number): void {
+    const { pr = '', version } = this.last ?? {}, logged = !pr ? held : waits === version ? headsLinked(held, pr) : held.filter((h) => h.pr);
     const has = (heads: PrHead[]) => (h: PrHead) => heads.some((x) => isHead(x, h.pr, h.sha));
-    const seen = this.heads.filter((h) => isPlaced(h) && !(this.begins && isHead(this.begins, h.pr, h.sha))), shown = this.heads.filter((h) => !seen.includes(h));
+    // The list the cut-off version shows is newer than a log that lacks it; checks stored with it tell no order.
+    const seen = this.heads.filter((h) => isPlaced(h) && !(this.begins && isHead(this.begins, h.pr, h.sha) && has(logged)(h))), shown = this.heads.filter((h) => !seen.includes(h));
     this.heads = [...shown.filter((h) => !has(logged)(h)), ...logged.filter((h) => !has(seen)(h)), ...seen];
     this.logged = true;
   }
@@ -186,8 +190,9 @@ class CardPast {
    *  file shows it. A lower count is an older log put back by hand: no news. */
   log(c: Change): void {
     const now = countsIn(c.text), head = now.heads.at(-1);
-    if (!this.whole && !this.logged) this.takeIn(now.heads);
-    if (now.named > this.counts.named && isPlaced(head)) this.name(head);
+    if (!this.whole && !this.logged) this.takeIn(now.heads, now.waits);
+    // One without a PR in the log of a linked card is from before that link: taken in above, not named by this write.
+    if (now.named > this.counts.named && isPlaced(head) && (head.pr || !this.last?.pr)) this.name(head);
     this.checkedAgain = now.checked > this.counts.checked;
     this.counts = now;
   }
