@@ -320,25 +320,49 @@ export async function addWorktree(repo: string, dir: string, args: string[]): Pr
 const folderOf = (side: string) => path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()));
 const realFolder = (p: string) => path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
 
+/** Does the `.git` file in `folder` name `repo`, which is in the git side `side`, or was there under another name of that
+ *  side (renameSide)? Any other checkout may stand at a path git once wrote down: its `.git` is not ours to change. */
+function pointsTo(folder: string, side: string, repo: string): boolean {
+  const file = path.join(folder, '.git'), inside = path.sep + path.relative(side, repo);
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+  const target = path.resolve(folder, /^gitdir: (.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1] ?? '');
+  if (!target.endsWith(inside)) return false;
+  const was = target.slice(0, -inside.length), all = path.dirname(was);
+  return gitId(was) === gitId(side) && fs.existsSync(all) && fs.realpathSync(all) === fs.realpathSync(path.dirname(side));
+}
+/** Is `at` a folder in `top` with no symbolic link on the way, `top` included? What a link leads to does not move. */
+function isWithin(top: string, at: string): boolean {
+  for (let p = at; ; p = path.dirname(p)) {
+    if (!fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory()) return false;
+    if (p === top) return true;
+  }
+}
+
 /** Tell the submodules of a worktree that its folder is now `to`, and that folder where they are. Their repos are in its git
  *  side, and each names its folder by path, and the folder it; `git worktree repair` leaves both as they were: git in a moved
- *  submodule would work on whatever is at the old place. */
+ *  submodule would work on whatever is at the old place. The same for the worktrees somebody made from a submodule. */
 async function pointSubmodules(side: string, from: string, to: string): Promise<void> {
   const was = realFolder(from), now = realFolder(to);
+  const moved = (folder: string) => { const base = [was, now].find((b) => folder.startsWith(b + path.sep)); return base && now + folder.slice(base.length); };
   for (const at of moduleRepos(side)) {
-    const config = path.join(at, 'config');
+    const config = path.join(at, 'config'), trees = path.join(at, 'worktrees');
+    for (const tree of fs.existsSync(trees) ? fs.readdirSync(trees).map((id) => path.join(trees, id)) : []) {
+      if (!fs.existsSync(path.join(tree, 'gitdir'))) continue;
+      const folder = folderOf(tree), here = moved(folder) ?? folder;
+      if (here !== folder) fs.writeFileSync(path.join(tree, 'gitdir'), `${path.join(here, '.git')}\n`);
+      if (pointsTo(here, side, tree)) link(here, tree);
+    }
     // Not from inside `at`: git reads the stale path there and stops.
     const tree = await git(side, ['config', '--file', config, 'core.worktree']);
     if (tree.code !== 0 && tree.code !== 1) throw new Error(why(tree, 120)); // 1: not set
     const folder = tree.out.trim() && path.resolve(at, tree.out.trim());
-    const base = [was, now].find((b) => folder.startsWith(b + path.sep));
-    if (!base) continue;
-    const here = now + folder.slice(base.length);
+    const here = moved(folder);
+    if (!here) continue;
     if (here !== folder) {
       const told = await git(side, ['config', '--file', config, 'core.worktree', path.relative(at, here)]);
       if (told.code !== 0) throw new Error(why(told, 120));
     }
-    if (fs.lstatSync(path.join(here, '.git'), { throwIfNoEntry: false })?.isFile()) link(here, at);
+    if (isWithin(now, here) && pointsTo(here, side, at)) link(here, at);
   }
 }
 
@@ -415,6 +439,8 @@ async function detach(dir: string): Promise<string> {
  *  `stuck`: git could not be told; it all stays as it is, locked, and nothing may be pruned or removed. */
 async function finishMove(repo: string, dir: string, machine: string): Promise<{ note: string; stuck: boolean }> {
   let stuck = false;
+  // Somebody put the files elsewhere: every step below would work on that place, which is not the card's folder.
+  if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${dir} is a symbolic link; what it leads to was left alone`);
   if (!fs.existsSync(path.dirname(dir))) return { note: '', stuck };
   if (fs.existsSync(path.join(dir, '.git'))) {
     if (await relink(repo, dir) !== 'missing') return { note: '', stuck };

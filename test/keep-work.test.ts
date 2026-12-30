@@ -778,6 +778,78 @@ test('clearWorktree: a submodule commit that only a commit of the project names 
   }
 });
 
+// Real case: a developer links a local checkout of a dependency in place of a submodule, or of a folder above it, to build with it.
+for (const [linked, sub] of [['the submodule', 'sub'], ['a folder above it', 'deps/sub']] as const) test(`clearWorktree: a checkout linked in place of ${linked} keeps its own Git connection`, async () => {
+  const w = world();
+  try {
+    w.worktree();
+    w.g(w.dir, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', w.bare, sub);
+    w.g(w.dir, ...id, 'commit', '-qm', 'submodule');
+    const top = sub.split('/')[0], local = path.join(w.tmp, 'local'), tree = path.join(local, path.relative(top, sub));
+    w.g(w.other, 'worktree', 'add', '-q', '-b', 'mine', tree);
+    const before = fs.readFileSync(path.join(tree, '.git'), 'utf8');
+    fs.rmSync(path.join(w.dir, top), { recursive: true });
+    fs.symlinkSync(local, path.join(w.dir, top));
+    await clearWorktree(clear(w));
+    assert.equal(asides(w).length, 1);
+    assert.equal(fs.readFileSync(path.join(tree, '.git'), 'utf8'), before);
+    assert.equal(w.g(tree, 'symbolic-ref', 'HEAD'), 'refs/heads/mine');
+  } finally { w.done(); }
+});
+
+// Real case: a developer replaces a submodule's files with a checkout of another clone, in a real folder.
+test('clearWorktree: a checkout of another repo in the place of a submodule keeps its own Git connection', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    FIXED[' (with a submodule)'](w);
+    const sub = path.join(w.dir, 'sub');
+    fs.rmSync(sub, { recursive: true });
+    w.g(w.other, 'worktree', 'add', '-q', '-b', 'mine', sub);
+    const before = fs.readFileSync(path.join(sub, '.git'), 'utf8');
+    fs.writeFileSync(path.join(sub, 'new.txt'), 'new');
+    await clearWorktree(clear(w));
+    assert.equal(fs.readFileSync(path.join(w.tmp, asides(w)[0], 'sub/.git'), 'utf8'), before);
+  } finally { w.done(); }
+});
+
+// Real case: a developer works on another branch of a submodule in a folder of its own, beside the card's folder or in it.
+test('clearWorktree: a worktree made from a submodule still works after the move', () => {
+  for (const inside of [false, true]) {
+    const w = heldWorld();
+    try {
+      const at = path.join(inside ? w.dir : w.tmp, 'sub-two');
+      w.g(path.join(w.dir, 'sub'), 'worktree', 'add', '-q', '-b', 'two', at);
+      fs.writeFileSync(path.join(at, 'README.md'), 'staged there');
+      w.g(at, 'add', 'README.md');
+      w.wrap('');
+      w.cleanup();
+      const now = inside ? path.join(w.versions(), 'sub-two') : at;
+      assert.equal(w.g(now, 'show', ':README.md'), 'staged there');
+      assert.ok(w.g(path.join(w.versions(), 'sub'), 'worktree', 'list', '--porcelain').split('\n').includes(`worktree ${fs.realpathSync(now)}`));
+      w.isKept();
+    } finally { w.done(); }
+  }
+});
+
+// Real case: a person moves the card's folder to a bigger disk and leaves a link in its place.
+test('cleanup and save leave a worktree alone that a link in the card\'s place leads to', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    const real = path.join(w.tmp, 'elsewhere');
+    w.g(w.repo, 'worktree', 'move', w.dir, real);
+    fs.symlinkSync(real, w.dir);
+    for (const staged of [false, true]) {
+      if (staged) stage({ ...w, dir: real }, 'staged', 'on disk');
+      for (const note of [await saveWork(w.input()), await keepLocal(w.repo, w.dir, 'box'), await clearWorktree(clear(w))]) assert.match(note, /is a symbolic link/);
+      assert.equal(w.g(real, 'symbolic-ref', 'HEAD'), `refs/heads/${BRANCH}`);
+    }
+    assert.equal(w.g(real, 'show', ':README.md'), 'staged');
+    assert.deepEqual(asides(w), []);
+  } finally { w.done(); }
+});
+
 // Real case: the Mac restarts during a cleanup, and git cannot repair the worktree when the runner comes back.
 test('e2e: no build starts while an unfinished move cannot be finished; the next look with a working repair goes on', async () => {
   const w = await runnerWorld();
