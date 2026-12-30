@@ -23,8 +23,9 @@ export const prStamp = (t: Pick<Task, 'pr'>): PrStamp => ({ card_pr: t.pr?.trim(
 
 /** links: the card's PRs in order. heads: the commits each was at, the latest named last. whole: nothing older is missing, as
  *  the card was created with its log or its stored versions were taken in. listed: the head its file list named then, undefined in format 1.
- *  named: how many writes named a head, each then the last of `heads`: so one that names the same again is in the history too. */
-interface PrLog { links: PrLink[]; heads: PrHead[]; whole: boolean; listed?: string; named?: number }
+ *  named: how many writes named a head, each then the last of `heads`: so one that names the same again is in the history too.
+ *  checked: how many times checks were recorded, for the same reason. */
+interface PrLog { links: PrLink[]; heads: PrHead[]; whole: boolean; listed?: string; named?: number; checked?: number }
 /** The newest heads kept per card. */
 const MAX_HEADS = 50;
 
@@ -37,13 +38,13 @@ function readLog(root: string, id: string, pending?: string): PrLog {
       const heads: PrHead[] = Array.isArray(log.heads) ? log.heads : [];
       // Format 1 did not notice changes made outside the board: it is whole only while still as the card's creation wrote it.
       const whole = log.whole === true && (log.v === 2 || (log.links.length === 1 && !heads.length));
-      return { links: log.links, heads, whole, listed: log.v === 2 ? String(log.listed ?? '') : undefined, named: parseOptionalVersion(log.named) ?? 0 };
+      return { links: log.links, heads, whole, listed: log.v === 2 ? String(log.listed ?? '') : undefined, named: parseOptionalVersion(log.named) ?? 0, checked: parseOptionalVersion(log.checked) ?? 0 };
     }
   } catch { /* none yet */ }
   return { links: [], heads: [], whole: false };
 }
-const logFile = (id: string, { links, heads, whole, listed, named }: PrLog) =>
-  ({ rel: logPath(id), content: JSON.stringify({ v: 2, card: id, ...(whole ? { whole } : {}), ...(listed ? { listed } : {}), ...(named ? { named } : {}), links, heads }, null, 1) + '\n' });
+const logFile = (id: string, { links, heads, whole, listed, named, checked }: PrLog) =>
+  ({ rel: logPath(id), content: JSON.stringify({ v: 2, card: id, ...(whole ? { whole } : {}), ...(listed ? { listed } : {}), ...(named ? { named } : {}), ...(checked ? { checked } : {}), links, heads }, null, 1) + '\n' });
 
 const prName = (t: Task) => cardPr(t.pr) ?? t.pr?.trim() ?? '';
 const stateOf = (t: Task): StoredCard => ({ version: versionOf(t), pr: prName(t), sha: t.touches_sha?.trim() ?? '' });
@@ -159,7 +160,7 @@ function headsBefore(root: string, card: Task, log: PrLog): PrHead[] {
 export const newPrLog = (t: Task) => logFile(t.id, { links: [{ version: versionOf(t), pr: prName(t) }], heads: [], whole: true });
 
 /** The PR log to commit with a write: `next`, the card after it when the write changes the card; `head`, the commit it names
- *  for the PR, and `at`, when its checks ran; `standing`, the commit the card before is proven to be at, asked when it leaves
+ *  for the PR; `at`, when its checks ran, for a write that records some; `standing`, the commit the card before is proven to be at, asked when it leaves
  *  a PR this log never placed. None when the log already says so. The card before counts too: it starts the log, and what
  *  was changed outside the board since the last write is taken in. */
 export function prLogFile(root: string, card: Task, { next = card, head = '', at, standing = () => null }: { next?: Task; head?: string; at?: string; standing?: () => CommitRef | null } = {}): { rel: string; content: string }[] {
@@ -174,7 +175,7 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   // Work without a PR goes with this one, unless another may have come between.
   if (!was && pr) heads = old.links.at(-1)?.gap ? heads.filter((h) => h.pr) : headsLinked(heads, pr);
   if (head) heads = headNamed(heads, { pr, sha: head, source: next === card ? 'evidence' : 'touches_sha', version: after.version, ...(at ? { at } : {}) });
-  const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha, named: (stored.named ?? 0) + (head ? 1 : 0) });
+  const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha, named: (stored.named ?? 0) + (head ? 1 : 0), checked: (stored.checked ?? 0) + (at ? 1 : 0) });
   try { if (boardFiles.readFileSync(path.join(root, file.rel), 'utf8') === file.content) return []; } catch { /* none yet */ }
   return [file];
 }
@@ -209,11 +210,11 @@ const stampOf = (r: RecordStamp) => (typeof r.card_pr === 'string' ? r.card_pr.t
 const keyOf = (r: RecordStamp) => r.pass ?? bundleKey(r);
 
 /** Tells the origin of each of the card's records, by its reconciled log. */
-function originIn(root: string, id: string, { links, heads }: PrLog, card: StoredCard): (record: RecordStamp) => RecordOrigin {
+function originIn(root: string, id: string, { links, heads, checked }: PrLog, card: StoredCard): (record: RecordStamp) => RecordOrigin {
   const originOf = (record: RecordStamp): RecordOrigin => {
     const version = parseOptionalVersion(record.card_version);
     if (stampOf(record) || (version !== null && !sameVersion(links, version, stampOf(record) === ''))) return { made_for: linkedAt(links, record) };
-    const key = keyOf(record), place = prHistory(root, id, card, { record: key })?.places.get(key);
+    const key = keyOf(record), place = prHistory(root, id, card, { record: key, checked: record.pass === undefined ? checked ?? 0 : undefined })?.places.get(key);
     if (!place) return { made_for: null };
     // The stored versions end at the card's last link, or just before one not committed yet.
     const made_for = place.pr || (place.next ?? links.at(-1))?.pr || '';

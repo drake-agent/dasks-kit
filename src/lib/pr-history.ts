@@ -89,6 +89,11 @@ function namedIn(text: string | null): { count: number; head: LatestHead } | nul
   } catch { return null; }
 }
 
+/** How many times a stored log says checks were recorded for the card: the same ones again leave their own file as it is. */
+function checkedIn(text: string | null): number {
+  try { return parseOptionalVersion(JSON.parse(text ?? '{}')?.checked) ?? 0; } catch { return 0; }
+}
+
 interface Files { card: string; reviews: string; evidence: string; log: string }
 /** One file as one write left it. `write` tells writes apart; `added`: the file was not there before; text null: removed.
  *  was: the card file before it. */
@@ -98,7 +103,7 @@ interface Change { write: string; file: keyof Files; added: boolean; text: strin
  *  the commit that brought the card (its `id:` line), with a PR or without. tip: the card file at `rev`, when asked for.
  *  Throws when git cannot tell. */
 function committed(repo: string, rev: string, files: Files, fileOf: (rel: string) => keyof Files, wantTip: boolean): { changes: Change[]; tip: string | null } {
-  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr|named)":', rev, '--', ...Object.values(files)],
+  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr|named|checked)":', rev, '--', ...Object.values(files)],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_MS, killSignal: 'SIGKILL' });
   let write = '';
   const rows: { write: string; file: keyof Files; old: string; blob: string; added: boolean }[] = [];
@@ -120,7 +125,9 @@ class CardPast {
   whole = false;
   begins: PrHistory['begins'] = null;
   last: StoredCard | null = null;
+  checked = 0;
   private named = 0;
+  private bundle: Change | null = null;
 
   private name(head: PrHead): void {
     if (this.begins && isHead(this.begins, head.pr, head.sha)) this.begins = null;
@@ -168,8 +175,9 @@ class CardPast {
     this.named = last?.count ?? 0;
   }
 
-  /** Places the records one write brought, once its card change, if any, is followed. A write of both is one card version on
-   *  the old link or on the new: the version a record names tells which, unless the card kept its own. */
+  /** Places the records one write brought, once its card change, if any, is followed: also checks it
+   *  recorded again, which are now of the time they were sent last. A write of both is one card version on the old link or on
+   *  the new: the version a record names tells which, unless the card kept its own. */
   place(write: Change[]): void {
     const changes = write.filter((c) => c.file !== 'log');
     const changed = changes.find((c) => c.file === 'card'), was = changed ? cardIn(changed.was ?? null) : null, now = this.last;
@@ -185,6 +193,13 @@ class CardPast {
     };
     // The board creates a card before it has records: one that came with them has a past nobody kept, at any version.
     if (changed?.added && now && changes.length > 1) { this.whole = false; this.links = [{ version: now.version, pr: now.pr }]; }
+    const log = write.find((c) => c.file === 'log'), checked = log ? checkedIn(log.text) : this.checked;
+    this.bundle = changes.find((c) => c.file === 'evidence') ?? this.bundle;
+    if (checked > this.checked) {
+      for (const key of this.places.keys()) if (typeof key === 'string') this.places.delete(key);
+      if (this.bundle && !changes.includes(this.bundle)) changes.push(this.bundle);
+    }
+    this.checked = checked;
     for (const c of changes) if (c.file === 'reviews' || c.file === 'evidence') {
       const records = recordsIn(c.file, c.text);
       if (c.file === 'evidence') for (const key of this.places.keys()) if (typeof key === 'string' && key !== records[0]?.key) this.places.delete(key); // replaced
@@ -222,12 +237,13 @@ const known = new Map<string, Known>();
 /** Board -> when its history may be asked again after a failed read. */
 const retryAt = new Map<string, number>();
 
-/** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold. latest: it
- *  must hold every change up to the board's last commit; else one that ends at the card's PR and file list will do.
+/** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold;
+ *  checked: with the checks recorded that often. latest: it must hold every change up to the board's last commit; else one that
+ *  ends at the card's PR and file list will do.
  *  A change not committed yet is in no history: that is asked again once per commit, not on every read. */
-export function prHistory(root: string, id: string, card: StoredCard, { record, latest = false }: { record?: RecordKey; latest?: boolean } = {}): PrHistory | null {
+export function prHistory(root: string, id: string, card: StoredCard, { record, checked, latest = false }: { record?: RecordKey; checked?: number; latest?: boolean } = {}): PrHistory | null {
   const key = `${path.resolve(root)}\n${id}`, hit = known.get(key), last = hit?.past.last;
-  if (hit && !latest && samePr(last?.pr, card.pr) && (!card.sha || last?.sha === card.sha) && (record === undefined || hit.past.places.has(record))) return hit.past;
+  if (hit && !latest && samePr(last?.pr, card.pr) && (!card.sha || last?.sha === card.sha) && (record === undefined || hit.past.places.has(record)) && (checked === undefined || hit.past.checked === checked)) return hit.past;
   const asked = [card.version, card.pr, card.sha, headSha(root)].join('\n');
   if (hit?.asked === asked) return hit.past;
   if (Date.now() < (retryAt.get(root) ?? 0)) return null;
