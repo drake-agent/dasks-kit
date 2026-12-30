@@ -265,3 +265,31 @@ for (const [kind, first, other, name, key] of [['card', 'beta.t-login', 'beta.t-
   await expect(field(page, name, key)).toBeFocused();
   await expect(field(page, name, key)).toHaveValue('Typed in the other one');
 });
+
+// Real case: a save is on its way when the person logs out in another tab. The field keeps the focus, so the emptied form
+// stays on the screen; the save's late success must not make its old values look like the next person's edits.
+for (const [kind, id, name, saved, next] of [['card', 'beta.t-login', 'task', 'title', 'owner'], ['goal', 'beta', 'node', 'why', 'title']]) test(`a ${kind} saved late, after a logout in another tab, leaves the next save its own change only`, async ({ page, context }) => {
+  const url = name === 'task' ? `/api/tasks/${id}` : `/api/nodes/${id}`;
+  await page.goto(name === 'task' ? '/#/board' : '/#/goals');
+  await logInFromMenu(page);
+  await (name === 'task' ? openFull(page, id) : select(page, id));
+  await field(page, name, saved).fill('Saved late');
+  const release = await holdPosts(page, `**${url}`);
+  await field(page, name, saved).press('ControlOrMeta+a'); // the focus stays in the field
+  await form(page, name).evaluate((f: HTMLFormElement) => f.requestSubmit());
+  await expect(save(page, name)).toBeDisabled();
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+  await other.close();
+  await expect(field(page, name, saved)).not.toHaveValue('Saved late');
+  const reloaded = page.waitForResponse((r) => r.url().endsWith(url) && r.request().method() === 'POST').then(() => page.waitForResponse((r) => new URL(r.url()).pathname === '/api/board'));
+  release();
+  await reloaded;
+  await field(page, name, next).fill('Next edit');
+  const sent = page.waitForRequest((r) => r.url().endsWith(url) && r.method() === 'POST');
+  await save(page, name).click();
+  const body = (await sent).postDataJSON();
+  expect(body[next]).toBe('Next edit');
+  expect(body).not.toHaveProperty(saved);
+});
