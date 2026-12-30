@@ -433,6 +433,48 @@ test('a commit stored without a PR while the history could not be read still wai
   }
 });
 
+test('checks that wait for a PR name their commit after a squash, before and after the link, but not whose they are', () => {
+  // Real case: checks are stored before the PR is opened, the history is squashed, and an agent reads the handoff
+  const evidence = (b: Board) => readCardFacts(b.root, ID).evidence?.made_for;
+  for (const read of [true, false]) for (const hidden of ['no', 'at another version', 'at one version'] as const) {
+    const b = board({}, 0), what = `history read ${read}, PR 1 after them ${hidden}`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C);
+      if (read) b.evidence(A); else unreadable(() => b.evidence(A));
+      if (hidden !== 'no') { const how = { same: hidden === 'at one version' }; b.outside({ pr: PR(1) }, how); b.outside({ pr: '' }, how); }
+      assert.equal(cold(b), hidden === 'no' ? A : undefined, `${what}: before`); squash(b.root);
+      // a PR linked and unlinked at one version leaves the very same files: only its owner is told to be unknown
+      const waits = hidden !== 'at another version';
+      // this process waits before it asks a history it could not read again
+      const told = (want: string | undefined, when: string) => { assert.equal(cold(b), want, `${what}: ${when}, cold`); if (read) assert.equal(here(b), want, `${what}: ${when}`); };
+      const blocks = (when: string) => assert.deepEqual([evidence(b), b.read().blockers], [null, ['evidence_failed']], `${what}: ${when}`);
+      told(waits ? A : undefined, 'squashed'); blocks('squashed');
+      b.outside({ pr: PR(2) }, same); told(waits ? A : B, 'linked'); blocks('linked');
+      if (read) { b.link(PR(3)); told(undefined, 'another PR'); blocks('failed checks of an unknown PR go on blocking'); }
+    } finally { b.cleanup(); }
+  }
+});
+
+test('work seen to wait is kept through board notes while the history cannot be read, unless the card changed by hand', () => {
+  // Real case: git times out for a minute on a busy Mac while an agent stores work and adds notes; then the history is squashed
+  for (const by of ['list', 'checks'] as const) for (const cut of ['no', 'before the link', 'after the link'] as const) for (const hidden of ['no', 'before the work', 'between the notes'] as const) {
+    const b = board({}, 0), what = `${by}, cut ${cut}, PR 1 ${hidden}`, away = () => { b.outside({ pr: PR(1) }); b.outside({ pr: '' }); };
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C); if (hidden === 'before the work') away();
+      unreadable(() => { if (by === 'list') list(b, A); else b.evidence(A); note(b); if (hidden === 'between the notes') away(); note(b); });
+      if (cut === 'before the link') squash(b.root);
+      b.outside({ pr: PR(2) }, same); if (cut === 'after the link') squash(b.root);
+      assert.equal(cold(b), hidden === 'between the notes' ? B : A, what);
+    } finally { b.cleanup(); }
+  }
+  // two commits seen to wait at one version keep their order
+  const b = board({}, 0);
+  try {
+    b.finish(PR(2)); b.link(''); b.evidence(C); unreadable(() => { b.evidence(A); note(b); }); squash(b.root); b.outside({ pr: PR(2) }, same);
+    b.review(1, { head: A, verdict: 'clean', open: 0 }); b.review(2, { head: C, verdict: 'clean', open: 0 }); assert.equal(cold(b), A, 'a late review of the earlier');
+  } finally { b.cleanup(); }
+});
+
 test('a PR change written while git could not tell is completed once it can', () => {
   const b = board({}, 0);
   try {

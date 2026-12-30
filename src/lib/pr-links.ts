@@ -218,15 +218,16 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   const own = heads.filter((h) => samePr(h.pr, was)), stood = leaves && own.length && !own.some(isPlaced) ? standing() : null;
   if (stood) heads = headNamed(heads, { pr: was, ...stood, version: now.version });
   // Work without a PR goes with this one, unless another may have come between: a history that was read left only what still
-  // waits. When it could not be read, nobody knows, and a commit named now must not vouch for the older ones: they are left to
-  // the history, if it can be read again.
-  const unread = !was && !old.whole && (pr ? !!old.links.at(-1)?.gap : !!head);
+  // waits. When it could not be read, a commit named now vouches for older ones only if they were seen to wait at this very
+  // version; the others are left to the history, if it can be read again.
+  const unread = !was && !old.whole && (pr ? !!old.links.at(-1)?.gap : !!head && old.seen !== now.version);
   if (unread) heads = heads.filter((h) => h.pr);
   if (!was && pr) heads = headsLinked(heads, pr);
   if (head) heads = headNamed(heads, { pr, sha: head, source: next === card ? 'evidence' : 'touches_sha', version: after.version, ...(at ? { at } : {}) });
   const kept = after.sha === now.sha && !(head && next !== card) ? old.listedFor ?? (unread ? UNKNOWN_PR : was) : pr; // whose the file list is after this write
   // A commit named now, with none waiting before it, waits as of this write, whatever is unknown of the time before.
-  const first = !!head && !pr && (unread || old.heads.every((h) => h.pr)), seen = first || (old.whole && old.seen === now.version) ? after.version : old.seen;
+  // What was seen to wait at the card's version still does after the board's own write, also when the history cannot be read now.
+  const first = !!head && !pr && (unread || old.heads.every((h) => h.pr)), seen = first || old.seen === now.version ? after.version : old.seen;
   const elsewhere = !!after.sha && !!kept && !samePr(kept, pr);
   const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha, named: (stored.named ?? 0) + (head ? 1 : 0), checked: (stored.checked ?? 0) + (at ? 1 : 0),
     ...(elsewhere ? { listedFor: kept } : {}), ...(elsewhere || (!pr && heads.some((h) => !h.pr)) ? { seen } : {}) });
