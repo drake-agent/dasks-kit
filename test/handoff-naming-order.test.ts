@@ -177,6 +177,32 @@ test('the log still tells the order of checks sent again when the history before
   } finally { b.cleanup(); }
 });
 
+test('commits named without a PR keep their order and go to the PR linked next when the history before them is gone', () => {
+  const same = { same: true }, clean = { verdict: 'clean', open: 0 };
+  const older = (b: Board) => { // a board from before the log counted what it named
+    const { named: _named, checked: _checked, ...old } = JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8'));
+    commitFiles(b.root, [{ rel: LOG, content: JSON.stringify(old, null, 1) + '\n' }], 'as an older board left it');
+  };
+  const away = (b: Board, n: number, sha = '') => { b.outside({ pr: PR(n), ...files(sha) }, same); b.outside({ pr: '', ...files('') }, same); };
+  const told = (b: Board, want: string, what: string) => assert.deepEqual([here(b), cold(b)], [want, want], what);
+  for (const legacy of [false, true]) for (const step of [0, 60_000]) for (const since of [false, true]) {
+    // since: another PR is linked for a moment after the cut, and takes them
+    const what = `legacy ${legacy}, step ${step}, linked since ${since}`, two = board({}, step), one = board({}, step);
+    const cut = (b: Board) => { if (legacy) older(b); squash(b.root); if (since) away(b, 3); b.outside({ pr: PR(since ? 3 : 2) }, same); };
+    try {
+      two.finish(PR(2)); two.link(PR(2), files(B)); two.link(''); away(two, 1); two.evidence(A); two.evidence(C); cut(two);
+      told(two, C, `${what}: the later of two`);
+      two.review(1, { head: C, ...clean }); two.review(2, { head: A, ...clean }); told(two, C, `${what}: a late review of the earlier`);
+      if (since) { two.link(PR(2)); assert.equal(here(two), B, `${what}: not of the PR after`); }
+
+      one.finish(PR(2)); one.link(PR(2), files(B)); one.link(''); one.evidence(''); away(one, 1, D); one.evidence(A); cut(one);
+      told(one, A, `${what}: after the list of another PR`);
+      one.link(PR(1)); assert.equal(here(one), D, `${what}: that PR`);
+      one.link(PR(2)); assert.equal(here(one), since ? B : A, `${what}: the PR before`);
+    } finally { two.cleanup(); one.cleanup(); }
+  }
+});
+
 test('a PR change written while git could not tell is completed once it can', () => {
   const b = board({}, 0);
   try {

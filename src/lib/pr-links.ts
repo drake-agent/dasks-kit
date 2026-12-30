@@ -125,10 +125,11 @@ function mergedLinks(log: PrLog, past: PrHistory): PrLink[] {
 /** Both lists of commits as one, in the order they were named. */
 function mergedHeads(log: PrLog, past: PrHistory, links: PrLink[]): PrHead[] {
   // Work without a PR went with the next one linked, which the log may not have seen; when that is unknown it is no PR's.
-  // When its version does not tell between which links it was named, only the stored order does: `past` holds it with its PR.
+  // When its version does not tell between which links it was named, only the stored order does: `past` holds it with its PR,
+  // unless it is cut off and never saw a log.
   const own = log.heads.flatMap((h): PrHead[] => {
     if (h.pr) return [h];
-    if (isPlaced(h) && sameVersion(links, h.version, true)) return [];
+    if (isPlaced(h) && (past.whole || past.logged) && sameVersion(links, h.version, true)) return [];
     const pr = isPlaced(h) ? prAt(links, h.version, true) : links.at(-1)?.pr ? null : '';
     return pr === null ? [] : [{ ...h, pr }];
   });

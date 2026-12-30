@@ -36,8 +36,8 @@ export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorde
 export interface ListedFor { pr: string; version: number }
 /** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. begins:
  *  the head it begins at when it does not, unless named again since: all that is known of that one is that it was named by then.
- *  last: the card as it ends. listed: whose its file list is, null without one. */
-export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; begins: PrHead | null; last: StoredCard | null; listed: ListedFor | null }
+ *  logged: such a history took in what the board's log held by then, older commits too. last: the card as it ends. listed: whose its file list is, null without one. */
+export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; begins: PrHead | null; logged: boolean; last: StoredCard | null; listed: ListedFor | null }
 
 const GIT_MS = 2000;
 const RETRY_MS = 60_000;
@@ -84,12 +84,12 @@ function recordsIn(file: 'reviews' | 'evidence', text: string | null): { key: Re
   });
 }
 
-/** What a stored log counts: the writes that named a commit, the last of them `head`, and those that recorded checks. 0 for none told. */
-function countsIn(text: string | null): { named: number; head?: PrHead; checked: number } {
+/** What a stored log holds: its commits in order, and how many writes named one, each then the last, and recorded checks. 0 for none told. */
+function countsIn(text: string | null): { named: number; heads: PrHead[]; checked: number } {
   try {
     const log: { named?: unknown; checked?: unknown; heads?: PrHead[] } = JSON.parse(text ?? '{}');
-    return { named: parseOptionalVersion(log.named) ?? 0, head: log.heads?.at(-1), checked: parseOptionalVersion(log.checked) ?? 0 };
-  } catch { return { named: 0, checked: 0 }; }
+    return { named: parseOptionalVersion(log.named) ?? 0, heads: Array.isArray(log.heads) ? log.heads : [], checked: parseOptionalVersion(log.checked) ?? 0 };
+  } catch { return { named: 0, heads: [], checked: 0 }; }
 }
 
 interface Files { card: string; reviews: string; evidence: string; log: string }
@@ -101,7 +101,7 @@ interface Change { write: string; file: keyof Files; added: boolean; text: strin
  *  the commit that brought the card (its `id:` line), with a PR or without. tip: the card file at `rev`, when asked for.
  *  Throws when git cannot tell. */
 function committed(repo: string, rev: string, files: Files, fileOf: (rel: string) => keyof Files, wantTip: boolean): { changes: Change[]; tip: string | null } {
-  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr|named|checked)":', rev, '--', ...Object.values(files)],
+  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr|named|checked|heads)":', rev, '--', ...Object.values(files)],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_MS, killSignal: 'SIGKILL' });
   let write = '';
   const rows: { write: string; file: keyof Files; old: string; blob: string; added: boolean }[] = [];
@@ -122,6 +122,7 @@ class CardPast {
   places: PrHistory['places'] = new Map();
   whole = false;
   begins: PrHistory['begins'] = null;
+  logged = false;
   last: StoredCard | null = null;
   listed: ListedFor | null = null;
   counts = countsIn(null);
@@ -173,11 +174,20 @@ class CardPast {
     this.name({ pr, sha, ...(alone && version !== null ? { source: 'evidence', version, at } : {}) });
   }
 
+  /** A history cut off before this log: the log tells the commits from before it, and orders those the cut-off version only shows. */
+  private takeIn(logged: PrHead[]): void {
+    const has = (heads: PrHead[]) => (h: PrHead) => heads.some((x) => isHead(x, h.pr, h.sha));
+    const seen = this.heads.filter((h) => isPlaced(h) && !(this.begins && isHead(this.begins, h.pr, h.sha))), shown = this.heads.filter((h) => !seen.includes(h));
+    this.heads = [...shown.filter((h) => !has(logged)(h)), ...logged.filter((h) => !has(seen)(h)), ...seen];
+    this.logged = true;
+  }
+
   /** The board's own word that a write named a commit or recorded checks, also where they were the same again and no other
    *  file shows it. A lower count is an older log put back by hand: no news. */
   log(c: Change): void {
-    const now = countsIn(c.text);
-    if (now.named > this.counts.named && isPlaced(now.head)) this.name(now.head);
+    const now = countsIn(c.text), head = now.heads.at(-1);
+    if (!this.whole && !this.logged) this.takeIn(now.heads);
+    if (now.named > this.counts.named && isPlaced(head)) this.name(head);
     this.checkedAgain = now.checked > this.counts.checked;
     this.counts = now;
   }
