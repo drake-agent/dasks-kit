@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
-import { boundBy, checkoutFrom, registeredSide, reposIn, tieSearch } from './keep-work.ts';
+import { boundBy, checkoutFrom, MAX_INDEX, registeredSide, reposIn, tieSearch } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
 import { messageOf, statusOf } from './unknown.ts';
@@ -100,7 +100,7 @@ const isBound = (dir: string, side: string): boolean => {
     if (found.status !== 0 || boundBy(dir, side, found.stdout)) return true;
     const asks = reposIn(dir, found.stdout);
     let next = asks.next();
-    while (!next.done) { const r = spawnSync('git', next.value, { cwd: dir, encoding: 'utf8', timeout: 180_000, maxBuffer: 16 << 20 }); next = asks.next({ code: r.status, out: r.stdout ?? '' }); }
+    while (!next.done) { const r = spawnSync('git', next.value, { cwd: dir, encoding: 'utf8', timeout: 180_000, maxBuffer: MAX_INDEX }); next = asks.next({ code: r.status, out: r.stdout ?? '' }); }
     return !!next.value.loose;
   } catch { return true; }
 };
