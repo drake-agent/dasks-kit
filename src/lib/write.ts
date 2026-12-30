@@ -27,8 +27,7 @@ import { assertRunCurrent } from './run-fence.ts';
 import { cardPr, samePr } from './pr-status.ts';
 import { cleanProfileInput } from './profile.ts';
 import { summaryAnchorFile } from './card-handoff.ts';
-import { sameSha } from './handoff-values.ts';
-import { commitNow, provenCommit } from './handoff-commit.ts';
+import { isAt, provenCommit } from './handoff-commit.ts';
 import { newPrLog, prLogFile } from './pr-links.ts';
 import { gateCard, versionRows, versionStatus, versionTarget, type VersionStatus } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
@@ -253,7 +252,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     // The commit this write names for the PR it leaves the card on. Naming it again, with nothing else to write, is news when
     // the card reads as being at another one, or none: checks or a review came in between, or the list is of another PR.
     const head = fields.touches_sha ?? '';
-    const movesBack = () => { const at = head ? commitNow(root, cur) : null; return !!head && !(at && sameSha(at.sha, head)); };
+    const movesBack = () => !!head && !isAt(root, cur, head);
     const changes = describeChanges(cur, next, fields, opts) || (beatOnly && next.claim_seen !== cur.claim_seen ? 'alive' : '') || (movesBack() ? 'edit touches_sha' : '');
     if (!changes && !opts.extraFiles && !opts.resetAttempts) return cur;
     next.version = String(curVersion + 1);

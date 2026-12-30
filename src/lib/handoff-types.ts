@@ -87,8 +87,9 @@ export interface HandoffDelta {
 
 /** pr_head: of the PR the card links, null when no write named one. unsure: the card's file list is from
  *  before the board logged commits, and its stored versions do not place it (pr-history.ts). other_list: it is of another PR,
- *  left behind when only the link was changed by hand: it tells nothing of this one. */
-export interface CardFacts { evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head: LatestHead | null; unsure: boolean; other_list: boolean; answeredAsks: AskFacts[] }
+ *  left behind when only the link was changed by hand: it tells nothing of this one. guessed: the card's stored versions could not
+ *  be read just now, and the log alone may be wrong. */
+export interface CardFacts { evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head: LatestHead | null; unsure: boolean; other_list: boolean; guessed?: true; answeredAsks: AskFacts[] }
 
 export interface WorkSummaryInput { task: Task; anchor: SummaryAnchor | null; activity: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head?: LatestHead | null; unsure?: boolean; other_list?: boolean; decisions: HumanDecisions }
 

@@ -36,11 +36,11 @@ export function readCardFacts(root: string, id: string, prLog?: string): CardFac
   const evidence = parseObject(readText(root, cardFile('evidence', id, 'json')));
   const reviews = readText(root, cardFile('review-runs', id, 'jsonl')).split('\n').map(parseObject).filter(isReview);
   const answered = parseObject(readText(root, cardFile('asks', id, 'json')))?.answered;
-  const card = readText(root, cardFile('tasks', id, 'md')), { originOf, head: pr_head, other_list } = prFacts(root, id, card, prLog);
+  const card = readText(root, cardFile('tasks', id, 'md')), { originOf, head: pr_head, other_list, guessed } = prFacts(root, id, card, prLog);
   return {
     evidence: isEvidence(evidence, id) ? { ...evidence, made_for: originOf(evidence).made_for } : null,
     reviewRuns: reviews.map((r) => ({ ...r, ...originOf(r) })),
-    pr_head, other_list, unsure: !pr_head && !other_list && /^touches_sha:/m.test(card),
+    pr_head, other_list, ...(guessed ? { guessed } : {}), unsure: !pr_head && !other_list && /^touches_sha:/m.test(card),
     answeredAsks: Array.isArray(answered) ? answered.filter(isAnswered) : [],
   };
 }
