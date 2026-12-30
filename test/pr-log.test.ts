@@ -66,6 +66,9 @@ test('while the history cannot be read, a commit goes to a PR linked by hand onl
   assert.deepEqual([commits(later), later.whole, later.links.at(-1)], [[], false, { version: 3, pr: PR1, gap: true }], 'another PR may have taken it');
   const listed = written(NEW, lists(card(1), card(2, '', A)));
   assert.equal(recoveredAlone(listed, card(4, PR1, A)).otherList, UNKNOWN_PR, 'nor is the file list known to be its own');
+  const onFirst = written(NEW, { before: card(1), after: card(2, PR1) });
+  for (const pr of ['', PR2]) assert.deepEqual([recoveredAlone(onFirst, card(4, pr, A)).otherList, commits(recoveredAlone(onFirst, card(4, pr, A)))], [UNKNOWN_PR, []], 'a list first seen after PR 1 may be PR 1\'s');
+  assert.deepEqual(commits(recoveredAlone(onFirst, card(3, PR1, A))), [[PR1, 'a']], 'on PR 1 still, it is its own');
 });
 
 test('the history tells of a PR linked by hand for a moment, and overrules what the log took for the next one', () => {

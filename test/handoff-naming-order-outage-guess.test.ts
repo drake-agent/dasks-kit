@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { A, B, board, type Board, ID, PR, squash } from './handoff-board.ts';
-import { cold, D, files, list, note, unreadable } from './handoff-naming.ts';
+import { cold, D, files, list, note, same, unreadable } from './handoff-naming.ts';
 import { prLogFile } from '../src/lib/pr-links.ts';
 import { commitFiles, readTask, serializeTask } from '../src/lib/write.ts';
 
@@ -32,13 +32,19 @@ test('what the log guessed while the history could not be read gives way to the 
   }
 });
 
-test('a guess of the log stands when the history that could tell is squashed before it was read again', () => {
+test('a guess of the log stands when the history that could tell is squashed before it was read again; what it knew to be unknown is not guessed', () => {
   // Real case: the same, and the board's history is squashed before the next write
-  const b = board({}, 0);
-  try {
-    b.link(PR(2), files(B)); b.link(PR(1)); b.outside(files(A)); b.outside({ pr: '' }); unreadable(() => b.link(PR(2))); squash(b.root);
-    assert.equal(cold(b), A, 'nothing is left to tell that PR 1 had it');
-  } finally { b.cleanup(); }
+  const cases: [string, (b: Board) => void, string][] = [
+    ['listed without a PR, then PR 1 for a moment at one version', (b) => { b.link(''); list(b, A); b.outside({ pr: PR(1) }, same); b.outside({ pr: '' }, same); }, A],
+    ['listed by hand on PR 1, which is then unlinked', (b) => { b.link(PR(1)); b.outside(files(A)); b.outside({ pr: '' }); }, B],
+  ];
+  for (const [what, start, want] of cases) {
+    const b = board({}, 0);
+    try {
+      b.link(PR(2), files(B)); start(b); unreadable(() => b.link(PR(2))); squash(b.root);
+      assert.equal(cold(b), want, what);
+    } finally { b.cleanup(); }
+  }
 });
 
 test('a PR change written while git could not tell is completed once it can', () => {

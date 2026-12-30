@@ -26,11 +26,11 @@ export function recovered(log: PrLog, past: PrHistory, card: CardState, waiting:
 
 /** The same while the history cannot be read: only the log tells what waits, for a link and for a commit named now alike. */
 export function recoveredAlone(log: PrLog, card: CardState): PrTimeline {
-  const waits = waitsAt(card.version, log), owner = listOwner(log, card.sha);
+  const waits = waitsAt(card.version, log);
   const heads = headsAt(log.heads, card.pr, waits), links = endingAt(card, log, log.links, { gap: true });
   // What is left waiting is proven to, at the card's version: seen by the log, or a file list only the card shows.
   const seen = (t: PrTimeline) => (headsWait(t.heads) ? { ...t, seen: card.version } : t);
-  return seen(withNewList({ ...log, links, heads, whole: false }, log, card, owner === '' && !waits ? UNKNOWN_PR : elsewhere(owner, card)));
+  return seen(withNewList({ ...log, links, heads, whole: false }, log, card, elsewhere(listOwnerAlone(log, card, waits), card)));
 }
 
 // ---------- whose the file list is ----------
@@ -55,6 +55,15 @@ function listOwnerIn(log: PrLog, card: CardState, past: PrHistory): string | und
   // Nor does a cut-off history tell whose the list it begins with was.
   const beginsWithIt = !!past.begins && isHead(past.begins, pr, card.sha) && version === past.links[0].version;
   return (beginsWithIt && listOwner(log, card.sha)) || pr;
+}
+
+/** The PR the card's file list is of, by the log alone. waits: whether what the log holds without a PR provably still waits. */
+function listOwnerAlone(log: PrLog, card: CardState, waits: boolean): string | undefined {
+  if (!card.sha) return undefined;
+  const owner = listOwner(log, card.sha), lastPr = log.links.at(-1)?.pr;
+  // One first seen once the last PR the log knows was unlinked or replaced by hand may be that PR's.
+  const mayBeLastPrs = owner === undefined && !!lastPr && !samePr(lastPr, card.pr);
+  return !waits && (owner === '' || mayBeLastPrs) ? UNKNOWN_PR : owner;
 }
 
 /** With the card's file list as its PR's newest commit, when the log is known to lack it and nothing else names it: it is
