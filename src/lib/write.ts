@@ -251,9 +251,9 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       if (ce.length) throw new HttpError(400, ce.join('; '), { rule: 'context' });
     }
     // The commit this write names for the PR it leaves the card on. Naming it again, with nothing else to write, is news when
-    // the card reads as being at another one since: checks or a review came in between.
+    // the card reads as being at another one, or none: checks or a review came in between, or the list is of another PR.
     const head = fields.touches_sha ?? '';
-    const movesBack = () => { const at = head ? commitNow(root, cur) : null; return !!at && !sameSha(at.sha, head); };
+    const movesBack = () => { const at = head ? commitNow(root, cur) : null; return !!head && !(at && sameSha(at.sha, head)); };
     const changes = describeChanges(cur, next, fields, opts) || (beatOnly && next.claim_seen !== cur.claim_seen ? 'alive' : '') || (movesBack() ? 'edit touches_sha' : '');
     if (!changes && !opts.extraFiles && !opts.resetAttempts) return cur;
     next.version = String(curVersion + 1);

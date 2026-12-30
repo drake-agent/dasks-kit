@@ -135,6 +135,18 @@ for (const [name, on] of STORES) test(`${name}: an older log put back by hand do
   }, 0);
 });
 
+for (const [name, on] of STORES) test(`${name}: a file list left behind by another PR becomes the PR's own once it was changed and put back by hand`, () => {
+  for (const noted of [true, false]) for (const cut of [true, false]) on((b, exportNow) => {
+    const what = `noted ${noted}, history cut ${cut}`, same = { same: true };
+    b.finish(PR(1)); b.link(PR(1), files(A)); b.link(PR(2), files(B)); b.outside({ pr: PR(3) }, same);
+    if (noted) note(b);
+    if (cut && noted && boardBackend() === 'git') squash(b.root);
+    assert.equal(here(b), undefined, `${what}: listed for the other PR`); exportNow();
+    b.outside(files(C), same); b.outside(files(B), same); stays(b, PR(3), B, what);
+    b.link(PR(2)); assert.equal(here(b), B, `${what}: the other PR`); b.link(PR(1)); assert.equal(here(b), A, `${what}: the first`);
+  }, 0);
+});
+
 test('the same checks sent twice in one second are taken both times', () => {
   const b = board({}, 0);
   try { b.finish(PR(1)); b.evidence(B); b.evidence(B); assert.equal(here(b), B); } finally { b.cleanup(); }
