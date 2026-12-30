@@ -1,12 +1,20 @@
-'use strict';
+// The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
+import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
+import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
+import { enumLabel, stLabel, t, tt } from './app-lang.js';
+import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
+import { seenCard } from './app-seen.js';
+import { AUTH, api, onAuthChange } from './app-session.js';
+import { D, MS_STATUSES, S, STATUSES, appName, appOf, laneOptions } from './app-state.js';
+import { cardLead, foldLog } from './app-text.js';
 
 // ---------- side panel ----------
 // One panel for every node. ≥1024px it slides in over the right edge (no scrim; the board keeps its layout and stays
 // clickable); below 1024px it is a full-height bottom sheet over a scrim (modal: focus stays in it). Only transform and
 // opacity animate. A task opens in quick view; "Open card" turns the same panel into FULL mode (taskPanel).
 // Live reloads redraw the content in place: no new animation, same scroll spot, same focus.
-const SHEET_MQ = window.matchMedia('(max-width: 1023.98px)');
-function openPanel(id) { if (S.selected !== id) S.panelMode = 'quick'; seenCard(id); S.selected = id; S.link = null; renderPanel(); }
+export const SHEET_MQ = window.matchMedia('(max-width: 1023.98px)');
+export function openPanel(id) { if (S.selected !== id) S.panelMode = 'quick'; seenCard(id); S.selected = id; S.link = null; renderPanel(); }
 /** Longest transition on `el` in ms (0 with reduced motion: the design-system durations are 0 there). */
 function motionMs(el) {
   const cs = getComputedStyle(el);
@@ -23,7 +31,7 @@ function afterMotion(el, fn) {
   el.addEventListener('transitionend', end);
   timer = setTimeout(end, ms + 80);
 }
-function closePanel(clear = true) {
+export function closePanel(clear = true) {
   if (clear) { S.selected = null; S.link = null; S.panelMode = 'quick'; }
   const p = $('#panel'), s = $('#scrim');
   if (p.hidden || !p.classList.contains('open')) { if (clear) returnFocus(); return; } // closed, or already on its way out
@@ -44,7 +52,7 @@ function returnFocus() {
 }
 const focusKey = (el) => el && `${el.dataset.action || ''}|${el.dataset.id || ''}|${el.dataset.lane || ''}|${el.getAttribute('href') || ''}|${el.name || ''}`;
 /** Show `inner` in the panel. `key` + `mode` name what it shows: the same key and mode again = a live update, drawn in place. */
-function showPanel(inner, key, mode = 'node') {
+export function showPanel(inner, key, mode = 'node') {
   const p = $('#panel'), s = $('#scrim');
   const open = !p.hidden && p.classList.contains('open');
   const same = open && p.dataset.id === key && p.dataset.mode === mode;
@@ -69,9 +77,17 @@ function showPanel(inner, key, mode = 'node') {
 }
 /** Phone/tablet sheet = modal (scrim, focus trap); desktop side panel = not modal (the board stays usable). */
 function sheetMode() { $('#panel').setAttribute('aria-modal', String(SHEET_MQ.matches)); }
-SHEET_MQ.addEventListener?.('change', sheetMode);
+/** Hook the panel to the page, once: sheet or side panel by width, folds the reader opened, the Spec button by login. */
+export function bindPanel() {
+  SHEET_MQ.addEventListener?.('change', sheetMode);
+  document.addEventListener('toggle', (e) => {
+    const k = e.target?.dataset?.fold;
+    if (k) { if (e.target.open) OPEN_FOLDS.add(k); else OPEN_FOLDS.delete(k); }
+  }, true);
+  onAuthChange(syncSpecButtons); // in place: an unsaved form stays as typed
+}
 
-function renderPanel() {
+export function renderPanel() {
   const id = S.selected;
   const n = D.node(id);
   if (!n) { closePanel(); return; }
@@ -90,7 +106,7 @@ function renderPanel() {
 }
 
 // ---------- quick view: the key facts first ----------
-const QV_ACTS = 3; // latest activity entries in the quick view
+export const QV_ACTS = 3; // latest activity entries in the quick view
 /** Body sections that say what comes next, in this order of preference. */
 const QV_NEXT = ['Next', 'Done criteria'];
 /** The ask in the red box: only when the card is your turn (isTurn), from needs_user, else the Context "Do" line (the
@@ -176,8 +192,9 @@ function syncSpecButtons() {
   }
 }
 /** Tap on the lift button: read the current spec version (404 = 0), confirm what is lifted, then POST /spec/unblock as
- *  the logged-in user with the card version this screen drew. 200 = the board reloads; a refusal leaves the card as drawn. */
-async function specUnblock(el) {
+ *  the logged-in user with the card version this screen drew. True = lifted, the caller reloads the board; a refusal
+ *  leaves the card as drawn. */
+export async function specUnblock(el) {
   const id = el.dataset.id;
   if (!id || SB_INFLIGHT.has(id)) return;
   const expected = Number(el.dataset.version); // the card as drawn, never re-read
@@ -197,9 +214,10 @@ async function specUnblock(el) {
     SB_INFLIGHT.delete(id);
     for (const b of document.querySelectorAll(`[data-action="spec-unblock"][data-id="${CSS.escape(id)}"]`)) b.disabled = false;
   }
-  if (lifted) { toast(t('sb.done')); await load(); }
+  if (lifted) toast(t('sb.done'));
+  return lifted;
 }
-const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
+export const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
 /** A person of this board: `user`, or in team mode an owner or member (/api/board sends their handles). */
 const isPersonActor = (a) => a === 'user' || !!(S.data?.team_mode && [...(S.data.owners || []), ...(S.data.members || [])].includes(a));
 /** Good news that names a failure: "0 failed", "no errors", "errors: 0", "오류 없음", "0건 실패". Dropped from a note before
@@ -226,7 +244,7 @@ const ACT_WORDS = [
 ];
 /** What an entry is to a person reading the log: ask, answer, decision, blocker, failure, human, or '' for the rest.
  *  Anything but '' always keeps its own line. */
-function actSignal(a) {
+export function actSignal(a) {
   if (a.action === 'ask' || /^user decision k\d+ /.test(a.note || '') || /^\s*HUMAN-STEP:/i.test(a.note || '')) return 'ask';
   if (a.action === 'answer') return 'answer';
   const note = ACT_FINE.reduce((s, re) => s.replace(re, ' '), String(a.note || ''));
@@ -244,7 +262,7 @@ const actKey = (a) => (a && a.action === 'note' && a.note
   ? ((/\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/.exec(a.note) || [])[0] || String(a.note).replace(/\d+/g, '#').trim()) : null);
 /** Pure: activity newest first -> groups, every entry in exactly one, order kept. Adjacent routine agent steps share a
  *  group; any other entry is alone in its own. `key`: set while the whole group is the same news. */
-function foldActs(acts) {
+export function foldActs(acts) {
   const out = [];
   for (const a of acts || []) {
     const routine = isRoutine(a), key = routine ? actKey(a) : null, last = out[out.length - 1];
@@ -263,10 +281,6 @@ const actLine = (a) => `<span class="when" title="${esc(a.at || '')}">${actWhen(
 const actItem = (a) => { const sig = actSignal(a); return `<li${sig ? ` class="act-sig" data-sig="${sig}"` : ''}>${actLine(a)}</li>`; };
 /** Folds the reader opened, by key: a live redraw keeps them open. */
 const OPEN_FOLDS = new Set();
-document.addEventListener('toggle', (e) => {
-  const k = e.target?.dataset?.fold;
-  if (k) { if (e.target.open) OPEN_FOLDS.add(k); else OPEN_FOLDS.delete(k); }
-}, true);
 const foldAttrs = (k) => ` data-fold="${esc(k)}"${OPEN_FOLDS.has(k) ? ' open' : ''}`;
 /** One fold: time span, who, how many, the latest entry; opened, every entry in full. New entries join at the newest end,
  *  so its key is the oldest one. */
@@ -280,7 +294,7 @@ function actFold(g) {
   return `<li class="act-fold"><details${foldAttrs(`act|${oldest.at}|${oldest.actor}|${oldest.action}`)}><summary><span class="when">${span}</span> <b>${esc(people)}</b> ${esc(t(g.key ? 'act.fold' : 'act.routine', { n: g.items.length }))}<div class="note">${esc(latest)}</div></summary>
       <ol class="acts">${g.items.map(actItem).join('')}</ol></details></li>`;
 }
-function actsHtml(acts, n) {
+export function actsHtml(acts, n) {
   const groups = foldActs(acts);
   const list = n ? groups.slice(0, n) : groups;
   return list.length ? `<ol class="acts">${list.map((g) => (g.items.length === 1 ? actItem(g.items[0]) : actFold(g))).join('')}</ol>`
@@ -288,7 +302,7 @@ function actsHtml(acts, n) {
 }
 
 // ---------- handoff (work_summary and handoff_delta of GET /api/tasks/:id, src/lib/card-handoff.ts) ----------
-const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } (drawn at once, like ACTS)
+export const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } (drawn at once, like ACTS)
 /** v0 is a version; null is one nobody recorded. */
 const verText = (v) => (v === null || v === undefined ? t('ho.ver.unknown') : `v${v}`);
 const badge = (tone, text) => `<span class="ds-badge"${tone ? ` data-tone="${tone}"` : ''}>${esc(text)}</span>`;
@@ -372,7 +386,7 @@ function handoffDeltaHtml(x, d) {
 const handoffHtml = (x) => { const h = HANDOFFS.get(x.id); return workSummaryHtml(x, h?.work_summary) + handoffDeltaHtml(x, h?.handoff_delta); };
 /** Quick view: chip line, title, red "needs your answer" box, context, facts, PR summary, next steps, latest activity;
  *  a pinned "Open card". */
-function quickPanel(x) {
+export function quickPanel(x) {
   const ask = qvAsk(x); const next = qvNext(x); const ctx = ctxHtml(x);
   const sec = (k, title, html) => `<section class="qv-sec" data-qv="${k}"><h3>${esc(title)}</h3>${html}</section>`;
   return `<div class="qv-bar" data-qv="head"><span class="chip app">${esc(appName(x.goal))}</span><span class="chip">${esc(x.priority)}</span><span class="chip">${esc(enumLabel('kind', x.kind))}</span></div>
@@ -401,7 +415,7 @@ const field = (label, html) => `<label>${esc(label)}${html}</label>`;
 /** A form remembers what it showed (data-base) and the version it was rendered from (data-version): a save sends only the
  *  fields the user changed, measured against that, never against data a live reload brought in meanwhile. */
 const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? '')]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
-function formChanges(f) {
+export function formChanges(f) {
   let base = {}; try { base = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
   const changed = {};
   const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
@@ -410,14 +424,14 @@ function formChanges(f) {
 }
 /** After a successful save the baseline becomes what was sent (normalized like the server stores it): anything typed
  *  while the request was on its way still differs from it, so it stays an unsaved edit. */
-function rebase(f, sent, version) {
+export function rebase(f, sent, version) {
   let old = {}; try { old = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
   const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
   for (const [k, v] of Object.entries(sent)) if (Object.hasOwn(old, k)) old[k] = norm(k, v);
   f.dataset.base = JSON.stringify(old);
   if (version !== undefined) f.dataset.version = String(version);
 }
-const formDirty = (f) => (f.dataset.base ? Object.keys(formChanges(f).changed).length > 0 : [...f.querySelectorAll('textarea,input')].some((el) => el.value.trim()));
+export const formDirty = (f) => (f.dataset.base ? Object.keys(formChanges(f).changed).length > 0 : [...f.querySelectorAll('textarea,input')].some((el) => el.value.trim()));
 const saveBtn = () => `<div class="actions"><button class="ds-button" data-variant="primary" type="submit">${esc(t('save'))}</button></div>`;
 
 function nsPanel(ns) {
@@ -462,7 +476,7 @@ function milestonePanel(m) {
   <section><h3>${esc(t('sec.tasks'))}</h3>${tasks.length ? tasks.map(taskRow).join('') : `<p class="empty">${esc(t('notasks'))}</p>`}</section>`;
 }
 
-function taskPanel(x) {
+export function taskPanel(x) {
   const pr = safeUrl(x.pr);
   const opt = (list, v, label) => list.map((s) => `<option value="${esc(s)}" ${s === v ? 'selected' : ''}>${esc(label ? label(s) : s)}</option>`).join('');
   const dt = (k, html) => `<dt>${esc(t(k))}</dt><dd>${html}</dd>`;
@@ -525,7 +539,7 @@ function fillAlarm(id, alarms) {
 
 // ---------- activity log (GET /api/tasks/:id carries the last 50 entries) ----------
 /** Fill the panel's activity list with the newest `n` entries (0 = all); the list is kept for the next redraw. */
-async function fillActivity(id, n = 0) {
+export async function fillActivity(id, n = 0) {
   const el = document.querySelector(`[data-activity="${CSS.escape(id)}"]`);
   if (!el) return;
   try {
@@ -566,7 +580,7 @@ async function fillEvidence(id) {
 }
 
 /** Phase 2 Cloud Delegate control & run history inside the card panel (team mode only). */
-async function fillDelegate(id) {
+export async function fillDelegate(id) {
   if (!S.data?.team_mode) return;
   const el = document.querySelector(`#panel [data-delegate="${CSS.escape(id)}"]`);
   if (!el) return;
@@ -585,7 +599,7 @@ async function fillDelegate(id) {
     let formHtml = '';
     if (r.enabled && !active && task && task.status !== 'done' && task.status !== 'cancelled' && (r.providers || []).length) {
       formHtml = isOfficial
-        ? `<form class="team-tool-form" data-form="team-delegate" data-id="${esc(id)}"><div class="grid2">
+        ? `<form class="team-tool-form" data-form="team-delegate" data-id="${esc(id)}" ${baseAttrs({ provider: r.providers[0].id }, ['provider', 'prompt'])}><div class="grid2">
             <label>${esc(t('team.del.provider'))}<select class="ds-select" name="provider">${r.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select></label>
             <label>${esc(t('team.del.prompt'))}<input class="ds-input" name="prompt" placeholder="..."></label>
           </div><div class="actions"><button type="submit" class="ds-button" data-variant="secondary" data-size="sm">${esc(t('team.del.launch'))}</button></div></form>`
@@ -596,9 +610,9 @@ async function fillDelegate(id) {
 }
 
 // ---------- live window (GET /api/tasks/:id/live; SSE `live` says it changed) ----------
-const LIVES = new Map(); // task id -> its last live window
+export const LIVES = new Map(); // task id -> its last live window
 /** What the runner's agent is doing now and its diff so far; '' when the card has no live data. */
-function liveHtml(v) {
+export function liveHtml(v) {
   if (!v || !v.run_id) return '';
   const state = v.ended ? t('qv.live.ended') : v.phase ? t(`qv.live.p.${v.phase}`) : '';
   const steps = (v.steps || []).slice(-8).reverse();
@@ -614,7 +628,7 @@ function liveHtml(v) {
   </section>`;
 }
 /** Read the card's live window and redraw only its slot (an open file list stays open). */
-async function fillLive(id) {
+export async function fillLive(id) {
   let v; try { v = await api(`/api/tasks/${encodeURIComponent(id)}/live`); } catch { return; }
   // Two reads can cross (a reconnect and a live event): an answer older than the one shown is dropped, by the board's
   // own ordering rule (seq; a new run once the shown one ended).
@@ -626,23 +640,4 @@ async function fillLive(id) {
   const open = el.querySelector('details')?.open;
   el.innerHTML = liveHtml(v);
   if (open) el.querySelector('details')?.setAttribute('open', '');
-}
-
-// ---------- Context block: the "## Context" section of the task body, "Label: text" lines in any language ----------
-function ctxOf(x) {
-  const m = /(^|\n)## Context[ \t]*\n([\s\S]*?)(?=\n## |$)/.exec(x.body || '');
-  if (!m) return null;
-  const out = { rows: [] };
-  for (const line of m[2].split('\n')) {
-    const k = /^([^:]{1,10}):\s*(.*)$/.exec(line.trim());
-    if (!k) { if (line.trim() && out.rows.length) out.rows[out.rows.length - 1][1] += ' ' + line.trim(); continue; }
-    out.rows.push([k[1], k[2]]);
-  }
-  return out;
-}
-const ctxLabel = (k) => (Object.hasOwn(DICT.en, `ctx.${k}`) ? t(`ctx.${k}`) : k);
-function ctxHtml(x) {
-  const c = ctxOf(x);
-  if (!c || !c.rows.length) return '';
-  return `<dl class="ctx">${c.rows.map(([k, v]) => `<dt class="${k === 'Recommend' ? 'rec' : ''}">${esc(ctxLabel(k))}</dt><dd class="${k === 'Recommend' ? 'rec' : ''}">${esc(v)}</dd>`).join('')}</dl>`;
 }

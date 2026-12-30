@@ -1,10 +1,12 @@
+import { type BoardCall } from './board-replies.ts';
 import { type RunnerState, type RunRecord } from './runner-state.ts';
 import { type Supervised } from './supervise.ts';
 import type { MapView } from './codemap/map.ts';
 
+/** A refusal of the board: its HTTP status and the reply as parsed (refusalOf reads it). */
 export class BoardError extends Error {
-  status: number; body: any;
-  constructor(status: number, msg: string, body?: any) { super(msg); this.status = status; this.body = body; }
+  status: number; body: unknown;
+  constructor(status: number, msg: string, body?: unknown) { super(msg); this.status = status; this.body = body; }
 }
 
 export interface FlowEnv {
@@ -18,7 +20,7 @@ export interface FlowEnv {
   agentEnv: NodeJS.ProcessEnv;
   /** A board call as `actor`, or as `as` (another name on this machine: the build tool when claiming, the reviewer when
    *  recording its review). */
-  api: (method: string, route: string, body?: unknown, as?: string) => Promise<any>;
+  api: BoardCall;
   update: (fn: (s: RunnerState) => void) => RunnerState;
   log: (line: string) => void;
   which: (cmd: string) => string | null;

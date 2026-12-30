@@ -11,6 +11,7 @@ import { currentSpecVersion, readSpecUnlocked, sectionOf, SECTIONS, specPaths, t
 import { sameExceptAutoOk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
+import { codeOf, messageOf } from './unknown.ts';
 
 // Spec state, Spec blocks and the ready rules (docs/cards.md "Spec review"): "blocked for Spec" lives on the board, the
 // implementer can't write its own answer key, and every card (any size) needs a cross-family review of the card text.
@@ -185,7 +186,7 @@ export function committedSpecIndex(root: string, head = headSha(root)): SpecInde
     const blob = blobs.get(taskBlob.get(id)!);
     if (!blob) throw new MissingObjectError(`git object ${taskBlob.get(id)} (${id}) is missing`);
     const text = blob.toString('utf8');
-    try { parsed.set(id, taskFromParsed(parseFrontmatter(text), '', text.length)); } catch (e: any) { parsed.set(id, e instanceof Error ? e : new Error(String(e))); }
+    try { parsed.set(id, taskFromParsed(parseFrontmatter(text), '', text.length)); } catch (e) { parsed.set(id, e instanceof Error ? e : new Error(String(e))); }
   }
   // A second batch for the spec texts a state has to be derived from (no stored state or block on the task).
   const needText = todo.filter((id) => { const t = parsed.get(id); return specs.get(id)?.text && !(t instanceof Error) && !(t!.spec_state) && !isBlocked(t!); });
@@ -206,12 +207,12 @@ export function committedSpecIndex(root: string, head = headSha(root)): SpecInde
       if (sp?.meta && !metaBlob) throw new MissingObjectError(`git object ${sp.meta} (${id} spec) is missing`);
       const meta = metaBlob ? JSON.parse(metaBlob.toString('utf8')) : {};
       const src: SpecSource = { version: sp?.meta ? sp.v : 0, meta: () => meta, textKey: sp?.text, text: () => (sp?.text ? (blobs.get(sp.text) ?? catBlobs(root, [sp.text]).get(sp.text)!).toString('utf8') : '') };
-      const fields = Object.fromEntries(SPEC_FIELD_NAMES.map((k) => [k, (t as any)[k]]).filter(([, v]) => v !== undefined));
+      const fields = Object.fromEntries(SPEC_FIELD_NAMES.map((k) => [k, t[k]]).filter(([, v]) => v !== undefined));
       f = { spec_state: stateFrom(t, src), spec_by: src.version ? meta.by ?? null : null, fields };
-    } catch (e: any) {
+    } catch (e) {
       if (e instanceof MissingObjectError) throw e;
       // A committed card that doesn't parse shows as none (never ready) and is tried again on the next build.
-      console.error(`spec index ${id}: ${String(e?.message ?? e).split('\n')[0]}`); cache = false;
+      console.error(`spec index ${id}: ${messageOf(e).split('\n')[0]}`); cache = false;
     }
     if (cache) fresh.set(id, { key, facts: f });
     facts.set(id, f);
@@ -230,7 +231,7 @@ export function claimsRelPath(id: string): string {
 /** The stored history; null for a task without one (its first claim seeds it). */
 export function readClaimHistory(root: string, id: string): ClaimHistory | null {
   try { const h = JSON.parse(boardFiles.readFileSync(path.join(root, claimsRelPath(id)), 'utf8')); return { partial: !!h.partial, who: Array.isArray(h.who) ? h.who.map(String) : [] }; }
-  catch (e: any) { if (e.code === 'ENOENT') return null; throw new HttpError(500, `claim history of ${id} is unreadable: ${e.message}`); }
+  catch (e) { if (codeOf(e) === 'ENOENT') return null; throw new HttpError(500, `claim history of ${id} is unreadable: ${messageOf(e)}`); }
 }
 const historyContent = (h: ClaimHistory) => JSON.stringify(h, null, 1) + '\n';
 /** A new task's empty, complete history (in its create commit). */

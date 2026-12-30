@@ -15,6 +15,7 @@ import { isHumanActor, isMember, resolveMemberByLogin } from '../lib/team.ts';
 import {
   ACTIVE_DELEGATE_STATUSES, listDelegateRuns,
 } from '../lib/delegate.ts';
+import { type TeamTokenCheck } from '../lib/team-tokens.ts';
 import { DS_FILE_RE, STATIC } from '../lib/server-static.ts';
 import { askLive, readAsks } from '../lib/asks.ts';
 import { unpark } from '../lib/park.ts';
@@ -27,6 +28,7 @@ import {
 } from './runtime.ts';
 import { safeDecode } from './http.ts';
 import { prStatus } from './services.ts';
+import { messageOf } from '../lib/unknown.ts';
 
 export function setWarningHeader(warnings: string[], res: http.ServerResponse) {
   if (warnings.length) res.setHeader('X-Dasks-Warning', encodeURIComponent(warnings.join('; ')));
@@ -45,7 +47,7 @@ export function writeOpts(body: Body, req?: http.IncomingMessage): { opts: Write
     if (!Number.isInteger(v) || v < 0) throw new HttpError(400, 'expected_version must be a non-negative integer');
     opts.expectedVersion = v;
   }
-  try { opts.context = pickContext({ what, why, do: doField, rec, after }); } catch (e: any) { throw new HttpError(400, e.message); }
+  try { opts.context = pickContext({ what, why, do: doField, rec, after }); } catch (e) { throw new HttpError(400, messageOf(e)); }
   return { opts, rest };
 }
 
@@ -120,8 +122,7 @@ export function startCursorCaller(req: http.IncomingMessage, who: string): boole
   if (cfg.auth.mode !== 'enforce') return true;
   const proved = tokenActor.get(req);
   if (proved !== undefined) return proved === who;
-  const raw = req.headers['x-dasks-actor'];
-  const r = checkToken(bearerOf(req), typeof raw === 'string' && raw.trim() ? raw.trim() : undefined, tokenStore);
+  const r = checkToken(bearerOf(req), actorHeader(req), tokenStore);
   if (!r.ok || r.actor !== who) return false;
   noteTokenUse(r.id);
   return true;
@@ -153,6 +154,17 @@ function remotePublic(method: string, p: string): boolean {
 }
 export const tokenProjectScope = new WeakMap<http.IncomingMessage, string>();
 export const tokenCardScope = new WeakMap<http.IncomingMessage, string>();
+/** Remembers a checked team token as the request's identity and scope. */
+export function acceptTeamToken(req: http.IncomingMessage, t: Extract<TeamTokenCheck, { ok: true }>): void {
+  tokenActor.set(req, t.actor); tokenOwnerMember.set(req, t.ownerMember); tokenIdOf.set(req, t.id); tokenExpiresMs.set(req, t.expiresMs);
+  if (t.cardScope) tokenCardScope.set(req, t.cardScope);
+  if (t.projectScope) tokenProjectScope.set(req, t.projectScope);
+}
+/** The one actor header a token is checked against; undefined when it was not sent. */
+export function actorHeader(req: http.IncomingMessage): string | undefined {
+  const raw = req.headers['x-dasks-actor'];
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
 
 /** Extract target card/project scope from URL path (and query for scoped read/wait routes) for consistent team token enforcement. */
 export function extractTokenTarget(p: string, url?: URL): { cardId?: string; projectId?: string; deferProjectCheck?: boolean } {
@@ -216,9 +228,7 @@ export function remoteGate(req: http.IncomingMessage, p: string, url?: URL): { s
     const sessions = sessionsOrNull();
     if (sessions?.valid(sid) && sessions.sourceOf(sid) !== 'tailscale') return null;
   }
-  const raw = req.headers['x-dasks-actor'];
-  const header = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-  const bearer = bearerOf(req);
+  const header = actorHeader(req), bearer = bearerOf(req);
   if (TEAM_MODE && bearer) {
     const isRead = req.method === 'GET' || req.method === 'HEAD';
     const target = extractTokenTarget(p, isRead ? url : undefined);
@@ -226,9 +236,7 @@ export function remoteGate(req: http.IncomingMessage, p: string, url?: URL): { s
     const reqScope = isWhoami ? undefined : (isRead ? 'read' : 'write');
     const tr = checkActiveTeamToken(bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: reqScope });
     if (tr.ok) {
-      tokenActor.set(req, tr.actor); tokenOwnerMember.set(req, tr.ownerMember); tokenIdOf.set(req, tr.id); tokenExpiresMs.set(req, tr.expiresMs);
-      if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
-      if (tr.projectScope) tokenProjectScope.set(req, tr.projectScope);
+      acceptTeamToken(req, tr);
       return null;
     }
     if (tr.reason === 'revoked' || tr.reason === 'expired') {
@@ -317,12 +325,7 @@ export function resolveToken(req: http.IncomingMessage, p: string, actor: string
     const target = extractTokenTarget(p);
     const tr = checkActiveTeamToken(bearer, { requestedActor: header, cardId: target.cardId, projectId: target.projectId, deferProjectCheck: target.deferProjectCheck, requiredScope: 'write' });
     if (tr.ok) {
-      tokenActor.set(req, tr.actor);
-      tokenOwnerMember.set(req, tr.ownerMember);
-      tokenIdOf.set(req, tr.id);
-      tokenExpiresMs.set(req, tr.expiresMs);
-      if (tr.cardScope) tokenCardScope.set(req, tr.cardScope);
-      if (tr.projectScope) tokenProjectScope.set(req, tr.projectScope);
+      acceptTeamToken(req, tr);
       return null;
     }
     if (tr.reason === 'revoked' || tr.reason === 'expired') return { status: 401, reason: 'revoked' };
@@ -394,7 +397,7 @@ export function receipt(card: string, revision: unknown, scopeHash: string) {
   const gone = witnessProblem(ROOT, LEDGER);
   if (gone) { console.error(`decisions: ${gone}`); throw new HttpError(503, 'the decision ledger fails verification: nothing counts as decided until it is repaired (see server log)'); }
   try { return findDecision(LEDGER, key, ledgerHead(), card, Number(revision), scopeHash); }
-  catch (e: any) { console.error(`decisions: ${e.message}`); throw new HttpError(503, 'the decision ledger fails verification: nothing counts as decided until it is repaired (see server log)'); }
+  catch (e) { console.error(`decisions: ${messageOf(e)}`); throw new HttpError(503, 'the decision ledger fails verification: nothing counts as decided until it is repaired (see server log)'); }
 }
 
 /** The human answers a card that asks (review, blocked-on-user) only through POST /api/decisions. A "user" write that

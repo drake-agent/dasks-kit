@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { client } from '../../mcp/board-client.mjs';
 import { dasksHome } from '../lib/connection.mjs';
+import { messageOf } from '../lib/unknown.ts';
 
 interface WatchState { tasks: Record<string, string>; quiet: Record<string, boolean>; busy: Record<string, boolean>; chat: number }
 
@@ -55,19 +56,19 @@ async function main() {
   let said = '';
   for (;;) {
     try {
-      const [tasks, fleet, chat] = await Promise.all([board.tasks({}), board.fleet(), board.chat(state?.chat ?? 0)]);
+      const [tasks, fleet, chat]: [Parameters<typeof events>[1], { machines: Parameters<typeof events>[2] }, { last_seq: number; messages: Parameters<typeof events>[3] }] = await Promise.all([board.tasks({}), board.fleet(), board.chat(state?.chat ?? 0)]);
       const base = state ?? { tasks: {}, quiet: {}, busy: {}, chat: chat.last_seq };
       const { lines, next } = events(base, tasks, fleet.machines, state ? chat.messages : []);
-      if (!state) { next.tasks = Object.fromEntries(tasks.map((t: any) => [t.id, t.status])); next.chat = chat.last_seq; }
+      if (!state) { next.tasks = Object.fromEntries(tasks.map((t) => [t.id, t.status])); next.chat = chat.last_seq; }
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file + '.tmp', JSON.stringify(next) + '\n'); fs.renameSync(file + '.tmp', file);
       const first = !state;
       state = next; said = '';
       if (!first && lines.length) { process.stdout.write(lines.join('\n') + '\n'); if (!follow) return; }
       if (once) return;
-    } catch (e: any) {
-      if (said !== e.message) console.error(`dasks-captain-watch: ${e.message}; trying again`);
-      said = e.message;
+    } catch (e) {
+      if (said !== messageOf(e)) console.error(`dasks-captain-watch: ${messageOf(e)}; trying again`);
+      said = messageOf(e);
     }
     if (Date.now() >= end) process.exit(124);
     await new Promise((r) => setTimeout(r, Math.min(interval * 1000, Math.max(0, end - Date.now()))));

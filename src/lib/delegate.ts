@@ -25,7 +25,8 @@ import { sameBytes } from './same-bytes.ts';
 import { redact } from './redact.ts';
 import { displayActor, isSafeDelegateUrl, type DelegateProviderConfig, type TeamConfig } from './team.ts';
 import { HttpError } from './write.ts';
-import { runtimeDb } from './runtime-db.ts';
+import { type Row, runtimeDb } from './runtime-db.ts';
+import { messageOf } from './unknown.ts';
 
 export type DelegateRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export const ACTIVE_DELEGATE_STATUSES = new Set<DelegateRunStatus>(['queued', 'running']);
@@ -99,7 +100,7 @@ const { openDb, close: closeDelegatesDb } = runtimeDb('delegates.db', SCHEMA, (d
 });
 export { closeDelegatesDb };
 
-function toRecord(row: any): DelegateRunRecord {
+function toRecord(row: Row): DelegateRunRecord {
   return {
     id: String(row.id),
     card_id: String(row.card_id),
@@ -172,7 +173,7 @@ export function readDelegateRun(root: string, runId: string): DelegateRunRecord 
 export function checkDelegateQuotas(root: string, member: string, team: TeamConfig, nowMs = Date.now()): void {
   const db = openDb(root, false);
   if (!db) return;
-  const active = Number((db.prepare("SELECT COUNT(*) AS n FROM delegate_runs WHERE requested_by = ? AND status IN ('queued','running')").get(member) as any)?.n || 0);
+  const active = Number(db.prepare("SELECT COUNT(*) AS n FROM delegate_runs WHERE requested_by = ? AND status IN ('queued','running')").get(member)?.n || 0);
   if (active >= team.delegates.max_concurrent_per_member) {
     throw new HttpError(429, `member "${member}" already has ${active}/${team.delegates.max_concurrent_per_member} active cloud delegate runs`, {
       rule: 'delegate_concurrency_cap', active, cap: team.delegates.max_concurrent_per_member,
@@ -180,7 +181,7 @@ export function checkDelegateQuotas(root: string, member: string, team: TeamConf
   }
   if (team.delegates.daily_limit_per_member > 0) {
     const startOfDayUtc = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate());
-    const today = Number((db.prepare('SELECT COUNT(*) AS n FROM delegate_runs WHERE requested_by = ? AND created_ms >= ?').get(member, startOfDayUtc) as any)?.n || 0);
+    const today = Number(db.prepare('SELECT COUNT(*) AS n FROM delegate_runs WHERE requested_by = ? AND created_ms >= ?').get(member, startOfDayUtc)?.n || 0);
     if (today >= team.delegates.daily_limit_per_member) {
       throw new HttpError(429, `member "${member}" reached daily cloud delegate limit (${today}/${team.delegates.daily_limit_per_member})`, {
         rule: 'delegate_daily_cap', today, cap: team.delegates.daily_limit_per_member,
@@ -310,8 +311,8 @@ export async function verifyResolvedDelegateUrl(rawUrl: string): Promise<{ addre
   let addrs: Array<{ address: string; family: number }>;
   try {
     addrs = await dns.lookup(host, { all: true, verbatim: true });
-  } catch (e: any) {
-    throw new HttpError(502, `delegate webhook DNS lookup failed for "${host}": ${e?.message || e}`);
+  } catch (e) {
+    throw new HttpError(502, `delegate webhook DNS lookup failed for "${host}": ${messageOf(e) || e}`);
   }
   if (!addrs.length) throw new HttpError(502, `delegate webhook host "${host}" resolved to no addresses`);
   for (const a of addrs) {
@@ -343,14 +344,10 @@ function postPinnedJson(
         method: 'POST',
         agent: false, // Dedicated non-pooled socket so Node never reuses an existing keep-alive connection bypassing `lookup`.
         headers: { ...headers, 'Content-Length': String(Buffer.byteLength(rawBody)) },
-        lookup: ((_h: string, opts: any, cb: any) => {
-          const fn = typeof opts === 'function' ? opts : cb;
-          if (opts && typeof opts === 'object' && opts.all) {
-            fn(null, [{ address: pinned.address, family: pinned.family }]);
-          } else {
-            fn(null, pinned.address, pinned.family);
-          }
-        }) as any,
+        lookup: (_host, opts, cb) => {
+          if (opts.all) cb(null, [{ address: pinned.address, family: pinned.family }]);
+          else cb(null, pinned.address, pinned.family);
+        },
         ...(isHttps ? { servername: u.hostname.replace(/^\[|\]$/g, '') } : {}),
         timeout: timeoutMs,
       },
@@ -446,9 +443,9 @@ export async function dispatchDelegateRun(
         else if (typeof j?.id === 'string') ref = j.id;
       } catch { /* plain text ack */ }
       return { external_ref: ref };
-    } catch (e: any) {
+    } catch (e) {
       if (e instanceof HttpError) throw e;
-      throw new HttpError(502, `delegate provider "${providerId}" unreachable: ${e?.message || e}`);
+      throw new HttpError(502, `delegate provider "${providerId}" unreachable: ${messageOf(e) || e}`);
     }
   }
 

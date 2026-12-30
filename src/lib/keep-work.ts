@@ -8,6 +8,7 @@ import path from 'node:path';
 import { runBounded, why, type ProcResult } from './proc.ts';
 import { MERGE_DIFFS, scannedClean } from './gitleaks-output.ts';
 import { redact } from './redact.ts';
+import { messageOf } from './unknown.ts';
 
 /** Names a WIP commit never takes, wherever they are: a scanner cannot tell a weak password from a config value. */
 const NEVER_COMMIT = ['.env', '.env.*', '*.pem', '*.key', '*.p12', '*.pfx', '*.mobileprovision', 'id_rsa*', 'id_ed25519*'];
@@ -59,8 +60,8 @@ async function wipCommit(dir: string, branch: string, card: string, reason: stri
     const leftOut = paths.filter((p) => !taken.has(p)).length;
     if (!taken.size) return { leftOut };
     return { sha: await step(['commit-tree', tree, '-p', head, '-m', `${card}: wip: unfinished work saved by the runner (${said(reason, 120)})`]), leftOut };
-  } catch (e: any) {
-    return { leftOut: 0, refused: said(e.message) };
+  } catch (e) {
+    return { leftOut: 0, refused: said(messageOf(e)) };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
@@ -70,7 +71,7 @@ export interface SaveInput { repo: string; dir: string; branch: string; base: st
  *  the scan says it may leave this Mac or when there is no scanner to ask; a flagged WIP commit stays off the branch, so
  *  the next run does not build on it. Safe to run twice. '' = there was nothing to save, so the note needs no line. */
 export async function saveWork(o: SaveInput): Promise<string> {
-  try { return await save(o); } catch (e: any) { return `Work not saved: ${said(e.message)}.`; }
+  try { return await save(o); } catch (e) { return `Work not saved: ${said(messageOf(e))}.`; }
 }
 
 /** A run that lost its card keeps its uncommitted files on this Mac and pushes nothing: the branch belongs to the run
@@ -84,7 +85,7 @@ export async function keepLocal(repo: string, dir: string, machine: string): Pro
     if (st.code === 0 && !st.out.trim()) return { note: '', safe: true };
     const note = await setAside(repo, dir, machine);
     return { note, safe: !fs.existsSync(dir) };
-  } catch (e: any) { return { note: `Work not kept: ${said(e.message)}.`, safe: !fs.existsSync(dir) }; }
+  } catch (e) { return { note: `Work not kept: ${said(messageOf(e))}.`, safe: !fs.existsSync(dir) }; }
 }
 
 /** Files the WIP commit did not take stay on this Mac: the worktree moves aside, off the branch, so removing the card's
@@ -95,7 +96,7 @@ async function setAside(repo: string, dir: string, machine: string): Promise<str
   const moved = head.code === 0 ? await git(repo, ['worktree', 'move', dir, aside]) : head;
   if (moved.code !== 0) {
     // git will not move this worktree (submodules, say): the folder still can, and the prune frees the branch.
-    try { fs.renameSync(dir, aside); } catch (e: any) { return `The uncommitted files could not be set aside (${why(moved, 120)}; ${said(e.message, 120)}).`; }
+    try { fs.renameSync(dir, aside); } catch (e) { return `The uncommitted files could not be set aside (${why(moved, 120)}; ${said(messageOf(e), 120)}).`; }
     await git(repo, ['worktree', 'prune']);
     return `The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`;
   }

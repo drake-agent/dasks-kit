@@ -1,12 +1,11 @@
 // Design system files, theme attributes, ordering, the title check and stats.
-import { appScripts, appSource } from './app-source.ts';
+import { appScripts, appSource, loadUi, pageGlobals } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
 import http from 'node:http';
 import path from 'node:path';
-import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { createTask, updateTask, titleWarnings, HttpError } from '../src/lib/write.ts';
 import { validateView, defaultView } from '../src/lib/views.ts';
@@ -138,20 +137,12 @@ test('housekeeping rename: keeps `updated` and status, logs "rename"; refused wi
   } finally { cleanup(); }
 });
 
-/** The ordering and staleness helpers, read from public/app.js. */
-function appHelpers(now: number) {
-  const pick = (re: RegExp) => { const m = re.exec(APP); assert.ok(m, String(re)); return m![0]; };
-  const src = [
-    pick(/const waitsOnUser = [\s\S]*?const isTurn = [\s\S]*?;/),
-    pick(/const waitFrom = [^\n]+/), pick(/function byTurn\(a, b\) \{[\s\S]*?\n\}/), pick(/const TURN_TOP = [^\n]+/), pick(/const turnOf = [^\n]+/),
-    pick(/const STALE_MS = [^\n]+/), pick(/const isStale = [^\n]+/),
-  ].join('\n');
-  return vm.runInNewContext(`${src}; ({ byTurn, turnOf, isStale, TURN_TOP })`, { Date: { now: () => now, parse: Date.parse } });
-}
+/** The board page at a fixed time. */
+const appHelpers = (now: number) => loadUi(pageGlobals('/', {}, now));
 
-test('your turn: top 5 = p0 first, then the oldest; only blocked/review count', () => {
+test('your turn: top 5 = p0 first, then the oldest; only blocked/review count', async () => {
   const now = Date.parse('2026-10-12T12:00:00+09:00');
-  const h = appHelpers(now);
+  const h = await appHelpers(now);
   const T = (id: string, priority: string, goal: string, milestone: string, updated: string, status = 'blocked-on-user') => ({ id, priority, goal, milestone, updated: `2026-10-${updated}+09:00`, status, ...(status === 'review' ? { pr: 'https://github.com/x/y/pull/1', needs_user: '승인 필요' } : {}) });
   const tasks = [
     T('alpha.t-old', 'p2', 'alpha', 'alpha.m1', '01T10:00:00'),
@@ -177,9 +168,9 @@ test('your turn: top 5 = p0 first, then the oldest; only blocked/review count', 
   assert.match(APP, /turnList\(turnOf\(appTasks\(PAGE\)\), `w\$\{i\}`, true, w\.limit \|\| TURN_TOP\)/, 'on /p/<app> the rows open the quick view');
 });
 
-test('stale flag: a doing card with no update for more than 24h; others never', () => {
+test('stale flag: a doing card with no update for more than 24h; others never', async () => {
   const now = Date.parse('2026-10-12T12:00:00+09:00');
-  const h = appHelpers(now);
+  const h = await appHelpers(now);
   assert.equal(h.isStale({ status: 'doing', updated: '2026-10-11T11:59:00+09:00' }), true);
   assert.equal(h.isStale({ status: 'doing', updated: '2026-10-11T12:01:00+09:00' }), false);
   assert.equal(h.isStale({ status: 'review', updated: '2026-10-01T12:00:00+09:00' }), false);

@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runBounded, why } from './proc.ts';
+import { codeOf, type Fields, fieldsOf, messageOf, parseJson } from './unknown.ts';
 
 export type PrStatus =
   | { ok: true; at: string; state: 'OPEN' | 'MERGED' | 'CLOSED'; head: string; ci: 'green' | 'red' | 'pending' | 'none'; updated_at: string }
@@ -67,10 +68,10 @@ export function ciOf(rollup: unknown): 'green' | 'red' | 'pending' | 'none' {
 
 /** One `gh pr view` answer as a status (pure). */
 export function parsePrView(json: string, at: string): PrStatus {
-  let j: any;
-  try { j = JSON.parse(json); } catch { return { ok: false, at, error: 'gh answered something that is not JSON' }; }
-  const state = String(j?.state ?? '').toUpperCase();
-  if (!['OPEN', 'MERGED', 'CLOSED'].includes(state) || typeof j?.headRefOid !== 'string') return { ok: false, at, error: 'gh answered without state or head' };
+  let j: Fields;
+  try { j = fieldsOf(parseJson(json)); } catch { return { ok: false, at, error: 'gh answered something that is not JSON' }; }
+  const state = String(j.state ?? '').toUpperCase();
+  if (!['OPEN', 'MERGED', 'CLOSED'].includes(state) || typeof j.headRefOid !== 'string') return { ok: false, at, error: 'gh answered without state or head' };
   return { ok: true, at, state: state as 'OPEN', head: j.headRefOid, ci: ciOf(j.statusCheckRollup), updated_at: String(j.updatedAt ?? '') };
 }
 
@@ -114,6 +115,6 @@ export class PrStatusCache {
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.map)) + '\n');
       fs.renameSync(tmp, this.file);
-    } catch (e: any) { console.error(`pr status: could not save ${this.file} (${e.code || e.message})`); }
+    } catch (e) { console.error(`pr status: could not save ${this.file} (${codeOf(e) || messageOf(e)})`); }
   }
 }

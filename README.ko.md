@@ -196,8 +196,14 @@ dask ready --all          # 스펙 리뷰가 끝난 카드만 보려면 'dask re
 dask begin web.t-contact-form --tool claude
 dask submit web.t-contact-form --summary "문의 폼 추가"
 
-# 전체 테스트와 타입체크
+# 타입체크와 Node 테스트 (아래 브라우저, Swift 테스트는 따로 실행)
 npm ci && npm run verify
+
+# 실제 브라우저로 보드 확인, 데스크톱과 휴대폰 크기 (임시 보드를 쓰며 내 보드는 건드리지 않음)
+npx playwright install --only-shell chromium && npm run test:browser
+
+# 키체인과 Touch ID 도우미 테스트 (Xcode 필요)
+(cd secret && swift test)
 
 # 릴리스 압축 파일 만들기
 ./scripts/package.sh

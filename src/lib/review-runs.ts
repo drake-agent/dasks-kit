@@ -22,6 +22,7 @@ import { isoNow } from './specs.ts';
 import { familyOf, readClaimHistory } from './spec-state.ts';
 import * as boardFiles from './board-files.ts';
 import { evaluateFindings, validateFindings, type ProvenReviewMode } from './proven-findings.ts';
+import { codeOf } from './unknown.ts';
 
 /** Review passes per card (one card, one PR): pass 1 reads the whole change, pass 2 re-checks its findings and the fixes. */
 export const REVIEW_PASSES = 2;
@@ -128,7 +129,7 @@ export function parseReviewRun(body: Record<string, unknown>, opts: { provenMode
  *  before it is a 500 naming its line number. */
 function readLines(root: string, id: string): { rows: ReviewRow[]; lines: string[] } {
   let raw: string;
-  try { raw = boardFiles.readFileSync(path.join(root, reviewRunPath(id)), 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return { rows: [], lines: [] }; throw e; }
+  try { raw = boardFiles.readFileSync(path.join(root, reviewRunPath(id)), 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return { rows: [], lines: [] }; throw e; }
   const all = raw.split('\n');
   const nonBlank = all.map((l, i) => ({ l, n: i + 1 })).filter((x) => x.l.trim() !== '');
   const rows: ReviewRow[] = [], lines: string[] = [];

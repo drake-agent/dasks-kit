@@ -1,8 +1,9 @@
 // Read the data/ tree into memory. Never throws on bad content: problems become loadErrors for `check`.
 import path from 'node:path';
 import YAML from 'yaml';
-import { ALL_STATUSES, type Board, type Goal, type Issue, isTaskId, KINDS, type Link, type NorthStar, type Task, TASK_ALL_FIELDS, TASK_OPTIONAL_FIELDS, SPEC_TASK_FIELDS } from './schema.ts';
+import { ALL_STATUSES, type Board, type Goal, type Issue, isTaskId, KINDS, type Link, type Milestone, type NorthStar, SPEC_TASK_FIELDS, type Task, TASK_ALL_FIELDS, TASK_OPTIONAL_FIELDS } from './schema.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf, type Fields, fieldsOf, listOf, messageOf } from './unknown.ts';
 
 export function readYaml(file: string): unknown {
   return YAML.parse(boardFiles.readFileSync(file, 'utf8'));
@@ -141,12 +142,36 @@ export function reloadTaskFiles(root: string, board: Board, rels: string[]): Boa
   }
   const tasks = board.tasks.filter((t) => !changed.has(t.file));
   for (const f of changed) {
-    try { tasks.push(readTaskFile(root, f)); } catch (e: any) { if (e?.code !== 'ENOENT') return null; }
+    try { tasks.push(readTaskFile(root, f)); } catch (e) { if (codeOf(e) !== 'ENOENT') return null; }
   }
   // loadBoard's order: app directory, then file name (each path split once, not twice per comparison)
   const keyed = tasks.map((t) => { const x = t.file.split('/'); return { t, app: x[2], name: x[3] }; });
   keyed.sort((a, b) => cmp(a.app, b.app) || cmp(a.name, b.name));
   return { northstar: board.northstar, goals: board.goals, tasks: keyed.map((k) => k.t), links: board.links, loadErrors: board.loadErrors.filter((e) => !changed.has(e.file)) };
+}
+
+/** Optional one-value goal fields, kept only when set. */
+const GOAL_TEXT = ['repo', 'lifecycle', 'proposed_by', 'proposed_at', 'approved_by', 'approved_at', 'approval_id', 'archive_reason', 'slack_channel'] as const;
+/** A goal file's content as a Goal: every field reads as its own type, and what is wrong with it is check()'s to say. */
+export function goalFrom(yaml: unknown, file: string): Goal {
+  const g = fieldsOf(yaml);
+  // In this order: GET /api/board serves the goals as they are here.
+  return {
+    id: str(g.id), parent: str(g.parent), title: str(g.title), ...i18nTitles(g), why: str(g.why), owner: str(g.owner),
+    ...Object.fromEntries(GOAL_TEXT.filter((k) => g[k]).map((k) => [k, str(g[k])])),
+    ...(Number.isInteger(g.version) ? { version: Number(g.version) } : {}),
+    ...(g.version_target ? { version_target: str(g.version_target) } : {}),
+    ...(g.profile != null ? { profile: g.profile } : {}),
+    milestones: listOf(g.milestones).map(milestoneFrom),
+    file,
+  };
+}
+function milestoneFrom(yaml: unknown): Milestone {
+  const m = fieldsOf(yaml), crit = m.done_criteria;
+  return {
+    id: str(m.id), title: str(m.title), ...i18nTitles(m), due: str(m.due), status: str(m.status),
+    done_criteria: Array.isArray(crit) ? crit.map(str) : crit == null ? [] : null,
+  };
 }
 
 export function loadBoard(root: string, withTasks = true): Board {
@@ -157,10 +182,10 @@ export function loadBoard(root: string, withTasks = true): Board {
   let northstar: NorthStar | null = null;
   const nsFile = path.join(dir, 'northstar.yaml');
   try {
-    const ns = readYaml(nsFile) as any;
-    northstar = { id: str(ns?.id), title: str(ns?.title), why: str(ns?.why), horizon: str(ns?.horizon), ...i18nTitles(ns) };
-  } catch (e: any) {
-    loadErrors.push({ file: rel(nsFile), message: e.code === 'ENOENT' ? 'missing' : `parse error: ${e.message}` });
+    const ns = fieldsOf(readYaml(nsFile));
+    northstar = { id: str(ns.id), title: str(ns.title), why: str(ns.why), horizon: str(ns.horizon), ...i18nTitles(ns) };
+  } catch (e) {
+    loadErrors.push({ file: rel(nsFile), message: codeOf(e) === 'ENOENT' ? 'missing' : `parse error: ${messageOf(e)}` });
   }
 
   const goals: Goal[] = [];
@@ -168,31 +193,9 @@ export function loadBoard(root: string, withTasks = true): Board {
   for (const f of safeList(goalsDir).filter((f) => f.endsWith('.yaml')).sort()) {
     const file = path.join(goalsDir, f);
     try {
-      const g = readYaml(file) as any;
-      goals.push({
-        id: str(g?.id), parent: str(g?.parent), title: str(g?.title), ...i18nTitles(g), why: str(g?.why), owner: str(g?.owner),
-        ...(g?.repo ? { repo: str(g.repo) } : {}),
-        ...(g?.lifecycle ? { lifecycle: str(g.lifecycle) as any } : {}),
-        ...(g?.proposed_by ? { proposed_by: str(g.proposed_by) } : {}),
-        ...(g?.proposed_at ? { proposed_at: str(g.proposed_at) } : {}),
-        ...(g?.approved_by ? { approved_by: str(g.approved_by) } : {}),
-        ...(g?.approved_at ? { approved_at: str(g.approved_at) } : {}),
-        ...(g?.approval_id ? { approval_id: str(g.approval_id) } : {}),
-        ...(g?.archive_reason ? { archive_reason: str(g.archive_reason) } : {}),
-        ...(g?.slack_channel ? { slack_channel: str(g.slack_channel) } : {}),
-        ...(Number.isInteger(g?.version) ? { version: Number(g.version) } : {}),
-        ...(g?.version_target ? { version_target: str(g.version_target) } : {}),
-        ...(g?.profile != null ? { profile: g.profile } : {}),
-        milestones: Array.isArray(g?.milestones)
-          ? g.milestones.map((m: any) => ({
-              id: str(m?.id), title: str(m?.title), ...i18nTitles(m), due: str(m?.due), status: str(m?.status),
-              done_criteria: Array.isArray(m?.done_criteria) ? m.done_criteria.map(str) : m?.done_criteria == null ? [] : (null as any),
-            }))
-          : [],
-        file: rel(file),
-      });
-    } catch (e: any) {
-      loadErrors.push({ file: rel(file), message: `parse error: ${e.message}` });
+      goals.push(goalFrom(readYaml(file), rel(file)));
+    } catch (e) {
+      loadErrors.push({ file: rel(file), message: `parse error: ${messageOf(e)}` });
     }
   }
 
@@ -205,8 +208,8 @@ export function loadBoard(root: string, withTasks = true): Board {
       const file = path.join(appDir, f);
       try {
         tasks.push(readTaskFile(root, rel(file)));
-      } catch (e: any) {
-        loadErrors.push({ file: rel(file), message: e instanceof TaskShapeError ? e.message : `parse error: ${e.message}` });
+      } catch (e) {
+        loadErrors.push({ file: rel(file), message: e instanceof TaskShapeError ? messageOf(e) : `parse error: ${messageOf(e)}` });
       }
     }
   }
@@ -217,19 +220,19 @@ export function loadBoard(root: string, withTasks = true): Board {
     const l = readYaml(linksFile);
     if (l == null) links = [];
     else if (!Array.isArray(l)) loadErrors.push({ file: rel(linksFile), message: 'must be a YAML list' });
-    else links = l.map((x: any) => ({ from: str(x?.from), to: str(x?.to), type: str(x?.type), note: str(x?.note) }));
-  } catch (e: any) {
-    if (e.code !== 'ENOENT') loadErrors.push({ file: rel(linksFile), message: `parse error: ${e.message}` });
+    else links = l.map(fieldsOf).map((x) => ({ from: str(x.from), to: str(x.to), type: str(x.type), note: str(x.note) }));
+  } catch (e) {
+    if (codeOf(e) !== 'ENOENT') loadErrors.push({ file: rel(linksFile), message: `parse error: ${messageOf(e)}` });
   }
 
   return { northstar, goals, tasks, links, loadErrors };
 }
 
 /** Optional per-language titles of a north star, goal or milestone (omitted when empty). */
-function i18nTitles(o: any): { title_ko?: string; title_en?: string } {
+function i18nTitles(o: Fields): { title_ko?: string; title_en?: string } {
   const out: { title_ko?: string; title_en?: string } = {};
-  if (o?.title_ko) out.title_ko = str(o.title_ko);
-  if (o?.title_en) out.title_en = str(o.title_en);
+  if (o.title_ko) out.title_ko = str(o.title_ko);
+  if (o.title_en) out.title_en = str(o.title_en);
   return out;
 }
 

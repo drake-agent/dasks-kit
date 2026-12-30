@@ -83,6 +83,14 @@ is full, older notes move to the notes archive first, then the block's oldest li
 and has no room for one line answers 413 (`rule: block-fit`) with the reason; any other write lands without the block,
 with a warning.
 
+### A write without an answer
+
+A `503` whose `error` is `repo is busy (lock held), try again` means that nothing was written: the MCP server and `dasks`
+send the write again after `Retry-After`, twice at most. They send no write again after any other `503` or `5xx`, a timeout,
+or an answer that is not the board's (a login page or a proxy, also with status 200). Those may come after the write, as in
+`commit state unknown`: the error then says that it is unknown whether the write took effect. Read the card before you
+send it again. Reads are repeated freely.
+
 ### Run fencing
 
 A writer can name its run in the `X-Dasks-Run: <run_id>` header (the `run_id` its claim returned). Every card write

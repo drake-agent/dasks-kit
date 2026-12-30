@@ -8,6 +8,7 @@ import { replacedOnBoard } from './rethink.ts';
 import { commitFiles, git, GIT_TIMEOUT_MS, HttpError, isoLocal, withRepoLock } from './write.ts';
 import * as boardFiles from './board-files.ts';
 import { readBlobs } from './git-blobs.ts';
+import { fieldsOf, listOf } from './unknown.ts';
 
 export interface DigestLine { app: string; ts: string; text: string }
 
@@ -27,8 +28,8 @@ function milestoneStatusMap(text: string | null): Map<string, { status: string; 
   const out = new Map<string, { status: string; title: string }>();
   if (text === null) return out;
   try {
-    const g = YAML.parse(text) as any;
-    for (const m of g?.milestones ?? []) out.set(String(m?.id), { status: String(m?.status ?? ''), title: String(m?.title ?? '') });
+    const g = fieldsOf(YAML.parse(text));
+    for (const m of listOf(g.milestones).map(fieldsOf)) out.set(String(m.id), { status: String(m.status ?? ''), title: String(m.title ?? '') });
   } catch { /* unparseable revision: skip */ }
   return out;
 }

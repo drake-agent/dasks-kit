@@ -25,6 +25,9 @@ import { livePusher } from './live-push.ts';
 import { redact } from './redact.ts';
 import { alarmOf } from './alarm-park.ts';
 import { BoardError, type FlowEnv } from './flow-env.ts';
+import { fieldsOf, messageOf } from './unknown.ts';
+import { cardReply, claimReply, refusalOf, rowsIn, runOnCard, showsReleased, specHead } from './board-replies.ts';
+import { samePr } from './pr-status.ts';
 export { BoardError, type FlowEnv } from './flow-env.ts';
 
 // One card run of the runner, as one state flow: claim -> recovery record -> worktree -> build -> review pass 1 -> fix ->
@@ -60,10 +63,12 @@ async function fencedStop(env: FlowEnv, card: string, r: RunRecord): Promise<boo
 async function runOwner(env: FlowEnv, card: string, r: RunRecord, holder = false): Promise<'held' | 'lost' | 'unknown'> {
   if (!r.run_id) return 'held';
   if (env.fenced?.(card, r.run_id)) return 'lost';
-  const now = await env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`).catch(() => null);
-  if (!now) return 'unknown';
-  if ((now.run_id ?? '') !== r.run_id) return 'lost';
-  return holder && env.actor && (now.claimed_by ?? '') !== env.actor ? 'lost' : 'held';
+  const now = await readCard(env, card), run = runOnCard(now, card);
+  if (run === null) return 'unknown';
+  if (run !== r.run_id) return 'lost';
+  if (!holder || !env.actor) return 'held';
+  const by = fieldsOf(now).claimed_by;
+  return typeof by !== 'string' ? 'unknown' : by !== env.actor ? 'lost' : 'held';
 }
 /** Runs whose work must stay on this Mac whatever settle's own board read says: the pre-push check found the card lost,
  *  or could not ask. */
@@ -71,6 +76,31 @@ const keepLocalOnly = new WeakSet<RunRecord>();
 
 /** Runs whose changed worktree could not be set aside: settle leaves it in place rather than delete the files. */
 const keepWorktree = new WeakSet<RunRecord>();
+
+/** What the board says of the card now; null when it cannot say. */
+const readCard = (env: FlowEnv, card: string): Promise<unknown> => env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`).catch(() => null);
+const WILL_RETRY = 'the board did not confirm it; will retry';
+
+/** Release this run's claim. True: the board shows that the run holds the card no longer, or refused the release for good.
+ *  False: not known, so the record stays and the release is tried again. An answer that does not show it is checked against
+ *  the card before anything is sent twice; `again`: an earlier try may have landed, so the card is read first. */
+async function releaseRun(env: FlowEnv, card: string, r: RunRecord, note: string, again: boolean): Promise<boolean> {
+  const isFree = async () => showsReleased(await readCard(env, card), card, env.actor, r.run_id);
+  if (again && await isFree()) return true;
+  let why = WILL_RETRY;
+  try {
+    if (showsReleased(await env.api('POST', `/api/tasks/${card}/release`, { run_id: r.run_id, note }), card, env.actor, r.run_id)) return true;
+  } catch (e) {
+    if (e instanceof BoardError && e.status < 500) {
+      env.log(e.status === 409 && refusalOf(e.body).rule === 'run' ? `${card}: already on another run; nothing to release` : `${card}: release refused: ${messageOf(e)}`);
+      return true;
+    }
+    why = `${messageOf(e)}; will retry`;
+  }
+  if (await isFree()) return true;
+  env.log(`${card}: release failed (${why})`);
+  return false;
+}
 
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 const stamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
@@ -113,6 +143,7 @@ function history(env: FlowEnv, card: string, r: RunRecord, outcome: HistoryRow['
  *  reached, the record stays with `pending` and the next look or a restart tries again. Returns true when the board
  *  confirmed. */
 export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: string, count: boolean, outcome: HistoryRow['outcome'] = count ? 'released' : 'error'): Promise<boolean> {
+  const again = !!r.pending; // this release was tried before
   env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'releasing', pending: { reason, count } }); });
   if (r.saved === undefined && r.kind !== 'spec' && r.repo && r.base) {
     // A run that lost the card (a runner back from the dead, say) leaves the branch to the run that holds it now.
@@ -130,19 +161,15 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   const where = r.saved ? ` ${r.saved}` : '';
   if (count) {
     try {
-      await env.api('POST', `/api/tasks/${card}/outcome`, { state: 'failed', note: `${oneLine(`runner: ${reason}`, 600)}${where}`, evidence: [r.log], job: r.job, run_id: r.run_id, attempt: r.attempt });
-    } catch (e: any) {
-      if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: outcome not recorded yet (${e.message}); will retry`); return false; }
-      env.log(`${card}: outcome refused: ${e.message}`);
+      // Sent again under the same job when it is not confirmed: the board then answers with the outcome it stored.
+      const after = cardReply(await env.api('POST', `/api/tasks/${card}/outcome`, { state: 'failed', note: `${oneLine(`runner: ${reason}`, 600)}${where}`, evidence: [r.log], job: r.job, run_id: r.run_id, attempt: r.attempt }));
+      if (after?.id !== card || !after.status || after.status === 'doing') { env.log(`${card}: outcome not recorded yet (${WILL_RETRY})`); return false; }
+    } catch (e) {
+      if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: outcome not recorded yet (${messageOf(e)}); will retry`); return false; }
+      env.log(`${card}: outcome refused: ${messageOf(e)}`);
     }
   }
-  try {
-    await env.api('POST', `/api/tasks/${card}/release`, { run_id: r.run_id, note: `claim: #${r.job} closed (runner: ${oneLine(reason, 200)}). The runner gave the card back: ${oneLine(reason, 400)}.${where} Log: ${r.log}` });
-  } catch (e: any) {
-    if (e instanceof BoardError && e.status === 409 && e.body?.rule === 'run') env.log(`${card}: already on another run; nothing to release`);
-    else if (e instanceof BoardError && e.status < 500) env.log(`${card}: release refused: ${e.message}`);
-    else { env.log(`${card}: release failed (${e.message}); will retry`); return false; }
-  }
+  if (!await releaseRun(env, card, r, `claim: #${r.job} closed (runner: ${oneLine(reason, 200)}). The runner gave the card back: ${oneLine(reason, 400)}.${where} Log: ${r.log}`, again)) return false;
   // Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
   if (r.kind === 'spec') { if (r.dir) closeRepoView(r.repo, r.dir); }
   else if (r.repo && r.dir && !keepWorktree.has(r)) {
@@ -152,7 +179,7 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   env.log(`${card}: released (${reason})${count ? '; attempt counted' : ''}`);
   if (count && r.kind !== 'spec') {
     const elapsedMs = Math.max(0, Date.now() - (Date.parse(r.since) || Date.now()));
-    await env.onFailure?.(card, reason, elapsedMs).catch((e: any) => env.log(`${card}: breaker update skipped (${oneLine(e?.message ?? e, 160)})`));
+    await env.onFailure?.(card, reason, elapsedMs).catch((e: unknown) => env.log(`${card}: breaker update skipped (${oneLine(messageOf(e), 160)})`));
   }
   history(env, card, r, outcome, `${oneLine(reason, 150)}${where}`);
   return true;
@@ -163,14 +190,15 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
  *  the message has one request id per run. */
 async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string, open: string[]): Promise<void> {
   const findings = oneLine(open.join(' | '), 800);
-  const t = await env.api('GET', `/api/tasks/${card}?log=0`);
+  const t = cardReply(await env.api('GET', `/api/tasks/${card}?log=0`));
   if (t?.spec_state !== 'blocked') {
-    let sp: any = null;
-    try { sp = await env.api('GET', `/api/tasks/${card}/spec`); } catch (e: any) { if (!(e instanceof BoardError) || e.status !== 404) throw e; }
-    await env.api('POST', `/api/tasks/${card}/spec/block`, {
-      expected_version: Number(t?.version ?? 0), expected_spec_version: Number(sp?.metadata?.version ?? 0),
+    let specVersion = 0;
+    try { specVersion = specHead(await env.api('GET', `/api/tasks/${card}/spec`)).version; } catch (e) { if (!(e instanceof BoardError) || e.status !== 404) throw e; }
+    const after = cardReply(await env.api('POST', `/api/tasks/${card}/spec/block`, {
+      expected_version: t?.version ?? 0, expected_spec_version: specVersion,
       block_note: oneLine(limitNote(env.actor, REVIEW_PASSES, findings), 1000),
-    });
+    }));
+    if (after?.id !== card || after.spec_state !== 'blocked') throw new Error('the board did not confirm the block'); // tried again: a block that landed is seen above
   }
   const re = await fileRethink(env, card, pr, open, env.rethinks ?? 0);
   if (re.fresh) await env.api('POST', `/api/tasks/${card}`, { note: `runner: rethink card ${re.id} redoes this card with a changed approach. When it is done, ${pr} is closed (branch kept) and this card is cancelled as superseded.` });
@@ -184,20 +212,24 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
 
 /** The hand-back after the draft PR is open: card to review with its context, claim closed, released. Each skipped step
  *  (`skipped`: HUMAN-STEP lines) gets a card note first. `blocked`: the review
- *  stopped at the pass limit, so the card is also blocked and the user told. A retry may note a step twice; the summary
- *  lists it once. */
+ *  stopped at the pass limit, so the card is also blocked and the user told. Only the card itself, in review with this PR,
+ *  counts as moved; else the record stays and the hand-back is tried again. A retry first looks whether the move landed, and
+ *  then sends nothing of it twice; it may note a step twice when it did not. */
 export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: string, title: string, summary: string, reviewNote: string, open: string[], blocked = false, skipped: string[] = []): Promise<boolean> {
   env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note: reviewNote, open, blocked, skipped } }); });
-  const tool = TOOL_NAME[r.tool];
-  try {
+  const tool = TOOL_NAME[r.tool], again = !!r.handback;
+  /** Is this the card in review with this run's PR? */
+  const isMoved = (v: unknown) => { const t = cardReply(v); return t?.id === card && t.status === 'review' && t.run_id === r.run_id && samePr(t.pr, pr); };
+  const moved = again && isMoved(await readCard(env, card));
+  if (!moved) try {
     for (const note of skipped) await env.api('POST', `/api/tasks/${card}`, { note });
-  } catch (e: any) {
-    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: PR ${pr} is open but a skipped step was not noted (${e.message}); will retry`); return false; }
-    env.log(`${card}: the board refused a skipped-step note: ${e.message}`);
+  } catch (e) {
+    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: PR ${pr} is open but a skipped step was not noted (${messageOf(e)}); will retry`); return false; }
+    env.log(`${card}: the board refused a skipped-step note: ${messageOf(e)}`);
   }
   const left = skipped.length ? `Do the ${skipped.length} step(s) the runner skipped (the card's HUMAN-STEP notes and the PR body). ` : '';
-  try {
-    await env.api('POST', `/api/tasks/${card}/finish`, {
+  if (!moved) try {
+    const reply = await env.api('POST', `/api/tasks/${card}/finish`, {
       status: 'review', pr, pr_summary: `Draft PR for ${card}: ${summary}`, result: `runner (${r.tool}): PR ${pr}`, note: reviewNote,
       summary: [`Runner build by ${tool}: ${summary}`, `Review: ${oneLine(reviewNote, 190)}`, `Draft PR: ${pr}`, ...(left ? [`Not done: ${skipped.length} skipped step(s) wait for you`] : [])].join('\n'),
       what: `A draft PR for this card is open: ${title}`,
@@ -206,24 +238,21 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
       rec: blocked ? `Do not merge: the review is not clean after ${REVIEW_PASSES} passes and gets no third pass` : open.length ? 'Check the findings listed in the PR body before merging' : 'Merge when the checks are green and the diff looks right',
       after: `After the merge, mark the card done (dask done ${card} --pr <url>)`,
     });
-  } catch (e: any) {
-    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: PR ${pr} is open but the board move failed (${e.message}); will retry`); return false; }
-    env.log(`${card}: PR ${pr} is open but the board refused the move: ${e.message}`);
-    history(env, card, r, 'error', `board: ${e.message}`, pr);
+    if (!isMoved(reply) && !isMoved(await readCard(env, card))) { env.log(`${card}: PR ${pr} is open but the board move failed (${WILL_RETRY})`); return false; }
+  } catch (e) {
+    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: PR ${pr} is open but the board move failed (${messageOf(e)}); will retry`); return false; }
+    env.log(`${card}: PR ${pr} is open but the board refused the move: ${messageOf(e)}`);
+    history(env, card, r, 'error', `board: ${messageOf(e)}`, pr);
     return true;
   }
   await recordPrFiles(env, card, pr);
   if (blocked) {
-    try { await blockAtLimit(env, card, r, pr, open); } catch (e: any) {
-      if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: blocking at the review limit failed (${e.message}); will retry`); return false; }
-      env.log(`${card}: the board refused the block at the review limit: ${e.message}`);
+    try { await blockAtLimit(env, card, r, pr, open); } catch (e) {
+      if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
+      env.log(`${card}: the board refused the block at the review limit: ${messageOf(e)}`);
     }
   }
-  try {
-    await env.api('POST', `/api/tasks/${card}/release`, { run_id: r.run_id, note: `claim: #${r.job} closed (runner: review, ${pr}). The runner opened a draft PR and handed the card back for your review. Log: ${r.log}` });
-  } catch (e: any) {
-    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: hand-back release failed (${e.message}); will retry`); return false; }
-  }
+  if (!await releaseRun(env, card, r, `claim: #${r.job} closed (runner: review, ${pr}). The runner opened a draft PR and handed the card back for your review. Log: ${r.log}`, again)) return false;
   if (r.repo && r.dir) removeWorktree(r.repo, r.dir);
   env.log(`${card}: draft PR ${pr}; card moved to review`);
   await env.onSuccess?.(card).catch(() => {});
@@ -250,20 +279,26 @@ export async function recordPrFiles(env: Pick<FlowEnv, 'api' | 'log'>, card: str
   if (why) {
     // A list from an older head no longer says what the PR changes: drop it, so the planned line holds.
     env.log(`${card}: ${pr} file list not stored (${why}); its touches line holds`);
-    try { await env.api('POST', `/api/tasks/${card}`, { touches_actual: '' }); } catch (e: any) { env.log(`${card}: the old file list was not cleared (${e.message})`); }
+    try { await env.api('POST', `/api/tasks/${card}`, { touches_actual: '' }); } catch (e) { env.log(`${card}: the old file list was not cleared (${messageOf(e)})`); }
     return;
   }
   try {
     await env.api('POST', `/api/tasks/${card}`, { touches_actual: rows.flatMap((r) => r.split('\t')).filter(Boolean), touches_sha: before!.sha });
-  } catch (e: any) { env.log(`${card}: ${pr} file list not stored (${e.message}); its touches line holds`); }
+  } catch (e) { env.log(`${card}: ${pr} file list not stored (${messageOf(e)}); its touches line holds`); }
 }
 
 /** The review passes stored for a card, oldest first; null when the board cannot say, so no pass may start. */
-export async function storedPasses(env: Pick<FlowEnv, 'api' | 'log'>, card: string): Promise<any[] | null> {
-  try { return (await env.api('GET', `/api/tasks/${card}/review-runs`))?.passes ?? []; }
-  catch (e: any) {
+export async function storedPasses(env: Pick<FlowEnv, 'api' | 'log'>, card: string): Promise<Record<string, unknown>[] | null> {
+  try {
+    const reply = await env.api('GET', `/api/tasks/${card}/review-runs`), passes = rowsIn(reply, 'passes'), of = fieldsOf(reply).card;
+    if (of !== undefined && of !== card) throw new Error('the passes are of another card');
+    // The board stores pass n only after 1..n-1 and each once, so any other list is not the whole one.
+    if (!passes.every((p, i) => p.pass === i + 1)) throw new Error('the stored passes are not 1, 2, … in order');
+    return passes;
+  }
+  catch (e) {
     if (e instanceof BoardError && e.status === 404) return [];
-    env.log(`${card}: review passes not read (${oneLine(e.message, 200)})`);
+    env.log(`${card}: review passes not read (${oneLine(messageOf(e), 200)})`);
     return null;
   }
 }
@@ -279,7 +314,7 @@ export async function recordReview(env: FlowEnv, card: string, r: RunRecord, pas
       reviewer: reviewer === 'claude' ? `claude ${model}`.trim() : 'codex', impl: builder, verdict: clean ? 'clean' : 'open', open: clean ? 0 : Math.max(open, 1), noted,
       at: new Date().toISOString(), log_sha256: createHash('sha256').update(Buffer.from(answer, 'utf8')).digest('hex'), answer,
     }, `${reviewer}@${env.machine}`);
-  } catch (e: any) { env.log(`${card}: review not recorded on the board (${oneLine(e.message, 200)})`); }
+  } catch (e) { env.log(`${card}: review not recorded on the board (${oneLine(messageOf(e), 200)})`); }
 }
 
 /** One agent phase under the card's limits; the agent is tracked so a stop signal ends it. Past timeout_min the run is
@@ -394,6 +429,37 @@ async function parkSkipped(env: FlowEnv, card: string, r: RunRecord, reason: str
   env.log(`${card}: parked until the card changes (${oneLine(why, 200)})`);
 }
 
+/** Claim a card for this runner. Null: no work may start. When the board refused, that is all. When its answer was lost or
+ *  is no claim of this card, the claim may stand all the same: it is given back if the card shows it (undoClaim). */
+async function claim(env: FlowEnv, card: string, job: string, body: Record<string, unknown>, as = env.actor) {
+  let why = 'the reply to the claim is not a claim of this card';
+  try {
+    const claimed = claimReply(await env.api('POST', `/api/tasks/${card}/claim`, { who: env.actor, ...body }, as), card, env.actor);
+    if (claimed) return claimed;
+  } catch (e) {
+    why = messageOf(e);
+    if (e instanceof BoardError && e.status < 500) { env.log(`${card}: not claimed: ${why}`); return null; }
+  }
+  env.log(`${card}: not started: ${why}`);
+  await undoClaim(env, card, job, as);
+  return null;
+}
+/** Release a claim whose reply could not be used, only while it is certainly the current one: the newest row of the card's
+ *  log is this very claim (`by`, its job), so nothing came after it, and the release names the run and the card version read
+ *  with it, so the board refuses it (409) when something comes in between. An older claim of ours further up the log proves
+ *  nothing: a later run may hold the card under the same name. In any doubt nothing is written: a claim nobody works runs
+ *  out by itself (config stale_hours). */
+async function undoClaim(env: FlowEnv, card: string, job: string, by: string): Promise<void> {
+  try {
+    const reply = await env.api('GET', `/api/tasks/${card}?log=1`), now = claimReply(reply, card, env.actor), last = rowsIn(reply, 'activity').at(-1);
+    const isLast = last?.action === 'claim' && last.actor === by && typeof last.note === 'string' && last.note.startsWith(`claim: #${job} open `);
+    const version = cardReply(reply)?.version ?? 0;
+    if (!now?.run_id || !version || !isLast) { env.log(`${card}: nothing is released: the board does not show this claim as the card's current one`); return; }
+    const released = showsReleased(await env.api('POST', `/api/tasks/${card}/release`, { run_id: now.run_id, expected_version: version, note: `claim: #${job} closed (runner: the board's reply to the claim could not be read; no work was started)` }), card, env.actor, now.run_id);
+    env.log(released ? `${card}: the claim is given back` : `${card}: the release was sent, but the board did not confirm it`);
+  } catch (e) { env.log(`${card}: could not check or give back the claim (${oneLine(messageOf(e), 200)}); if it stands, it runs out by itself`); }
+}
+
 export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, title: string): Promise<void> {
   const { card, tool, repo } = p;
   const t0 = new Date();
@@ -403,14 +469,12 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
   const branch = `dasks/${card}`;
   const dir = path.join(env.worktreesDir, card);
 
-  let claimed: any;
-  try {
-    // Claimed for runner@<machine> by <tool>@<machine>: the board's claim history then names the model that builds, which
-    // is what a recorded review is checked against (docs/captain.md).
-    claimed = await env.api('POST', `/api/tasks/${card}/claim`, { who: env.actor, exclusive_touches: true, note: `claim: #${job} open (runner, ${env.machine}, ${tool})` }, `${tool}@${env.machine}`);
-  } catch (e: any) { env.log(`${card}: not claimed: ${e.message}`); return; }
+  // Claimed for runner@<machine> by <tool>@<machine>: the board's claim history then names the model that builds, which
+  // is what a recorded review is checked against (docs/captain.md).
+  const claimed = await claim(env, card, job, { exclusive_touches: true, note: `claim: #${job} open (runner, ${env.machine}, ${tool})` }, `${tool}@${env.machine}`);
+  if (!claimed) return;
   const r: RunRecord = {
-    tool, run_id: String(claimed?.run_id ?? ''), attempt: Number(claimed?.attempt ?? 0), job, machine: env.machine,
+    tool, run_id: claimed.run_id, attempt: claimed.attempt, job, machine: env.machine,
     since: t0.toISOString(), deadline: new Date(t0.getTime() + cfg.max_min * 60000).toISOString(), log: logFile,
     touches: p.touches, repo, dir, branch, base: '', start_sha: '', pid: 0, phase: 'claimed',
     ...(p.heavy ? { heavy: true } : {}),
@@ -420,7 +484,7 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
   env.log(`${card}: claimed as ${env.actor} (run ${r.run_id}, attempt ${r.attempt}); ${tool} builds in ${dir}; log ${logFile}`);
   // Code map (docs/runner.md): a log line and a card note, never a hold; the note is not awaited and may fail.
   let near: string[] = [];
-  try { near = claimWarnings(card, lockTouches(claimed ?? {}, p.touches), claimed?.beside, env.codemap?.(repo) ?? null); } catch (e: any) { env.log(`${card}: code map not read (${oneLine(e?.message ?? e, 120)})`); }
+  try { near = claimWarnings(card, lockTouches(claimed, p.touches), claimed.beside, env.codemap?.(repo) ?? null); } catch (e) { env.log(`${card}: code map not read (${oneLine(messageOf(e), 120)})`); }
   for (const w of near) env.log(w);
   if (near.length) void env.api('POST', `/api/tasks/${card}`, { note: `code map: ${near.map((w) => w.replace(/^warning: \S+ is /, '')).join('; ')}. Both keep running; check each other's changes at review.` }).catch(() => {});
   const save = (patch: Partial<RunRecord>) => { Object.assign(r, patch); env.update((s) => { if (s.running[card]) Object.assign(s.running[card], patch); }); };
@@ -441,9 +505,9 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
       env.log(`${card}: continuing from ${start.from === 'origin' ? 'origin\'s' : 'the local'} ${branch} @ ${start.sha.slice(0, 7)}`);
     }
     save({ base, start_sha: git(dir, 'rev-parse', 'HEAD'), phase: 'worktree' });
-  } catch (e: any) {
-    fs.appendFileSync(logFile, `worktree: ${e.message}\n`);
-    await settle(env, card, r, `could not set up the worktree: ${e.message}`, false); return;
+  } catch (e) {
+    fs.appendFileSync(logFile, `worktree: ${messageOf(e)}\n`);
+    await settle(env, card, r, `could not set up the worktree: ${messageOf(e)}`, false); return;
   }
 
   const ds = spawnSync('python3', [path.join(env.kit, 'bin/dask'), 'start', card, '--no-copy', '--tool', tool], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env.agentEnv, ...runEnv(card, r.run_id), DASK_SESSION: 'runner' } });
@@ -514,7 +578,7 @@ async function buildCard(env: FlowEnv, p: Building, r: RunRecord, cfg: RunnerCon
     }
     // A reported step is listed for the human even when the run built nothing.
     try { for (const s of humanSteps) await env.api('POST', `/api/tasks/${card}`, { note: humanStepLine(s) }); }
-    catch (e: any) { env.log(`${card}: a human step was not noted: ${oneLine(e.message, 200)}`); }
+    catch (e) { env.log(`${card}: a human step was not noted: ${oneLine(messageOf(e), 200)}`); }
     if (verdict.kind === 'skipped') { await parkSkipped(env, card, r, verdict.reason); return; }
     await settle(env, card, r, verdict.reason, true); return;
   }
@@ -557,9 +621,9 @@ async function buildCard(env: FlowEnv, p: Building, r: RunRecord, cfg: RunnerCon
       pr = c.stdout.trim().split('\n').pop() ?? '';
     }
     if (!/^https:\/\/\S+$/.test(pr)) throw new Error(`gh gave no PR URL (${oneLine(pr, 100)})`);
-  } catch (e: any) {
-    fs.appendFileSync(logFile, `\n# ${e.message}\n`);
-    await settle(env, card, r, `push or PR failed: ${e.message}`, false); return;
+  } catch (e) {
+    fs.appendFileSync(logFile, `\n# ${messageOf(e)}\n`);
+    await settle(env, card, r, `push or PR failed: ${messageOf(e)}`, false); return;
   }
   const summary = oneLine(result.replace(/^RESULT:\s*/, '') || `${commitsAfter(repo, r.base, branch)} commit(s) by ${TOOL_NAME[tool]}`, 300);
   await handBack(env, card, r, pr, title, summary, rv.note, rv.open, rv.blocked, humanSteps.map(humanStepLine));
@@ -584,12 +648,10 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
   const job = `spec-${randomUUID()}`;
   fs.mkdirSync(env.runsDir, { recursive: true });
   const logFile = path.join(env.runsDir, `${card}-spec-${stamp(t0)}.log`);
-  let claimed: any;
-  try {
-    claimed = await env.api('POST', `/api/tasks/${card}/claim`, { who: env.actor, note: `claim: #${job} open (runner spec, ${env.machine}, ${drafter} drafts${reviewer ? `, ${reviewer} reviews` : ''})` });
-  } catch (e: any) { env.log(`${card}: not claimed for spec: ${e.message}`); return; }
+  const claimed = await claim(env, card, job, { note: `claim: #${job} open (runner spec, ${env.machine}, ${drafter} drafts${reviewer ? `, ${reviewer} reviews` : ''})` });
+  if (!claimed) return;
   const r: RunRecord = {
-    kind: 'spec', tool: drafter, run_id: String(claimed?.run_id ?? ''), attempt: Number(claimed?.attempt ?? 0), job, machine: env.machine,
+    kind: 'spec', tool: drafter, run_id: claimed.run_id, attempt: claimed.attempt, job, machine: env.machine,
     since: t0.toISOString(), deadline: new Date(t0.getTime() + cfg.max_min * 60000).toISOString(), log: logFile,
     touches: [], repo: '', dir: '', branch: '', base: '', start_sha: '', pid: 0, phase: 'speccing',
   };
@@ -604,12 +666,12 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
     view = openRepoView(src, env.viewsDir, env.cacheDir, card, env.which('gh'));
     save({ repo: view.repo, dir: view.dir, base: view.base, start_sha: view.sha });
     fs.appendFileSync(logFile, `# ${card} spec run: read-only view of ${view.label} at ${view.base} (${view.sha}) in ${view.dir}${view.note ? `; ${view.note}` : ''}\n`);
-  } catch (e: any) {
-    fs.appendFileSync(logFile, `view: ${e.message}\n`);
-    await settle(env, card, r, `spec run: could not read the project's code: ${e.message}`, false); return;
+  } catch (e) {
+    fs.appendFileSync(logFile, `view: ${messageOf(e)}\n`);
+    await settle(env, card, r, `spec run: could not read the project's code: ${messageOf(e)}`, false); return;
   }
   let body = '';
-  try { body = (await env.api('GET', `/api/tasks/${card}?log=0`))?.body ?? ''; } catch { /* the card text stays empty */ }
+  try { body = cardReply(await env.api('GET', `/api/tasks/${card}?log=0`))?.body ?? ''; } catch { /* the card text stays empty */ }
   const hit: { tool: Tool | null } = { tool: null };
   const run = async (tool: Tool, prompt: string, label: string): Promise<AgentRun> => {
     const res = await phase(env, card, r, cfg, tool, agentCommand(tool, 'spec', { model: cfg.model, prompt, dir: view!.dir, session: randomUUID() }), logFile.replace(/\.log$/, `.${label}.log`));
@@ -624,8 +686,8 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
       noReviewer: env.which(otherTool(drafter)) ? 'Claude and Codex are one model family in this board\'s config (families)' : `only ${TOOL_NAME[drafter]} is installed on ${env.machine}; a Mac with the other harness (or a person) must review it`,
       families: env.families, run, api: env.api, log: env.log,
     });
-  } catch (e: any) {
-    await settle(env, card, r, `spec run failed: ${oneLine(e.message, 300)}`, false); return;
+  } catch (e) {
+    await settle(env, card, r, `spec run failed: ${oneLine(messageOf(e), 300)}`, false); return;
   }
   if (env.stopping()) { await settle(env, card, r, 'the runner was stopped', false); return; }
   if (hit.tool) {
@@ -642,12 +704,7 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
   } else if (out.progressed) env.update((s) => { if (s.spec_failures) delete s.spec_failures[card]; });
   fs.appendFileSync(logFile, `# ${out.note}\n`);
   save({ phase: 'releasing', pending: { reason: out.note, count: false } });
-  try {
-    await env.api('POST', `/api/tasks/${card}/release`, { run_id: r.run_id, note: `claim: #${job} closed (runner spec). ${out.note} Log: ${logFile}` });
-  } catch (e: any) {
-    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: spec release failed (${e.message}); will retry`); return; }
-    env.log(`${card}: spec release refused: ${e.message}`);
-  }
+  if (!await releaseRun(env, card, r, `claim: #${job} closed (runner spec). ${out.note} Log: ${logFile}`, false)) return;
   closeRepoView(r.repo, r.dir);
   env.log(`${card}: ${out.note}`);
   history(env, card, r, out.state === 'ready' ? 'spec-ready' : 'spec-draft', out.note);

@@ -10,6 +10,7 @@ import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
 import { hasKeyShape } from './secret-shapes.ts';
 import { isHumanActor } from './team.ts';
+import { codeOf, type Fields, fieldsOf, isFields, messageOf, parseJson } from './unknown.ts';
 
 export const LESSON_STATUSES = ['proposed', 'confirmed', 'retired'] as const;
 export type LessonStatus = typeof LESSON_STATUSES[number];
@@ -78,35 +79,36 @@ export function lessonFiles(v: unknown, max = MAX_FILES): string[] {
 }
 
 /** Shape check for one stored lesson (used on read and by `dasks check`). */
-export function lessonErrors(l: any, app: string): string[] {
+export function lessonErrors(l: unknown, app: string): string[] {
   const e: string[] = [];
-  if (!l || typeof l !== 'object' || Array.isArray(l)) return ['lesson must be an object'];
+  if (!isFields(l)) return ['lesson must be an object'];
   const m = LESSON_ID_RE.exec(String(l.id ?? ''));
   if (!m) e.push(`bad lesson id "${l.id}" (want ${app}.l-<slug>)`);
   else if (m[1] !== app) e.push(`lesson "${l.id}" does not start with "${app}."`);
   if (typeof l.text !== 'string' || !l.text.trim() || l.text.length > MAX_TEXT) e.push(`${l.id}: bad text`);
   if (!Array.isArray(l.files) || l.files.length > MAX_FILES || l.files.some((f: unknown) => typeof f !== 'string')) e.push(`${l.id}: bad files`);
   if (typeof l.task !== 'string' || (l.task && !isTaskId(l.task))) e.push(`${l.id}: bad task`);
-  if (!(LESSON_STATUSES as readonly string[]).includes(l.status)) e.push(`${l.id}: bad status "${l.status}"`);
+  if (!(LESSON_STATUSES as readonly unknown[]).includes(l.status)) e.push(`${l.id}: bad status "${l.status}"`);
   if (!ACTOR_RE.test(String(l.added_by ?? ''))) e.push(`${l.id}: bad added_by`);
-  if (!Number.isInteger(l.version) || l.version < 1) e.push(`${l.id}: version must be a positive integer`);
+  if (typeof l.version !== 'number' || !Number.isInteger(l.version) || l.version < 1) e.push(`${l.id}: version must be a positive integer`);
   return e;
 }
+const isLesson = (l: unknown, app: string): l is Lesson => !lessonErrors(l, app).length;
 
 /** The project's lessons (empty, version 0, when the file does not exist yet). 409 for a file that cannot be read. */
 export function readLessons(root: string, app: string): LessonFile {
   const rel = lessonsRelPath(app);
   let raw: string;
-  try { raw = boardFiles.readFileSync(path.join(root, rel), 'utf8'); } catch (e: any) {
-    if (e.code === 'ENOENT') return { app, version: 0, updated: '', updated_by: '', lessons: [] };
+  try { raw = boardFiles.readFileSync(path.join(root, rel), 'utf8'); } catch (e) {
+    if (codeOf(e) === 'ENOENT') return { app, version: 0, updated: '', updated_by: '', lessons: [] };
     throw e;
   }
-  let o: any;
-  try { o = JSON.parse(raw); } catch (e: any) { throw new HttpError(409, `${rel} is not valid JSON: ${e.message}`); }
-  if (!o || !Array.isArray(o.lessons)) throw new HttpError(409, `${rel} has no lessons list`);
-  const errs = o.lessons.flatMap((l: any) => lessonErrors(l, app));
-  if (errs.length) throw new HttpError(409, `${rel} is invalid: ${errs.slice(0, 3).join('; ')}`);
-  return { app, version: Number.isInteger(o.version) ? o.version : 0, updated: String(o.updated ?? ''), updated_by: String(o.updated_by ?? ''), lessons: o.lessons };
+  let o: Fields;
+  try { o = fieldsOf(parseJson(raw)); } catch (e) { throw new HttpError(409, `${rel} is not valid JSON: ${messageOf(e)}`); }
+  if (!Array.isArray(o.lessons)) throw new HttpError(409, `${rel} has no lessons list`);
+  const lessons = o.lessons.filter((l): l is Lesson => isLesson(l, app));
+  if (lessons.length < o.lessons.length) throw new HttpError(409, `${rel} is invalid: ${o.lessons.flatMap((l) => lessonErrors(l, app)).slice(0, 3).join('; ')}`);
+  return { app, version: typeof o.version === 'number' && Number.isInteger(o.version) ? o.version : 0, updated: String(o.updated ?? ''), updated_by: String(o.updated_by ?? ''), lessons };
 }
 
 /** How close a lesson's files are to the files at hand: 2 = same file (or a lesson directory holding it), 1 = same directory. */
@@ -153,7 +155,7 @@ export function lessonSummaries(root: string, b: Pick<Board, 'goals'>) {
       const f = readLessons(root, app);
       const n = (s: LessonStatus) => f.lessons.filter((l) => l.status === s).length;
       return { app, version: f.version, proposed: n('proposed'), confirmed: n('confirmed'), retired: n('retired') };
-    } catch (e: any) { return { app, version: 0, proposed: 0, confirmed: 0, retired: 0, error: e.message }; }
+    } catch (e) { return { app, version: 0, proposed: 0, confirmed: 0, retired: 0, error: messageOf(e) }; }
   });
 }
 
@@ -298,15 +300,16 @@ export function checkLessons(root: string, b: Board): Issue[] {
     const file = `data/lessons/${f}`;
     const app = f.replace(/\.json$/, '');
     if (!f.endsWith('.json') || !projects.includes(app)) { out.push({ file, message: `unexpected file (want <project>.json, projects: ${projects.join(', ')})` }); continue; }
-    let o: any;
-    try { o = JSON.parse(boardFiles.readFileSync(path.join(dir, f), 'utf8')); } catch (e: any) { out.push({ file, message: `parse error: ${e.message}` }); continue; }
-    if (!Array.isArray(o?.lessons)) { out.push({ file, message: 'no lessons list' }); continue; }
-    const seen = new Set<string>();
-    for (const l of o.lessons) {
-      for (const m of lessonErrors(l, app)) out.push({ file, message: m });
-      if (seen.has(l?.id)) out.push({ file, message: `duplicate lesson id "${l.id}"` });
-      seen.add(l?.id);
-      if (typeof l?.text === 'string' && looksSecret(l.text)) out.push({ file, message: `${l.id}: text looks like a credential` });
+    let o: Fields;
+    try { o = fieldsOf(parseJson(boardFiles.readFileSync(path.join(dir, f), 'utf8'))); } catch (e) { out.push({ file, message: `parse error: ${messageOf(e)}` }); continue; }
+    if (!Array.isArray(o.lessons)) { out.push({ file, message: 'no lessons list' }); continue; }
+    const seen = new Set<unknown>();
+    for (const item of o.lessons) {
+      for (const m of lessonErrors(item, app)) out.push({ file, message: m });
+      const l = fieldsOf(item);
+      if (seen.has(l.id)) out.push({ file, message: `duplicate lesson id "${l.id}"` });
+      seen.add(l.id);
+      if (typeof l.text === 'string' && looksSecret(l.text)) out.push({ file, message: `${l.id}: text looks like a credential` });
     }
   }
   return out;

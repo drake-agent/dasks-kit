@@ -1,41 +1,15 @@
-// Home project progress rows (public/app.js in a vm with a stub DOM).
-import { appSource } from './app-source.ts';
+// Home project progress rows (the board page modules with a stub DOM).
+import { appSource, loadUi, pageGlobals } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
 import { task } from './helpers.ts';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
 const APP = appSource;
-const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const NOW = Date.parse('2026-10-24T12:00:00+09:00');
 const HOUR = 3600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 
-function loadApp() {
-  const el = (): any => new Proxy({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, {
-    get(t: any, k) { if (k in t) return t[k]; if (k === 'querySelectorAll') return () => []; if (k === 'querySelector' || k === 'closest') return () => null; return typeof k === 'string' && /^(add|remove|set|get|focus|blur|scroll|contains|matches|append)/.test(k) ? () => null : undefined; },
-    set(t, k, v) { t[k] = v; return true; },
-  });
-  const document = { documentElement: el(), body: el(), hidden: false, activeElement: null, querySelector: () => el(), querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
-  const storage = new Map<string, string>();
-  const ctx: any = {
-    document, window: { innerWidth: 1440, scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
-    location: { pathname: '/', search: '?lang=ko', hash: '#/home', href: 'http://x/#/home' }, history: { ['replace' + 'State']() {} },
-    localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => { storage.set(k, v); } },
-    CSS: { escape: (s: string) => s }, URLSearchParams, URL, console, Intl,
-    fetch: () => new Promise(() => {}), EventSource: class {}, setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, requestAnimationFrame: () => 0,
-    getComputedStyle: () => ({ transitionDuration: '0s', transitionDelay: '0s' }),
-    Date: Object.assign(function (...a: any[]) { return a.length ? new (Date as any)(...a) : new Date(NOW); }, { now: () => NOW, parse: Date.parse, UTC: Date.UTC }),
-  };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(DICT_SRC, ctx);
-  const names = ['S', 'DICT', 'progressRow', 'progressRows', 'progressSection', 'folderModel', 'folderColumn', 'reportCard'];
-  return vm.runInContext(`${APP}\n;({ ${names.map((n) => `${n}: typeof ${n} === 'undefined' ? () => { throw new Error('${n} is not defined in app.js'); } : ${n}`).join(', ')} })`, ctx);
-}
+async function loadApp() { return loadUi(pageGlobals('/?lang=ko#/home', {}, NOW)); }
 
 // The oracle board: beta (m1 done, m2 active at 50 % → stage m2) and one (no milestones).
 const PR = 'https://github.com/example-org/beta/pull/7';
@@ -86,8 +60,8 @@ function listIds(html: string, app: string): string[] {
   return [...part.matchAll(/data-action="select" data-id="([^"]+)"/g)].map((m) => m[1]);
 }
 
-test('row counts per project', () => {
-  const app = loadApp(); board(app);
+test('row counts per project', async () => {
+  const app = await loadApp(); board(app);
   const rows = app.progressRows();
   assert.deepEqual(rows.map((r: any) => r.app), ['beta', 'gamma']);
   const [beta, one] = rows;
@@ -99,8 +73,8 @@ test('row counts per project', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(app.progressRow('beta'))), JSON.parse(JSON.stringify(beta)), 'one row alone = the same row in the list');
 });
 
-test('current stage is the first milestone not done', () => {
-  const app = loadApp(); board(app);
+test('current stage is the first milestone not done', async () => {
+  const app = await loadApp(); board(app);
   const beta = app.progressRow('beta');
   assert.deepEqual({ ...beta.stage }, { id: 'beta.m2', title: 'Beta', pct: 50 });
   assert.equal(beta.allDone, false);
@@ -119,8 +93,8 @@ test('current stage is the first milestone not done', () => {
   assert.match(html, /--value:100%/, 'all done draws a full bar');
 });
 
-test('stalled excludes your-turn cards and other reasons', () => {
-  const app = loadApp(); board(app);
+test('stalled excludes your-turn cards and other reasons', async () => {
+  const app = await loadApp(); board(app);
   const beta = app.progressRow('beta');
   assert.ok(beta.turn.includes('beta.t-c'), 'C (review-stale, but 내 차례) is in 내 차례');
   assert.ok(!beta.stalled.includes('beta.t-c'), '…and not in 멈춤');
@@ -132,8 +106,8 @@ test('stalled excludes your-turn cards and other reasons', () => {
   assert.deepEqual([...app.progressRow('beta').stalled], []);
 });
 
-test('tap list holds exactly the counted ids', () => {
-  const app = loadApp(); board(app);
+test('tap list holds exactly the counted ids', async () => {
+  const app = await loadApp(); board(app);
   for (const r of app.progressRows()) {
     for (const kind of ['turn', 'doing', 'stalled']) {
       if (!r[kind]?.length) continue;
@@ -151,8 +125,8 @@ test('tap list holds exactly the counted ids', () => {
   app.S.prog = { app: 'gamma', kind: 'turn' }; app.progressSection(); assert.equal(app.S.prog, null);
 });
 
-test('zero counts are not buttons', () => {
-  const app = loadApp(); board(app);
+test('zero counts are not buttons', async () => {
+  const app = await loadApp(); board(app);
   const html = app.progressSection();
   for (const kind of ['turn', 'doing', 'stalled']) assert.doesNotMatch(html, new RegExp(`data-action="prog" data-id="one" data-key="${kind}"`), `one ${kind} = 0`);
   for (const kind of ['turn', 'doing', 'stalled']) assert.match(html, new RegExp(`<button type="button" class="pr-n" data-action="prog" data-id="beta" data-key="${kind}" aria-expanded="false" aria-controls="prog-list-beta" aria-label="[^"]+"`));
@@ -161,8 +135,8 @@ test('zero counts are not buttons', () => {
   assert.ok(app.progressSection().includes(app.DICT.ko['prog.none']));
 });
 
-test('important folder: open p0 cards in turn order, opened as report cards', () => {
-  const app = loadApp(); board(app);
+test('important folder: open p0 cards in turn order, opened as report cards', async () => {
+  const app = await loadApp(); board(app);
   const f = app.folderModel();
   assert.deepEqual(Object.keys(f), ['important']);
   assert.deepEqual([...f.important.ids], ids('beta.a', 'beta.g'), 'open p0 only (not the done or cancelled p0), turnOf order');
@@ -172,8 +146,8 @@ test('important folder: open p0 cards in turn order, opened as report cards', ()
   assert.deepEqual([...app.folderColumn().matchAll(/data-action="select" data-id="([^"]+)"/g)].map((m) => m[1]), ids('beta.a', 'beta.g'));
 });
 
-test('report card: project, status, title, one line, quiet id; it opens the card panel', () => {
-  const app = loadApp(); board(app);
+test('report card: project, status, title, one line, quiet id; it opens the card panel', async () => {
+  const app = await loadApp(); board(app);
   const x = app.S.data.tasks.find((y: any) => y.id === 'beta.t-a');
   const html = app.reportCard(x, 'Pick the launch name');
   assert.match(html, /^<button type="button" class="rcard[^"]*" data-action="select" data-id="beta\.t-a"/);
@@ -183,8 +157,8 @@ test('report card: project, status, title, one line, quiet id; it opens the card
   assert.match(app.progressSection(), /Pick the launch name</);
 });
 
-test('every progress i18n key exists in ko and en and app.js uses it', () => {
-  const app = loadApp();
+test('every progress i18n key exists in ko and en and app.js uses it', async () => {
+  const app = await loadApp();
   const keys = ['prog.title', 'prog.turn', 'prog.doing', 'prog.stalled', 'prog.open', 'prog.list', 'prog.alldone', 'prog.nostage', 'prog.none',
     'prog.line.pr', 'prog.line.doing', 'prog.line.stalled', 'prog.line.updated',
     'fold.title', 'fold.important', 'fold.more', 'fold.close'];

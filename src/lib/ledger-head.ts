@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import { createHash, createHmac } from 'node:crypto';
 import { sameBytes } from './same-bytes.ts';
+import { codeOf } from './unknown.ts';
 
 export interface Head { v: 1; seq: number; last: string; hmac: string }
 
@@ -13,7 +14,7 @@ const sign = (key: Buffer, seq: number, last: string) => createHmac('sha256', ke
 /** null when there is no head file yet. */
 export function readHead(file: string): Head | null {
   let text: string;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return null; throw e; }
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return null; throw e; }
   const h = JSON.parse(text);
   if (!h || h.v !== 1 || !Number.isInteger(h.seq) || typeof h.last !== 'string' || typeof h.hmac !== 'string') throw new Error(`${file}: not a ledger head`);
   return h;

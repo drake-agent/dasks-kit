@@ -1,38 +1,22 @@
-// Dependency graph on project pages (public/app.js in a vm with a stub DOM).
-import { appSource } from './app-source.ts';
+// Dependency graph on project pages (the board page modules with a stub DOM).
+import { loadUi, pageGlobals, stubElement } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { task } from './helpers.ts';
 import { validateView } from '../src/lib/views.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const APP = appSource;
-const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const CSS = fs.readFileSync(path.join(ROOT, 'public/style.css'), 'utf8');
 
-/** app.js on /p/beta in a sandbox; #main reports `mainWidth` px with 12px padding a side. */
-function loadApp(mainWidth: number) {
-  const el = (): any => new Proxy({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, {
-    get(t: any, k) { if (k in t) return t[k]; if (k === 'querySelectorAll') return () => []; if (k === 'querySelector' || k === 'closest') return () => null; return typeof k === 'string' && /^(add|remove|set|get|focus|blur|scroll|contains|matches|append)/.test(k) ? () => null : undefined; },
-    set(t, k, v) { t[k] = v; return true; },
-  });
-  const main = Object.assign(el(), { clientWidth: mainWidth });
-  const document = { documentElement: el(), body: el(), hidden: false, activeElement: null, querySelector: (s: string) => (s === '#main' ? main : el()), querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
-  const ctx: any = {
-    document, window: { innerWidth: mainWidth, scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), getComputedStyle: () => ({ paddingLeft: '12px', paddingRight: '12px' }) },
-    location: { pathname: '/p/beta', search: '?lang=ko', hash: '', href: 'http://x/p/beta' }, history: { ['replace' + 'State']() {} },
-    localStorage: { getItem: () => null, setItem() {} }, CSS: { escape: (s: string) => s }, URLSearchParams, URL, console,
-    fetch: () => new Promise(() => {}), EventSource: class {}, setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, requestAnimationFrame: () => 0,
-    getComputedStyle: () => ({ transitionDuration: '0s', transitionDelay: '0s' }), Date,
-  };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(DICT_SRC, ctx);
-  const names = ['S', 'depGraph', 'depLayout', 'depView', 'viewProject'];
-  return vm.runInContext(`${APP}\n;({ ${names.map((n) => `${n}: typeof ${n} === 'undefined' ? () => { throw new Error('${n} is not defined in app.js'); } : ${n}`).join(', ')} })`, ctx);
+/** The page /p/beta in a sandbox; #main reports `mainWidth` px with 12px padding a side. */
+async function loadApp(mainWidth: number) {
+  const page = pageGlobals('/p/beta?lang=ko');
+  const main = Object.assign(stubElement(), { clientWidth: mainWidth });
+  page.document.querySelector = (s: string) => (s === '#main' ? main : stubElement());
+  Object.assign(page.window, { innerWidth: mainWidth, getComputedStyle: () => ({ paddingLeft: '12px', paddingRight: '12px' }) });
+  return loadUi(page);
 }
 const setBoard = (app: any, tasks: any[]) => {
   app.S.data = { tasks, goals: [{ id: 'beta', title: 'Beta', milestones: [{ id: 'beta.m1', title: 'M1', done_criteria: [] }] }, { id: 'delta', title: 'Delta', milestones: [] }], rollup: { goals: [], pct: 0 }, links: [], northstar: { title: 'North Star' } };
@@ -47,8 +31,8 @@ const BOARD = [
   T('delta.t-x', 'todo'), T('beta.t-lone', 'todo', 'none'), T('beta.t-shut', 'done', 'beta.t-a'),
 ];
 
-test('graph: open cards that wait, what they wait on, the longest open chain first-to-last', () => {
-  const app = loadApp(1200); setBoard(app, BOARD);
+test('graph: open cards that wait, what they wait on, the longest open chain first-to-last', async () => {
+  const app = await loadApp(1200); setBoard(app, BOARD);
   const g = app.depGraph(app.S.data.tasks.filter((x: any) => x.goal === 'beta'));
   assert.deepEqual([...g.chain], ['beta.t-a', 'beta.t-b', 'beta.t-c', 'beta.t-d']);
   const ids = [...g.nodes.keys()].sort();
@@ -60,8 +44,8 @@ test('graph: open cards that wait, what they wait on, the longest open chain fir
   assert.equal(g.cut.size, 0);
 });
 
-test('graph: a cycle is cut (dashed), never a crash; a self-dep is ignored; no open chain = none highlighted', () => {
-  const app = loadApp(1200);
+test('graph: a cycle is cut (dashed), never a crash; a self-dep is ignored; no open chain = none highlighted', async () => {
+  const app = await loadApp(1200);
   setBoard(app, [T('beta.t-p', 'todo', 'beta.t-q'), T('beta.t-q', 'todo', 'beta.t-r'), T('beta.t-r', 'todo', 'beta.t-p, beta.t-r')]);
   const g = app.depGraph(app.S.data.tasks);
   assert.equal(g.cut.size, 1);
@@ -76,8 +60,8 @@ test('graph: a cycle is cut (dashed), never a crash; a self-dep is ignored; no o
   assert.match(html, /dg-node st-done finished/);
 });
 
-test('view: missing node is not clickable, open nodes open their card, chain marked, tab order follows the picture', () => {
-  const app = loadApp(1200); setBoard(app, BOARD);
+test('view: missing node is not clickable, open nodes open their card, chain marked, tab order follows the picture', async () => {
+  const app = await loadApp(1200); setBoard(app, BOARD);
   const html = app.depView(app.depGraph(app.S.data.tasks.filter((x: any) => x.goal === 'beta')), {});
   assert.match(html, /<div class="dg-node missing"/);
   assert.ok(!/dg-node missing[^>]*data-action/.test(html));
@@ -89,10 +73,10 @@ test('view: missing node is not clickable, open nodes open their card, chain mar
   assert.equal(order.at(-1), 'beta.t-d');
 });
 
-test('layout: no two nodes overlap and the canvas fits its frame, at 430px and at desktop', () => {
+test('layout: no two nodes overlap and the canvas fits its frame, at 430px and at desktop', async () => {
   const many = [T('beta.t-root', 'todo'), ...Array.from({ length: 9 }, (_, i) => T(`beta.t-n${i}`, 'todo', 'beta.t-root'))];
   for (const width of [390, 430, 1440]) {
-    const app = loadApp(width); setBoard(app, many);
+    const app = await loadApp(width); setBoard(app, many);
     const g = app.depGraph(app.S.data.tasks);
     const avail = width - 24 - 42;
     const L = app.depLayout(g, avail);
@@ -108,10 +92,10 @@ test('layout: no two nodes overlap and the canvas fits its frame, at 430px and a
   }
 });
 
-test('edges never pass behind a card: one root, 6 and 9 waiting cards at 390px and 1440px', () => {
+test('edges never pass behind a card: one root, 6 and 9 waiting cards at 390px and 1440px', async () => {
   for (const [width, n] of [[390, 6], [390, 9], [1440, 9]] as const) {
     const many = [T('beta.t-root', 'todo'), ...Array.from({ length: n }, (_, i) => T(`beta.t-n${i}`, 'todo', 'beta.t-root')), T('beta.t-leaf', 'todo', `beta.t-n${n - 1}`)];
-    const app = loadApp(width); setBoard(app, many);
+    const app = await loadApp(width); setBoard(app, many);
     const g = app.depGraph(app.S.data.tasks);
     const L = app.depLayout(g, width - 24 - 42);
     const html = app.depView(g, {});
@@ -137,9 +121,9 @@ test('edges never pass behind a card: one root, 6 and 9 waiting cards at 390px a
   }
 });
 
-test('half-width widget sizes the graph to its column above 760px', () => {
+test('half-width widget sizes the graph to its column above 760px', async () => {
   const many = [T('beta.t-root', 'todo'), ...Array.from({ length: 6 }, (_, i) => T(`beta.t-n${i}`, 'todo', 'beta.t-root'))];
-  const app = loadApp(1440); setBoard(app, many);
+  const app = await loadApp(1440); setBoard(app, many);
   const g = app.depGraph(app.S.data.tasks);
   const width = (w: any) => Number(/class="dg-canvas"[^>]*style="width:(\d+)px/.exec(app.depView(g, w))![1]);
   const column = (1440 - 24 - 16) / 2 - 42;
@@ -147,8 +131,8 @@ test('half-width widget sizes the graph to its column above 760px', () => {
   assert.ok(width({}) > column);
 });
 
-test('project page: the graph comes right after the tasks; hidden when no card links; a placed one says so', () => {
-  const app = loadApp(1200); setBoard(app, BOARD);
+test('project page: the graph comes right after the tasks; hidden when no card links; a placed one says so', async () => {
+  const app = await loadApp(1200); setBoard(app, BOARD);
   const page = app.viewProject();
   const work = page.indexOf('pw-work'), deps = page.indexOf('pw-deps'), ideas = page.indexOf('pw-ideas');
   assert.ok(work >= 0 && work < deps && deps < ideas, 'work, deps, ideas');
@@ -158,7 +142,7 @@ test('project page: the graph comes right after the tasks; hidden when no card l
   assert.match(app.viewProject(), /pw-deps[\s\S]*카드 사이 의존이 없어요/);
 });
 
-test('deps is a widget agents can place; CSS keeps the graph inside its widget', () => {
+test('deps is a widget agents can place; CSS keeps the graph inside its widget', async () => {
   validateView('beta', { widgets: [{ type: 'deps', title: '의존' }] }, new Set(['beta.m1']));
   assert.throws(() => validateView('beta', { widgets: [{ type: 'deps', limit: 3 }] }, new Set(['beta.m1'])), /unknown field "limit"/);
   assert.match(CSS, /\.dg-wrap \{ overflow-x: auto;/);

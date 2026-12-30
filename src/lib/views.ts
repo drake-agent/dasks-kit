@@ -11,6 +11,7 @@ import {
   type Structure, type View, type ViewBody,
 } from './view-config.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf, fieldsOf, messageOf } from './unknown.ts';
 
 export {
   MAX_VIEW_BYTES, MAX_WIDGETS, STAT_ITEMS, STRUCTURES, DEFAULT_STRUCTURE, defaultStructure,
@@ -47,24 +48,25 @@ export function readView(root: string, app: string): View {
   // Cheap guard for callers without a loaded board: a project is a goal file (the server also checks the parent).
   if (!boardFiles.existsSync(path.join(root, 'data', 'goals', `${app}.yaml`))) throw new HttpError(404, `no project "${app}"`);
   let text: string;
-  try { text = boardFiles.readFileSync(path.join(root, rel), 'utf8'); } catch (e: any) {
-    if (e.code === 'ENOENT') return defaultView(app);
+  try { text = boardFiles.readFileSync(path.join(root, rel), 'utf8'); } catch (e) {
+    if (codeOf(e) === 'ENOENT') return defaultView(app);
     throw e;
   }
-  let o: any;
-  try { o = JSON.parse(text); } catch (e: any) { throw new HttpError(409, `${rel} is not valid JSON: ${e.message}`); }
+  let o: unknown;
+  try { o = JSON.parse(text); } catch (e) { throw new HttpError(409, `${rel} is not valid JSON: ${messageOf(e)}`); }
   try {
     const v = validateView(app, o, undefined);
-    const version = Number.isInteger(o.version) && o.version >= 0 ? o.version : 0;
+    const { version: stored, updated, updated_by } = fieldsOf(o);
+    const version = typeof stored === 'number' && Number.isInteger(stored) && stored >= 0 ? stored : 0;
     // A view without a structure gets the default one.
-    return { app, ...v, structure: v.structure ?? defaultStructure(app), version, updated: typeof o.updated === 'string' ? o.updated : '', updated_by: typeof o.updated_by === 'string' ? o.updated_by : '' };
-  } catch (e: any) { throw new HttpError(409, `${rel} is invalid: ${e.message}`); }
+    return { app, ...v, structure: v.structure ?? defaultStructure(app), version, updated: typeof updated === 'string' ? updated : '', updated_by: typeof updated_by === 'string' ? updated_by : '' };
+  } catch (e) { throw new HttpError(409, `${rel} is invalid: ${messageOf(e)}`); }
 }
 
 export function viewSummaries(root: string, b: Pick<Board, 'goals'>): { app: string; url: string; version: number; default: boolean; structure: string; updated: string; updated_by: string; error?: string }[] {
   return projectIds(b).map((app) => {
     try { const v = readView(root, app); return { app, url: `/p/${app}`, version: v.version, default: !!v.default, structure: v.structure, updated: v.updated, updated_by: v.updated_by }; }
-    catch (e: any) { return { app, url: `/p/${app}`, version: 0, default: false, structure: defaultStructure(app), updated: '', updated_by: '', error: e.message }; }
+    catch (e) { return { app, url: `/p/${app}`, version: 0, default: false, structure: defaultStructure(app), updated: '', updated_by: '', error: messageOf(e) }; }
   });
 }
 
@@ -83,8 +85,8 @@ export function writeView(root: string, app: string, input: unknown, actor: stri
   const rel = viewRelPath(app);
   if (!ACTOR_RE.test(actor)) throw new HttpError(400, 'bad actor');
   let structure: Structure | undefined;
-  if (opts.structureOnly) { try { structure = validateStructure((input as any)?.structure); } catch (e: any) { throw new HttpError(400, e.message); } }
-  else try { validateView(app, input, undefined); } catch (e: any) { throw new HttpError(400, e.message); }
+  if (opts.structureOnly) { try { structure = validateStructure(fieldsOf(input).structure); } catch (e) { throw new HttpError(400, messageOf(e)); } }
+  else try { validateView(app, input, undefined); } catch (e) { throw new HttpError(400, messageOf(e)); }
   return withRepoLock(root, () => {
     // Project and milestone references are checked against the board as it is now, under the lock (not a cached copy).
     const board = loadGoals(root);
@@ -92,11 +94,11 @@ export function writeView(root: string, app: string, input: unknown, actor: stri
     let clean: ViewBody;
     if (opts.structureOnly) {
       let base: View;
-      try { base = readView(root, app); } catch (e: any) { throw new HttpError(409, `${e.message}; repair the view with a full PUT first`); }
+      try { base = readView(root, app); } catch (e) { throw new HttpError(409, `${messageOf(e)}; repair the view with a full PUT first`); }
       const { title, tagline, title_ko, title_en, tagline_ko, tagline_en, widgets } = base;
       clean = { title, tagline, widgets, structure, ...Object.fromEntries(Object.entries({ title_ko, title_en, tagline_ko, tagline_en }).filter(([, v]) => v)) };
     } else {
-      try { clean = validateView(app, input, milestonesOf(board, app)); } catch (e: any) { throw new HttpError(400, e.message); }
+      try { clean = validateView(app, input, milestonesOf(board, app)); } catch (e) { throw new HttpError(400, messageOf(e)); }
     }
     let cur: View;
     let broken = false;
@@ -153,10 +155,11 @@ export function checkViews(root: string, b: Board): Issue[] {
     const app = f.replace(/\.json$/, '');
     const projects = projectIds(b);
     if (!f.endsWith('.json') || !projects.includes(app)) { warnings.push({ file, message: `unexpected file (want <project>.json, projects: ${projects.join(', ')})` }); continue; }
-    let o: any;
-    try { o = JSON.parse(boardFiles.readFileSync(path.join(dir, f), 'utf8')); } catch (e: any) { warnings.push({ file, message: `parse error: ${e.message} (page falls back to an error; fix it with PUT /api/views/${app})` }); continue; }
-    try { validateView(app, o, milestonesOf(b, app)); } catch (e: any) { warnings.push({ file, message: e.message }); }
-    if (!Number.isInteger(o?.version) || o.version < 1) warnings.push({ file, message: 'version must be a positive integer' });
+    let o: unknown;
+    try { o = JSON.parse(boardFiles.readFileSync(path.join(dir, f), 'utf8')); } catch (e) { warnings.push({ file, message: `parse error: ${messageOf(e)} (page falls back to an error; fix it with PUT /api/views/${app})` }); continue; }
+    try { validateView(app, o, milestonesOf(b, app)); } catch (e) { warnings.push({ file, message: messageOf(e) }); }
+    const { version } = fieldsOf(o);
+    if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) warnings.push({ file, message: 'version must be a positive integer' });
   }
   return warnings;
 }

@@ -6,6 +6,7 @@ import path from 'node:path';
 // @ts-ignore: a browser module without types
 import { doneTime, prRef, tickerItems, tickerShown, sinceOf, markAfter, TOP, FIRST_MS, WINDOW_MS } from '../public/done-ticker.js';
 import { STATIC } from '../src/lib/server-static.ts';
+import { moduleGraph } from './app-source.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const PUB = path.join(ROOT, 'public');
@@ -86,14 +87,13 @@ test('one line per card; garbage rows are skipped without throwing', () => {
   assert.deepEqual(ids(tickerItems([null, card('ok', 'done', H)], NOW, 0)), ['ok']);
 });
 
-test('done-ticker.js: pure and colourless; served, loaded before app.js, with English and Korean strings', async () => {
+test('done-ticker.js: pure and colourless; served, part of the board page, with English and Korean strings', async () => {
   const src = fs.readFileSync(path.join(PUB, 'done-ticker.js'), 'utf8');
-  assert.doesNotMatch(src, /\bdocument\b|\bwindow\.(?!DoneTicker)|querySelector|innerHTML|localStorage|Date\.now/, 'pure');
+  assert.doesNotMatch(src, /\bdocument\b|\bwindow\.|querySelector|innerHTML|localStorage|Date\.now/, 'pure');
   assert.deepEqual(src.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], []);
   assert.equal(STATIC['/done-ticker.js'], 'done-ticker.js');
   const html = fs.readFileSync(path.join(PUB, 'index.html'), 'utf8');
-  const ti = html.indexOf('<script type="module" src="/done-ticker.js"></script>'), ai = html.indexOf('<script src="/app.js"');
-  assert.ok(ti > 0 && ti < ai, 'done-ticker.js is loaded before app.js');
+  assert.ok(moduleGraph('app.js').includes('done-ticker.js'), 'the board page imports it');
   assert.match(html, /id="done-ticker"/);
   const dict = fs.readFileSync(path.join(PUB, 'i18n.js'), 'utf8');
   for (const k of ['done.tick.label', 'done.tick.more', 'done.tick.less', 'done.tick.ok', 'done.tick.ok.title']) assert.equal(dict.split(`'${k}'`).length - 1, 2, `${k} in en and ko`);

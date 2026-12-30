@@ -46,6 +46,16 @@ export class BoardError extends Error {
   }
 }
 
+/** What is known about a write that got no answer from the board itself. */
+const UNCONFIRMED = 'whether it took effect is unknown: read the current state before you send it again';
+/** The one 503 that says a write was not made: the board could not take its lock in time (src/lib/write-commit.ts; the same
+ *  words in every kit version). Any other may come after the write, e.g. a commit whose state git could not tell. */
+export const BOARD_BUSY = 'repo is busy (lock held), try again';
+const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+/** The media type of a reply, safe to show ('' when it sent none). */
+const mediaType = (r) => /^[\w.+-]+\/[\w.+-]+/.exec(r.headers.get('content-type') || '')?.[0].toLowerCase() ?? '';
+const isJson = (r) => /[/+]json$/.test(mediaType(r));
+
 /** beta.i-foo -> beta */
 export const appOfId = (id) => String(id ?? '').split('.')[0];
 
@@ -57,8 +67,12 @@ export function client({ url = boardUrl(), actor = envActor(), token, retryDelay
   if (actor === 'user') throw new Error('DASKS_ACTOR "user" is reserved for the human in the board UI; use your own name, e.g. claude-code@my-mac');
   const auth = authHeader(effToken); // checked once, up front: a bad value fails here, never inside fetch
 
-  async function req(method, path, body, timeoutMs = 20_000) {
+  /** One board call. Resolves only with the board's own reply: JSON (an object for a write), or plain text for the two reads
+   *  that ask for it (`text`). Anything else, whatever its status (a login page or a proxy answers 200 too), throws, and is
+   *  named but never repeated. `isReply` checks what the caller goes on to report as done. */
+  async function req(method, path, body, { timeoutMs = 20_000, text = false, isReply = () => true } = {}) {
     const write = method !== 'GET';
+    const notes = write ? `; ${UNCONFIRMED}` : '';
     if (write && !actor) throw new Error('DASKS_ACTOR is not set; writes must name the actor (e.g. claude-code@my-mac)');
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -69,40 +83,59 @@ export function client({ url = boardUrl(), actor = envActor(), token, retryDelay
       body: write ? JSON.stringify(body ?? {}) : undefined,
     });
     let r, data;
-    // The timer covers the whole exchange, body included.
-    try {
+    const connect = async () => {
       for (let attempt = 0; ; attempt++) {
-        try {
-          r = await send();
-          break;
-        } catch (e) {
+        try { return await send(); }
+        catch (e) {
           // A refused connection never reached the server (it is restarting), so even a write is safe to send again.
           // Reads also retry a reset connection. Anything else (timeout, DNS, no route) fails at once.
           const code = e.cause?.code;
           const retry = e.name !== 'AbortError' && (code === 'ECONNREFUSED' || (!write && (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET')));
           if (retry && attempt < retryDelays.length) { await sleep(retryDelays[attempt]); continue; }
-          throw new Error(`dasks board unreachable at ${base} (${e.name === 'AbortError' ? 'timeout' : code || e.message}); is the board running?`);
+          const unsent = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code);
+          throw new Error(`dasks board unreachable at ${base} (${e.name === 'AbortError' ? 'timeout' : code || e.message}); is the board running?${unsent ? '' : notes}`);
         }
       }
-      // 503 = the board wrote nothing (repo busy or git failing): wait as told and try again, twice at most.
-      // (Only while there is time left in the 20 s budget: a 503 after a 15 s lock wait is returned as is.)
-      for (let busy = 0; r.status === 503 && busy < 2 && Date.now() - started < 12_000; busy++) {
+    };
+    /** Did the board say that it did nothing? Reads a copy: the reply itself is still read below. */
+    const isBusy = async (res) => isJson(res) && (await res.clone().json().catch(() => null))?.error === BOARD_BUSY;
+    let busy = false;
+    // The timer covers the whole exchange, body included.
+    try {
+      r = await connect();
+      // 503: wait as told and try again, twice at most, and only while there is time left in the 20 s budget (a 503 after a
+      // 15 s lock wait is returned as is). A read is always safe to repeat; a write only when the board says that it did
+      // nothing, so nothing is ever written twice.
+      for (let tries = 0; r.status === 503; tries++) {
+        busy = await isBusy(r);
+        if ((write && !busy) || tries >= 2 || Date.now() - started >= 12_000) break;
         const wait = Math.min(5, Number(r.headers.get('retry-after')) || 1) * 1000;
         try { await r.body?.cancel(); } catch { /* already read */ }
         await sleep(wait);
-        r = await send();
+        r = await connect();
       }
-      const ct = r.headers.get('content-type') || '';
-      try { data = ct.includes('json') ? await r.json() : await r.text(); }
-      catch (e) { throw new Error(`dasks board response from ${base} failed (${e.name === 'AbortError' ? 'timeout' : e.message})`); }
+      const type = mediaType(r), plain = type === 'text/plain';
+      if (!isJson(r) && !(plain && (text || !r.ok))) {
+        try { await r.body?.cancel(); } catch { /* already closed */ }
+        const said = `answered with ${type || 'no content type'}, not a reply of the Dasks board (a login page or a proxy?)`;
+        if (!r.ok) throw new BoardError(r.status, { error: said + (r.status >= 500 ? notes : '') });
+        throw new Error(`${base} ${said}${notes}`);
+      }
+      try { data = plain ? await r.text() : JSON.parse(await r.text()); }
+      catch (e) { throw new Error(`dasks board response from ${base} failed (${e.name === 'AbortError' ? 'timeout' : e instanceof SyntaxError ? 'broken JSON' : e.message})${notes}`); }
     } finally { clearTimeout(timer); }
+    // A server error may come after the write: said with the board's own words.
+    if (r.status >= 500 && write && !(r.status === 503 && busy)) data = { ...(isObject(data) ? data : {}), error: `${(isObject(data) && data.error) || 'no reason given'}${notes}` };
     if (!r.ok) throw new BoardError(r.status, data);
+    if (!(text && typeof data === 'string') && (typeof data !== 'object' || data === null || (write && !isObject(data)) || !isReply(data))) throw new Error(`${base} sent a reply that does not answer ${method} ${path.split('?')[0]}${notes}`);
     const w = r.headers.get('x-dasks-warning');
     if (w && data && typeof data === 'object' && !Array.isArray(data)) data.warnings = [...new Set([...(data.warnings || []), ...decodeURIComponent(w).split('; ')])];
     return data;
   }
 
   const enc = encodeURIComponent;
+  /** A write whose reply is the card it changed: it counts only for that card, in the state the write leaves it in (`shows`). */
+  const cardWrite = (id, action, fields, shows = () => true) => req('POST', `/api/tasks/${enc(id)}${action}`, clean(fields), { isReply: (t) => t.id === id && shows(t) });
   const qs = (o) => {
     const p = Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && !v.length))
       .map(([k, v]) => `${k}=${enc(Array.isArray(v) ? v.join(',') : String(v))}`);
@@ -156,7 +189,7 @@ export function client({ url = boardUrl(), actor = envActor(), token, retryDelay
       for (;;) {
         const left = Math.ceil((end - Date.now()) / 1000);
         const slice = Math.max(0, Math.min(55, left));
-        const r = await req('GET', `/api/tasks/${enc(id)}/messages/wait` + qs({ ...msgFilter({ ...f, since }), timeout: slice }), undefined, (slice + 20) * 1000);
+        const r = await req('GET', `/api/tasks/${enc(id)}/messages/wait` + qs({ ...msgFilter({ ...f, since }), timeout: slice }), undefined, { timeoutMs: (slice + 20) * 1000 });
         const got = f.to_me ? r.messages.filter((m) => !names.includes(m.from)) : r.messages;
         if (got.length) return { ...r, messages: got };
         if (!r.messages.length && left <= slice) return r;
@@ -167,23 +200,25 @@ export function client({ url = boardUrl(), actor = envActor(), token, retryDelay
     /** Unblocked todo tasks ranked by how many tasks they unblock: {ready, blocked, cycles}. */
     stuck: () => req('GET', '/api/stuck'),
     /** Where each project stands (no app) or one project: text unless f.json. */
-    status: (f = {}) => req('GET', `/api/status${f.app ? `/${enc(f.app)}` : ''}` + qs({ format: f.json ? undefined : 'text' })),
+    status: (f = {}) => req('GET', `/api/status${f.app ? `/${enc(f.app)}` : ''}` + qs({ format: f.json ? undefined : 'text' }), undefined, { text: !f.json }),
     /** One-call loop start (text lines): rules, unread messages, mine, ready, review. rules:false skips the rules; peek leaves messages unread. */
     start(f = {}) {
       // An explicitly empty DASKS_ROLES is sent as roles= (no roles), not left out (the server's default role list).
       const roles = myRoles(actor), q = qs({ app: f.app, repo: f.repo, rules: f.rules === false ? 0 : undefined, ready: f.ready, peek: f.peek ? 1 : undefined, spec_ready: f.spec_ready ? 1 : undefined, roles });
-      return req('GET', '/api/start' + (roles.length ? q : `${q}${q ? '&' : '?'}roles=`));
+      return req('GET', '/api/start' + (roles.length ? q : `${q}${q ? '&' : '?'}roles=`), undefined, { text: true });
     },
     /** Spec-ready cards only, unless all (then every unblocked todo card, any spec state). */
     ready: (f = {}) => req('GET', '/api/ready' + qs({ goal: f.app, limit: f.limit, all: f.all ? 1 : undefined, require_spec_ready: f.require_spec_ready ? 1 : undefined })),
     /** Todo intake report: {total, by_goal, by_creator, by_id_family, by_spec_state, created_last_24h}. */
     intake: (f = {}) => req('GET', '/api/intake' + qs({ goal: f.app })),
-    create: (fields) => req('POST', '/api/tasks', clean(fields)),
-    update: (id, fields) => req('POST', `/api/tasks/${enc(id)}`, clean(fields)),
-    claim: (id, o = {}) => req('POST', `/api/tasks/${enc(id)}/claim`, clean(o)),
-    release: (id, o = {}) => req('POST', `/api/tasks/${enc(id)}/release`, clean(o)),
-    finish: (id, o = {}) => req('POST', `/api/tasks/${enc(id)}/finish`, clean(o)),
-    resetAttempts: (id, o = {}) => req('POST', `/api/tasks/${enc(id)}/reset-attempts`, clean(o)),
+    // Over the goal's todo limit the reply is the idea the card became (intake), not a card.
+    create: (fields) => req('POST', '/api/tasks', clean(fields), { isReply: (t) => typeof t.id === 'string' || t.intake === 'idea' }),
+    update: (id, fields) => cardWrite(id, '', fields),
+    claim: (id, o = {}) => cardWrite(id, '/claim', o, (t) => t.status === 'doing' && t.claimed_by === (o.who?.trim() || actor)),
+    release: (id, o = {}) => cardWrite(id, '/release', o, (t) => t.claimed_by === ''),
+    // done may wait in review for its live check; a wait on the user that is no real decision goes back to todo.
+    finish: (id, o = {}) => cardWrite(id, '/finish', o, (t) => ['review', 'done', 'blocked-on-user'].includes(t.status) || (o.status === 'blocked-on-user' && t.status === 'todo')),
+    resetAttempts: (id, o = {}) => cardWrite(id, '/reset-attempts', o),
     alarms: (id) => req('GET', `/api/tasks/${enc(id)}/alarms`),
     setAlarm: (id, o) => req('POST', `/api/tasks/${enc(id)}/alarms`, clean(o)),
     cancelAlarm: (id, alarm) => req('DELETE', `/api/tasks/${enc(id)}/alarms/${enc(alarm)}`),

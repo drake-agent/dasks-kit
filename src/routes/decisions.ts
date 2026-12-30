@@ -20,6 +20,7 @@ import {
 import { send, readJson } from './http.ts';
 import { alarmIo } from './services.ts';
 import { verifiedProxyMember, requireBoardHuman, remoteReq, receipt } from './access.ts';
+import { messageOf } from '../lib/unknown.ts';
 
 const ASKS_LEDGER = asksLedgerPath(ROOT);
 const asksHead = () => path.join(secretsDir(), 'asks.head');
@@ -40,7 +41,7 @@ export async function answerAsk(req: http.IncomingMessage, res: http.ServerRespo
     const a = readAsks(ROOT, card)?.open ?? null;
     let first: Decision | null;
     try { first = findDecision(ASKS_LEDGER, key, asksHead(), card, revision, sha256(scope)); }
-    catch (e: any) { console.error(`asks: ${e.message}`); throw new HttpError(503, 'the decision ledger fails verification: nothing counts as answered until it is repaired (see server log)'); }
+    catch (e) { console.error(`asks: ${messageOf(e)}`); throw new HttpError(503, 'the decision ledger fails verification: nothing counts as answered until it is repaired (see server log)'); }
     const live = askLive(ROOT, t, a) ? a : null;
     const want = live ? askRequest(ROOT, t, live) : null;
     if (first) {
@@ -98,7 +99,7 @@ export async function login(req: http.IncomingMessage, res: http.ServerResponse)
     const client = req.socket.remoteAddress ?? '';
     if (loginLimiter.locked(client)) return send(res, 429, { error: 'too many failed logins from this device; try again in 15 minutes' });
     let ok = false;
-    try { ok = auth.verify(body); } catch (e: any) { console.error(`login: ${e.message}`); return send(res, 503, { error: 'login is misconfigured (see server log)' }); }
+    try { ok = auth.verify(body); } catch (e) { console.error(`login: ${messageOf(e)}`); return send(res, 503, { error: 'login is misconfigured (see server log)' }); }
     if (!ok) { loginLimiter.miss(client); return send(res, 401, { error: 'wrong passphrase' }); }
     if (TEAM_MODE) {
       const reqMember = typeof body.member === 'string' && body.member.trim() ? body.member.trim().toLowerCase() : cfg.team.owners[0];
@@ -157,7 +158,7 @@ export async function decide(req: http.IncomingMessage, res: http.ServerResponse
   // The git witness: a later deletion of ledger + head together is still noticed. Best effort: a busy repo
   // leaves the witness one behind, which never raises a false alarm (it only ever vouches for fewer lines).
   try { withRepoLock(ROOT, () => commitFiles(ROOT, [{ rel: WITNESS_REL, content: witnessContent(e.seq, JSON.stringify(e), ROOT) }], `user: decision #${e.seq} ${card} ${choice}`)); }
-  catch (err: any) { console.error(`decisions: witness not committed (${String(err.message).split('\n')[0]})`); }
+  catch (err) { console.error(`decisions: witness not committed (${messageOf(err).split('\n')[0]})`); }
   ringAlarms(ROOT, card, `the user decided: ${choice}`, alarmIo); // the holder's pending alarms ring now (src/lib/alarms.ts)
   return send(res, 201, e);
 }
@@ -174,7 +175,7 @@ export function mergeOkRead(res: http.ServerResponse, url: URL) {
     if (!key) return send(res, 503, { error: 'approvals ledger unavailable (secrets dir unreadable)' });
     let teamEntries: Array<{ seq: number; card: string; who: string; choice: string; scope: string }>;
     try { teamEntries = teamMergeLedgerEntries(APPROVALS_LEDGER, key, approvalsHead()); }
-    catch (e: any) { console.error(`approvals: ${e.message}`); return send(res, 503, { error: 'team approvals ledger fails verification' }); }
+    catch (e) { console.error(`approvals: ${messageOf(e)}`); return send(res, 503, { error: 'team approvals ledger fails verification' }); }
     const t = board.tasks.find((x) => x.id === card);
     const allowed = [...new Set([t?.owner ?? '', ...cfg.team.owners, ...Object.keys(cfg.team.members)].filter(Boolean))];
     const decision = mergeOkAt(teamEntries, card, sha, allowed);

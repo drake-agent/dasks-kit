@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { nodeProblem } from '../src/lib/node-floor.ts';
+import { NODE_FLOORS, nodeProblem } from '../src/lib/node-floor.ts';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -15,6 +15,18 @@ test('node floor: each supported line needs its security release; other lines ar
   for (const bad of ['22.23.1', '22.22.9', '24.22.0', '24.9.9', '26.8.1', '23.11.0', '25.5.0', '20.19.0', '27.0.0',
     '22.23.4-rc.0', '24.22.1-rc.1', '26.12.1-nightly20261001', '22.23', 'garbage']) assert.ok(nodeProblem(bad), bad);
   assert.match(nodeProblem('22.23.1')!, /22\.23\.4/);
+});
+
+test('package.json and the lockfile ask for the same Node as the floor: the patched lines, no odd or older one', () => {
+  const engines = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).engines.node as string;
+  assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8')).packages[''].engines.node, engines);
+  // npm reads "^a.b.c" as the same major, at least b.c
+  const lines = engines.split(' || ').map((r) => { const m = /^\^(\d+)\.(\d+)\.(\d+)$/.exec(r); assert.ok(m, r); return m!.slice(1).map(Number); });
+  const allowed = (v: string) => { const [a, b, c] = v.split('.').map(Number); return lines.some(([x, y, z]) => a === x && (b > y || (b === y && c >= z))); };
+  const floors = Object.values(NODE_FLOORS);
+  const below = floors.map((f) => { const [a, b, c] = f.split('.').map(Number); return c ? `${a}.${b}.${c - 1}` : `${a}.${b - 1}.99`; });
+  const majors = Array.from({ length: 14 }, (_, i) => `${18 + i}.0.0`); // 18 to 31: npm has no way to say "every later even line"
+  for (const v of [...floors, ...below, ...majors, '22.99.0', '24.99.0', '26.99.0']) assert.equal(allowed(v), nodeProblem(v) === null, v);
 });
 
 test('the check runs as a script from a path with spaces too', () => {

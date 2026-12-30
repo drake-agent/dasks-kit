@@ -10,10 +10,12 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import YAML from 'yaml';
 import { check } from '../src/lib/check.ts';
 import { loadBoard } from '../src/lib/load.ts';
-import { cleanProfileInput, MAX_PROFILE_ITEMS } from '../src/lib/profile.ts';
+import { cleanProfileInput, MAX_PROFILE_ITEMS, cleanStoredProfile } from '../src/lib/profile.ts';
 import { updateNode } from '../src/lib/write.ts';
 import { validateView } from '../src/lib/view-config.ts';
 import { tempRepo } from './helpers.ts';
+
+const profileOf = (g: { profile?: unknown }) => cleanStoredProfile(g.profile);
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const P = {
@@ -47,15 +49,15 @@ test('node update: the server stamps as_of and by, replaces the whole block, nul
     updateNode(root, 'beta', { profile: { ...P, as_of: '1999-01-01', by: 'forged' }, why: 'the company website' }, 'claude-code@desktop');
     let g = goalOf(root, 'beta');
     assert.equal(g.why, 'the company website');
-    assert.equal(g.profile!.by, 'claude-code@desktop', 'by is the writer, not what it sent');
-    assert.notEqual(g.profile!.as_of, '1999-01-01');
-    assert.deepEqual(g.profile!.gaps, P.gaps);
+    assert.equal(profileOf(g).by, 'claude-code@desktop', 'by is the writer, not what it sent');
+    assert.notEqual(profileOf(g).as_of, '1999-01-01');
+    assert.deepEqual(profileOf(g).gaps, P.gaps);
     assert.deepEqual(check(loadBoard(root)).errors.filter((i) => i.file.includes('beta')), [], 'a written profile passes the board check');
     assert.match(execFileSync('git', ['-C', root, 'log', '-1', '--format=%s'], { encoding: 'utf8' }), /^claude-code@desktop: beta (why, profile|profile, why)/, 'one commit for both');
 
     updateNode(root, 'beta', { profile: { features: [], gaps: [{ text: 'only this', must: false }] } }, 'codex@desktop');
     g = goalOf(root, 'beta');
-    assert.deepEqual([g.profile!.features, g.profile!.gaps.length, g.profile!.by], [[], 1, 'codex@desktop'], 'replaced, not merged');
+    assert.deepEqual([profileOf(g).features, profileOf(g).gaps.length, profileOf(g).by], [[], 1, 'codex@desktop'], 'replaced, not merged');
 
     assert.throws(() => updateNode(root, 'beta', { profile: { features: [{ area: 'a' }] } }, 'x'), (e: any) => e.status === 400 && /text is missing/.test(e.message));
     assert.throws(() => updateNode(root, 'beta.m1', { profile: P }, 'x'), (e: any) => e.status === 400, 'milestones have no profile');

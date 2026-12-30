@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runBounded, why } from '../proc.ts';
 import { importsOf, isPackageSwift, SOURCE, swiftTargets, type Tree } from './imports.ts';
+import { messageOf } from '../unknown.ts';
 
 /** `edges` are `[from, to]`: `from` imports `to`, a repo file or a SwiftPM target dir ending in `/`. */
 export interface CodeMap { repo: string; sha: string; built_at: string; files: string[]; edges: [string, string][]; truncated: boolean }
@@ -147,9 +148,9 @@ export function codemapCache(stateDir: string, log: (line: string) => void, buil
         fs.writeFileSync(tmp, JSON.stringify(m)); fs.renameSync(tmp, f); // not-board: code map state
         maps.set(repo, m);
         log(`code map: ${repo} at ${head.slice(0, 7)}: ${m.files.length} files, ${m.edges.length} imports${m.truncated ? ` (truncated: past the file or byte limit)` : ''}`);
-      } catch (e: any) {
+      } catch (e) {
         const last = maps.get(repo);
-        log(`code map: ${repo} not built at ${head.slice(0, 7)} (${String(e?.message ?? e).slice(0, 160)}); ${last ? `map ${last.sha.slice(0, 7)} stays, stale` : 'no import warnings for it'}`);
+        log(`code map: ${repo} not built at ${head.slice(0, 7)} (${messageOf(e).slice(0, 160)}); ${last ? `map ${last.sha.slice(0, 7)} stays, stale` : 'no import warnings for it'}`);
       }
     }
   }

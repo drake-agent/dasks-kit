@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { writeBenchBoard } from './bench-board.ts';
+import { stopChild } from './stop-child.ts';
 
 /** Cards on the fixed board: every status, chains, missing and cancelled dependencies, asks, specs, a version gate. */
 export const SAME_REPLY_CARDS = 150;
@@ -68,6 +69,7 @@ export async function collectReplies(opts: { code?: string; store?: 'git' | 'sql
     const server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(code, 'src/server.ts')], { env, stdio: ['ignore', 'ignore', 'pipe'] });
     srv = server;
     let err = ''; server.stderr!.on('data', (d) => { err = (err + d).slice(-4000); });
+    server.once('error', (e) => { err = e.message; }); // it never started: the health loop reports it
     const url = `http://127.0.0.1:${port}`;
     for (const until = Date.now() + 120_000; ;) {
       if (server.exitCode !== null) throw new Error(`server exited ${server.exitCode}: ${err}`);
@@ -93,7 +95,7 @@ export async function collectReplies(opts: { code?: string; store?: 'git' | 'sql
     await round(2);
     return out;
   } finally {
-    srv?.kill('SIGTERM');
+    await stopChild(srv);
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }

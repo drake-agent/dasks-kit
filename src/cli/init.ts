@@ -13,6 +13,7 @@ import { loadConfig, storeDbPath } from '../lib/config.ts';
 import { closeSqliteBoard, fileCount, openSqliteBoard } from '../lib/board-sqlite.ts';
 import { schemaContent, SCHEMA_REL, SCHEMA_VERSION } from '../lib/migrate.ts';
 import { FQDN_RE, MEMBER_RE } from '../lib/team.ts';
+import { codeOf, messageOf, outputOf } from '../lib/unknown.ts';
 
 const arg = (k: string) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : undefined; };
 const hasFlag = (k: string) => process.argv.includes(k);
@@ -64,8 +65,8 @@ const ensureSqliteImported = (boardRoot: string) => {
     try {
       openSqliteBoard(boardRoot, dbPath, { create: false });
       complete = fileCount() > 0;
-    } catch (e: any) {
-      const code = String(e?.code || '');
+    } catch (e) {
+      const code = String(codeOf(e) || '');
       const zeroByte = (() => { try { return fs.statSync(dbPath).size === 0; } catch { return false; } })(); // not-board: sqlite store file
       // Recover only when the DB is 0-byte or an interrupted initial import (empty/unimported board tables), never another board's DB.
       if (zeroByte || code === 'DASKS_STORE_EMPTY' || code === 'DASKS_STORE_UNIMPORTED') emptyIncomplete = true;
@@ -89,8 +90,8 @@ const ensureSqliteImported = (boardRoot: string) => {
   }
   try {
     execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(KIT_ROOT, 'bin/board-store.ts'), 'import', '--root', boardRoot], { stdio: 'pipe' });
-  } catch (e: any) {
-    const detail = String(e?.stderr || e?.stdout || e?.message || e).trim();
+  } catch (e) {
+    const detail = outputOf(e);
     console.error(`init: failed to initialize SQLite store at ${dbPath}: ${detail}`);
     process.exit(1);
   }
@@ -200,9 +201,9 @@ try {
   fs.mkdirSync(path.dirname(root), { recursive: true }); // not-board: init builds a new git board
   fs.renameSync(build, root); // not-board: init builds a new git board
   if (teamMode) ensureSqliteImported(root);
-} catch (e: any) {
+} catch (e) {
   fs.rmSync(build, { recursive: true, force: true }); // not-board: init builds a new git board
-  console.error(`init: ${e.message}`);
+  console.error(`init: ${messageOf(e)}`);
   process.exit(1);
 }
 console.log(teamMode

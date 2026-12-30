@@ -12,6 +12,9 @@ import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
+import { messageOf, statusOf } from './unknown.ts';
+import { type BoardCall, refusalOf, specHead, specReply } from './board-replies.ts';
+import { BoardError } from './flow-env.ts';
 
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
@@ -247,24 +250,21 @@ export interface SpecLoopEnv {
   preset?: string;
   maxRounds?: number;
   run: (tool: Tool, prompt: string, label: string) => Promise<AgentRun>;
-  api: (method: string, route: string, body?: unknown, as?: string) => Promise<any>;
+  api: BoardCall;
   log: (line: string) => void;
 }
 export interface SpecOutcome { state: 'ready' | 'draft' | 'unchanged'; version: number; rounds: number; note: string; why: string; /** a version was stored or a review recorded */ progressed: boolean }
-
-/** A board refusal with its status and body (thrown by the env's api). */
-const status = (e: any): number => Number(e?.status ?? 0);
 
 export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
   const maxRounds = x.maxRounds ?? SPEC_REVIEW_PASSES;
   let previous: string[] = [];
   const lines: string[] = [];
   let progressed = false;
-  let current: { text: string; version: number; authors: any } | null = null;
+  let current: { text: string; version: number; authors: string[] } | null = null;
   try {
-    const sp = await x.api('GET', `/api/tasks/${x.card}/spec`);
-    if (sp && typeof sp.text === 'string') current = { text: sp.text, version: Number(sp.metadata?.version ?? 0), authors: sp.section_authors };
-  } catch (e: any) { if (status(e) !== 404) throw e; }
+    const sp = specReply(await x.api('GET', `/api/tasks/${x.card}/spec`));
+    if (sp) current = { text: sp.text, version: sp.version, authors: sp.keyAuthors };
+  } catch (e) { if (statusOf(e) !== 404) throw e; }
   const done = (state: SpecOutcome['state'], rounds: number, why: string): SpecOutcome => {
     const note = oneLine([`spec ${state === 'ready' ? 'ready' : state === 'draft' ? 'left as draft' : 'not changed'}: ${why}`, ...lines].join(' | '), 1800);
     return { state, version: current?.version ?? 0, rounds, note, why, progressed };
@@ -283,14 +283,15 @@ export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
         if (!text) return `${TOOL_NAME[x.drafter]} printed no spec (exit ${r.code}${/RESULT:/.test(r.text) ? `, ${oneLine(r.text.split('\n').filter((l) => l.startsWith('RESULT:')).pop() ?? '', 200)}` : ''})`;
       }
       try {
-        const put = await x.api('PUT', `/api/tasks/${x.card}/spec`, { text, expected_spec_version: current?.version ?? 0, note: findings?.length || refused?.length ? `revised after review (${x.drafter})` : `drafted by ${x.drafter}` }, x.author);
-        current = { text, version: Number(put?.metadata?.version ?? (current?.version ?? 0) + 1), authors: put?.section_authors };
+        const put = specHead(await x.api('PUT', `/api/tasks/${x.card}/spec`, { text, expected_spec_version: current?.version ?? 0, note: findings?.length || refused?.length ? `revised after review (${x.drafter})` : `drafted by ${x.drafter}` }, x.author));
+        current = { text, version: put.version || (current?.version ?? 0) + 1, authors: put.keyAuthors };
         progressed = true;
         x.log(`${x.card}: spec v${current.version} stored by ${x.author}`);
         return '';
-      } catch (e: any) {
-        if (status(e) === 422 && attempt === 0) { refused = Array.isArray(e.body?.reasons) ? e.body.reasons.map(String) : [oneLine(e.message, 300)]; findings = undefined; continue; }
-        return `the board refused the spec: ${oneLine(e.body?.reasons?.join('; ') || e.message, 400)}`;
+      } catch (e) {
+        const { reasons } = refusalOf(e instanceof BoardError ? e.body : null);
+        if (statusOf(e) === 422 && attempt === 0) { refused = reasons.length ? reasons : [oneLine(messageOf(e), 300)]; findings = undefined; continue; }
+        return `the board refused the spec: ${oneLine(reasons.join('; ') || messageOf(e), 400)}`;
       }
     }
     return 'the board refused the spec twice';
@@ -304,9 +305,8 @@ export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
 
   for (let round = 1; round <= maxRounds; round++) {
     // The board refuses a reviewer of an answer-key author's family; say it before running anyone.
-    const authors = [current!.authors?.acceptance_tests?.by, current!.authors?.oracle?.by].filter(Boolean) as string[];
     const fam = familyOf(x.reviewer.actor, x.families);
-    const clash = authors.find((a) => !fam || familyOf(a, x.families) === fam);
+    const clash = current!.authors.find((a) => !fam || familyOf(a, x.families) === fam);
     if (clash) return done('draft', round - 1, `v${current!.version} not reviewed: ${x.reviewer.actor} is the same model family as the answer-key author ${clash}`);
     // Passes 1 and 2 are full; pass 3 is narrow, on the pass-2 findings only.
     const rv = await x.run(x.reviewer.tool, reviewSpecPrompt(x.card, current!.text, x.drafter, x.view, round === 3 ? previous : undefined), `review${round}`);
@@ -315,7 +315,7 @@ export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
     if (rv.code !== 0 || !read.finished) return done('draft', round - 1, `the ${TOOL_NAME[x.reviewer.tool]} review did not finish (exit ${rv.code}${read.finished ? '' : ', its last line is not VERDICT: pass|fail'}); nothing recorded`);
     try {
       await x.api('POST', `/api/tasks/${x.card}/spec/review`, { spec_version: current!.version, verdict: read.pass ? 'pass' : 'fail' }, x.reviewer.actor);
-    } catch (e: any) { return done('draft', round, `the board refused the review: ${oneLine(e.message, 300)}`); }
+    } catch (e) { return done('draft', round, `the board refused the review: ${oneLine(messageOf(e), 300)}`); }
     progressed = true;
     x.log(`${x.card}: spec v${current!.version} review ${round} by ${x.reviewer.actor}: ${read.pass ? 'pass' : `${read.blockers.length} blocker(s)`}`);
     lines.splice(0, lines.length, ...read.implementerDecides);

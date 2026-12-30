@@ -1,0 +1,125 @@
+// Login state and the board API. AUTH and the CSRF token change only here; onAuthChange tells whoever draws from them.
+import { esc, toast } from './app-html.js';
+import { LANG, t } from './app-lang.js';
+import { store } from './app-storage.js';
+
+// The board UI is the user, but only once logged in: every write carries the session cookie (HttpOnly, sent by the
+// browser) and this session's CSRF token. A 401 asks for the passphrase, then retries once.
+let CSRF = '';
+async function csrfToken() {
+  if (CSRF) return CSRF;
+  const r = await fetch('/api/session', { credentials: 'same-origin' });
+  if (r.ok) CSRF = (await r.json()).csrf || '';
+  return CSRF;
+}
+export async function api(path, body, retried = false) {
+  const actorHdr = AUTH.teamMode && AUTH.member ? AUTH.member : 'user';
+  const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actorHdr, 'X-Dasks-CSRF': await csrfToken() }, body: JSON.stringify(body) };
+  const r = await fetch(path, opts);
+  const ct = r.headers.get('content-type') || '';
+  const data = ct.includes('json') ? await r.json() : await r.text();
+  if (body !== undefined && !retried && data && typeof data === 'object') {
+    if (r.status === 401 && data.login) { CSRF = ''; await login(); return api(path, body, true); }
+    if (r.status === 403 && /CSRF/.test(data.error || '')) { CSRF = ''; return api(path, body, true); } // token of an older session
+  }
+  if (!r.ok) { const err = new Error((data && data.error) || `HTTP ${r.status}`); err.status = r.status; err.data = data; err.rule = data && data.rule; throw err; }
+  return data;
+}
+// ---------- header login button ----------
+// The board asks for the passphrase when something is first changed; the header button lets the human log in (or out)
+// up front. Its state comes from GET /api/session (cookie only; 401 = not logged in).
+export let AUTH = { known: false, in: false, until: '', member: '', role: '', teamMode: false };
+const authListeners = [];
+/** Run `fn` each time the login state was read or changed. */
+export function onAuthChange(fn) { authListeners.push(fn); }
+/** Whose page this is: the last person seen logged in. A session that only lapsed (every board restart ends them all) leaves
+ *  it, so the same person logs in again and goes on; logging out, here or in another tab, or another person ends it. */
+export let USER = '';
+const LEFT_KEY = 'dasks.loggedOut'; // written at each logout: the other tabs of this browser hear of it
+/** The session lapsed under the person who used this page: they may log in again and go on. */
+export const lapsed = () => !AUTH.in && USER !== '';
+const accessListeners = [];
+/** Run `fn(left)` when what may be seen or done here changed: a login, a lapse, another role or person. `left`: the person
+ *  who used the page is gone, and nothing of theirs may stay on it. */
+export function onAccessChange(fn) { accessListeners.push(fn); }
+const accessOf = (a) => (a.in ? JSON.stringify([a.member, a.role, a.teamMode]) : '');
+/** The one place the login state changes. `user`: whose page it is from now on; a lapse leaves it. */
+function setAuth(next, user = next.in ? next.member || 'user' : USER) {
+  const left = USER !== '' && user !== USER, changed = accessOf(next) !== accessOf(AUTH);
+  AUTH = next; USER = user;
+  if (left || changed) for (const fn of accessListeners) fn(left);
+  renderAuth();
+}
+// Reads of the session are numbered: one that was overtaken by a later read, a login or a logout says nothing any more.
+let asked = 0, settled = 0;
+function loggedOut() {
+  settled = asked; CSRF = '';
+  setAuth({ known: true, in: false, until: '', member: '', role: '', teamMode: AUTH.teamMode }, '');
+}
+/** Follow a logout made in another tab. */
+export function followLogouts() { window.addEventListener('storage', (e) => { if (e.key === LEFT_KEY) loggedOut(); }); }
+export async function refreshAuth() {
+  const mine = ++asked;
+  let next, csrf = '';
+  try {
+    const r = await fetch('/api/session', { credentials: 'same-origin' });
+    const d = await r.json().catch(() => ({}));
+    next = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '', member: d.member || '', role: d.role || '', teamMode: d.team_mode === true };
+    csrf = d.csrf;
+  } catch { next = { ...AUTH, known: false }; }
+  if (mine <= settled) return;
+  settled = mine;
+  if (next.in && csrf) CSRF = csrf;
+  setAuth(next);
+}
+export function renderAuth() {
+  for (const fn of authListeners) fn();
+  const b = document.getElementById('auth-btn');
+  if (!b) return;
+  b.hidden = !AUTH.known;
+  b.dataset.state = AUTH.in ? 'in' : 'out';
+  b.textContent = t(AUTH.in ? 'auth.logout' : 'auth.login');
+  const until = AUTH.in && AUTH.until ? new Date(AUTH.until) : null;
+  b.title = AUTH.in ? t('auth.in', { d: until && !Number.isNaN(until.getTime()) ? until.toLocaleDateString(LANG === 'ko' ? 'ko-KR' : 'en-US', { month: 'short', day: 'numeric' }) : '' }) : t('login.why');
+}
+export async function authClick() {
+  await refreshAuth(); // the session may be gone meanwhile (server restart, expiry): act on the real state
+  if (AUTH.in) {
+    // Not through api(): a 401 here means "already logged out", never "ask for the passphrase".
+    let status = 0;
+    try { status = (await fetch('/api/session/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': CSRF }, body: '{}' })).status; } catch { status = 0; }
+    if (status === 200 || status === 401) { loggedOut(); store(LEFT_KEY, String(Date.now())); toast(t('auth.out')); } else toast(t('auth.outfail'), true);
+  } else {
+    try { await login(); toast(t('auth.ok')); } catch { /* closed */ }
+  }
+  await refreshAuth();
+}
+
+/** Passphrase dialog. Resolves once logged in; rejects (status 401) when closed. */
+function login() {
+  return new Promise((resolve, reject) => {
+    const d = document.createElement('dialog');
+    d.className = 'login ds-card';
+    d.innerHTML = `<form><h3>${esc(t('login.title'))}</h3><p class="ds-muted">${esc(t('login.why'))}</p>
+      <input class="ds-input" type="password" name="passphrase" autocomplete="current-password" required aria-label="${esc(t('login.ph'))}" placeholder="${esc(t('login.ph'))}">
+      <p class="login-err" role="alert" hidden></p>
+      <div class="actions"><button type="button" class="ds-button" data-variant="ghost" data-login="cancel">${esc(t('btn.cancel'))}</button><button type="submit" class="ds-button" data-variant="primary">${esc(t('login.go'))}</button></div></form>`;
+    document.body.append(d);
+    const form = d.querySelector('form'); const err = d.querySelector('.login-err');
+    const done = (ok) => { d.close(); d.remove(); if (ok) resolve(); else reject(Object.assign(new Error(t('login.cancelled')), { status: 401 })); };
+    d.querySelector('[data-login=cancel]').addEventListener('click', () => done(false));
+    d.addEventListener('cancel', (e) => { e.preventDefault(); done(false); });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      let r; let data = {};
+      try {
+        r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: form.passphrase.value }) });
+        data = await r.json().catch(() => ({}));
+      } catch { r = { ok: false, status: 0 }; }
+      if (r.ok) { settled = asked; CSRF = data.csrf || ''; setAuth({ known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', teamMode: !!data.team_mode }); return done(true); }
+      err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : (data.error || t('login.failed'));
+      err.hidden = false; form.passphrase.value = ''; form.passphrase.focus();
+    });
+    d.showModal(); form.passphrase.focus();
+  });
+}

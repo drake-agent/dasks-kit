@@ -7,7 +7,9 @@
 // read stops every alarm step until it can (nothing is released or started on a guess).
 import fs from 'node:fs';
 import path from 'node:path';
-import { type RunRecord } from './runner-state.ts';
+import { runRecord, type RunRecord } from './runner-state.ts';
+import { codeOf, fieldsOf, messageOf } from './unknown.ts';
+import { type BoardCall, cardReply, rowsIn } from './board-replies.ts';
 
 export const ALARM_RESULT_RE = /^RESULT:\s*alarm\s+(a-[0-9a-f]{8})\b/;
 /** Resumes one run may get; the next fired alarm gives the card back with `alarm limit`. */
@@ -15,6 +17,9 @@ export const MAX_RESUMES = 10;
 
 /** An alarm as the board serves it (GET /api/tasks/<card>/alarms, GET /api/alarms). */
 export interface BoardAlarm { id: string; card: string; prompt: string; by: string; state: string }
+function alarmsReply(v: unknown): BoardAlarm[] {
+  return rowsIn(v, 'alarms').map((a) => ({ id: String(a.id ?? ''), card: String(a.card ?? ''), prompt: String(a.prompt ?? ''), by: String(a.by ?? ''), state: String(a.state ?? '') }));
+}
 /** One parked run. state: parked (waiting for its alarm) or acked (the board's alarm is gone; start it). */
 export interface Parked { card: string; session: string; alarm: string; resumes: number; state: 'parked' | 'acked'; at: string; title: string; record: RunRecord; prompt?: string }
 
@@ -54,10 +59,21 @@ export function pickSteps(parked: readonly Parked[], fired: readonly BoardAlarm[
 
 export function readParked(file: string): Parked[] {
   let raw: string;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch (e: any) { if (e?.code === 'ENOENT') return []; throw e; } // not-board: runner files
-  const j = JSON.parse(raw);
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return []; throw e; } // not-board: runner files
+  const j: unknown = JSON.parse(raw);
   if (!Array.isArray(j)) throw new Error('parked.json is not a list');
-  return j;
+  return j.map((v, i) => {
+    const run = parkedRun(v);
+    if (!run) throw new Error(`parked.json entry ${i + 1} cannot be read`);
+    return run;
+  });
+}
+function parkedRun(v: unknown): Parked | null {
+  const p = fieldsOf(v), record = runRecord(p.record), { card, session, alarm, resumes, state, at, title, prompt } = p;
+  const isText = (x: unknown): x is string => typeof x === 'string';
+  if (!record || !isText(card) || !isText(session) || !isText(alarm) || !isText(at) || !isText(title) || (prompt !== undefined && !isText(prompt))) return null;
+  if (typeof resumes !== 'number' || !Number.isInteger(resumes) || resumes < 0 || (state !== 'parked' && state !== 'acked')) return null;
+  return { card, session, alarm, resumes, state, at, title, record, ...(prompt !== undefined ? { prompt } : {}) };
 }
 function writeParked(file: string, all: Parked[]): void {
   fs.mkdirSync(path.dirname(file), { recursive: true }); // not-board: runner files
@@ -68,7 +84,7 @@ function writeParked(file: string, all: Parked[]): void {
 
 export interface ParkIo {
   /** A board call as this runner (throws on a refusal or a board that does not answer). */
-  api: (method: string, route: string, body?: unknown) => Promise<any>;
+  api: BoardCall;
   /** runner@<machine>: the claim a parked run holds. */
   actor: string;
   machine: string;
@@ -92,7 +108,7 @@ export function alarmParker(io: ParkIo) {
   const same = (a: Pick<Parked, 'card'>, b: Pick<Parked, 'card'>) => a.card === b.card;
   const forget = (p: Parked) => update((all) => all.filter((x) => !same(x, p)));
   const enc = encodeURIComponent;
-  const cardList = async (card: string): Promise<BoardAlarm[]> => (await io.api('GET', `/api/tasks/${enc(card)}/alarms`))?.alarms ?? [];
+  const cardList = async (card: string): Promise<BoardAlarm[]> => alarmsReply(await io.api('GET', `/api/tasks/${enc(card)}/alarms`));
 
   /** A build ended with `RESULT: alarm <id>`: park it when the board lists that alarm on the card for this runner's
    *  claim. False = not parked (no alarm line, not listed, the board did not answer, or parked.json not written): the
@@ -112,7 +128,7 @@ export function alarmParker(io: ParkIo) {
       });
       io.log(`${run.card}: parked session ${run.session} on alarm ${id} (claim kept, slot free)`);
       return true;
-    } catch (e: any) { io.log(`${run.card}: not parked (${String(e?.message ?? e).slice(0, 160)}): the run ends as usual`); return false; }
+    } catch (e) { io.log(`${run.card}: not parked (${messageOf(e).slice(0, 160)}): the run ends as usual`); return false; }
   }
 
   async function giveBack(p: Parked, note: string) {
@@ -129,11 +145,11 @@ export function alarmParker(io: ParkIo) {
     busy = true;
     try {
       let parked: Parked[];
-      try { parked = readParked(io.file); } catch (e: any) { io.log(`alarms: ${io.file} unreadable (${String(e?.message ?? e).slice(0, 120)}): no alarm step until it reads`); return; }
+      try { parked = readParked(io.file); } catch (e) { io.log(`alarms: ${io.file} unreadable (${messageOf(e).slice(0, 120)}): no alarm step until it reads`); return; }
       if (!parked.length) return;
       let fired: BoardAlarm[];
-      try { fired = (await io.api('GET', `/api/alarms?state=fired&machine=${enc(io.machine)}`))?.alarms ?? []; }
-      catch (e: any) { io.log(`alarms: fired list not read (${String(e?.message ?? e).slice(0, 120)})`); return; }
+      try { fired = alarmsReply(await io.api('GET', `/api/alarms?state=fired&machine=${enc(io.machine)}`)); }
+      catch (e) { io.log(`alarms: fired list not read (${messageOf(e).slice(0, 120)})`); return; }
       for (const s of pickSteps(parked, fired, io.live(), io.free())) {
         try {
           if (s.kind === 'release') { await giveBack(s.p, s.note); continue; }
@@ -146,18 +162,18 @@ export function alarmParker(io: ParkIo) {
           if (!io.exists(p)) { await giveBack(p, 'its worktree is gone'); continue; }
           // Still this run's claim? A holder change since the park: never resume; the release names the run, so the
           // new holder is untouched.
-          const t = await io.api('GET', `/api/tasks/${enc(p.card)}?log=0`);
+          const t = cardReply(await io.api('GET', `/api/tasks/${enc(p.card)}?log=0`));
           if (t?.claimed_by !== io.actor || (p.record.run_id && t?.run_id !== p.record.run_id)) { await giveBack(p, 'the card has another holder'); continue; }
           if (p.state === 'parked') {
             // acked is on disk before the ack is sent: a runner that stops in between starts the run after its restart.
             update((all) => all.map((x) => (same(x, p) ? { ...x, state: 'acked' as const, prompt: s.prompt } : x)));
             try { await io.api('POST', `/api/tasks/${enc(p.card)}/alarms/${enc(p.alarm)}/ack`, {}); }
-            catch (e: any) {
+            catch (e) {
               // The board may have taken the ack and lost the reply: an alarm no longer listed counts as acked.
               const gone = await cardList(p.card).then((l) => !l.some((a) => a.id === p.alarm), () => false);
               if (!gone) {
                 update((all) => all.map((x) => (same(x, p) ? { ...x, state: 'parked' as const } : x)));
-                io.log(`${p.card}: alarm ${p.alarm} ack failed (${String(e?.message ?? e).slice(0, 120)}): not resumed`);
+                io.log(`${p.card}: alarm ${p.alarm} ack failed (${messageOf(e).slice(0, 120)}): not resumed`);
                 continue;
               }
             }
@@ -166,7 +182,7 @@ export function alarmParker(io: ParkIo) {
           io.log(`${p.card}: alarm ${p.alarm}: resuming session ${p.session} (resume ${p.resumes + 1}/${MAX_RESUMES})`);
           io.start({ ...p, resumes: p.resumes + 1 }, s.prompt);
           forget(p);
-        } catch (e: any) { io.log(`${s.p.card}: alarm step ${s.kind} failed (${String(e?.message ?? e).slice(0, 160)})`); }
+        } catch (e) { io.log(`${s.p.card}: alarm step ${s.kind} failed (${messageOf(e).slice(0, 160)})`); }
       }
     } finally { busy = false; }
   }

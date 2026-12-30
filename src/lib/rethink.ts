@@ -13,6 +13,8 @@ import { cardPr } from './pr-status.ts';
 import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
 import { readCodeReview } from './review-findings.ts';
 import { redact } from './redact.ts';
+import { fieldsOf, listOf, messageOf, parseJson } from './unknown.ts';
+import { type CardReply, cardReply, cardsReply, rowsIn, specReply } from './board-replies.ts';
 
 // A line of its own; markdown around the key (`**rethink:**`, `**rethink**:`, a `- ` bullet) or a code span around the id
 // is the same link, so an edited body never hides a card's line from the walk.
@@ -144,7 +146,7 @@ export function priorFindings(card: string, passes: readonly { pass?: unknown; v
 /** The new card's fields for POST /api/tasks. `old`: the board's task; `text`: its spec text, else its body. The body
  *  stays under BODY_BYTES (task files are kept small): the findings and the old text are cut to fit, and it says where
  *  the whole old card is. */
-export function rethinkCard(old: any, text: string, pr: string, open: string[], gen: number, max: number, prior = ''): Record<string, unknown> {
+export function rethinkCard(old: Pick<CardReply, 'id' | 'goal'> & Partial<CardReply>, text: string, pr: string, open: string[], gen: number, max: number, prior = ''): Record<string, unknown> {
   const id = rethinkId(old.id, gen);
   const findings = fitBytes((open.length ? open.map((l) => `- ${oneLine(redact(unquote(l.replace(/^\s*[-*]\s*/, ''))), 400)}`) : ['- (none listed)']).join('\n'), FINDINGS_BYTES);
   const head = [
@@ -162,7 +164,7 @@ export function rethinkCard(old: any, text: string, pr: string, open: string[], 
   ].join('\n');
   const body = `${head}\n${fitBytes(text.trim() || '(empty)', Math.max(0, BODY_BYTES + (prior ? PRIOR_EXTRA : 0) - Buffer.byteLength(head) - 1))}`;
   const title = oneLine(`Rethink: ${old.title ?? old.id}`, MAX_TITLE_LEN);
-  const copy = Object.fromEntries(['lane', 'priority', 'kind', 'milestone', 'depends_on', 'secrets'].filter((k) => typeof old[k] === 'string' && old[k]).map((k) => [k, old[k]]));
+  const copy = Object.fromEntries((['lane', 'priority', 'kind', 'milestone', 'depends_on', 'secrets'] as const).filter((k) => old[k]).map((k) => [k, old[k]]));
   return { id, goal: old.goal, title, ...copy, body, force: true };
 }
 
@@ -172,28 +174,29 @@ export interface Filed { id: string; why: string; fresh: boolean }
  *  else `{why}` not. Throws only when the board did not answer (5xx, network), so the caller tries again. */
 export async function fileRethink(env: Pick<FlowEnv, 'api'>, card: string, pr: string, open: string[], max: number): Promise<Filed> {
   if (max <= 0) return { id: '', why: 'rethinks are off (runner.rethinks is 0)', fresh: false };
-  const old = await env.api('GET', `/api/tasks/${card}?log=0`);
-  const gen = rethinkGen(card, old?.body) + 1;
+  const old = cardReply(await env.api('GET', `/api/tasks/${card}?log=0`));
+  if (!old) throw new Error(`the board answered no card for ${card}`);
+  const gen = rethinkGen(card, old.body) + 1;
   if (gen > max) return { id: '', why: `this line of cards already had ${max} rethink(s)`, fresh: false };
   let text = '';
-  try { text = (await env.api('GET', `/api/tasks/${card}/spec`))?.text ?? ''; } catch (e: any) { if (!(e instanceof BoardError) || e.status >= 500) throw e; }
-  const body = String(old?.body ?? '').replace(/(^|\n)## Notes[ \t]*(\n[\s\S]*?)?(?=\n## |$)/, '$1');   // its notes are the old run's log
+  try { text = specReply(await env.api('GET', `/api/tasks/${card}/spec`))?.text ?? ''; } catch (e) { if (!(e instanceof BoardError) || e.status >= 500) throw e; }
+  const body = old.body.replace(/(^|\n)## Notes[ \t]*(\n[\s\S]*?)?(?=\n## |$)/, '$1');   // its notes are the old run's log
   // The stored review rows: an unreadable list files the card without the section (the old card still names them).
   let prior = '';
-  try { prior = priorFindings(card, (await env.api('GET', `/api/tasks/${card}/review-runs`))?.passes ?? [], old); } catch { prior = ''; }
+  try { prior = priorFindings(card, rowsIn(await env.api('GET', `/api/tasks/${card}/review-runs`), 'passes'), old); } catch { prior = ''; }
   const fields = rethinkCard(old, text || body, pr, open, gen, max, prior);
   const id = String(fields.id);
   try {
-    const made = await env.api('POST', '/api/tasks', fields);
-    if (made?.intake) return { id: '', why: `the goal is over its todo limit, so the rethink became idea ${made.idea?.id ?? ''}`.trim(), fresh: false };
-    return { id: made?.id ?? id, why: '', fresh: true };
-  } catch (e: any) {
+    const made = fieldsOf(await env.api('POST', '/api/tasks', fields));
+    if (made.intake) return { id: '', why: `the goal is over its todo limit, so the rethink became idea ${fieldsOf(made.idea).id ?? ''}`.trim(), fresh: false };
+    return { id: cardReply(made)?.id || id, why: '', fresh: true };
+  } catch (e) {
     if (!(e instanceof BoardError) || e.status >= 500) throw e;
     if (e.status === 409) {
-      const there = await env.api('GET', `/api/tasks/${id}?log=0`).catch(() => null);
+      const there = cardReply(await env.api('GET', `/api/tasks/${id}?log=0`).catch(() => null));
       if (rethinkOf(there?.body) === card) return { id, why: '', fresh: false };
     }
-    return { id: '', why: `the board refused the rethink card: ${oneLine(e.message, 200)}`, fresh: false };
+    return { id: '', why: `the board refused the rethink card: ${oneLine(messageOf(e), 200)}`, fresh: false };
   }
 }
 
@@ -211,7 +214,7 @@ export function ghIo(gh: string | null): PrIo {
     async view(pr) {
       const r = await run(['pr', 'view', pr, '--json', 'state,comments']);
       if (r.code !== 0) return null;
-      try { const j = JSON.parse(r.out); return { state: String(j.state ?? ''), comments: (j.comments ?? []).map((c: any) => String(c?.body ?? '')) }; } catch { return null; }
+      try { const j = fieldsOf(parseJson(r.out)); return { state: String(j.state ?? ''), comments: listOf(j.comments).map((c) => String(fieldsOf(c).body ?? '')) }; } catch { return null; }
     },
     async comment(pr, body) { return (await run(['pr', 'comment', pr, '--body', body])).code === 0; },
     async close(pr) { const r = await run(['pr', 'close', pr]); return r.code === 0 || /already closed/i.test(why(r)); },
@@ -223,10 +226,10 @@ export function ghIo(gh: string | null): PrIo {
  *  meanwhile is left alone), then comment on and close its open PR, then move its dependents. `finished`: rethink cards
  *  whose line needs nothing more, skipped from then on. Returns a line per card that did something or was held. */
 export async function closeSuperseded(env: Pick<FlowEnv, 'api'>, io: PrIo, finished = new Set<string>()): Promise<string[]> {
-  const done: any[] = await env.api('GET', '/api/tasks?status=done&fields=id,body,pr');
+  const done = cardsReply(await env.api('GET', '/api/tasks?status=done&fields=id,body,pr'));
   const carriers = done.filter((r) => SUFFIX.test(r.id) && rethinkOf(r.body) && !finished.has(r.id));
   if (!carriers.length) return [];
-  const all: any[] = await env.api('GET', '/api/tasks?status=all&fields=id,status,pr,depends_on,version,spec_state,claimed_by,result,body');
+  const all = cardsReply(await env.api('GET', '/api/tasks?status=all&fields=id,status,pr,depends_on,version,spec_state,claimed_by,result,body'));
   const byId = new Map(all.map((t) => [t.id, t]));
   const lines: string[] = [];
   for (const r of carriers) {
@@ -248,12 +251,12 @@ export async function closeSuperseded(env: Pick<FlowEnv, 'api'>, io: PrIo, finis
 /** Finish one old card `b` for the done rethink card `r`. ok: done, walk on; held: for good (cancelled for another
  *  reason, PR merged), leave it and the cards above it; retry: not now (a step failed, or the card is held or was
  *  unblocked), the next look looks again. */
-async function supersede(env: Pick<FlowEnv, 'api'>, io: PrIo, b: any, r: any, all: any[], say: (s: string) => void): Promise<'ok' | 'held' | 'retry'> {
+async function supersede(env: Pick<FlowEnv, 'api'>, io: PrIo, b: CardReply, r: CardReply, all: CardReply[], say: (s: string) => void): Promise<'ok' | 'held' | 'retry'> {
   // cardPr: a PR sub page (`/files`) is the same PR; gh is given the plain URL.
-  const raw = String(b.pr ?? '').trim(), pr = cardPr(raw) ?? raw;
+  const raw = b.pr.trim(), pr = cardPr(raw) ?? raw;
   try {
     if (b.status === 'cancelled') {
-      if (!String(b.result ?? '').startsWith(`superseded by ${r.id}`)) return 'held';   // cancelled for another reason
+      if (!b.result.startsWith(`superseded by ${r.id}`)) return 'held';   // cancelled for another reason
     } else {
       if (b.spec_state !== 'blocked' || b.claimed_by || b.status === 'doing') { say(`left alone for done rethink ${r.id}: no longer blocked at the review limit, or someone holds it`); return 'retry'; }
       if (pr && !cardPr(pr)) { say(`left alone for done rethink ${r.id}: its pr field is not a GitHub PR (${oneLine(pr, 100)})`); return 'retry'; }
@@ -262,10 +265,11 @@ async function supersede(env: Pick<FlowEnv, 'api'>, io: PrIo, b: any, r: any, al
         if (!v) { say(`not finished yet: ${pr} could not be read`); return 'retry'; }
         if (v.state === 'MERGED') { say(`left alone for done rethink ${r.id}: ${pr} was merged`); return 'held'; }
       }
-      await env.api('POST', `/api/tasks/${b.id}`, {
-        status: 'cancelled', result: `superseded by ${r.id}`, expected_version: Number(b.version ?? 0),
+      const after = cardReply(await env.api('POST', `/api/tasks/${b.id}`, {
+        status: 'cancelled', result: `superseded by ${r.id}`, expected_version: b.version,
         note: `runner: rethink card ${r.id} is done, so this card is cancelled as superseded.${pr ? ` Its PR ${pr} is closed with a comment; the branch is kept.` : ''} Cards waiting on it now wait on ${r.id}.`,
-      });
+      }));
+      if (after?.id !== b.id || after.status !== 'cancelled') { say('not finished yet: the board did not confirm the cancel'); return 'retry'; }
       say(`cancelled as superseded by ${r.id}`);
     }
     if (pr && cardPr(pr)) {
@@ -279,21 +283,21 @@ async function supersede(env: Pick<FlowEnv, 'api'>, io: PrIo, b: any, r: any, al
       }
     }
     return await relink(env, b.id, r.id, all, say) ? 'ok' : 'retry';
-  } catch (e: any) { say(`not finished yet: ${oneLine(e.message, 200)}`); return 'retry'; }
+  } catch (e) { say(`not finished yet: ${oneLine(messageOf(e), 200)}`); return 'retry'; }
 }
 
 /** Open cards that wait on `b` wait on `r` instead (a cancelled dependency blocks on purpose: src/lib/ready.ts). False
  *  when one of them could not be moved. */
-async function relink(env: Pick<FlowEnv, 'api'>, b: string, r: string, all: any[], say: (s: string) => void): Promise<boolean> {
+async function relink(env: Pick<FlowEnv, 'api'>, b: string, r: string, all: CardReply[], say: (s: string) => void): Promise<boolean> {
   let ok = true;
   for (const t of all) {
     if (isClosedStatus(t.status) || !depsOf(t).includes(b)) continue;
     const deps = [...new Set(depsOf(t).map((d) => (d === b ? r : d)))].join(', ');
     try {
-      const res = await env.api('POST', `/api/tasks/${t.id}`, { depends_on: deps, expected_version: Number(t.version ?? 0), note: `runner: ${b} was superseded by its rethink card ${r}; this card now waits on ${r}.` });
-      Object.assign(t, { depends_on: deps, version: res?.version ?? t.version });   // a card above may need it again
+      const res = cardReply(await env.api('POST', `/api/tasks/${t.id}`, { depends_on: deps, expected_version: t.version, note: `runner: ${b} was superseded by its rethink card ${r}; this card now waits on ${r}.` }));
+      Object.assign(t, { depends_on: deps, version: res?.version || t.version });   // a card above may need it again
       say(`${t.id} now waits on ${r}`);
-    } catch (e: any) { ok = false; say(`${t.id} still waits on it (${oneLine(e.message, 150)}); next look tries again`); }
+    } catch (e) { ok = false; say(`${t.id} still waits on it (${oneLine(messageOf(e), 150)}); next look tries again`); }
   }
   return ok;
 }

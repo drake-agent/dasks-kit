@@ -11,6 +11,7 @@ import { CONTEXT_FIELDS, CONTEXT_LABEL, parseContext } from './collab.ts';
 import { type Head, headProblem, readHead, writeHead } from './ledger-head.ts';
 import { git } from './write.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf, type Fields, fieldsOf, isFields, parseJson } from './unknown.ts';
 
 export const GENESIS = '0'.repeat(64);
 // retry asks the card's owner to run the job again. An entry is verified against the scope text stored with it.
@@ -80,7 +81,7 @@ function body(e: Record<string, unknown>): string {
 const sign = (key: Buffer, e: Record<string, unknown>) => createHmac('sha256', key).update(body(e)).digest('hex');
 
 function readText(file: string): string {
-  try { return fs.readFileSync(file, 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return ''; throw e; } // not-board: the gitignored ledger
+  try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw e; } // not-board: the gitignored ledger
 }
 
 function parseLedgerEntries(text: string): Decision[] {
@@ -155,9 +156,9 @@ export function verifyLedger(text: string, key: Buffer, head?: Head | null): { o
   let prev = GENESIS;
   for (let i = 0; i < lines.length; i++) {
     const n = i + 1;
-    let e: any;
+    let e: unknown;
     try { e = JSON.parse(lines[i]); } catch { return { ok: false, count: i, error: 'not JSON', line: n }; }
-    if (!e || typeof e !== 'object' || Array.isArray(e)) return { ok: false, count: i, error: 'not an object', line: n };
+    if (!isFields(e)) return { ok: false, count: i, error: 'not an object', line: n };
     const keys = Object.keys(e);
     if (keys.length !== KEYS.length + 1 || ![...KEYS, 'hmac'].every((k, j) => keys[j] === k)) return { ok: false, count: i, error: 'unexpected fields', line: n };
     if (JSON.stringify(e) !== lines[i]) return { ok: false, count: i, error: 'not in canonical form', line: n };
@@ -187,8 +188,8 @@ const here = (root: string) => { let r = root; try { r = fs.realpathSync(root); 
 export const witnessContent = (seq: number, lastLine: string, root: string) => JSON.stringify({ v: 1, seq, last: sha256(lastLine), ...here(root) }) + '\n';
 /** seq of a witness written for this checkout; null when unreadable; 'other' when it is another checkout's. */
 const parseWitness = (text: string, root: string): number | null | 'other' => {
-  let w: any; try { w = JSON.parse(text); } catch { return null; }
-  if (!Number.isInteger(w?.seq) || w.seq <= 0) return null;
+  let w: Fields; try { w = fieldsOf(parseJson(text)); } catch { return null; }
+  if (typeof w.seq !== 'number' || !Number.isInteger(w.seq) || w.seq <= 0) return null;
   const h = here(root);
   return w.root === h.root ? w.seq : 'other';
 };

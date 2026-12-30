@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HttpError } from './write.ts';
 import { MACHINE_RE } from './auth.ts';
+import { codeOf, messageOf } from './unknown.ts';
 
 export interface Heartbeat {
   machine: string;
@@ -32,10 +33,10 @@ export function parseHeartbeat(body: Record<string, unknown>): Omit<Heartbeat, '
   const bad = (m: string) => new HttpError(400, `heartbeat: ${m}`);
   const extra = Object.keys(body).filter((k) => !['machine', 'harnesses', 'slots', 'cards', 'version', 'enabled', 'update'].includes(k));
   if (extra.length) throw bad(`unknown field(s) ${extra.join(', ')}`);
-  const { machine, harnesses = [], slots = 0, cards = [], version = '', enabled = true, update = '' } = body as any;
+  const { machine, harnesses = [], slots = 0, cards = [], version = '', enabled = true, update = '' } = body;
   if (typeof machine !== 'string' || !MACHINE_RE.test(machine)) throw bad('machine must be 1-16 lowercase letters, digits or -');
   if (!Array.isArray(harnesses) || harnesses.length > 16 || !harnesses.every((h) => typeof h === 'string' && HARNESS_RE.test(h))) throw bad('harnesses must be a list of names');
-  if (!Number.isInteger(slots) || slots < 0 || slots > 64) throw bad('slots must be 0-64');
+  if (typeof slots !== 'number' || !Number.isInteger(slots) || slots < 0 || slots > 64) throw bad('slots must be 0-64');
   if (!Array.isArray(cards) || cards.length > 64 || !cards.every((c) => typeof c === 'string' && CARD_RE.test(c))) throw bad('cards must be a list of card ids');
   if (typeof version !== 'string' || version.length > 40 || /[\u0000-\u001f]/.test(version)) throw bad('version must be a short string');
   if (typeof enabled !== 'boolean') throw bad('enabled must be true or false');
@@ -59,7 +60,7 @@ export class Fleet {
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ machines: [...this.beats.values()] }, null, 1) + '\n');
       fs.renameSync(tmp, this.file);
-    } catch (e: any) { console.error(`fleet: could not save ${this.file} (${e.code || e.message})`); }
+    } catch (e) { console.error(`fleet: could not save ${this.file} (${codeOf(e) || messageOf(e)})`); }
   }
   beat(h: Omit<Heartbeat, 'last_seen' | 'actor'>, actor: string, now = new Date()): Heartbeat {
     const row = { ...h, last_seen: now.toISOString(), actor };

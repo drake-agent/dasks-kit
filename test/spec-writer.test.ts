@@ -272,6 +272,8 @@ async function world(o: { env?: Record<string, string>; tools?: string[]; famili
   for (const t of o.tools ?? ['claude', 'codex']) fs.writeFileSync(path.join(fake, t), FAKE_AGENT, { mode: 0o755 });
   fs.writeFileSync(path.join(fake, 'gh'), FAKE_GH, { mode: 0o755 });
   fs.writeFileSync(path.join(fake, 'gitleaks'), '#!/bin/bash\necho "INF 1 commits scanned." >&2\nexit 0\n', { mode: 0o755 });
+  // Node alone, never its folder: a global npm install puts the real codex or claude beside it.
+  fs.symlinkSync(process.execPath, path.join(fake, 'node'));
 
   const card = 'beta.t-spec';
   const board = tempRepo(o.cards ?? [task({ id: card, title: 'Spec me', lane: o.lane ?? 'claude', priority: 'p1', body: 'touches: src/a\n\n## Context\nAdd src/a/built.txt that says hello.\n' } as any)]);
@@ -289,7 +291,7 @@ async function world(o: { env?: Record<string, string>; tools?: string[]; famili
   const token = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(ROOT, 'bin/dasks-tokens.ts'), 'issue', '*'], { env: { ...clean, HOME: home, DASKS_ROOT: board.root }, encoding: 'utf8' }).trim();
   fs.writeFileSync(path.join(home, '.dasks/client.json'), JSON.stringify({ url, token, machine: 'testbox' }), { mode: 0o600 });
   const fastGit = process.env.DASKS_FAST_GIT_BIN ? `${process.env.DASKS_FAST_GIT_BIN}:` : '';
-  const runEnv = { ...clean, HOME: home, PATH: `${fake}:${fastGit}${path.dirname(process.execPath)}:/usr/bin:/bin`, DASKS_ROOT: board.root, DASKS_RUNNER_TICK_MS: '200', FAKE_DIR: fake, FAKE_BARE: bare, FAKE_FIXTURES: path.join(ROOT, 'test/fixtures/spec-writer'), ...o.env };
+  const runEnv = { ...clean, HOME: home, PATH: `${fake}:${fastGit}/usr/bin:/bin`, DASKS_ROOT: board.root, DASKS_RUNNER_TICK_MS: '200', FAKE_DIR: fake, FAKE_BARE: bare, FAKE_FIXTURES: path.join(ROOT, 'test/fixtures/spec-writer'), ...o.env };
   const proc = (cmd: string, args: string[], extra: Record<string, string> = {}) => new Promise<{ status: number | null; out: string }>((resolve) => {
     const p = spawn(cmd, args, { env: { ...runEnv, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; p.stdout!.on('data', (d) => { out += d; }); p.stderr!.on('data', (d) => { out += d; });
@@ -571,7 +573,10 @@ test('install.sh: the spec-writer skill is installed for Claude Code and Codex (
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-inst-'));
   try {
     fs.mkdirSync(path.join(home, '.codex'));
-    const r = spawnSync('bash', [path.join(ROOT, 'install.sh'), '--dry-run', '--no-claude-mcp', '--no-codex-mcp'], { env: { ...process.env, HOME: home, PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` }, encoding: 'utf8' });
+    // The installer asks for node and npm: links to those two, not Node's folder with every global tool in it.
+    const bin = path.join(home, 'bin'); fs.mkdirSync(bin);
+    for (const tool of ['node', 'npm']) fs.symlinkSync(path.join(path.dirname(process.execPath), tool), path.join(bin, tool));
+    const r = spawnSync('bash', [path.join(ROOT, 'install.sh'), '--dry-run', '--no-claude-mcp', '--no-codex-mcp'], { env: { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /copy .*skills\/spec-writer -> .*\.claude\/skills\/spec-writer/);
     assert.match(r.stdout, /copy .*skills\/spec-writer -> .*\.codex\/skills\/spec-writer/);

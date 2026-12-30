@@ -1,5 +1,5 @@
 // Only a logged-in human can record a decision.
-import { appSource } from './app-source.ts';
+import { loadUi, pageGlobals } from './app-source.ts';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +9,6 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, createHmac, randomBytes, scryptSync } from 'node:crypto';
-import vm from 'node:vm';
 import { git, readTask, serializeTask } from '../src/lib/write.ts';
 import { applyContext } from '../src/lib/collab.ts';
 import { writableByUs } from '../src/lib/auth.ts';
@@ -491,16 +490,14 @@ test('adversarial 24: one user write cannot change what was approved and move th
 });
 
 test('adversarial 25: the board UI signs only the scope it displayed, never a newer one it fetched', async () => {
-  const src = appSource;
-  const fn = src.slice(src.indexOf('async function decideFirst(x, choice)'), src.indexOf('async function setStatus(id, status)'));
-  const decideFirst = vm.runInNewContext(`(${fn.trim()})`, {
-    t: (k: string) => k,
-    api: async (route: string, body?: unknown) => {
-      const r = await req(S, body === undefined ? 'GET' : 'POST', route, human(S, A), body);
-      if (r.status >= 400) throw Object.assign(new Error(r.body?.error ?? r.text), { status: r.status, data: r.body });
-      return r.body;
-    },
-  });
+  // the real page code; its requests reach the board once the page has started (its own first load stays unanswered)
+  let online = false;
+  const { decideFirst } = await loadUi(pageGlobals('/', { fetch: async (route: string, init?: { method?: string; body?: string }) => {
+    if (!online) return new Promise(() => {});
+    const r = await req(S, init?.method ?? 'GET', route, human(S, A), init?.body);
+    return new Response(r.text, { status: r.status, headers: { 'Content-Type': 'application/json' } });
+  } }));
+  online = true;
   const board = await req(S, 'GET', '/api/board');
   const x = board.body.tasks.find((t: any) => t.id === 'shared.t-ui'); // what the screen shows
   const t = readTask(S.root, 'shared.t-ui');

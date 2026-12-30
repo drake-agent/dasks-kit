@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { codeOf } from './unknown.ts';
 
 export const DEFAULT_BREAKER_THRESHOLD = 2;
 export const DEFAULT_CANCEL_COOLDOWN_MS = 2 * 60 * 60_000;
@@ -98,7 +99,7 @@ export function emptyBreakerState(): BreakerState {
 
 export function loadBreaker(file: string): BreakerState {
   let raw: string;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch (e: any) { if (e?.code === 'ENOENT') return emptyBreakerState(); throw e; }
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return emptyBreakerState(); throw e; }
   try {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.entries !== 'object' || !parsed.entries || Array.isArray(parsed.entries)) {

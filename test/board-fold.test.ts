@@ -1,48 +1,27 @@
-// The folding kanban board page (public/app.js in a vm with a stub DOM).
-import { appScripts, appSource as APP } from './app-source.ts';
+// The folding kanban board page (the board page modules with a stub DOM).
+import { appSource as APP, loadUi, pageGlobals } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { task } from './helpers.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const CSS = fs.readFileSync(path.join(ROOT, 'public/style.css'), 'utf8');
-const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const NOW = Date.parse('2026-10-23T12:00:00+09:00');
 const HOUR = 3600000;
 const DAY = 86400000;
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** app.js in a sandbox; `saved` answers localStorage.getItem. */
-function loadApp(saved: Record<string, string> = {}) {
-  const el = (): any => new Proxy({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, {
-    get(t: any, k) { if (k in t) return t[k]; if (k === 'querySelectorAll') return () => []; if (k === 'querySelector' || k === 'closest') return () => null; return typeof k === 'string' && /^(add|remove|set|get|focus|blur|scroll|contains|matches|append)/.test(k) ? () => null : undefined; },
-    set(t, k, v) { t[k] = v; return true; },
-  });
-  const document = { documentElement: el(), body: el(), hidden: false, activeElement: null, querySelector: () => el(), querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
-  const ctx: any = {
-    document, window: { innerWidth: 1440, scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
-    location: { pathname: '/', search: '?lang=ko', hash: '#/board', href: 'http://x/#/board' }, history: { ['replace' + 'State']() {} },
-    localStorage: {
-      getItem: (k: string) => (Object.hasOwn(saved, k) ? saved[k] : null),
-      setItem: (k: string, v: string) => { saved[k] = String(v); },
-      removeItem: (k: string) => { delete saved[k]; },
-    },
-    CSS: { escape: (s: string) => s }, URLSearchParams, URL, console,
-    fetch: () => new Promise(() => {}), EventSource: class {}, setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, requestAnimationFrame: () => 0,
-    getComputedStyle: () => ({ transitionDuration: '0s', transitionDelay: '0s' }),
-    Date: Object.assign(function (...a: any[]) { return a.length ? new (Date as any)(...a) : new Date(NOW); }, { now: () => NOW, parse: Date.parse, UTC: Date.UTC }),
+/** The board page in a sandbox; `saved` answers localStorage.getItem. */
+async function loadApp(saved: Record<string, string> = {}) {
+  const localStorage = {
+    getItem: (k: string) => (Object.hasOwn(saved, k) ? saved[k] : null),
+    setItem: (k: string, v: string) => { saved[k] = String(v); },
+    removeItem: (k: string) => { delete saved[k]; },
   };
-  ctx.globalThis = ctx;
-  ctx.__missing = (n: string) => assert.fail(`${n} is not defined in app.js`);
-  vm.createContext(ctx);
-  vm.runInContext(DICT_SRC, ctx);
-  for (const { name, source } of appScripts) vm.runInContext(source, ctx, { filename: name });
-  const names = ['S', 't', 'viewBoard', 'enumLabel', 'stLabel'];
-  const app = vm.runInContext(`({ ${names.map((n) => `${n}: typeof ${n} === 'undefined' ? () => __missing('${n}') : ${n}`).join(', ')} })`, ctx);
-  return { app, DICT: vm.runInContext('DICT', ctx) };
+  const app = await loadUi(pageGlobals('/?lang=ko#/board', { localStorage }, NOW));
+  return { app, DICT: app.DICT };
 }
 
 const G = (id: string, ms: string[]) => ({ id, title: id, owner: `${id}-lead`, milestones: ms.map((m) => ({ id: m, title: `MS ${m}`, done_criteria: [] })) });
@@ -86,24 +65,24 @@ const button = (html: string, action: string) => new RegExp(`<button\\b[^>]*data
 const chips = (html: string) => [...html.matchAll(/<button\b[^>]*data-action="scope-chip"[^>]*>[\s\S]*?<\/button>/g)].map((m) => ({ html: m[0], scope: /data-scope="([^"]+)"/.exec(m[0])?.[1] || '', pressed: /aria-pressed="true"/.test(m[0]), text: text(m[0]) }));
 const doneList = (html: string) => /<section\b[^>]*class="done-list"[\s\S]*?<\/section>/.exec(html)?.[0] || '';
 
-test('fold 1 default scope is all; a saved scope stays; an unknown one renders as all', () => {
-  const a = loadApp(); board(a.app, BASE());
+test('fold 1 default scope is all; a saved scope stays; an unknown one renders as all', async () => {
+  const a = await loadApp(); board(a.app, BASE());
   assert.equal(a.app.S.scope, 'all');
   const html = a.app.viewBoard();
   assert.ok(has(html, 'beta.t-a') && has(html, 'alpha.t-a'), 'cards from two goals');
-  const b = loadApp({ 'dasks.scope': 'beta' }); board(b.app, BASE());
+  const b = await loadApp({ 'dasks.scope': 'beta' }); board(b.app, BASE());
   assert.equal(b.app.S.scope, 'beta');
   const bh = b.app.viewBoard();
   assert.equal(b.app.S.scope, 'beta');
   assert.ok(has(bh, 'beta.t-a') && !has(bh, 'alpha.t-a'), 'beta only');
-  const c = loadApp({ 'dasks.scope': 'nope.zzz' }); board(c.app, BASE());
+  const c = await loadApp({ 'dasks.scope': 'nope.zzz' }); board(c.app, BASE());
   const ch = c.app.viewBoard();
   assert.equal(c.app.S.scope, 'all');
   assert.ok(has(ch, 'beta.t-a') && has(ch, 'alpha.t-a'));
 });
 
-test('fold 2 app chips: all plus each goal with open cards, counts, one pressed, milestone presses its goal', () => {
-  const { app } = loadApp(); board(app, BASE());
+test('fold 2 app chips: all plus each goal with open cards, counts, one pressed, milestone presses its goal', async () => {
+  const { app } = await loadApp(); board(app, BASE());
   let cs = chips(app.viewBoard());
   // D.goals() order (APP_ORDER: alpha before beta)
   assert.deepEqual(cs.map((c) => c.scope), ['all', 'alpha', 'beta'], 'gamma has no open card: no chip');
@@ -125,8 +104,8 @@ test('fold 2 app chips: all plus each goal with open cards, counts, one pressed,
   assert.equal(cs.find((c) => c.pressed)!.scope, 'beta', 'a milestone scope presses its goal');
 });
 
-test('fold 3 milestone select lists only the picked goal; none with all', () => {
-  const { app } = loadApp(); board(app, BASE());
+test('fold 3 milestone select lists only the picked goal; none with all', async () => {
+  const { app } = await loadApp(); board(app, BASE());
   app.S.scope = 'beta';
   const html = app.viewBoard();
   const sel = /<select\b[^>]*data-action="scope"[\s\S]*?<\/select>/.exec(html)?.[0] || '';
@@ -137,8 +116,8 @@ test('fold 3 milestone select lists only the picked goal; none with all', () => 
   assert.ok(!/data-action="scope"/.test(app.viewBoard()), 'no select with 전체');
 });
 
-test('fold 4 empty columns fold and keep their drop target', () => {
-  const { app } = loadApp();
+test('fold 4 empty columns fold and keep their drop target', async () => {
+  const { app } = await loadApp();
   board(app, [task({ id: 'beta.t-a', status: 'todo' }), task({ id: 'beta.t-d', status: 'doing' }), task({ id: 'beta.t-s', status: 'todo' })], ['beta.t-s']);
   let html = app.viewBoard();
   const rev = col(html, 'review');
@@ -156,8 +135,8 @@ test('fold 4 empty columns fold and keep their drop target', () => {
   assert.ok(app.viewBoard().includes(app.t('board.empty')), 'no card at all: the empty line');
 });
 
-test('fold 5 no done column and no done card in an open column', () => {
-  const { app } = loadApp(); board(app, BASE());
+test('fold 5 no done column and no done card in an open column', async () => {
+  const { app } = await loadApp(); board(app, BASE());
   for (const open of [false, true]) {
     app.S.boardDone = open;
     const html = app.viewBoard();
@@ -167,8 +146,8 @@ test('fold 5 no done column and no done card in an open column', () => {
   }
 });
 
-test('fold 6 top 6 per column in priority then oldest order, with +N and 접기', () => {
-  const { app } = loadApp();
+test('fold 6 top 6 per column in priority then oldest order, with +N and 접기', async () => {
+  const { app } = await loadApp();
   const spec: [string, string, number][] = [['p2', 'a', 1], ['p0', 'b', 5], ['p1', 'c', 3], ['p3', 'd', 9], ['p1', 'e', 2], ['p2', 'f', 8], ['p0', 'g', 7], ['p3', 'h', 4], ['p2', 'i', 6]];
   const ts = spec.map(([p, n, age]) => task({ id: `beta.t-${n}`, title: `card ${n}`, status: 'todo', priority: p as any, created: iso(NOW - age * DAY), updated: iso(NOW - (10 - age) * HOUR) }));
   board(app, ts);
@@ -198,8 +177,8 @@ const DONE = () => [
   task({ id: 'beta.t-d10', status: 'done', updated: iso(NOW - 10 * DAY) }),
   task({ id: 'alpha.t-d1', status: 'done', updated: iso(NOW - HOUR) }),
 ];
-test('fold 7 오늘 끝남 pill counts today in scope; the done list opens newest first and follows the archive toggle', () => {
-  const { app } = loadApp(); board(app, DONE());
+test('fold 7 오늘 끝남 pill counts today in scope; the done list opens newest first and follows the archive toggle', async () => {
+  const { app } = await loadApp(); board(app, DONE());
   app.S.scope = 'beta';
   let html = app.viewBoard();
   let pill = button(html, 'board-done');
@@ -221,16 +200,16 @@ test('fold 7 오늘 끝남 pill counts today in scope; the done list opens newes
   assert.ok(has(doneList(app.viewBoard()), 'beta.t-d10'), 'archive on: the 10-day card too');
 });
 
-test('fold 8 a search with a done hit opens the done list', () => {
-  const { app } = loadApp(); board(app, DONE());
+test('fold 8 a search with a done hit opens the done list', async () => {
+  const { app } = await loadApp(); board(app, DONE());
   app.S.scope = 'beta'; app.S.q = 'beta.t-dy';
   const html = app.viewBoard();
   assert.equal(app.S.boardDone ?? false, false);
   assert.ok(has(doneList(html), 'beta.t-dy'));
 });
 
-test('fold 9 멈춤 pill: count, filter, disabled at 0, absent without stuck data', () => {
-  const { app } = loadApp();
+test('fold 9 멈춤 pill: count, filter, disabled at 0, absent without stuck data', async () => {
+  const { app } = await loadApp();
   const ts = ['a', 'b', 'c', 'd', 'e'].map((n) => task({ id: `beta.t-${n}`, status: n === 'e' ? 'review' : 'todo' }));
   board(app, ts, ['beta.t-b', 'beta.t-e']);
   let html = app.viewBoard();
@@ -252,8 +231,8 @@ test('fold 9 멈춤 pill: count, filter, disabled at 0, absent without stuck dat
   assert.ok(!/data-action="board-stuck"/.test(app.viewBoard()), 'no stuck data: no pill');
 });
 
-test('fold 10 card meta row: stuck edge and badge, lane, priority, age, decision; no owner or claim', () => {
-  const { app } = loadApp();
+test('fold 10 card meta row: stuck edge and badge, lane, priority, age, decision; no owner or claim', async () => {
+  const { app } = await loadApp();
   board(app, [
     task({ id: 'beta.t-stuck', status: 'todo', lane: 'claude' as any, owner: 'owner-zz9', claimed_by: 'claude-code@desktop', claimed_at: iso(NOW - HOUR) } as any),
     task({ id: 'beta.t-ok', status: 'todo', lane: 'claude' as any, owner: 'owner-zz9', claimed_by: 'claude-code@desktop' } as any),
@@ -282,8 +261,8 @@ test('fold 10 card meta row: stuck edge and badge, lane, priority, age, decision
   assert.ok(!/<div class="t"[^>]*>\s*<span class="ds-priority"/.test(cs['beta.t-p0']), 'no p0 icon in the title');
 });
 
-test('fold 11 list layout: no checkbox at desktop width, rows select, no done group, cancelled with the archive', () => {
-  const { app } = loadApp(); board(app, BASE());
+test('fold 11 list layout: no checkbox at desktop width, rows select, no done group, cancelled with the archive', async () => {
+  const { app } = await loadApp(); board(app, BASE());
   app.S.mode = 'list';
   let html = app.viewBoard();
   assert.ok(!html.includes('data-action="check"') && !html.includes('type="checkbox"') && !html.includes('<label class="check'));
@@ -297,8 +276,8 @@ test('fold 11 list layout: no checkbox at desktop width, rows select, no done gr
   assert.ok(!/class="dot st-done"/.test(html), 'still no done group');
 });
 
-test('fold 11b list layout keeps the byPrio order: urgent first, then newest update', () => {
-  const { app } = loadApp();
+test('fold 11b list layout keeps the byPrio order: urgent first, then newest update', async () => {
+  const { app } = await loadApp();
   board(app, [
     task({ id: 'beta.t-a', status: 'todo', priority: 'p3' as any, updated: iso(NOW - HOUR) }),
     task({ id: 'beta.t-b', status: 'todo', priority: 'p0' as any, updated: iso(NOW - 3 * HOUR) }),
@@ -309,8 +288,8 @@ test('fold 11b list layout keeps the byPrio order: urgent first, then newest upd
   assert.deepEqual(ids, ['beta.t-c', 'beta.t-b', 'beta.t-a']);
 });
 
-test('fold 12 no check handler; the board copy has ko and en keys', () => {
-  const { DICT } = loadApp();
+test('fold 12 no check handler; the board copy has ko and en keys', async () => {
+  const { DICT } = await loadApp();
   assert.ok(!/dataset\.action === 'check'/.test(APP), 'no check handler');
   const want: [string, RegExp][] = [['board.scope.all', /전체/], ['board.done.today', /오늘 끝남 \{n\}/], ['board.stuck', /멈춤 \{n\}/], ['board.more', /\+\{n\} 더 보기/], ['board.less', /접기/], ['board.decision', /결정/]];
   for (const [k, ko] of want) {
@@ -320,7 +299,7 @@ test('fold 12 no check handler; the board copy has ko and en keys', () => {
   }
 });
 
-test('fold 13 board CSS uses tokens only', () => {
+test('fold 13 board CSS uses tokens only', async () => {
   const rules = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ sel: m[1].trim(), body: m[2] }));
   for (const sel of ['.board-chip', '.board-pill', '.done-list', '.folded', '.kcard[data-stuck]']) {
     const mine = rules.filter((r) => r.sel.includes(sel));
@@ -329,9 +308,9 @@ test('fold 13 board CSS uses tokens only', () => {
   }
 });
 
-test('saved view state under the old gb.* keys moves to dasks.* once; a dasks.* value wins', () => {
+test('saved view state under the old gb.* keys moves to dasks.* once; a dasks.* value wins', async () => {
   const saved: Record<string, string> = { 'gb.scope': 'beta', 'gb.mode': 'list', 'dasks.mode': 'board' };
-  const { app } = loadApp(saved);
+  const { app } = await loadApp(saved);
   assert.equal(app.S.scope, 'beta', 'the old scope is used');
   assert.equal(app.S.mode, 'board', 'a value already under the new key wins');
   assert.deepEqual(Object.keys(saved).filter((k) => k.startsWith('gb.')), [], 'the old keys are gone');

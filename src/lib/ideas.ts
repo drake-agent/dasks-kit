@@ -5,6 +5,7 @@ import { projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
 
 import { type Idea, type IdeaFile, ideaErrors, filesFor, locked, findIdea, type IdeaOpts } from './idea-store.ts';
+import { type Fields, fieldsOf, messageOf, parseJson } from './unknown.ts';
 export {
   IDEA_STATUSES, type IdeaStatus, IDEA_ID_RE, MAX_IDEAS, MAX_IDEAS_BYTES, IDEA_TEXT, type Idea, type IdeaFile,
   ideasRelPath, ideaErrors, readIdeas, readIdeaActivity, ideaSummaries, ideasArchiveRelPath, type IdeaOpts, addIdea,
@@ -57,15 +58,16 @@ export function checkIdeas(root: string, b: Board): Issue[] {
     const file = `data/ideas/${f}`;
     const app = f.replace(/\.json$/, '');
     if (!f.endsWith('.json') || !projects.includes(app)) { out.push({ file, message: `unexpected file (want <project>.json, projects: ${projects.join(', ')})` }); continue; }
-    let o: any;
-    try { o = JSON.parse(boardFiles.readFileSync(path.join(dir, f), 'utf8')); } catch (e: any) { out.push({ file, message: `parse error: ${e.message}` }); continue; }
-    if (!Array.isArray(o?.ideas)) { out.push({ file, message: 'no ideas list' }); continue; }
-    const seen = new Set<string>();
-    for (const i of o.ideas) {
-      for (const m of ideaErrors(i, app)) out.push({ file, message: m });
-      if (seen.has(i?.id)) out.push({ file, message: `duplicate idea id "${i.id}"` });
-      seen.add(i?.id);
-      if (i?.promoted_task_id && !taskIds.has(i.promoted_task_id)) out.push({ file, message: `${i.id}: promoted task ${i.promoted_task_id} does not exist` });
+    let o: Fields;
+    try { o = fieldsOf(parseJson(boardFiles.readFileSync(path.join(dir, f), 'utf8'))); } catch (e) { out.push({ file, message: `parse error: ${messageOf(e)}` }); continue; }
+    if (!Array.isArray(o.ideas)) { out.push({ file, message: 'no ideas list' }); continue; }
+    const seen = new Set<unknown>();
+    for (const item of o.ideas) {
+      for (const m of ideaErrors(item, app)) out.push({ file, message: m });
+      const i = fieldsOf(item);
+      if (seen.has(i.id)) out.push({ file, message: `duplicate idea id "${i.id}"` });
+      seen.add(i.id);
+      if (i.promoted_task_id && !taskIds.has(String(i.promoted_task_id))) out.push({ file, message: `${i.id}: promoted task ${i.promoted_task_id} does not exist` });
     }
   }
   return out;

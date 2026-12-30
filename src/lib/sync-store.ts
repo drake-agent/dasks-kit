@@ -3,7 +3,8 @@
 // and crash recovery so Slack failures never block board writes.
 import { randomBytes } from 'node:crypto';
 import { HttpError } from './write.ts';
-import { runtimeDb } from './runtime-db.ts';
+import { type Row, runtimeDb, stored } from './runtime-db.ts';
+import { fieldsOf, parseJson } from './unknown.ts';
 
 export type ChannelSyncState = 'pending' | 'active' | 'paused';
 
@@ -111,11 +112,19 @@ CREATE TABLE IF NOT EXISTS sync_receipts (
 const { openDb, close: closeSyncDb } = runtimeDb('slack-sync.db', SCHEMA);
 export { closeSyncDb };
 
-const toSyncRow = (r: any): ChannelSyncRow => ({
+const SYNC_STATES: readonly ChannelSyncState[] = ['pending', 'active', 'paused'];
+const OUTBOX_STATES: readonly OutboxRow['status'][] = ['pending', 'sent', 'failed'];
+/** A stored state this kit knows; anything else is a damaged row, never guessed. */
+function stateOf<T extends string>(row: Row, column: string, known: readonly T[]): T {
+  const state = known.find((s) => s === row[column]);
+  if (state === undefined) throw new Error(`slack-sync.db: row ${String(row.id)} has an unknown ${column} "${String(row[column])}"`);
+  return state;
+}
+const toSyncRow = (r: Row): ChannelSyncRow => ({
   id: String(r.id),
   project_id: String(r.project_id),
   slack_channel: String(r.slack_channel),
-  state: String(r.state) as ChannelSyncState,
+  state: stateOf(r, 'state', SYNC_STATES),
   requested_by: String(r.requested_by),
   accepted_by: String(r.accepted_by || ''),
   reason: String(r.reason || ''),
@@ -130,12 +139,12 @@ export function requestChannelSync(root: string, projectId: string, slackChannel
     throw new HttpError(400, 'slack_channel must be a Slack channel ID (C…) or #channel-name');
   }
   const db = openDb(root, true)!;
-  const existing = db.prepare('SELECT * FROM channel_syncs WHERE project_id = ? AND slack_channel = ?').get(projectId, ch) as any;
+  const existing = db.prepare('SELECT * FROM channel_syncs WHERE project_id = ? AND slack_channel = ?').get(projectId, ch);
   if (existing) {
     if (existing.state === 'paused') {
       db.prepare('UPDATE channel_syncs SET state = ?, requested_by = ?, accepted_by = ?, reason = ?, updated_ms = ? WHERE id = ?')
         .run('pending', requestedBy, '', 'awaiting channel consent (/dask sync accept)', nowMs, existing.id);
-      return toSyncRow(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(existing.id));
+      return toSyncRow(stored(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(existing.id)));
     }
     return toSyncRow(existing);
   }
@@ -144,20 +153,20 @@ export function requestChannelSync(root: string, projectId: string, slackChannel
     `INSERT INTO channel_syncs (id, project_id, slack_channel, state, requested_by, accepted_by, reason, created_ms, updated_ms)
      VALUES (?, ?, ?, 'pending', ?, '', 'awaiting channel consent (/dask sync accept)', ?, ?)`,
   ).run(id, projectId, ch, requestedBy, nowMs, nowMs);
-  return toSyncRow(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(id));
+  return toSyncRow(stored(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(id)));
 }
 
 export function getChannelSync(root: string, syncId: string): ChannelSyncRow | null {
   const db = openDb(root, false);
   if (!db) return null;
-  const row = db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId) as any;
+  const row = db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId);
   return row ? toSyncRow(row) : null;
 }
 
 export function acceptChannelSync(root: string, syncId: string, acceptedBy: string, opts: { isExtShared?: boolean; resolvedChannelId?: string; nowMs?: number } = {}): ChannelSyncRow {
   const db = openDb(root, false);
   if (!db) throw new HttpError(404, `sync "${syncId}" not found`);
-  const row = db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId) as any;
+  const row = db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId);
   if (!row) throw new HttpError(404, `sync "${syncId}" not found`);
   const nowMs = opts.nowMs ?? Date.now();
   if (opts.isExtShared) {
@@ -176,17 +185,17 @@ export function acceptChannelSync(root: string, syncId: string, acceptedBy: stri
   if (Number(res.changes) === 0) {
     throw new HttpError(409, `sync "${syncId}" is no longer pending (current state: ${row.state})`);
   }
-  return toSyncRow(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId));
+  return toSyncRow(stored(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId)));
 }
 
 export function pauseChannelSync(root: string, syncId: string, reason: string, nowMs = Date.now()): ChannelSyncRow {
   const db = openDb(root, false);
   if (!db) throw new HttpError(404, `sync "${syncId}" not found`);
-  const row = db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId) as any;
+  const row = db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId);
   if (!row) throw new HttpError(404, `sync "${syncId}" not found`);
   db.prepare('UPDATE channel_syncs SET state = ?, reason = ?, updated_ms = ? WHERE id = ?')
     .run('paused', reason.slice(0, 200), nowMs, syncId);
-  return toSyncRow(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId));
+  return toSyncRow(stored(db.prepare('SELECT * FROM channel_syncs WHERE id = ?').get(syncId)));
 }
 
 export function listChannelSyncs(root: string, projectId?: string): ChannelSyncRow[] {
@@ -223,18 +232,22 @@ export function bindThreadLink(root: string, cardId: string, slackChannel: strin
   return { card_id: cardId, slack_channel: slackChannel, thread_ts: threadTs, workspace_id: workspaceId, created_at: new Date(nowMs).toISOString() };
 }
 
+const toThreadLink = (r: Row): ThreadLinkRow => ({
+  card_id: String(r.card_id), slack_channel: String(r.slack_channel), thread_ts: String(r.thread_ts), workspace_id: String(r.workspace_id), created_at: new Date(Number(r.created_ms)).toISOString(),
+});
+
 export function linkForCard(root: string, cardId: string): ThreadLinkRow | null {
   const db = openDb(root, false);
   if (!db) return null;
-  const r = db.prepare('SELECT * FROM thread_links WHERE card_id = ?').get(cardId) as any;
-  return r ? { card_id: r.card_id, slack_channel: r.slack_channel, thread_ts: r.thread_ts, workspace_id: r.workspace_id, created_at: new Date(Number(r.created_ms)).toISOString() } : null;
+  const r = db.prepare('SELECT * FROM thread_links WHERE card_id = ?').get(cardId);
+  return r ? toThreadLink(r) : null;
 }
 
 export function cardForThread(root: string, slackChannel: string, threadTs: string): ThreadLinkRow | null {
   const db = openDb(root, false);
   if (!db) return null;
-  const r = db.prepare('SELECT * FROM thread_links WHERE slack_channel = ? AND thread_ts = ?').get(slackChannel, threadTs) as any;
-  return r ? { card_id: r.card_id, slack_channel: r.slack_channel, thread_ts: r.thread_ts, workspace_id: r.workspace_id, created_at: new Date(Number(r.created_ms)).toISOString() } : null;
+  const r = db.prepare('SELECT * FROM thread_links WHERE slack_channel = ? AND thread_ts = ?').get(slackChannel, threadTs);
+  return r ? toThreadLink(r) : null;
 }
 
 // ---------- inbox (idempotent inbound ingestion) ----------
@@ -300,24 +313,26 @@ export function enqueueOutbox(
   return id;
 }
 
+const toOutboxRow = (r: Row): OutboxRow => ({
+  id: String(r.id),
+  kind: String(r.kind),
+  target_channel: String(r.target_channel),
+  thread_ts: String(r.thread_ts || ''),
+  card_id: String(r.card_id || ''),
+  payload: fieldsOf(parseJson(String(r.payload_json || '{}'))),
+  status: stateOf(r, 'status', OUTBOX_STATES),
+  attempts: Number(r.attempts),
+  next_retry_ms: Number(r.next_retry_ms),
+  last_error: String(r.last_error || ''),
+  slack_ts: String(r.slack_ts || ''),
+});
+
 export function dueOutbox(root: string, limit = 20, nowMs = Date.now()): OutboxRow[] {
   const db = openDb(root, false);
   if (!db) return [];
   const rows = db.prepare('SELECT * FROM sync_outbox WHERE status = ? AND next_retry_ms <= ? ORDER BY created_ms ASC LIMIT ?')
-    .all('pending', nowMs, limit) as any[];
-  return rows.map((r) => ({
-    id: String(r.id),
-    kind: String(r.kind),
-    target_channel: String(r.target_channel),
-    thread_ts: String(r.thread_ts || ''),
-    card_id: String(r.card_id || ''),
-    payload: JSON.parse(String(r.payload_json || '{}')),
-    status: r.status,
-    attempts: Number(r.attempts),
-    next_retry_ms: Number(r.next_retry_ms),
-    last_error: String(r.last_error || ''),
-    slack_ts: String(r.slack_ts || ''),
-  }));
+    .all('pending', nowMs, limit);
+  return rows.map(toOutboxRow);
 }
 
 export function markOutboxSent(root: string, id: string, slackTs: string, nowMs = Date.now()): void {
@@ -329,7 +344,7 @@ export function markOutboxSent(root: string, id: string, slackTs: string, nowMs 
 export function markOutboxRetry(root: string, id: string, err: string, maxAttempts = 5, nowMs = Date.now()): void {
   const db = openDb(root, false);
   if (!db) return;
-  const row = db.prepare('SELECT attempts FROM sync_outbox WHERE id = ?').get(id) as any;
+  const row = db.prepare('SELECT attempts FROM sync_outbox WHERE id = ?').get(id);
   if (!row) return;
   const attempts = Number(row.attempts) + 1;
   if (attempts >= maxAttempts) {
@@ -348,17 +363,5 @@ export function listUndelivered(root: string, cardId?: string): OutboxRow[] {
   const rows = cardId
     ? db.prepare('SELECT * FROM sync_outbox WHERE status = ? AND card_id = ? ORDER BY updated_ms DESC LIMIT 20').all('failed', cardId)
     : db.prepare('SELECT * FROM sync_outbox WHERE status = ? ORDER BY updated_ms DESC LIMIT 50').all('failed');
-  return (rows as any[]).map((r) => ({
-    id: String(r.id),
-    kind: String(r.kind),
-    target_channel: String(r.target_channel),
-    thread_ts: String(r.thread_ts || ''),
-    card_id: String(r.card_id || ''),
-    payload: JSON.parse(String(r.payload_json || '{}')),
-    status: r.status,
-    attempts: Number(r.attempts),
-    next_retry_ms: Number(r.next_retry_ms),
-    last_error: String(r.last_error || ''),
-    slack_ts: String(r.slack_ts || ''),
-  }));
+  return rows.map(toOutboxRow);
 }

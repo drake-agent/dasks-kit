@@ -30,6 +30,7 @@ import { handsOffOn, personOnly } from '../lib/hands-off.ts';
 import * as boardFiles from '../lib/board-files.ts';
 import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
+import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
 
 export const ROOT = boardRoot();
 export const NODE_PROBLEM = nodeProblem(process.versions.node);
@@ -68,7 +69,7 @@ if (!isLoopback(cfg.server.listen) && !cfg.server.tls && !cfg.server.allow_plain
 export const TLS = (() => {
   if (!cfg.server.tls) return null;
   try { return { cert: fs.readFileSync(expandHome(cfg.server.tls.cert)), key: fs.readFileSync(expandHome(cfg.server.tls.key)) }; } // not-board: TLS files
-  catch (e: any) { console.error(`refusing to start: server.tls: ${e.code === 'ENOENT' ? `no file ${e.path}` : e.message}`); process.exit(1); }
+  catch (e) { console.error(`refusing to start: server.tls: ${codeOf(e) === 'ENOENT' ? `no file ${fieldsOf(e).path}` : messageOf(e)}`); process.exit(1); }
 })();
 export const SCHEME = TLS ? 'https' : 'http';
 // intake.goal_limits keys must be goals of this board (data/goals): refused at startup like any other config error.
@@ -87,7 +88,7 @@ export function humanSecrets(): { sessions: Sessions; ledgerKey: Buffer } | null
   if (secrets) return secrets;
   try {
     secrets = { sessions: new Sessions(sessionTtlMs()), ledgerKey: loadKey(secretsDir(), 'ledger.key') };
-  } catch (e: any) { console.error(`human login unavailable: ${e.message}`); }
+  } catch (e) { console.error(`human login unavailable: ${messageOf(e)}`); }
   return secrets;
 }
 export const sessionsOrNull = () => humanSecrets()?.sessions ?? null;
@@ -108,9 +109,9 @@ export let schemaProblem = '';
 try {
   const m = migrateBoard(ROOT);
   if (m.applied.length) console.error(`migrate: board schema ${m.from} -> ${m.to} (${m.applied.join('; ')}); backup before it: ${m.backup}`);
-} catch (e: any) {
-  if (e instanceof SchemaTooNew) { console.error(`dasks: ${e.message}`); process.exit(1); }
-  schemaProblem = String(e.message).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
+} catch (e) {
+  if (e instanceof SchemaTooNew) { console.error(`dasks: ${messageOf(e)}`); process.exit(1); }
+  schemaProblem = messageOf(e).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
 /** data/ as the stat sweep last saw it (lib/board-files.ts; git store only), taken before the first load so an edit
  *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
 let dataSeen: Map<string, string> | null = STORE_MODE === 'git' ? dataStamps(ROOT) : null;
@@ -134,8 +135,8 @@ export function refreshSpecIndex(force = false): boolean {
   else if (!force && head === lastTriedHead && Date.now() < nextRetryAt) return false;
   lastTriedHead = head; specIndexAttempts++;
   try { specIndex = committedSpecIndex(ROOT, head); specIndexFailed = ''; nextRetryAt = 0; return true; }
-  catch (e: any) {
-    const why = String(e?.message ?? e).split('\n')[0];
+  catch (e) {
+    const why = messageOf(e).split('\n')[0];
     if (why !== specIndexFailed) console.error(`spec index rebuild failed (serving the last good index for reads): ${why}`);
     specIndexFailed = why; nextRetryAt = Date.now() + 1000; return false;
   }
@@ -396,7 +397,7 @@ function sweepData(): boolean {
     } else if (sweepCapSaid) reload(); // back under the cap after it was off: one full reload, then compare from here
     dataSeen = now;
     return true;
-  } catch (e: any) { console.error(`data sweep: ${e?.message ?? e}`); return false; }
+  } catch (e) { console.error(`data sweep: ${messageOf(e)}`); return false; }
 }
 /** A file the watcher named: note its stamp so the next sweep does not report it again. false = it is there with the
  *  stamp already seen, so its content did not change: macOS also reports a mode or extended-attribute change and can
@@ -469,12 +470,14 @@ export function lessonsForTask(app: string, handoff: string) {
 const SPEC_FIELDS = ['spec_state', 'blocked_by', 'blocked_at', 'block_note', 'blocked_spec_version', 'spec_review'];
 /** Keys a served card leaves out: the file name and size, the loader's markers, the stored spec fields. */
 const PUBLIC_SKIP = new Set(['file', 'bytes', '__present', '__unknown', ...SPEC_FIELDS]);
+/** A card as served: its fields by name, the ones the board works out typed. */
+export interface PublicTask { [field: string]: unknown; spec_state?: string; blocked_by?: string; block_note?: string }
 export function publicTask(t: Task) {
   // The card's own fields in their order (one plain copy: a rest spread plus deletes made every served card a slow
   // dictionary object), then the spec fields as committed (specIndex), never a value another process wrote and may still
   // roll back.
-  const out: Record<string, any> = {};
-  for (const k of Object.keys(t)) if (!PUBLIC_SKIP.has(k)) out[k] = (t as any)[k];
+  const out: PublicTask = {};
+  for (const [k, v] of Object.entries(t)) if (!PUBLIC_SKIP.has(k)) out[k] = v;
   const facts = specIndex.facts.get(t.id);
   Object.assign(out, facts?.fields ?? {});
   // A card that asks the human carries its question (revision + exact scope text): the board UI signs this snapshot,

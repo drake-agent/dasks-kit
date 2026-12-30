@@ -15,19 +15,20 @@ import { runnerConfig } from '../lib/runner-settings.ts';
 import { supervise, type Supervised } from '../lib/supervise.ts';
 import { cleanStaleCliViews, closeRepoView, openRepoView, repoSource, specCacheDir, specLoop, specViewsDir } from '../lib/spec-flow.ts';
 import { familyOf } from '../lib/spec-state.ts';
+import { codeOf, fieldsOf, listOf, messageOf, parseJson } from '../lib/unknown.ts';
+import { answerOf, cardReply } from '../lib/board-replies.ts';
 
-class BoardError extends Error { status: number; body: any; constructor(s: number, m: string, b: any) { super(m); this.status = s; this.body = b; } }
-const die = (m: string, code = 1): never => { console.error(`dask spec: ${m}`); process.exit(code); };
+const die: (m: string, code?: number) => never = (m, code = 1) => { console.error(`dask spec: ${m}`); process.exit(code); };
 
 function which(cmd: string): string | null {
   for (const d of (process.env.PATH || '').split(':')) { const p = path.join(d || '.', cmd); try { fs.accessSync(p, fs.constants.X_OK); if (fs.statSync(p).isFile()) return p; } catch { /* next */ } }
   return null;
 }
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === 'EPERM'; } };
-function configDoc(): Record<string, any> {
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return codeOf(e) === 'EPERM'; } };
+function configDoc(): Record<string, unknown> {
   const local = path.join(dasksHome(), 'runner.json');
   const f = process.env.DASKS_RUNNER_CONFIG || (fs.existsSync(local) ? local : configFile(boardRoot()));
-  try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; }
+  try { return fieldsOf(parseJson(fs.readFileSync(f, 'utf8'))); } catch { return {}; }
 }
 
 async function main(): Promise<void> {
@@ -56,26 +57,25 @@ async function main(): Promise<void> {
     const who = as ?? author;
     const tok = boardToken(who, url);
     const r = await fetch(url + route, { method, signal: AbortSignal.timeout(60_000), headers: { 'X-Dasks-Actor': who, ...authHeader(tok), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
-    const text = await r.text(); let j: any = text; try { j = JSON.parse(text); } catch { /* text */ }
-    if (!r.ok) throw new BoardError(r.status, `${method} ${route} -> ${r.status} ${j?.error ?? text}${j?.reasons ? ': ' + j.reasons.join('; ') : ''}`, j);
-    return j;
+    return answerOf(`${method} ${route}`, r.status, await r.text());
   };
 
-  const t = await api('GET', `/api/tasks/${card}?log=0`).catch((e) => die(e.message));
+  const t = cardReply(await api('GET', `/api/tasks/${card}?log=0`).catch((e) => die(messageOf(e))));
+  if (!t) die(`the board at ${url} answered no card for ${card}`);
   if (t.claimed_by) die(`${card} is claimed by ${t.claimed_by}; a spec run waits until it is given back`);
   if (t.spec_state === 'blocked') die(`${card} is blocked for Spec (${t.block_note || 'no note'}); only the user lifts that`);
   if (t.status !== 'todo') die(`${card} is ${t.status}, not todo`);
   const doc = configDoc();
-  const cfg = runnerConfig({ ...doc, runner: { ...(doc.runner ?? {}), enabled: true } });
-  const project = Array.isArray(doc.projects) ? doc.projects.find((p: any) => p?.id === t.goal) : undefined;
-  let repo = opt('--repo') || project?.repo;
+  const cfg = runnerConfig({ ...doc, runner: { ...fieldsOf(doc.runner), enabled: true } });
+  const project = listOf(doc.projects).map(fieldsOf).find((p) => p.id === t.goal);
+  let repo = opt('--repo') || (typeof project?.repo === 'string' ? project.repo : '');
   if (!repo) {
     const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' });
     if (top.status === 0) repo = top.stdout.trim();
   }
   const src = repoSource(repo);
   if (!src) die(`no repo for project ${t.goal}: pass --repo, run it inside the project's checkout, or set projects[].repo`);
-  const families: Record<string, string> = doc.families && typeof doc.families === 'object' ? doc.families : {};
+  const families: Record<string, string> = Object.fromEntries(Object.entries(fieldsOf(doc.families)).filter((f): f is [string, string] => typeof f[1] === 'string'));
   const other = otherTool(tool);
   const teamReviewer = teamActorFor(other);
   const reviewerActor = teamReviewer || `${other}@${machine}`;
@@ -110,7 +110,7 @@ async function main(): Promise<void> {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
   try {
     const out = await specLoop({
-      card, title: t.title ?? '', goal: t.goal, lane: t.lane, cardText: t.body ?? '', view, drafter: tool, author,
+      card, title: t.title, goal: t.goal, lane: t.lane, cardText: t.body, view, drafter: tool, author,
       reviewer: noReviewer ? null : { tool: other, actor: reviewerActor }, noReviewer, families, preset,
       api, log: (l) => console.log(l),
       run: async (who, prompt, label) => {

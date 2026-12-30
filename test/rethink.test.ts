@@ -75,7 +75,7 @@ function closeWorld(old: any, pr: { state: string; comments?: string[] } | null,
   const { api, calls } = fakeApi({}, (m, route, b) => {
     if (m === 'GET' && route.startsWith('/api/tasks?status=done')) return [r];
     if (m === 'GET' && route.startsWith('/api/tasks?status=all')) return all;
-    if (m === 'POST') return o.post?.(route, b) ?? { version: String(Number(b.expected_version) + 1) };
+    if (m === 'POST') return o.post?.(route, b) ?? { id: route.split('/').pop(), status: b.status ?? 'todo', version: String(Number(b.expected_version) + 1) };
     return undefined;
   });
   return { env: { api }, io, gh, writes: () => calls.filter(([m]) => m === 'POST') };
@@ -110,6 +110,16 @@ test('close: a card changed since the read (the cancel gets 409) keeps its PR op
   assert.ok(!w.gh.some((l) => /^(comment|close)/.test(l)), w.gh.join('\n'));
   assert.match(lines.join('\n'), /not finished yet: version conflict/);
   assert.ok(!finished.has('web.t-login-rethink-1'), 'tried again next look');
+});
+
+test('close: a cancel the board does not confirm closes no PR', async () => {
+  const old = { id: 'web.t-login', status: 'review', spec_state: 'blocked', pr: 'https://github.com/o/r/pull/1', version: '7' };
+  for (const reply of [{}, { id: 'web.t-login', status: 'review' }, { id: 'web.t-other', status: 'cancelled' }]) {
+    const w = closeWorld(old, { state: 'OPEN' }, [], { post: () => reply }), finished = new Set<string>();
+    assert.match((await closeSuperseded(w.env, w.io, finished)).join('\n'), /did not confirm the cancel/);
+    assert.ok(!w.gh.some((l) => /^(comment|close)/.test(l)), w.gh.join('\n'));
+    assert.equal(finished.size, 0, 'tried again next look');
+  }
 });
 
 test('close: a done second rethink finishes every card above it in the line, and their dependents move to it', async () => {

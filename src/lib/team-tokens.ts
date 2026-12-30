@@ -10,6 +10,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { sameBytes } from './same-bytes.ts';
 import { displayActor, formatAgentActor, MEMBER_RE } from './team.ts';
 import { HttpError } from './write.ts';
+import { messageOf } from './unknown.ts';
+import { type Row, stored } from './runtime-db.ts';
 
 const sqliteModule = () => createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 
@@ -109,7 +111,7 @@ function sha256Hex(secret: string): string {
   return createHash('sha256').update(secret).digest('hex');
 }
 
-function toRecord(row: any): TeamTokenRecord {
+function toRecord(row: Row): TeamTokenRecord {
   return {
     id: String(row.id),
     owner_member: String(row.owner_member),
@@ -141,7 +143,7 @@ export function issueTeamToken(root: string, input: IssueTeamTokenInput, nowMs =
   const ownerMember = String(input.ownerMember || '').trim().toLowerCase();
   if (!MEMBER_RE.test(ownerMember) || ownerMember === 'user') throw new HttpError(400, 'invalid owner member handle');
   let actor: string;
-  try { actor = formatAgentActor(input.agentName, ownerMember); } catch (e: any) { throw new HttpError(400, e.message); }
+  try { actor = formatAgentActor(input.agentName, ownerMember); } catch (e) { throw new HttpError(400, messageOf(e)); }
   const agentName = String(input.agentName || '').trim().toLowerCase();
   const scopes = (input.scopes && input.scopes.length ? input.scopes : ['read', 'write']).map((s) => String(s).trim());
   for (const s of scopes) {
@@ -170,7 +172,7 @@ export function issueTeamToken(root: string, input: IssueTeamTokenInput, nowMs =
   ).run(id, ownerMember, agentName, actor, hash, scopes.join(','), cardScope, projectScope, note, nowMs, expiresMs);
 
   const row = db.prepare('SELECT * FROM team_tokens WHERE id = ?').get(id);
-  return { record: toRecord(row), token: `dsk_${id}_${secret}` };
+  return { record: toRecord(stored(row)), token: `dsk_${id}_${secret}` };
 }
 
 export function listTeamTokens(root: string, ownerMember?: string): TeamTokenRecord[] {
@@ -185,7 +187,7 @@ export function listTeamTokens(root: string, ownerMember?: string): TeamTokenRec
 export function revokeTeamToken(root: string, id: string, callerMember: string, callerIsOwner: boolean, nowMs = Date.now()): TeamTokenRecord {
   const db = openDb(root, false);
   if (!db) throw new HttpError(404, `token "${id}" not found`);
-  const row = db.prepare('SELECT * FROM team_tokens WHERE id = ?').get(id) as any;
+  const row = db.prepare('SELECT * FROM team_tokens WHERE id = ?').get(id);
   if (!row) throw new HttpError(404, `token "${id}" not found`);
   if (!callerIsOwner && row.owner_member !== callerMember) {
     throw new HttpError(403, 'you may only revoke your own agent tokens');
@@ -193,7 +195,7 @@ export function revokeTeamToken(root: string, id: string, callerMember: string, 
   if (!row.revoked_ms) {
     db.prepare('UPDATE team_tokens SET revoked_ms = ? WHERE id = ?').run(nowMs, id);
   }
-  return toRecord(db.prepare('SELECT * FROM team_tokens WHERE id = ?').get(id));
+  return toRecord(stored(db.prepare('SELECT * FROM team_tokens WHERE id = ?').get(id)));
 }
 
 export function checkTeamToken(
@@ -206,7 +208,7 @@ export function checkTeamToken(
   if (!m) return { ok: false, reason: 'bad-token' };
   const db = openDb(root, false);
   if (!db) return { ok: false, reason: 'bad-token' };
-  const row = db.prepare('SELECT * FROM team_tokens WHERE id = ?').get(m[1]) as any;
+  const row = db.prepare('SELECT * FROM team_tokens WHERE id = ?').get(m[1]);
   if (!row) return { ok: false, reason: 'bad-token' };
   const got = Buffer.from(sha256Hex(m[2]), 'hex');
   const want = Buffer.from(String(row.sha256), 'hex');
@@ -279,7 +281,7 @@ export function checkTeamToken(
 export function isTeamTokenLive(root: string, id: string, nowMs = Date.now()): { live: boolean; ownerMember?: string; reason?: 'revoked' | 'expired' } {
   const db = openDb(root, false);
   if (!db) return { live: false, reason: 'revoked' };
-  const row = db.prepare('SELECT owner_member, revoked_ms, expires_ms FROM team_tokens WHERE id = ?').get(id) as any;
+  const row = db.prepare('SELECT owner_member, revoked_ms, expires_ms FROM team_tokens WHERE id = ?').get(id);
   if (!row || row.revoked_ms) return { live: false, reason: 'revoked' };
   if (row.expires_ms && Number(row.expires_ms) <= nowMs) return { live: false, reason: 'expired' };
   return { live: true, ownerMember: String(row.owner_member) };

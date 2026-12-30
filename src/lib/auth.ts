@@ -19,6 +19,7 @@ import { sameBytes } from './same-bytes.ts';
 import { expandHome } from './config.ts';
 import { dasksHome } from './connection.mjs';
 import { HttpError } from './write.ts';
+import { codeOf, type Fields, fieldsOf, isFields, messageOf, parseJson } from './unknown.ts';
 
 export const SESSION_COOKIE = 'dasks_session';
 export const CSRF_HEADER = 'x-dasks-csrf';
@@ -41,7 +42,7 @@ export const STRICT_PASSPHRASE = 'DASKS_STRICT_PASSPHRASE';
 /** Why a passphrase file in the default (non-strict) mode is not private (group or others can read or write it), or null. */
 export function notPrivate(file: string): string | null {
   let st: fs.Stats;
-  try { st = fs.statSync(file); } catch (e: any) { return `${file}: ${e.code || e.message}`; }
+  try { st = fs.statSync(file); } catch (e) { return `${file}: ${codeOf(e) || messageOf(e)}`; }
   if (!st.isFile()) return `${file} is not a regular file`;
   if (st.mode & 0o077) return `${file} is readable or writable by group or others (chmod 600 it)`;
   return null;
@@ -52,7 +53,7 @@ export function notPrivate(file: string): string | null {
 export function writableByUs(file: string, uid = process.getuid!(), gids = process.getgroups!()): string | null {
   const groups = new Set(gids);
   let p: string;
-  try { p = fs.realpathSync(file); } catch (e: any) { return `${file}: ${e.code || e.message}`; }
+  try { p = fs.realpathSync(file); } catch (e) { return `${file}: ${codeOf(e) || messageOf(e)}`; }
   if (!fs.lstatSync(p).isFile()) return `${p} is not a regular file`;
   for (;;) {
     const st = fs.lstatSync(p);
@@ -77,7 +78,7 @@ export function loadKey(dir: string, name: string): Buffer {
   try {
     const fd = fs.openSync(f, 'wx', 0o600);
     try { fs.writeSync(fd, randomBytes(32).toString('hex') + '\n'); } finally { fs.closeSync(fd); }
-  } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+  } catch (e) { if (codeOf(e) !== 'EEXIST') throw e; }
   if (fs.statSync(f).mode & 0o077) fs.chmodSync(f, 0o600);
   const hex = fs.readFileSync(f, 'utf8').trim();
   if (!/^[0-9a-f]{64,}$/.test(hex)) throw new Error(`${f}: not a hex key (delete it to make a new one)`);
@@ -199,7 +200,7 @@ export function sessionCookie(req: http.IncomingMessage): string {
 
 /** The scheme the browser used: https when this socket is TLS, or when a TLS proxy in front sends X-Forwarded-Proto: https. */
 export function isHttps(req: http.IncomingMessage): boolean {
-  return Boolean((req.socket as any).encrypted) || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+  return ('encrypted' in req.socket && !!req.socket.encrypted) || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
 }
 
 /** A browser page of this very board: Origin present and exactly scheme://Host (or fixed publicOrigin); Sec-Fetch-Site, when sent, same-origin. */
@@ -409,7 +410,7 @@ export function storePathProblem(p: string, owners: number[], want: 'file' | 'di
   for (let i = 0; i <= parts.length; i++) {
     const cur = '/' + parts.slice(0, i).join('/');
     let st: fs.Stats;
-    try { st = fs.lstatSync(cur); } catch (e: any) { return `${cur}: ${e.code === 'ENOENT' ? 'missing' : e.code || e.message}`; }
+    try { st = fs.lstatSync(cur); } catch (e) { return `${cur}: ${codeOf(e) === 'ENOENT' ? 'missing' : codeOf(e) || messageOf(e)}`; }
     if (st.isSymbolicLink()) return `${cur} is a symlink (the store path takes none)`;
     if (!owners.includes(st.uid)) return `${cur} is owned by uid ${st.uid}, not root`;
     if (st.mode & 0o022) return `${cur} is ${st.mode & 0o002 ? 'world' : 'group'}-writable`;
@@ -430,7 +431,7 @@ export function storeReachProblem(file: string): string | null {
     try { fs.accessSync(dir, fs.constants.X_OK); } catch { return `${dir} is not searchable by this account (uid ${process.getuid!()})`; }
   }
   try { fs.accessSync(file, fs.constants.R_OK); }
-  catch (e: any) { return e.code === 'ENOENT' ? `${file} is missing (issue a token with sudo bin/dasks-tokens.ts)` : `${file} is not readable by this account (uid ${process.getuid!()})`; }
+  catch (e) { return codeOf(e) === 'ENOENT' ? `${file} is missing (issue a token with sudo bin/dasks-tokens.ts)` : `${file} is not readable by this account (uid ${process.getuid!()})`; }
   return null;
 }
 
@@ -449,26 +450,32 @@ export function tokenStoreReport(c: StoreConfig = tokenStoreConfig()): string {
 
 /** The store's records, or why the whole store is invalid. */
 export function parseTokenStore(text: string): { records: TokenRecord[] } | { invalid: string } {
-  let j: any;
-  try { j = JSON.parse(text); } catch { return { invalid: 'not JSON' }; }
-  if (!j || typeof j !== 'object' || !Array.isArray(j.tokens)) return { invalid: 'no "tokens" list' };
-  const seen = new Set<string>();
+  let j: Fields;
+  try { j = fieldsOf(parseJson(text)); } catch { return { invalid: 'not JSON' }; }
+  if (!Array.isArray(j.tokens)) return { invalid: 'no "tokens" list' };
+  const records: TokenRecord[] = [], seen = new Set<string>();
   for (const [i, r] of j.tokens.entries()) {
-    const where = `record ${i}`;
-    if (!r || typeof r !== 'object') return { invalid: `${where} is not an object` };
-    for (const k of ['id', 'actors', 'labels', 'sha256', 'created', 'revoked', 'note']) if (!(k in r)) return { invalid: `${where} has no ${k}` };
-    if (typeof r.id !== 'string' || !TOKEN_ID_RE.test(r.id)) return { invalid: `${where} has a bad id` };
+    const problem = recordProblem(r, `record ${i}`);
+    if (problem !== null || !isTokenRecord(r)) return { invalid: problem ?? `record ${i} is not a token record` };
     if (seen.has(r.id)) return { invalid: `id ${r.id} repeats` };
-    seen.add(r.id);
-    if (!Array.isArray(r.actors) || !r.actors.length || !r.actors.every(tokenActorOk)) return { invalid: `${r.id} has empty or bad actors` };
-    if (typeof r.labels !== 'boolean') return { invalid: `${r.id} labels is not true/false` };
-    if (typeof r.sha256 !== 'string' || !SHA_RE.test(r.sha256)) return { invalid: `${r.id} sha256 is not 64 hex` };
-    if (!isoDate(r.created)) return { invalid: `${r.id} created is not an ISO date` };
-    if (r.revoked !== null && !isoDate(r.revoked)) return { invalid: `${r.id} revoked is not null or an ISO date` };
-    if (typeof r.note !== 'string') return { invalid: `${r.id} note is not text` };
-    if (r.machine !== undefined && (typeof r.machine !== 'string' || !MACHINE_RE.test(r.machine) || r.actors.join() !== `*@${r.machine}`)) return { invalid: `${r.id} machine must be a machine name with actors ["*@<machine>"]` };
+    seen.add(r.id); records.push(r);
   }
-  return { records: j.tokens as TokenRecord[] };
+  return { records };
+}
+const isTokenRecord = (r: unknown): r is TokenRecord => recordProblem(r, 'record') === null;
+/** The first thing wrong with one stored record; null for a good one. */
+function recordProblem(r: unknown, where: string): string | null {
+  if (!isFields(r)) return `${where} is not an object`;
+  for (const k of ['id', 'actors', 'labels', 'sha256', 'created', 'revoked', 'note']) if (!(k in r)) return `${where} has no ${k}`;
+  if (typeof r.id !== 'string' || !TOKEN_ID_RE.test(r.id)) return `${where} has a bad id`;
+  if (!Array.isArray(r.actors) || !r.actors.length || !r.actors.every(tokenActorOk)) return `${r.id} has empty or bad actors`;
+  if (typeof r.labels !== 'boolean') return `${r.id} labels is not true/false`;
+  if (typeof r.sha256 !== 'string' || !SHA_RE.test(r.sha256)) return `${r.id} sha256 is not 64 hex`;
+  if (!isoDate(r.created)) return `${r.id} created is not an ISO date`;
+  if (r.revoked !== null && !isoDate(r.revoked)) return `${r.id} revoked is not null or an ISO date`;
+  if (typeof r.note !== 'string') return `${r.id} note is not text`;
+  if (r.machine !== undefined && (typeof r.machine !== 'string' || !MACHINE_RE.test(r.machine) || r.actors.join() !== `*@${r.machine}`)) return `${r.id} machine must be a machine name with actors ["*@<machine>"]`;
+  return null;
 }
 
 /** May this token act as `name`? Exact names in `actors`; with labels also `<actor>-<label>` or the label before the @
@@ -516,7 +523,7 @@ export class TokenStore {
     let fd: number;
     // O_NOFOLLOW: no link at the end; O_NONBLOCK: a FIFO or device must not block the server's event loop.
     try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
-    catch (e: any) { return this.unavailable(`open:${e.code}`, `auth: token store unavailable: ${file}: ${e.code || 'unreadable'}`, 'missing or unreadable'); }
+    catch (e) { return this.unavailable(`open:${codeOf(e)}`, `auth: token store unavailable: ${file}: ${codeOf(e) || 'unreadable'}`, 'missing or unreadable'); }
     try {
       const st = fs.fstatSync(fd);
       if (!st.isFile()) return this.unavailable('notfile', `auth: token store unavailable: ${file} is not a regular file`, 'not a file');
@@ -524,13 +531,13 @@ export class TokenStore {
         return this.unavailable('notprivate', `auth: token store refused: ${file} must belong to this account with mode 600`, 'not private');
       if (owners) {
         let now: fs.Stats;
-        try { now = fs.lstatSync(file); } catch (e: any) { return this.unavailable(`open:${e.code}`, `auth: token store unavailable: ${file}: ${e.code || 'unreadable'}`, 'missing'); }
+        try { now = fs.lstatSync(file); } catch (e) { return this.unavailable(`open:${codeOf(e)}`, `auth: token store unavailable: ${file}: ${codeOf(e) || 'unreadable'}`, 'missing'); }
         if (now.ino !== st.ino || now.dev !== st.dev) return this.unavailable('swapped', `auth: token store unavailable: ${file} changed while it was read`, 'changed while read');
       }
       const key = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.mode}:${st.uid}:${st.gid}`;
       if (key !== this.key) {
         let text: string;
-        try { text = fs.readFileSync(fd, 'utf8'); } catch (e: any) { return this.unavailable(`read:${e.code}`, `auth: token store unavailable: ${file}: ${e.code || 'unreadable'}`, 'unreadable'); }
+        try { text = fs.readFileSync(fd, 'utf8'); } catch (e) { return this.unavailable(`read:${codeOf(e)}`, `auth: token store unavailable: ${file}: ${codeOf(e) || 'unreadable'}`, 'unreadable'); }
         this.key = key;
         this.noted = '';
         const parsed = parseTokenStore(text);

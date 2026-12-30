@@ -1,15 +1,14 @@
 // Handoffs (src/lib/card-handoff.ts): work_summary against its evidence, handoff_delta since the last agent, both through
-// the library, HTTP, MCP and the two CLIs; and the card panel's activity folding and handoff sections (app.js in a vm).
+// the library, HTTP, MCP and the two CLIs; and the card panel's activity folding and handoff sections (the board page modules).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { appSource } from './app-source.ts';
+import { loadUi, pageGlobals } from './app-source.ts';
 import { task, tempRepo } from './helpers.ts';
 import { loadKey } from '../src/lib/auth.ts';
 import { type Activity, decisionLines, MAX_ACTIVITY, readActivity } from '../src/lib/collab.ts';
@@ -476,32 +475,19 @@ test('live, team: people and agents by name, approvals from the team ledger, han
 });
 
 // ---------- feature 3: the card panel ----------
-function loadApp(lang: 'ko' | 'en' = 'en') {
-  const NOW = Date.parse(at('12:00:00'));
-  const el = (): any => new Proxy({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, {
-    get(t: any, k) { if (k in t) return t[k]; if (k === 'querySelectorAll') return () => []; if (k === 'querySelector' || k === 'closest') return () => null; return typeof k === 'string' && /^(add|remove|set|get|focus|blur|scroll|contains|matches|append)/.test(k) ? () => null : undefined; },
-    set(t, k, v) { t[k] = v; return true; },
-  });
+async function loadApp(lang: 'ko' | 'en' = 'en') {
   const toggles: ((e: unknown) => void)[] = [];
-  const document = { documentElement: el(), body: el(), hidden: false, activeElement: null, querySelector: () => el(), querySelectorAll: () => [], addEventListener(k: string, f: (e: unknown) => void) { if (k === 'toggle') toggles.push(f); }, removeEventListener() {} };
-  const ctx: any = {
-    document, window: { innerWidth: 1440, scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
-    location: { pathname: '/', search: `?lang=${lang}`, hash: '', href: 'http://x/' }, history: { ['replace' + 'State']() {} }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    CSS: { escape: (s: string) => s }, URLSearchParams, URL, console, HTMLDetailsElement: class {}, fetch: () => new Promise(() => {}), EventSource: class { addEventListener() {} },
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, requestAnimationFrame: () => 0, getComputedStyle: () => ({ transitionDuration: '0s', transitionDelay: '0s' }),
-    Date: Object.assign(function (...a: any[]) { return a.length ? new (Date as any)(...a) : new Date(NOW); }, { now: () => NOW, parse: Date.parse, UTC: Date.UTC }),
-  };
-  ctx.globalThis = ctx; vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8'), ctx);
-  vm.runInContext(`${appSource}\n;globalThis.__x = { S, foldActs, actsHtml, actSignal, quickPanel, taskPanel, fillActivity, HANDOFFS, ACTS, QV_ACTS };`, ctx);
-  const app = ctx.__x;
+  const net = { fetch: (_url: string): Promise<any> => new Promise(() => {}) }; // a test swaps this to answer the page's reads
+  const page = pageGlobals(`/?lang=${lang}`, { fetch: (u: string) => net.fetch(u) }, Date.parse(at('12:00:00')));
+  page.document.addEventListener = (k: string, f: (e: unknown) => void) => { if (k === 'toggle') toggles.push(f); };
+  const app = await loadUi(page);
   app.S.data = { team_mode: true, owners: ['alex'], members: ['alex', 'mina'], projects: [], goals: [{ id: 'atlas', title: 'Atlas', milestones: [] }], tasks: [] };
-  return { ...app, ctx, DICT: vm.runInContext('DICT', ctx), toggle: (key: string, open: boolean) => toggles.forEach((f) => f({ target: { open, dataset: { fold: key } } })) };
+  return { app, page, net, toggle: (key: string, open: boolean) => toggles.forEach((f) => f({ target: { open, dataset: { fold: key } } })) };
 }
 const text = (h: string) => h.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 
-test('activity folding: a run of routine agent steps becomes one group and loses nothing', () => {
-  const app = loadApp();
+test('activity folding: a run of routine agent steps becomes one group and loses nothing', async () => {
+  const { app, toggle } = await loadApp();
   const steps = [
     row('10:04:00', 'codex--mina', 'now', { note: 'wiring <b>UI</b>' }), row('10:03:00', 'claude--alex', 'edit', { note: 'priority' }), row('10:02:00', 'claude--alex', 'rename', { note: 'old title' }),
     row('10:01:00', 'claude--alex', 'note', { note: 'parser done, 0 failed' }), row('10:00:00', 'claude--alex', 'claim', { from: 'todo', to: 'doing' }),
@@ -519,12 +505,12 @@ test('activity folding: a run of routine agent steps becomes one group and loses
   assert.ok(!app.actsHtml(steps.slice(0, 1)).includes('<details'));
   assert.match(text(app.actsHtml([1, 2, 3].map((n) => row(`10:0${n}:00`, 'runner@mac', 'note', { note: `polled ${n} times` })))), /Same news 3 times/);
   // an opened fold stays open when a newer step joins it
-  app.toggle(/data-fold="([^"]+)"/.exec(html)![1], true);
+  toggle(/data-fold="([^"]+)"/.exec(html)![1], true);
   assert.match(app.actsHtml([row('10:05:00', 'codex--mina', 'now', { note: 'more' }), ...steps]), /<details data-fold="[^"]+" open>/);
 });
 
-test('activity folding: people, questions, answers, decisions, blockers and failures always keep their own line', () => {
-  const app = loadApp();
+test('activity folding: people, questions, answers, decisions, blockers and failures always keep their own line', async () => {
+  const { app } = await loadApp();
   const keep: [string, Activity][] = [
     ['human', row('10:00:00', 'mina', 'note', { note: 'use v2' })], ['human', row('10:00:00', 'alex', 'edit', { note: 'priority' })], ['human', row('10:00:00', 'user', 'claim')],
     ['decision', row('10:00:00', 'mina', 'note', { note: 'approved from Today' })], ['decision', row('10:00:00', 'claude--alex', 'note', { note: '결정: JWT로 간다' })],
@@ -549,12 +535,12 @@ test('activity folding: people, questions, answers, decisions, blockers and fail
   assert.equal(app.actSignal(row('10:00:00', 'user', 'note', { note: 'x' })), 'human'); assert.equal(app.actSignal(row('10:00:00', 'claude-code@laptop', 'note', { note: 'x' })), '');
 });
 
-test('card panel: summary, evidence rows and the delta, in the quick and the full view, in both languages', () => {
+test('card panel: summary, evidence rows and the delta, in the quick and the full view, in both languages', async () => {
   const w = FULL(), anchor = anchorOf(w);
   const now: World = { ...w, task: { ...w.task, touches_sha: B, status: 'todo', depends_on: 'atlas.t-dep', version: '3' }, log: [...w.log, row('10:30:00', 'mina', 'note', { note: 'use <v2>' })], decisions: { state: 'unverified', entries: [] } };
   const handoff = (v: World, a: SummaryAnchor | null) => ({ work_summary: summary(v, a), handoff_delta: delta(v, { anchor: a, card: () => ({ closed: false, cancelled: false }), ask: { id: 'k1', wants: 'JWT or sessions', asked_by: 'claude--alex' } }) });
   for (const [lang, want] of [['en', { stale: 'Out of date', at: 'The card is now at bbbbbbbbbb', un: 'Unverified', ver: 'covers v2, card at v3', q: 'Open questions', none: 'No handoff summary yet.', unknown: 'covers unknown, card at v0' }], ['ko', { stale: '오래됨', at: '지금 카드는 bbbbbbbbbb예요', un: '검증 안 됨', ver: 'v2 기준, 지금 카드 v3', q: '답을 기다리는 질문', none: '아직 인계 요약이 없어요.', unknown: '모름 기준, 지금 카드 v0' }]] as const) {
-    const app = loadApp(lang);
+    const { app } = await loadApp(lang);
     app.S.data.tasks = [task({ id: 'atlas.t-dep', title: 'The dependency', status: 'doing' })];
     assert.match(app.quickPanel(now.task), /summary-text">Parser done\./, 'before the read is in, the summary shows as it did');
     app.HANDOFFS.set('atlas.t-auth', handoff(now, anchor));
@@ -574,8 +560,8 @@ test('card panel: summary, evidence rows and the delta, in the quick and the ful
   }
 });
 
-test('card panel: every handoff string exists in both languages, for every code the server sends', () => {
-  const { DICT } = loadApp();
+test('card panel: every handoff string exists in both languages, for every code the server sends', async () => {
+  const { app: { DICT } } = await loadApp();
   assert.deepEqual(Object.keys(DICT.en).sort(), Object.keys(DICT.ko).sort());
   const src = ['work-summary', 'handoff-delta', 'handoff-next'].map((f) => fs.readFileSync(path.join(ROOT, `src/lib/${f}.ts`), 'utf8')).join('\n');
   const need = [
@@ -764,13 +750,13 @@ test('live, team: two asks answered alike at one revision are two decisions; the
 });
 
 test('card panel: quick to full view before the first read is in still fills the handoff; an old read never draws', async () => {
-  const app = loadApp(), w = FULL(), id = w.task.id;
+  const { app, page, net } = await loadApp(), w = FULL(), id = w.task.id;
   const reply = (text: string) => ({ ...w.task, activity: [], alarms: [], work_summary: { ...summary(w, null), text }, handoff_delta: delta(w) });
   const gates: ((x: unknown) => void)[] = [];
-  app.ctx.fetch = () => new Promise((res) => gates.push((x) => res({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => x })));
+  net.fetch = () => new Promise((res) => gates.push((x) => res({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => x })));
   const area = () => { let html = ''; return { isConnected: true, writes: 0, get innerHTML() { return html; }, set innerHTML(v: string) { html = v; this.writes++; }, querySelector: (q: string) => (q.includes('delta') && html.includes('data-qv="delta"') ? {} : null) }; };
   let acts = area(), ho = area();
-  app.ctx.document.querySelector = (q: string) => (q.includes('data-activity') ? acts : q.includes('data-handoff') ? ho : null);
+  page.document.querySelector = (q: string) => (q.includes('data-activity') ? acts : q.includes('data-handoff') ? ho : null);
   const first = app.fillActivity(id, 3), quick = acts;
   quick.isConnected = false; acts = area(); ho = area(); // "Open card" drew the panel anew
   const second = app.fillActivity(id, 0);
@@ -783,8 +769,8 @@ test('card panel: quick to full view before the first read is in still fills the
   ho = area(); const empty = app.fillActivity(id, 0); gates[3](reply('new')); await empty; assert.match(ho.innerHTML, /data-qv="delta"/);
 });
 
-test('activity folding: a failure in any wording keeps its line; good news that names one does not', () => {
-  const app = loadApp(), note = (n: string) => row('10:00:00', 'runner@mac', 'note', { note: n }), step = note('coding');
+test('activity folding: a failure in any wording keeps its line; good news that names one does not', async () => {
+  const { app } = await loadApp(), note = (n: string) => row('10:00:00', 'runner@mac', 'note', { note: n }), step = note('coding');
   for (const n of ['2 errors', '10 errors', 'Build error', 'CI timeout', 'request timed out', '컴파일 오류', '빌드 에러', '테스트 시간 초과', '작업 중단', 'reverted the merge', 'permission denied', 'connection refused', 'uncaught exception', 'job aborted', '0 failed, 2 errors', 'no errors in lint, build failed', 'v2.0 failed', '오류 없음, 배포 실패', '오류 없애는 중']) {
     assert.equal(app.actSignal(note(n)), 'failure', n);
     assert.deepEqual([...app.foldActs([step, note(n), step])].map((g: any) => g.items.length), [1, 1, 1], n);
@@ -1007,8 +993,8 @@ test('the PR a record was made on stays on the board: clients cannot set it, and
   } finally { c.cleanup(); }
 });
 
-test('activity folding: HUMAN-STEP notes in English and Korean stay visible as human requests', () => {
-  const app = loadApp('en'), step = row('10:00:00', 'runner@mac', 'now', { note: 'building' });
+test('activity folding: HUMAN-STEP notes in English and Korean stay visible as human requests', async () => {
+  const { app } = await loadApp('en'), step = row('10:00:00', 'runner@mac', 'now', { note: 'building' });
   for (const note of [
     'HUMAN-STEP: Sign release binary -- requires Touch ID on local Mac',
     'HUMAN-STEP: 실기기에서 생체 인증 확인 -- 시뮬레이터 불가',
@@ -1019,7 +1005,7 @@ test('activity folding: HUMAN-STEP notes in English and Korean stay visible as h
   }
 });
 
-test('handoff_delta: real answer activity rows keep decision id, choice, verified even with long comments (>200 chars)', () => {
+test('handoff_delta: real answer activity rows keep decision id, choice, verified even with long comments (>200 chars)', async () => {
   const longComment = 'x'.repeat(260);
   const note1 = `user answer: A — opt (${longComment}) · d1-aaaaaaaaaaaa`.slice(0, 200);
   const note2 = `user answer: A — opt (${longComment}) · d2-bbbbbbbbbbbb`.slice(0, 200);
@@ -1041,7 +1027,7 @@ test('handoff_delta: real answer activity rows keep decision id, choice, verifie
     ['decision', 'answer', 'ask:k1', 'A', true],
     ['decision', 'answer', 'ask:k2', 'A', true],
   ]);
-  const app = loadApp('en'); app.HANDOFFS.set(w.task.id, { work_summary: summary(w, null), handoff_delta: d });
+  const { app } = await loadApp('en'); app.HANDOFFS.set(w.task.id, { work_summary: summary(w, null), handoff_delta: d });
   const html = app.quickPanel(w.task);
   assert.match(html, /<code>ask:k1<\/code>/); assert.match(html, /<code>ask:k2<\/code>/);
 });
@@ -1057,20 +1043,20 @@ test('handoff_delta: an alive beat never hides what a person did in the second o
   assert.deepEqual(told({ decisions: VERIFIED(no) }, '3'), ['activity', null, ['reject']], 'no review: the beat came after the agent\'s write');
 });
 
-test('handoff_delta: failed CI checks are blockers by name, in the panel in both languages', () => {
+test('handoff_delta: failed CI checks are blockers by name, in the panel in both languages', async () => {
   const red: EvidenceFacts = { ...evidence(A, '09:50:00'), checks: [{ name: 'unit', status: 'pass' }, { name: 'lint', status: 'fail', detail: '2 errors' }, { name: 'e2e', status: 'fail' }] };
   const w = world({ task: card({ status: 'review' }), evidence: red, reviewRuns: [review(1, A, '09:51:00')] }), d = delta(w);
   assert.equal(d.next_responsible.code, 'fix_checks');
   assert.deepEqual(d.blockers, [{ kind: 'evidence_failed', name: 'lint', note: '2 errors', detail: 'CI check "lint" failed: 2 errors' }, { kind: 'evidence_failed', name: 'e2e', detail: 'CI check "e2e" failed' }]);
   assert.deepEqual(delta({ ...w, task: { ...w.task, status: 'done' } }).blockers, []);
   for (const [lang, want] of [['en', 'CI check lint failed 2 errors'], ['ko', 'CI 검사 lint 실패 2 errors']] as const) {
-    const app = loadApp(lang); app.HANDOFFS.set(w.task.id, { work_summary: summary(w, null), handoff_delta: d });
+    const { app } = await loadApp(lang); app.HANDOFFS.set(w.task.id, { work_summary: summary(w, null), handoff_delta: d });
     assert.ok(text(app.quickPanel(w.task)).includes(want), lang);
   }
 });
 
-test('activity folding: a red CI, a non-zero exit and a crash keep their line; a zero exit does not', () => {
-  const app = loadApp(), note = (n: string) => row('10:00:00', 'runner@mac', 'note', { note: n }), step = note('coding');
+test('activity folding: a red CI, a non-zero exit and a crash keep their line; a zero exit does not', async () => {
+  const { app } = await loadApp(), note = (n: string) => row('10:00:00', 'runner@mac', 'note', { note: n }), step = note('coding');
   for (const n of ['CI red', 'Process exited with code 1', 'npm ERR! code ELIFECYCLE', '빌드 종료 코드 1', 'CI is red', 'build red', 'checks are red', 'tests: red', 'red CI', 'red build', 'exit code 137', 'exit code: 2', 'exit status 10', 'exited with code -1', '종료 코드: 10', '종료코드 2',
     'fatal: not a git repository', 'unhandled rejection', 'Traceback (most recent call last)', 'segfault', 'OOM', 'killed', 'errno 13', 'AssertionError: x', 'SyntaxError', 'TypeError: x', 'ReferenceError', 'ENOENT', 'ECONNREFUSED', 'ETIMEDOUT', '앱 크래시', '예외 발생', '화면 깨짐', 'exit code 0, 2 errors', 'lint exited with code 0, unit exited with code 1']) {
     assert.equal(app.actSignal(note(n)), 'failure', n); assert.equal(app.foldActs([step, note(n), step]).length, 3, n);
@@ -1091,7 +1077,7 @@ test('live, alone: two asks answered alike are told apart in dask status, dasks 
     for (const [name, out] of [['dask', await s.dask(ASKS)], ['dasks', await s.show(ASKS)]]) {
       for (const re of [/decided A \(ask:k1\)/, /decided A \(ask:k2\)/, /decision:? .*A \(ask:k2\) by user/, /CI check "lint" failed: 2 errors/]) assert.match(out, re, name);
     }
-    const app = loadApp(); app.HANDOFFS.set(ASKS, x);
+    const { app } = await loadApp(); app.HANDOFFS.set(ASKS, x);
     const html = app.quickPanel(x);
     for (const id of ['ask:k1', 'ask:k2']) assert.match(html, new RegExp(`data-sig="decision">.*<code>${id}</code>`));
     assert.match(html, /data-cov="decision".*<code>ask:k2<\/code>/);

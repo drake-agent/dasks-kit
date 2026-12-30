@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { HttpError, isoLocal, withRepoLock } from './write-commit.ts';
 import { TASK_ID_RE, isTaskId } from './schema.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf } from './unknown.ts';
 
 // Card spec store: each card's spec as versioned text next to its task file, which stays lean (8 KB cap).
 //   data/specs/<goal>/<slug>.md                 current text (copy of the latest version)
@@ -47,9 +48,9 @@ export function currentSpecVersion(root: string, id: string): number {
   let names: string[] = [];
   let dir: string;
   try { dir = path.join(root, specPaths(id).versions); } catch { return 0; }   // a bad id has no spec
-  try { names = boardFiles.readdirSync(dir); } catch (e: any) {
-    if (e?.code === 'ENOENT') return 0;
-    throw new HttpError(503, `the spec versions folder of ${id} cannot be read (${e?.code ?? 'error'}): whether it has a spec is unknown`, { retry_after: 5 });
+  try { names = boardFiles.readdirSync(dir); } catch (e) {
+    if (codeOf(e) === 'ENOENT') return 0;
+    throw new HttpError(503, `the spec versions folder of ${id} cannot be read (${codeOf(e) ?? 'error'}): whether it has a spec is unknown`, { retry_after: 5 });
   }
   return names.reduce((n, f) => { const m = /^([1-9]\d{0,8})\.json$/.exec(f); return m ? Math.max(n, Number(m[1])) : n; }, 0);
 }
@@ -75,8 +76,8 @@ export function readSpecUnlocked(root: string, id: string, version?: number): Sp
   try {
     const rec = JSON.parse(boardFiles.readFileSync(path.join(root, p.meta(n)), 'utf8')) as VersionRecord;
     return view(boardFiles.readFileSync(path.join(root, p.text(n)), 'utf8'), rec);
-  } catch (e: any) {
-    if (e.code === 'ENOENT') throw new HttpError(404, `${id} has no spec version ${n}`, { current_spec_version: cur });
+  } catch (e) {
+    if (codeOf(e) === 'ENOENT') throw new HttpError(404, `${id} has no spec version ${n}`, { current_spec_version: cur });
     throw e;
   }
 }

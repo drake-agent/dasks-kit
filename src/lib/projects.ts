@@ -7,10 +7,11 @@
 // Every read/write goes through boardFiles + commitFiles under withRepoLock so both git and sqlite stores stay consistent.
 import YAML from 'yaml';
 import { GOAL_ID_RE, type Goal, isClosedStatus, NORTHSTAR_ID, type ProjectLifecycle } from './schema.ts';
-import { loadBoard, loadGoals } from './load.ts';
+import { goalFrom, loadBoard, loadGoals } from './load.ts';
 import { cleanTitle, commitFiles, HttpError, isoLocal, safeAbs, updateTask, withRepoLock } from './write.ts';
 import { isOwner, parseAgentActor, type TeamConfig } from './team.ts';
 import * as boardFiles from './board-files.ts';
+import { isFields } from './unknown.ts';
 
 const REPO_URL_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/;
 const SLACK_CH_RE = /^(?:[CG][A-Z0-9]{8,}|#[a-z0-9][a-z0-9_-]{0,79})$/;
@@ -207,11 +208,9 @@ export function approveProject(
     const abs = safeAbs(root, rel);
     if (!boardFiles.existsSync(abs)) throw new HttpError(404, `no project "${id}"`);
     const raw = boardFiles.readFileSync(abs, 'utf8');
-    const doc = YAML.parse(raw) as Record<string, any>;
-    if (!doc || typeof doc !== 'object') throw new HttpError(409, `${rel} is unreadable`);
-    const curLife = projectLifecycleOf(doc as Goal, team);
-    const curVer = projectVersionOf(doc as Goal);
-    const curSummary = summarizeProject(doc as Goal, team);
+    const doc: unknown = YAML.parse(raw);
+    if (!isFields(doc)) throw new HttpError(409, `${rel} is unreadable`);
+    const curSummary = summarizeProject(goalFrom(doc, rel), team), { lifecycle: curLife, version: curVer } = curSummary;
     if (curLife === 'official' && opts.approvalId && doc.approval_id === opts.approvalId) {
       return readProject(root, id, team)!;
     }
@@ -236,7 +235,7 @@ export function approveProject(
       commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${ownerHandle}: project ${id} approved`, { [rel]: raw });
     };
     if (opts.withPreparedApproval) {
-      opts.withPreparedApproval(summarizeProject(doc as Goal, team), doCommit);
+      opts.withPreparedApproval(summarizeProject(goalFrom(doc, rel), team), doCommit);
     } else {
       doCommit(opts.approvalId);
     }
@@ -265,13 +264,13 @@ export function archiveProject(
     const abs = safeAbs(root, rel);
     if (!boardFiles.existsSync(abs)) throw new HttpError(404, `no project "${id}"`);
     const raw = boardFiles.readFileSync(abs, 'utf8');
-    const doc = YAML.parse(raw) as Record<string, any>;
-    if (!doc || typeof doc !== 'object') throw new HttpError(409, `${rel} is unreadable`);
+    const doc: unknown = YAML.parse(raw);
+    if (!isFields(doc)) throw new HttpError(409, `${rel} is unreadable`);
     const proposer = String(doc.proposed_by || doc.owner || '');
     if (!isOwner(callerHandle, team) && callerHandle !== proposer) {
       throw new HttpError(403, 'only an Owner of Dasks or the project proposer may archive this project');
     }
-    const curVer = projectVersionOf(doc as Goal);
+    const curVer = projectVersionOf(goalFrom(doc, rel));
     if (opts.expectedVersion !== undefined && opts.expectedVersion !== curVer) {
       throw new HttpError(409, `project "${id}" version conflict: at ${curVer}, expected ${opts.expectedVersion}`, { current_version: curVer });
     }
@@ -283,7 +282,7 @@ export function archiveProject(
       commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${callerHandle}: project ${id} archived`, { [rel]: raw });
     };
     if (opts.withPreparedArchive) {
-      opts.withPreparedArchive(summarizeProject(doc as Goal, team), doCommit);
+      opts.withPreparedArchive(summarizeProject(goalFrom(doc, rel), team), doCommit);
     } else {
       doCommit();
     }

@@ -1,9 +1,8 @@
-import { appSource } from './app-source.ts';
+import { DICT, loadUi, pageGlobals } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { task, tempRepo } from './helpers.ts';
 import { serve } from './state-support.ts';
@@ -159,25 +158,19 @@ test('stuck: 22-level chains, closed edges stop traversal, reversed input has th
 });
 
 test('UI: badges name the reason and age, escape dependency ids, and render nothing without a stuck report', async () => {
-  const dictSource = fs.readFileSync(path.resolve('public/i18n.js'), 'utf8');
-  const dict = vm.runInNewContext(dictSource + '\nDICT');
   for (const reason of (await import('../src/lib/stuck.ts')).STUCK_REASONS) {
-    assert.ok(dict.ko[`stuck.${reason}`]);
-    assert.ok(dict.en[`stuck.${reason}`]);
+    assert.ok(DICT.ko[`stuck.${reason}`]);
+    assert.ok(DICT.en[`stuck.${reason}`]);
   }
-  const app = appSource;
-  const esc = app.split('\n').find((l) => l.startsWith('const esc = '));
-  assert.ok(esc);
-  const badge = app.slice(app.indexOf('function stuckBadge('), app.indexOf('function taskRow('));
-  const S: { data: { stuck?: unknown } } = { data: { stuck: { items: [{ id: 'beta.t-x', reason: 'dep-open', root_blocker: '<img src=x onerror=alert(1)>', age_hours: 25.9 }] } } };
-  // the age reads in the board's own units (ago(): 시간 / 일), like every other age on the board
-  const ago = app.slice(app.indexOf('function ago('), app.indexOf('const agoText'));
-  const t = (key: string, v?: { n?: number }) => (v && v.n !== undefined ? `${key}:${v.n}` : key);
-  // the blocking card by title when the board knows it; an unknown id is shown (escaped) as it is
-  const render = vm.runInNewContext(`${esc}\n${ago}\n${badge}\nstuckBadge`, { S, t, Date, D: { task: () => undefined }, tt: (x: { title: string }) => x.title });
+  const app = await loadUi(pageGlobals('/'));
+  const S = app.S;
+  S.data = { tasks: [], stuck: { items: [{ id: 'beta.t-x', reason: 'dep-open', root_blocker: '<img src=x onerror=alert(1)>', age_hours: 25.9 }] } };
+  // the blocking card by title when the board knows it; an unknown id is shown (escaped) as it is; the age reads in the
+  // board's own units (ago()), like every other age on the board
+  const render = (x: { id: string; updated?: string }) => app.stuckBadge(x) as string;
   const html = render({ id: 'beta.t-x' });
   assert.match(html, /data-reason="dep-open"/);
-  assert.match(html, /stuck.dep-open · unit\.h:26/);
+  assert.match(html, /Dependency open · 26h/);
   assert.match(html, /&lt;img/);
   assert.doesNotMatch(html, /<img/);
   assert.equal(render({ id: 'beta.t-hlthy' }), '');

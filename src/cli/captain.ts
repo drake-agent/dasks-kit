@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { BoardError, client, machineName } from '../../mcp/board-client.mjs';
 import { dasksHome } from '../lib/connection.mjs';
+import { messageOf } from '../lib/unknown.ts';
 
 const KIT = path.resolve(import.meta.dirname, '../..');
 const BUILTIN: Record<string, string[]> = { claude: ['claude', '{prompt}'], codex: ['codex', '{prompt}'] };
@@ -77,7 +78,7 @@ async function main() {
   type Lease = { lease_id: string; expires_at: string };
   let lease: Lease;
   try { lease = await board.lease({ ttl_sec: info.lease_sec }) as Lease; }
-  catch (e: any) {
+  catch (e) {
     if (e instanceof BoardError && e.status === 409) { console.error(`dasks-captain: the captain lease is held by ${e.data?.holder} until ${e.data?.expires_at}; not started`); process.exit(3); }
     throw e;
   }
@@ -98,15 +99,15 @@ async function main() {
       : 'The captain\'s watch is looking at the board again.';
     posting = true;
     try { await board.chatReply(text, lease.lease_id); alerted = say === 'stopped'; }
-    catch (e: any) { console.error(`dasks-captain: could not post the watch note (${e.message}); trying again`); }
+    catch (e) { console.error(`dasks-captain: could not post the watch note (${messageOf(e)}); trying again`); }
     finally { posting = false; }
   };
   const renew = setInterval(async () => {
     try { lease = await board.lease({ ttl_sec: info.lease_sec, lease_id: lease.lease_id }) as Lease; await sayWatchGap(); }
-    catch (e: any) {
-      if (!(e instanceof BoardError && e.status === 409)) { console.error(`dasks-captain: lease renewal failed (${e.message}); trying again`); return; }
+    catch (e) {
+      if (!(e instanceof BoardError && e.status === 409)) { console.error(`dasks-captain: lease renewal failed (${messageOf(e)}); trying again`); return; }
       lost = true; clearInterval(renew);
-      console.error(`dasks-captain: the lease is gone (${e.data?.error ?? e.message}); stopping the harness`);
+      console.error(`dasks-captain: the lease is gone (${e.data?.error ?? messageOf(e)}); stopping the harness`);
       child.kill('SIGTERM');
     }
   }, Math.max(5, Math.floor(info.lease_sec / 3)) * 1000);
@@ -114,7 +115,7 @@ async function main() {
   process.on('SIGINT', () => { /* the terminal sends it to the harness too; wait for it to exit */ });
   const code: number = await new Promise((r) => child.on('exit', (c, s) => r(c ?? (s ? 128 : 1))));
   clearInterval(renew);
-  if (!lost) { try { await board.releaseLease(lease.lease_id); console.error('dasks-captain: lease released'); } catch (e: any) { console.error(`dasks-captain: lease not released (${e.message}); it runs out at ${lease.expires_at}`); } }
+  if (!lost) { try { await board.releaseLease(lease.lease_id); console.error('dasks-captain: lease released'); } catch (e) { console.error(`dasks-captain: lease not released (${messageOf(e)}); it runs out at ${lease.expires_at}`); } }
   process.exit(lost ? 3 : code);
 }
 

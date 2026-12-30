@@ -1,5 +1,4 @@
 // Dasks schema constants and types.
-import type { Profile } from './profile.ts';
 
 /** The projects of this board (config.json `projects`, set by loadConfig): each must have its goal file. Other goals are
  *  data-driven: every data/goals/<id>.yaml whose id matches GOAL_ID_RE and whose parent is the north star is a goal too.
@@ -229,7 +228,8 @@ export interface Milestone {
   title: string;
   title_ko?: string;
   title_en?: string;
-  done_criteria: string[];
+  /** null: the file holds something that is no list (check() reports it). */
+  done_criteria: string[] | null;
   due: string;
   status: string;
 }
@@ -247,8 +247,9 @@ export interface Goal {
   owner: string;
   /** GitHub repo URL (https://github.com/owner/name), shown on the project page and in the CLI and MCP. */
   repo?: string;
-  /** Team mode project approval lifecycle: proposed (anyone) -> official (Owner of Dasks approved) -> archived. */
-  lifecycle?: ProjectLifecycle;
+  /** Team mode project approval lifecycle: proposed (anyone) -> official (Owner of Dasks approved) -> archived.
+   *  As read; projectLifecycleOf (lib/projects.ts) says what it means. */
+  lifecycle?: string;
   proposed_by?: string;
   proposed_at?: string;
   approved_by?: string;
@@ -260,7 +261,7 @@ export interface Goal {
   /** Monotonic integer version for optimistic concurrency on project lifecycle transitions. */
   version?: number;
   /** What the project can do today and what it lacks (lib/profile.ts). Raw as read; `dasks check` validates it. */
-  profile?: Profile;
+  profile?: unknown;
   /** The milestone this goal builds now (docs/versions.md); unset = no version mode. */
   version_target?: string;
   milestones: Milestone[];

@@ -1,20 +1,14 @@
-'use strict';
+// A project page (/p/<app>): the Now strip and the widgets its view config lists.
+import { PRIO_RANK, ST_ORDER, TURN_TOP, appTasks, byOpen, byPrio, byTurn, ctxOf, doingFor, isRunnerCard, isStale, isTurn, matches, msState, needsOf, pageTasks, runningOf, runningOrder, turnOf } from './app-cards.js';
+import { $, ago, claimChip, esc, pctBar, prioIcon, ring, safeUrl } from './app-html.js';
+import { LANG, stLabel, t, tt } from './app-lang.js';
+import { archiveNote, limited, missionList, moreBtn, turnList } from './app-rows.js';
+import { isNewSince, newMark } from './app-seen.js';
+import { D, PAGE, S, appName, projects, tagOf } from './app-state.js';
+import { cardLead, isLogLine, plainResult, resultLine } from './app-text.js';
 
-// ---------- Project pages (/p/<app>) ----------
-const ST_ORDER = { 'blocked-on-user': 0, review: 1, doing: 2, todo: 3, done: 4, cancelled: 5 };
-const appTasks = (app) => S.data.tasks.filter((x) => x.status !== 'cancelled' && x.goal === app);
-// Your turn per project (goal tiles, project pages): the same rule as everywhere else (isTurn), not every review card.
-const needsOf = (tasks) => turnOf(tasks);
-const runningOf = (tasks) => tasks.filter((x) => x.status === 'doing').sort((a, b) => (a.started_at || a.updated).localeCompare(b.started_at || b.updated));
-const matches = (x, words) => words.some((w) => `${x.id} ${x.title} ${x.title_ko || ''} ${x.title_en || ''}`.toLowerCase().includes(String(w).toLowerCase()));
-const byOpen = (a, b) => ST_ORDER[a.status] - ST_ORDER[b.status] || byPrio(a, b);
 /** A widget's or node's text in the current language: <k>_<lang>, else <k>. */
 const loc = (o, k) => (o && (o[`${k}_${LANG}`] || o[k])) || '';
-
-/** The projects, drawn as the same goal cards as Home (one goal card design everywhere: Home, Goals, Today's fold). */
-function projectStrip() {
-  return `<nav class="goal-grid pstrip-grid" aria-label="${esc(t('nav.projects'))}">${projects().map(goalCard).join('')}</nav>`;
-}
 function projectCard(app) {
   const g = D.goal(app); if (!g) return '';
   const tasks = appTasks(app);
@@ -66,7 +60,7 @@ function widgetSection(w, g, v, i) {
   return `<section class="pw pw-${esc(w.type)}${extra} ${w.span === 'half' ? 'half' : 'full'}" data-i="${i}">${title ? `<h2>${title}</h2>` : ''}${html}</section>`;
 }
 
-function viewProject() {
+export function viewProject() {
   projectChrome();
   const g = D.goal(PAGE);
   if (!g) return `<p class="empty">${esc(t('noproject', { p: PAGE }))} <a href="/">${esc(t('backtoboard'))}</a></p>`;
@@ -85,14 +79,13 @@ function viewProject() {
 }
 
 // ---------- project page: the Now strip and "new since you last looked" ----------
-// Drawn from board data only (no server writes). The last-seen time lives in this browser's localStorage, one key per
-// project page; without storage the marks still work for this tab (the time the page was last hidden).
+// Drawn from board data only (no server writes); app-seen.js keeps the last look.
 const dayOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const NOW_WHY = { blocked: 0, overdue: 1, today: 2 };
 const NOW_TONE = { blocked: 'danger', overdue: 'warning', today: 'info' };
 const NOW_TOP = 6;
 /** Open cards that wait on the user, or whose milestone is past due / due today (local day): [{x, why, due}]. */
-function nowItems(tasks, g, today = dayOf(new Date())) {
+export function nowItems(tasks, g, today = dayOf(new Date())) {
   const due = new Map((g.milestones || []).filter((m) => m.due && m.status !== 'done').map((m) => [m.id, m.due]));
   const out = [];
   for (const x of tasks) {
@@ -103,7 +96,7 @@ function nowItems(tasks, g, today = dayOf(new Date())) {
   }
   return out.sort((a, b) => NOW_WHY[a.why] - NOW_WHY[b.why] || a.due.localeCompare(b.due) || byPrio(a.x, b.x));
 }
-function nowStrip(tasks, g) {
+export function nowStrip(tasks, g) {
   const items = nowItems(tasks, g);
   const fresh = tasks.filter(isNewSince).length;
   const head = `<h2>${esc(t('now'))}${items.length ? ` <span class="hmeta">${items.length}</span>` : ''}${fresh ? ` <span class="hmeta now-fresh">${esc(t('new.count', { n: fresh }))}</span>` : ''}</h2>`;
@@ -113,32 +106,6 @@ function nowStrip(tasks, g) {
     <button type="button" class="ptitle pick" data-action="select" data-id="${esc(x.id)}">${esc(tt(x))}</button>${newMark(x)}
     <span class="nowmeta">${esc(due && why !== 'blocked' ? due.slice(5) : ago(x.updated))}</span></li>`).join('');
   return `<section class="pnow" aria-label="${esc(t('now'))}">${head}<ul class="nowlist">${rows}</ul>${moreBtn('now', items.length - NOW_TOP)}</section>`;
-}
-
-const SEEN_KEY = PAGE ? `dasks.seen.${PAGE}` : '';
-/** since: the viewer's last look at this page (ms; 0 = first visit, nothing is marked); opened: card id -> its
- *  `updated` (ms) when the viewer opened it, so a later write marks it again. */
-const SEEN = { since: (SEEN_KEY && Number(stored(SEEN_KEY))) || 0, hiddenAt: 0, opened: new Map() };
-// A first visit sets the baseline now, so the next visit has one even if this tab never fires pagehide.
-if (SEEN_KEY && !SEEN.since) store(SEEN_KEY, String(Date.now()));
-/** The card's status, PR or log moved after the viewer last looked (every progress write bumps `updated`). */
-const isNewSince = (x) => { const u = Date.parse(x.updated) || 0; return SEEN.since > 0 && u > SEEN.since && u > (SEEN.opened.get(x.id) ?? 0); };
-const newMark = (x) => (PAGE && isNewSince(x) ? `<span class="newmark" data-new="${esc(x.id)}" title="${esc(t('new.title', { t: ago(x.updated) }))}">${esc(t('new'))}</span>` : '');
-/** Opening a card counts as looking at it: its mark goes away now, not on the next redraw. */
-function seenCard(id) {
-  if (!PAGE || !id) return;
-  const x = S.data && D.task(id);
-  SEEN.opened.set(id, x ? Date.parse(x.updated) || 0 : Infinity);
-  for (const el of document.querySelectorAll(`.newmark[data-new="${CSS.escape(id)}"]`)) el.remove();
-}
-function leavePage() { if (!SEEN_KEY) return; SEEN.hiddenAt = Date.now(); store(SEEN_KEY, String(SEEN.hiddenAt)); }
-if (SEEN_KEY) {
-  window.addEventListener('pagehide', leavePage);
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { leavePage(); return; }
-    // Back on the page: what moved while it was hidden is the new "new".
-    if (SEEN.hiddenAt) { SEEN.since = SEEN.hiddenAt; SEEN.opened.clear(); render(); }
-  });
 }
 
 // Default headings for widgets that always appear (escaped HTML).
@@ -157,7 +124,6 @@ function rowTask(x, sub) {
 }
 const listOrEmpty = (items, emptyKey) => (items.length ? `<ul class="plist">${items.join('')}</ul>` : `<p class="empty">${esc(t(emptyKey))}</p>`);
 const more = (n) => (n > 0 ? `<p class="pmore">${esc(t('w.more', { n }))}</p>` : '');
-const msState = (m, r) => (r.pct >= 100 || m.status === 'done' ? 'done' : m.status === 'blocked' || r.late ? 'blocked' : m.status === 'active' ? 'active' : 'planned');
 const statusSub = (x) => `<b class="st-${esc(x.status)}">${esc(stLabel(x.status))}</b> · ${esc(ago(x.updated))}`;
 
 /** Last notes of a task (## Notes lines "- YYYY-MM-DD HH:MM actor: text"), newest first. */
@@ -185,7 +151,7 @@ function workCard(x, status) {
   return `<div class="ds-kanban-card${stale ? ' stale' : ''}" data-action="select" data-id="${esc(x.id)}" tabindex="0" role="button"><span class="kc-title">${x.status === 'done' ? '' : `${prioIcon(x.priority)} `}${esc(tt(x))}${newMark(x)}</span><span class="ds-kanban-meta">${claimChip(x)}${meta}</span></div>`;
 }
 
-const WORK = {
+export const WORK = {
   kanban(tasks, lim) {
     const weekAgo = Date.now() - 7 * 86400000;
     const cols = ['blocked-on-user', 'review', 'doing', 'todo', 'done'];
@@ -463,7 +429,7 @@ function depIdsOf(x) {
  *  layer = longest dep chain above it; len = open cards on the longest chain ending here (finished and unknown nodes
  *  count 0). An edge that closes a cycle is dropped (cut) so the rest still draws. chain = that longest chain, first
  *  card to do first, or [] when no open card waits on another open card. */
-function depGraph(tasks) {
+export function depGraph(tasks) {
   const nodes = new Map(); const edges = []; const cut = new Set();
   const add = (id) => { if (!nodes.has(id)) nodes.set(id, { id, task: D.task(id) || null, deps: [] }); return nodes.get(id); };
   for (const x of tasks.filter(isOpen)) {
@@ -495,7 +461,7 @@ const DG = { w: 184, h: 64, wPhone: 140, gap: 12, row: 12, layer: 34 };
 /** Positions: one band per layer, top = do first; a band wider than the box wraps into rows. Inside a band, cards on
  *  the chain come first, then by the mean column of what they wait on (fewer crossings), then priority. Rows start at
  *  the left edge, so the gaps between columns line up from top to bottom: edges that skip rows run down them. */
-function depLayout(g, avail) {
+export function depLayout(g, avail) {
   const phone = avail < 560;
   const cols = Math.max(1, Math.floor((avail + DG.gap) / ((phone ? DG.wPhone : DG.w) + DG.gap)));
   const w = phone ? Math.min(220, Math.floor((avail - DG.gap * (cols - 1)) / cols)) : DG.w;
@@ -517,7 +483,7 @@ function depLayout(g, avail) {
   const rows = [...new Set([...pos.values()].map((p) => p.y))];
   return { pos, rows, w, h: DG.h, width, height: Math.max(0, y - DG.layer) };
 }
-function depView(g, w) {
+export function depView(g, w) {
   if (!g.edges.length) return w.auto ? '' : `<p class="empty">${esc(t('deps.none'))}</p>`;
   // Box width = #main's content box minus the section's padding and border (at most 20px + 0.5px a side); a half-width
   // widget gets one of the two .pgrid columns (16px apart) above 760px, where the grid has two.
@@ -563,12 +529,3 @@ function depView(g, w) {
     <svg class="dg-edges" width="${L.width}" height="${L.height}" aria-hidden="true">${edges}</svg>${nodes}</div></div>
     <p class="legend-s dg-legend"><span><i class="crit"></i>${esc(t('deps.l.chain'))}</span><span><i class="finished"></i>${esc(t('deps.l.finished'))}</span><span><i class="missing"></i>${esc(t('deps.l.missing'))}</span>${notes.length ? `<span>${esc(notes.join(' · '))}</span>` : ''}</p>`;
 }
-
-// The countdown, "ago" labels and "stalled?" flags drift: refresh project pages, home and Today once a minute
-// (render() keeps a comment being typed on Today and never redraws a side panel with unsaved edits).
-setInterval(() => { if (S.data && !document.hidden && (PAGE || S.view === 'home' || S.view === 'today')) render(); }, 60_000);
-
-applyStatic();
-window.addEventListener('hashchange', route);
-refreshAuth();
-load().then(() => { route(); connect(); }).catch((e) => { $('#main').innerHTML = `<p class="empty">${esc(t('load.fail', { e: e.message }))}</p>`; });

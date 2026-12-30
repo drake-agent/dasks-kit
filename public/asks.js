@@ -2,7 +2,8 @@
 // the fixed shape from /user-ask.js. A tap picks one choice; Send posts exactly the snapshot on screen
 // (POST /api/asks/<card>/answer {ask, revision, scope, choice, comment?}). Every value goes in through textContent /
 // setAttribute, never as HTML. ?sample=1 shows one made-up decision, marked as an example, and never sends anything.
-import { askLines, FIXED_CHOICE } from '/user-ask.js';
+import { DICT } from './i18n.js';
+import { askLines, FIXED_CHOICE } from './user-ask.js';
 
 // Same language rule as the board: ?lang=, else the saved choice, else English.
 const LANG = (() => {
@@ -12,8 +13,8 @@ const LANG = (() => {
 })();
 /** UI copy for `key` in the current language ({name} filled from vars). */
 function tr(key, vars) {
-  const d = (typeof DICT === 'object' && (DICT[LANG] || DICT.en)) || {};
-  let s = d[key] ?? DICT?.en?.[key] ?? key;
+  const d = DICT[LANG];
+  let s = d[key] ?? DICT.en[key] ?? key;
   if (vars) s = s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] !== undefined ? String(vars[k]) : m));
   return s;
 }

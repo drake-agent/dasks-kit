@@ -1,7 +1,6 @@
 // Dasks UI copy, English and Korean. Every label, status name, button, empty state and date unit the UI shows comes
 // from here; both tables have the same keys. {name} is filled in by t(key, {name: …}).
-'use strict';
-const DICT = {
+export const DICT = {
   en: {
     'stuck.note': 'Stale means no recent card update. Live jobs are not checked.', 'stuck.dep-open': 'Dependency open',
     'stuck.dep-missing': 'Dependency missing', 'stuck.cycle': 'Dependency cycle', 'stuck.doing-stale': 'Doing stale',

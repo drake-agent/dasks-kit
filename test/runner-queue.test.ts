@@ -70,7 +70,7 @@ test('skipped: a run that ends "RESULT: skipped <why>" with no commits is its ow
 });
 
 test('skipped: the park key is the spec version; a write by anyone but a runner since the run started unparks', async () => {
-  assert.equal(parkKey({ metadata: { version: 2 } }), 'v2');
+  assert.equal(parkKey({ version: 2 }), 'v2');
   assert.equal(parkKey(null), 'v0', 'no spec');
   const park = { key: 'v2', why: 'the change is already on main', at: NOW.toISOString() };
   assert.equal(parkStatus(park, 'v2'), 'parked');

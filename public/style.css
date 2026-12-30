@@ -559,7 +559,7 @@ dialog.login .login-err { color: var(--ds-color-status-danger); }
 .task-row .meta:has(.stuck-badge) { flex: 0 1 55%; flex-wrap: wrap; justify-content: flex-end; }
 
 /* Dependency graph (deps widget on /p/<app>): layers top = do first; the longest open chain in the accent colour.
-   Nodes are buttons placed by app.js (px); edges are one SVG under them. Scrolls inside its box, never the page. */
+   Nodes are buttons placed by app-project.js (px); edges are one SVG under them. Scrolls inside its box, never the page. */
 .dg-chain { margin: 0 0 var(--ds-space-3); font-size: var(--ds-type-caption-size); color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
 .dg-chain b { color: var(--text); font-weight: var(--ds-weight-semibold); margin-right: 4px; }
 .dg-pick { padding: 0; border: 0; background: none; font: inherit; color: var(--accent); cursor: pointer; text-align: left; }
@@ -996,7 +996,7 @@ button.fold-btn[aria-expanded="true"] { background: var(--ds-color-bg-surface-su
   .tick-card, .tick-acts, .tick-more { min-height: 44px; }
   .tick-acts { justify-content: flex-end; border-top: 1px solid var(--line-subtle); }
 }
-/* Live window in the card panel (app.js liveHtml) */
+/* Live window in the card panel (app-panel.js liveHtml) */
 .lv h3 { display: flex; align-items: center; gap: var(--ds-space-2); }
 .lv-when { color: var(--faint); font-size: var(--ds-type-caption-size); font-weight: normal; }
 .lv .acts li { overflow-wrap: anywhere; }

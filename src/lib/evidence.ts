@@ -11,6 +11,7 @@ import { isHumanActor } from './team.ts';
 import { prLogFile } from './pr-links.ts';
 import { type PrStamp, prStamp } from './pr-records.ts';
 import * as boardFiles from './board-files.ts';
+import { isFields } from './unknown.ts';
 
 function looksLikeSecret(text: string): boolean {
   if (!text) return false;
@@ -89,10 +90,10 @@ function normChecks(raw: unknown): EvidenceCheck[] {
   if (raw.length > MAX_CHECKS) throw new HttpError(400, `at most ${MAX_CHECKS} checks per evidence bundle`);
   const out: EvidenceCheck[] = [];
   for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new HttpError(400, 'each check must be an object');
-    const name = String((item as any).name ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    const status = String((item as any).status ?? '').trim();
-    const detail = (item as any).detail !== undefined ? String((item as any).detail).replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+    if (!isFields(item)) throw new HttpError(400, 'each check must be an object');
+    const name = String(item.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const status = String(item.status ?? '').trim();
+    const detail = item.detail !== undefined ? String(item.detail).replace(/\s+/g, ' ').trim().slice(0, 200) : '';
     if (!name) throw new HttpError(400, 'check name is required');
     if (!(CHECK_STATUSES as readonly string[]).includes(status)) throw new HttpError(400, `check status must be ${CHECK_STATUSES.join('|')}`);
     if (looksLikeSecret(name) || looksLikeSecret(detail)) throw new HttpError(400, 'evidence text looks like a secret');
@@ -107,10 +108,10 @@ function normArtifacts(raw: unknown): EvidenceArtifact[] {
   if (raw.length > MAX_ARTIFACTS) throw new HttpError(400, `at most ${MAX_ARTIFACTS} artifacts per evidence bundle`);
   const out: EvidenceArtifact[] = [];
   for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new HttpError(400, 'each artifact must be an object');
-    const kind = String((item as any).kind ?? '').trim();
-    const label = String((item as any).label ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    const url = String((item as any).url ?? '').trim().slice(0, 600);
+    if (!isFields(item)) throw new HttpError(400, 'each artifact must be an object');
+    const kind = String(item.kind ?? '').trim();
+    const label = String(item.label ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const url = String(item.url ?? '').trim().slice(0, 600);
     if (!(ARTIFACT_KINDS as readonly string[]).includes(kind)) throw new HttpError(400, `artifact kind must be ${ARTIFACT_KINDS.join('|')}`);
     if (!label) throw new HttpError(400, 'artifact label is required');
     if (!url || /[\r\n\0]/.test(url) || !/^(?:https?:\/\/|\/|data\/|artifacts\/)/i.test(url)) {

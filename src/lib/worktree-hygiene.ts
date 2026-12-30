@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { codeOf, messageOf } from './unknown.ts';
 
 export const NO_INDEX_FILE = '.metadata_never_index';
 
@@ -22,8 +23,8 @@ export function ensureNoIndex(dirs: readonly string[]): NoIndexResult[] {
           results.push({ dir, status: 'skipped', error: 'target is a symlink or not a directory' });
           continue;
         }
-      } catch (e: any) {
-        if (e?.code !== 'ENOENT') throw e;
+      } catch (e) {
+        if (codeOf(e) !== 'ENOENT') throw e;
         fs.mkdirSync(dir, { recursive: true });
       }
       const marker = path.join(dir, NO_INDEX_FILE);
@@ -31,17 +32,17 @@ export function ensureNoIndex(dirs: readonly string[]): NoIndexResult[] {
         const fd = fs.openSync(marker, flags, 0o644);
         fs.closeSync(fd);
         results.push({ dir, status: 'created' });
-      } catch (e: any) {
-        if (e?.code === 'EEXIST') {
+      } catch (e) {
+        if (codeOf(e) === 'EEXIST') {
           results.push({ dir, status: 'exists' });
-        } else if (e?.code === 'ELOOP') {
+        } else if (codeOf(e) === 'ELOOP') {
           results.push({ dir, status: 'skipped', error: 'marker path is a symlink' });
         } else {
           throw e;
         }
       }
-    } catch (e: any) {
-      results.push({ dir, status: 'error', error: e?.message ?? String(e) });
+    } catch (e) {
+      results.push({ dir, status: 'error', error: messageOf(e) });
     }
   }
   return results;

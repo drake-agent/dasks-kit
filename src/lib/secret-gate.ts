@@ -5,6 +5,8 @@
 // reads a value; `dasks-secret run` is what asks the human, later, inside the agent's session.
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { fieldsOf, listOf, messageOf, parseJson } from './unknown.ts';
+import { type BoardCall, cardReply } from './board-replies.ts';
 
 export type SecretTool = 'claude' | 'codex';
 
@@ -23,8 +25,8 @@ export function checkSecrets(bin: string | null, labels: string[], agent: string
   const r = spawnSync(bin, ['check', '--labels', labels.join(','), '--json', '--agent', agent], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.status !== 0 && r.status !== 10) return { ready: false, missing: [], notAllowed: [], problem: `dasks-secret check failed (${(r.stderr || r.error?.message || `exit ${r.status}`).trim().slice(0, 200)})` };
   try {
-    const j = JSON.parse(r.stdout);
-    const rows: any[] = Array.isArray(j.labels) ? j.labels : [];
+    const j = fieldsOf(parseJson(r.stdout));
+    const rows = listOf(j.labels).map(fieldsOf);
     const missing = rows.filter((x) => !x.stored).map((x) => String(x.label));
     const notAllowed = rows.filter((x) => x.stored && x.allowed !== true).map((x) => String(x.label));
     const seen = new Set(rows.map((x) => String(x.label)));
@@ -53,7 +55,7 @@ export function secretNote(c: SecretCheck, agent: string, labels: string[], mach
 }
 
 export interface GateEnv {
-  api: (method: string, route: string, body?: unknown, as?: string) => Promise<any>;
+  api: BoardCall;
   which: (cmd: string) => string | null;
   machine: string;
 }
@@ -62,8 +64,8 @@ export interface GateEnv {
 export async function secretGate(env: GateEnv, card: string, tool: SecretTool): Promise<string | null> {
   let labels: string[];
   // A lookup that fails is never "no secrets": skip the card this look and try again on the next one.
-  try { labels = secretLabels((await env.api('GET', `/api/tasks/${card}?log=0`))?.secrets); }
-  catch (e: any) { return `could not read the card's secrets (${String(e?.message ?? e).slice(0, 200)}); skipped this look`; }
+  try { labels = secretLabels(cardReply(await env.api('GET', `/api/tasks/${card}?log=0`))?.secrets); }
+  catch (e) { return `could not read the card's secrets (${messageOf(e).slice(0, 200)}); skipped this look`; }
   if (!labels.length) return null;
   const agent = secretAgent(tool);
   const c = checkSecrets(env.which('dasks-secret'), labels, agent);

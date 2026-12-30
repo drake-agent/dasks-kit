@@ -1,8 +1,10 @@
 // The runner's state file (~/.dasks/runner/state.json): cards being worked, past results, the day's count and backoffs.
 import { type Tool } from './agent-command.ts';
 import { type Park } from './skip-park.ts';
+import { type Fields, isFields } from './unknown.ts';
 
-export type Phase = 'claimed' | 'worktree' | 'building' | 'reviewing' | 'fixing' | 'pushing' | 'handing-back' | 'releasing' | 'speccing';
+const PHASES = ['claimed', 'worktree', 'building', 'reviewing', 'fixing', 'pushing', 'handing-back', 'releasing', 'speccing'] as const;
+export type Phase = typeof PHASES[number];
 
 /** One card being worked, saved right after the claim and kept until the board confirms the card was handed back or
  *  released. A runner that starts and finds one recovers it (src/cli/runner.ts recover). */
@@ -58,6 +60,71 @@ export interface RunnerState {
 }
 
 export const emptyState = (): RunnerState => ({ backoff: {}, running: {}, history: [], daily: { day: '', count: 0 } });
+
+// ---------- reading the stored state ----------
+const isText = (v: unknown): v is string => typeof v === 'string';
+const isTexts = (v: unknown): v is string[] => Array.isArray(v) && v.every(isText);
+const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const isFlag = (v: unknown) => v === undefined || typeof v === 'boolean';
+const isTool = (v: unknown): v is Tool => v === 'claude' || v === 'codex';
+/** What an older runner may not have stored; a value that is there must be of its type. */
+const RECORD_DEFAULTS = { run_id: '', attempt: 0, machine: '', since: '', deadline: '', log: '', touches: [], repo: '', dir: '', branch: '', base: '', start_sha: '', pid: 0 };
+
+function isRunRecord(r: Fields): r is Fields & RunRecord {
+  const back = r.handback, wait = r.pending;
+  return isTool(r.tool) && isText(r.job) && (PHASES as readonly unknown[]).includes(r.phase) && (r.kind === undefined || r.kind === 'spec')
+    && [r.run_id, r.machine, r.since, r.deadline, r.log, r.repo, r.dir, r.branch, r.base, r.start_sha].every(isText)
+    && isCount(r.attempt) && isCount(r.pid) && isTexts(r.touches) && (r.saved === undefined || isText(r.saved)) && isFlag(r.heavy)
+    && (wait === undefined || isFields(wait) && isText(wait.reason) && typeof wait.count === 'boolean')
+    && (back === undefined || isFields(back) && [back.pr, back.title, back.summary, back.review_note].every(isText) && isTexts(back.open) && isFlag(back.blocked) && (back.skipped === undefined || isTexts(back.skipped)));
+}
+/** One stored run, or null when it cannot be acted on (its agent, claim or worktree would be a guess). */
+export function runRecord(v: unknown): RunRecord | null {
+  if (!isFields(v)) return null;
+  const r: Fields = { ...RECORD_DEFAULTS, ...v };
+  return isRunRecord(r) ? r : null;
+}
+
+const isPark = (v: unknown): v is Park => isFields(v) && isText(v.key) && isText(v.why) && isText(v.at);
+const isSpecFailure = (v: unknown): v is { hash: string; count: number; at: string } => isFields(v) && isText(v.hash) && isCount(v.count) && isText(v.at);
+const isUpdateNote = (v: unknown): v is { at: string; note: string } => isFields(v) && isText(v.at) && isText(v.note);
+const isDaily = (v: unknown): v is RunnerState['daily'] => isFields(v) && isText(v.day) && isCount(v.count);
+const isHistoryRow = (v: unknown): v is HistoryRow => isFields(v) && isTool(v.tool) && [v.card, v.started, v.ended, v.outcome, v.detail, v.log].every(isText) && (v.pr === undefined || isText(v.pr));
+
+/** The stored state with everything in it that can be used, and what cannot (`problems`, empty for a good file). A part an
+ *  older runner did not store is no problem. */
+export function parseRunnerState(v: unknown): { state: RunnerState; problems: string[] } {
+  const state = emptyState(), problems: string[] = [];
+  if (!isFields(v)) return { state, problems: ['not a state object'] };
+  /** The entries of a stored map that `read` takes; undefined when it is absent. */
+  const entries = <T>(name: string, read: (x: unknown, key: string) => T | null): Record<string, T> | undefined => {
+    const map = v[name];
+    if (map === undefined) return undefined;
+    if (!isFields(map)) { problems.push(`${name} is not a map`); return undefined; }
+    return Object.fromEntries(Object.entries(map).flatMap(([key, x]) => {
+      const kept = read(x, key);
+      if (kept === null) problems.push(`${name}.${key} cannot be read`);
+      return kept === null ? [] : [[key, kept] as const];
+    }));
+  };
+  const checked = <T>(is: (x: unknown) => x is T) => (x: unknown) => (is(x) ? x : null);
+  const known: RunnerState = {
+    ...state,
+    running: entries('running', runRecord) ?? {},
+    backoff: entries('backoff', (x, tool) => (isTool(tool) && isText(x) ? x : null)) ?? {},
+    history: Array.isArray(v.history) ? v.history.filter(isHistoryRow) : [],
+    daily: isDaily(v.daily) ? v.daily : state.daily,
+  };
+  if (v.history !== undefined && (!Array.isArray(v.history) || known.history.length < v.history.length)) problems.push('history cannot be read');
+  if (v.daily !== undefined && !isDaily(v.daily)) problems.push('daily cannot be read');
+  if (v.update !== undefined && !isUpdateNote(v.update)) problems.push('update cannot be read');
+  const held = entries('held', checked(isText)), parked = entries('parked', checked(isPark)), failures = entries('spec_failures', checked(isSpecFailure));
+  const { held: _h, parked: _p, spec_failures: _f, update, ...rest } = v; // a newer runner's own fields stay
+  return {
+    state: { ...rest, ...known, ...(held ? { held } : {}), ...(parked ? { parked } : {}), ...(failures ? { spec_failures: failures } : {}), ...(isUpdateNote(update) ? { update } : {}) },
+    problems,
+  };
+}
 
 export function localDay(d: Date): string {
   const p = (n: number) => String(n).padStart(2, '0');

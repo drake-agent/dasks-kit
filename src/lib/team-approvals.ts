@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, createHmac } from 'node:crypto';
 import { sameBytes } from './same-bytes.ts';
+import { codeOf } from './unknown.ts';
 
 export const APPROVAL_TARGET_TYPES = ['project_promote', 'project_archive', 'card_review', 'card_merge', 'card_ask'] as const;
 export type ApprovalTargetType = typeof APPROVAL_TARGET_TYPES[number];
@@ -82,8 +83,8 @@ function readHead(headFile: string): { seq: number; hash: string } | null {
     const j = JSON.parse(raw);
     if (Number.isInteger(j?.seq) && typeof j?.hash === 'string') return { seq: j.seq, hash: j.hash };
     throw new Error('corrupt approvals.head');
-  } catch (e: any) {
-    if (e.code === 'ENOENT') return null;
+  } catch (e) {
+    if (codeOf(e) === 'ENOENT') return null;
     throw e;
   }
 }
@@ -118,8 +119,8 @@ function writeHead(headFile: string, seq: number, hash: string): void {
 
 export function verifyApprovalsLedger(file: string, key: Buffer, headFile?: string): TeamApproval[] {
   let raw = '';
-  try { raw = fs.readFileSync(file, 'utf8'); } catch (e: any) { // not-board: decisions ledger
-    if (e.code === 'ENOENT') {
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { // not-board: decisions ledger
+    if (codeOf(e) === 'ENOENT') {
       const head = headFile ? readHead(headFile) : null;
       if (head && head.seq > 0) throw new Error(`approvals ledger missing (head expected seq ${head.seq})`);
       return [];
@@ -164,8 +165,8 @@ export function withLedgerLock<T>(file: string, fn: () => T): T {
     try {
       fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600); // not-board: decisions ledger lock
       fs.writeSync(fd, `${process.pid}\n`);
-    } catch (e: any) {
-      if (e?.code !== 'EEXIST') throw e;
+    } catch (e) {
+      if (codeOf(e) !== 'EEXIST') throw e;
       try {
         const st = fs.statSync(lock); // not-board: decisions ledger lock
         if (Date.now() - st.mtimeMs > 30_000) {
@@ -251,8 +252,8 @@ export function prepareTeamApproval(
 export function commitPreparedApproval(file: string, prepared: PreparedApproval, headFile?: string): void {
   if (prepared.duplicate) return;
   let existing = '';
-  try { existing = fs.readFileSync(file, 'utf8'); } catch (e: any) { // not-board: decisions ledger
-    if (e?.code !== 'ENOENT') throw e;
+  try { existing = fs.readFileSync(file, 'utf8'); } catch (e) { // not-board: decisions ledger
+    if (codeOf(e) !== 'ENOENT') throw e;
   }
   const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
   atomicWriteFile(file, `${prefix}${prepared.line}\n`, 0o600);

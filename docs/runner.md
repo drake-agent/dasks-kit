@@ -30,7 +30,13 @@ flowchart LR
   and the runner stops the agent at once: nothing is pushed, no PR is opened and no attempt is counted.
 - **Recovery record.** Saved in `~/.dasks/runner/state.json` right after the claim. If the runner dies, the next start
   stops what it left running and gives the card back. A record goes away only after the board confirmed the release or
-  the hand-back.
+  the hand-back. A state file with a part that cannot be read is copied to `state.json.corrupt-<time>`; the records that
+  can be read are still given back, and no card starts until you have looked at the copy and deleted it.
+- **An answer that is not the board's** (a login page or a proxy, whatever its HTTP status, or a lost connection) is
+  neither a success nor a refusal. After a claim the runner starts no work: it reads the card, and gives the claim back only
+  while the card's log shows it as the newest entry. A finish or a release counts once the card shows it. Until then the
+  record stays; the next look reads the card first and sends only what is still missing. Review passes that cannot be read
+  start no review.
 - **Success** means: the agent exited 0, was not stopped, ended with `RESULT: built …` and made commits after the
   branch tip it started from. Anything else is a failed attempt, and its work is saved for the next one (below).
 - **Giving a card back:** the work is saved first (below), then the failed attempt's outcome is recorded for that run (it

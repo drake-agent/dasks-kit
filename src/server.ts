@@ -31,6 +31,7 @@ import { requireBoardHuman, tokenActor, tokenStoreCfg, AUTH_ERROR, remoteReq, DE
 import { answerAsk, login, decide } from './routes/decisions.ts';
 import { readRoutes } from './routes/reads.ts';
 import { writeRoutes } from './routes/writes.ts';
+import { fieldsOf, isFields, messageOf } from './lib/unknown.ts';
 
 // Dasks server: thin HTTP API + static UI over data/, SSE live reload.
 // Per-project pages at /p/<project> (one per goal), laid out by data/views/<project>.json (agents write it via
@@ -82,17 +83,17 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
       return send(res, 401, { error: 'invalid Slack signature' });
     }
     const ct = String(req.headers['content-type'] || '').toLowerCase();
-    let payload: any;
+    let payload: unknown;
     let type = 'events_api';
-    if (ct.includes('application/x-www-form-urlencoded')) {
-      const form = new URLSearchParams(raw);
-      if (form.has('payload')) { payload = JSON.parse(form.get('payload')!); type = 'interactive'; }
+    const form = ct.includes('application/x-www-form-urlencoded') ? new URLSearchParams(raw) : null;
+    try {
+      if (!form) payload = JSON.parse(raw || '{}');
+      else if (form.has('payload')) { payload = JSON.parse(form.get('payload')!); type = 'interactive'; }
       else { payload = Object.fromEntries(form.entries()); type = 'slash_commands'; }
-    } else {
-      payload = JSON.parse(raw || '{}');
-    }
-    if (payload?.type === 'url_verification' && typeof payload.challenge === 'string') {
-      return send(res, 200, { challenge: payload.challenge });
+    } catch { return send(res, 400, { error: 'invalid JSON' }); }
+    const handshake = fieldsOf(payload);
+    if (handshake.type === 'url_verification' && typeof handshake.challenge === 'string') {
+      return send(res, 200, { challenge: handshake.challenge });
     }
     const out = await slackBridge.handleInboundEnvelope({ type, payload });
     return send(res, 200, out);
@@ -121,15 +122,15 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
     if (!sigOk && !tokOk) {
       return send(res, 401, { error: 'delegate callback requires a valid X-Dasks-Signature or the run single-use Bearer token' });
     }
-    let cb: Record<string, any>;
-    try { cb = JSON.parse(raw || '{}'); if (!cb || typeof cb !== 'object' || Array.isArray(cb)) throw new Error(); }
-    catch { return send(res, 400, { error: 'invalid JSON object' }); }
+    let cb: unknown;
+    try { cb = JSON.parse(raw || '{}'); } catch { cb = null; }
+    if (!isFields(cb)) return send(res, 400, { error: 'invalid JSON object' });
 
     const leaseId = String(cb.lease_id || req.headers['x-dasks-lease-id'] || '').trim();
     try {
       assertLeaseHeld(ROOT, 'card', run.card_id, run.actor, leaseId);
-    } catch (e: any) {
-      return send(res, 409, { error: `delegate callback fenced: ${e?.message || 'lease not held'}`, rule: 'lease_fenced' });
+    } catch (e) {
+      return send(res, 409, { error: `delegate callback fenced: ${messageOf(e) || 'lease not held'}`, rule: 'lease_fenced' });
     }
 
     const ev = String(cb.event || 'progress').trim().toLowerCase();
@@ -162,11 +163,12 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
     if (ev === 'completed') {
       let bundle = null;
       if (cb.evidence && typeof cb.evidence === 'object') {
+        const evidence = fieldsOf(cb.evidence);
         bundle = writeEvidence(ROOT, run.card_id, {
-          ci_sha: cb.evidence.ci_sha !== undefined ? String(cb.evidence.ci_sha) : undefined,
-          checks: cb.evidence.checks,
-          artifacts: cb.evidence.artifacts,
-          summary: cb.evidence.summary !== undefined ? String(cb.evidence.summary) : undefined,
+          ci_sha: evidence.ci_sha !== undefined ? String(evidence.ci_sha) : undefined,
+          checks: evidence.checks,
+          artifacts: evidence.artifacts,
+          summary: evidence.summary !== undefined ? String(evidence.summary) : undefined,
           lease_id: leaseId,
         }, run.actor);
       }
@@ -177,12 +179,13 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
         patchFields.pr = prUrl;
         patchFields.pr_summary = redact(String(cb.pr_summary || summaryText)).slice(0, 300);
       }
-      const ctx = cb.context && typeof cb.context === 'object' ? cb.context : null;
-      if (ctx && ctx.what && ctx.why && ctx.do && ctx.rec && ctx.after) {
+      // The card goes to review only with the whole context block.
+      const ctx = fieldsOf(cb.context), toReview = !!(ctx.what && ctx.why && ctx.do && ctx.rec && ctx.after);
+      if (toReview) {
         patchFields.status = 'review';
       }
       updateTask(ROOT, run.card_id, patchFields, run.actor, {
-        ...(ctx && ctx.what && ctx.why && ctx.do && ctx.rec && ctx.after ? { context: { what: String(ctx.what), why: String(ctx.why), do: String(ctx.do), rec: String(ctx.rec), after: String(ctx.after) } } : {}),
+        ...(toReview ? { context: { what: String(ctx.what), why: String(ctx.why), do: String(ctx.do), rec: String(ctx.rec), after: String(ctx.after) } } : {}),
         appendNote: `[delegate:${run.provider}] completed: ${summaryText}${prUrl ? ` (${prUrl})` : ''}`,
       });
       reloadAfterWrite();
@@ -260,7 +263,7 @@ export function onRequest(req: http.IncomingMessage, res: http.ServerResponse) {
     if (res.headersSent) { res.end(); return; }
     if (e instanceof HttpError) {
       // 503 = nothing was written (repo busy, git failing): tell clients when to try again.
-      if (e.status === 503) res.setHeader('Retry-After', String((e.data as any)?.retry_after ?? 1));
+      if (e.status === 503) res.setHeader('Retry-After', String(e.data?.retry_after ?? 1));
       return send(res, e.status, { error: e.message, ...(e.data ?? {}) });
     }
     console.error(e);

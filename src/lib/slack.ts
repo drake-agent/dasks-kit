@@ -21,6 +21,7 @@ import {
   dueOutbox, enqueueOutbox, getChannelSync, hasReceipt, linkForCard, markInboxDone, markInboxFailed, markOutboxRetry, markOutboxSent,
   pauseChannelSync, recordInboxEvent, recordReceipt,
 } from './sync-store.ts';
+import { type Fields, fieldsOf, listOf, messageOf, parseJson } from './unknown.ts';
 
 export interface SlackSecrets {
   bot_token: string;
@@ -86,7 +87,7 @@ export function slackPermalink(channel: string, ts: string, workspaceDomain = ''
   return `${host}/archives/${channel}/p${cleanTs}`;
 }
 
-export type SlackFetch = (method: string, token: string, body: Record<string, unknown>) => Promise<any>;
+export type SlackFetch = (method: string, token: string, body: Record<string, unknown>) => Promise<unknown>;
 
 // Slack Web API methods that accept JSON bodies with nested structures (blocks, views, etc.).
 // Read/info/handshake methods such as `conversations.info` and `apps.connections.open` require
@@ -150,9 +151,9 @@ export function socketAckFrame(msgType: string, envelopeId: string, result?: Rec
 export const defaultSlackFetch: SlackFetch = async (method, token, body) => {
   const req = buildSlackApiRequest(method, token, body);
   const r = await fetch(req.url, req.init);
-  const j = await r.json() as any;
-  if (!r.ok || !j?.ok) {
-    throw new Error(`slack ${method}: ${j?.error || r.status}`);
+  const j = fieldsOf(await r.json());
+  if (!r.ok || !j.ok) {
+    throw new Error(`slack ${method}: ${j.error || r.status}`);
   }
   return j;
 };
@@ -290,7 +291,7 @@ export class SlackBridge {
       let sent = 0, failed = 0;
       for (const row of rows) {
         try {
-          const p = { ...row.payload } as Record<string, any>;
+          const p = { ...row.payload };
           const projId = typeof p._project_id === 'string' ? p._project_id : '';
           const actor = typeof p._actor === 'string' ? p._actor : 'dasks';
           delete p._project_id;
@@ -315,7 +316,7 @@ export class SlackBridge {
               p.thread_ts = existingThread.thread_ts;
             }
           }
-          const resp = await this.api('chat.postMessage', this.secrets.bot_token, p);
+          const resp = fieldsOf(await this.api('chat.postMessage', this.secrets.bot_token, p));
           const ts = String(resp.ts || '');
           const ch = String(resp.channel || row.target_channel);
           markOutboxSent(this.root, row.id, ts, nowMs);
@@ -324,8 +325,8 @@ export class SlackBridge {
             recordReceipt(this.root, `slack:${ch}:${ts}`, row.card_id, 'board', actor, nowMs);
           }
           sent++;
-        } catch (e: any) {
-          markOutboxRetry(this.root, row.id, String(e?.message || e), 5, nowMs);
+        } catch (e) {
+          markOutboxRetry(this.root, row.id, String(messageOf(e) || e), 5, nowMs);
           failed++;
         }
       }
@@ -353,8 +354,8 @@ export class SlackBridge {
       throw new Error('Slack bot token is required to verify channel membership and Slack Connect status');
     }
     const info = await this.api('conversations.info', this.secrets.bot_token, { channel: targetCh });
-    const chObj = info?.channel && typeof info.channel === 'object' ? info.channel : null;
-    if (!chObj || typeof chObj.id !== 'string' || chObj.id !== targetCh) {
+    const chObj = fieldsOf(fieldsOf(info).channel);
+    if (chObj.id !== targetCh) {
       throw new Error(`Slack API did not confirm channel ID ${targetCh}`);
     }
     const isExtShared = Boolean(chObj.is_ext_shared || chObj.is_shared);
@@ -366,9 +367,9 @@ export class SlackBridge {
 
   // ---------- Stage 2: Inbound Event / Command / Action Handlers ----------
 
-  async handleInboundEnvelope(envelope: { type: string; payload: any; envelope_id?: string }): Promise<Record<string, unknown>> {
-    const payload = envelope.payload ?? {};
-    const teamId = String(payload.team_id || payload.team?.id || '').trim();
+  async handleInboundEnvelope(envelope: { type: string; payload: unknown; envelope_id?: string }): Promise<Record<string, unknown>> {
+    const payload = fieldsOf(envelope.payload);
+    const teamId = String(payload.team_id || fieldsOf(payload.team).id || '').trim();
     const expectedWs = String(this.team.slack.workspace_id || '').trim();
     if (!expectedWs) {
       return { ok: false, error: 'team.slack.workspace_id must be configured for inbound Slack events' };
@@ -388,13 +389,13 @@ export class SlackBridge {
     }
 
     // 3. Events API message inside a synced thread
-    const ev = payload.event;
-    if (ev && ev.type === 'message' && !ev.bot_id && !ev.subtype && ev.channel && ev.ts) {
+    const ev = fieldsOf(payload.event);
+    if (ev.type === 'message' && !ev.bot_id && !ev.subtype && ev.channel && ev.ts) {
       const inboxId = `ev:${teamId}:${payload.event_id || `${ev.channel}:${ev.ts}`}`;
       // Never store raw unredacted Slack message text in SQLite sync_inbox.
       const redactedText = redact(String(ev.text || ''));
       const minimalPayload = { event_id: payload.event_id || '', channel: String(ev.channel), user: String(ev.user || ''), ts: String(ev.ts), thread_ts: String(ev.thread_ts || ''), text: redactedText.slice(0, 500) };
-      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: ev.type, channelId: ev.channel, threadTs: ev.thread_ts || ev.ts, payload: minimalPayload })) {
+      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: ev.type, channelId: String(ev.channel), threadTs: String(ev.thread_ts || ev.ts), payload: minimalPayload })) {
         return { ok: true, duplicate: true };
       }
       try {
@@ -417,15 +418,15 @@ export class SlackBridge {
         }
         markInboxDone(this.root, inboxId);
         return { ok: true, card_id: linked?.card_id ?? null };
-      } catch (e: any) {
-        markInboxFailed(this.root, inboxId, String(e?.message || e));
+      } catch (e) {
+        markInboxFailed(this.root, inboxId, String(messageOf(e) || e));
         throw e;
       }
     }
     return { ok: true, ignored: true };
   }
 
-  private async handleSlashCommand(payload: any): Promise<Record<string, unknown>> {
+  private async handleSlashCommand(payload: Fields): Promise<Record<string, unknown>> {
     const member = resolveMemberBySlackId(String(payload.user_id || ''), this.team);
     if (!member) return { response_type: 'ephemeral', text: 'Dasks 팀원 매핑(`team.members.<handle>.slack_id`)이 필요합니다.' };
     const text = String(payload.text || '').trim();
@@ -435,8 +436,8 @@ export class SlackBridge {
       try {
         const row = await this.verifyAndAcceptChannelSync(acceptM[1], member, channelId);
         return { response_type: 'in_channel', text: `Dasks 동기화 시작됨: \`${row.id}\` (프로젝트 \`${row.project_id}\`, 승인자 \`${member}\`). 중지: \`/dask sync stop ${row.id}\`` };
-      } catch (e: any) {
-        return { response_type: 'ephemeral', text: `동기화 승인 실패: ${e?.message || e}` };
+      } catch (e) {
+        return { response_type: 'ephemeral', text: `동기화 승인 실패: ${messageOf(e) || e}` };
       }
     }
     const stopM = /^sync\s+stop\s+(syn_[0-9a-f]{8})$/.exec(text);
@@ -455,25 +456,25 @@ export class SlackBridge {
     return { response_type: 'ephemeral', text: '사용법: `/dask <카드 제목>` · `/dask sync accept <syn_id>` · `/dask sync stop <syn_id>`' };
   }
 
-  private async handleBlockActions(payload: any): Promise<Record<string, unknown>> {
-    const actions = Array.isArray(payload.actions) ? payload.actions : [];
-    const userId = String(payload.user?.id || '');
+  private async handleBlockActions(payload: Fields): Promise<Record<string, unknown>> {
+    const actions = listOf(payload.actions).map(fieldsOf);
+    const userId = String(fieldsOf(payload.user).id || '');
     const member = resolveMemberBySlackId(userId, this.team);
     if (!member) return { ok: false, error: 'unmapped Slack user cannot approve' };
-    const teamId = String(payload.team?.id || '');
+    const teamId = String(fieldsOf(payload.team).id || '');
     const results: unknown[] = [];
 
     for (const a of actions) {
       const actionId = String(a.action_id || '');
-      const actionTs = String(a.action_ts || payload.container?.message_ts || Date.now());
+      const actionTs = String(a.action_ts || fieldsOf(payload.container).message_ts || Date.now());
       const inboxId = `act:${teamId}:${actionId}:${userId}:${actionTs}`;
       const minimalAction = { action_id: actionId, action_ts: actionTs, user: userId };
-      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: actionId, channelId: payload.channel?.id || '', threadTs: payload.message?.ts || '', payload: minimalAction })) {
+      if (!recordInboxEvent(this.root, inboxId, { workspaceId: teamId, eventType: actionId, channelId: String(fieldsOf(payload.channel).id || ''), threadTs: String(fieldsOf(payload.message).ts || ''), payload: minimalAction })) {
         results.push({ actionId, duplicate: true });
         continue;
       }
       try {
-        const val = JSON.parse(String(a.value || '{}'));
+        const val = fieldsOf(parseJson(String(a.value || '{}')));
         const ver = Number.isInteger(Number(val.version)) && Number(val.version) >= 1 ? Number(val.version) : undefined;
         const scopeHash = typeof val.scope_hash === 'string' && val.scope_hash.trim() ? val.scope_hash.trim() : undefined;
         if (actionId === 'dasks_project_approve') {
@@ -485,9 +486,9 @@ export class SlackBridge {
           if (this.hooks.onCardApprove) results.push(await this.hooks.onCardApprove(String(val.card_id || ''), member, Number(val.revision || 0), String(val.scope_hash || '')));
         }
         markInboxDone(this.root, inboxId);
-      } catch (e: any) {
-        markInboxFailed(this.root, inboxId, String(e?.message || e));
-        results.push({ actionId, ok: false, error: String(e?.message || e) });
+      } catch (e) {
+        markInboxFailed(this.root, inboxId, String(messageOf(e) || e));
+        results.push({ actionId, ok: false, error: String(messageOf(e) || e) });
       }
     }
     return { ok: true, results };
@@ -508,22 +509,22 @@ export class SlackBridge {
   private async connectSocket(): Promise<void> {
     if (this.stopped || !this.secrets.app_token) return;
     try {
-      const resp = await this.api('apps.connections.open', this.secrets.app_token, {});
+      const resp = fieldsOf(await this.api('apps.connections.open', this.secrets.app_token, {}));
       const wsUrl = String(resp.url || '');
       if (!wsUrl) throw new Error('apps.connections.open returned no url');
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
       ws.addEventListener('open', () => { this.reconnectAttempt = 0; });
       ws.addEventListener('message', (ev) => {
-        let msg: any;
-        try { msg = JSON.parse(String(ev.data)); } catch { return; }
+        let msg: Fields;
+        try { msg = fieldsOf(parseJson(String(ev.data))); } catch { return; }
         if (msg.type === 'disconnect') {
           ws.close();
           return;
         }
         // Process then ACK envelope_id with any slash-command payload within Slack's 3s window.
         // If processing takes longer than 2.5s, ACK early so Slack does not retry, then post late slash results to response_url.
-        const msgType = String(msg.type || '');
+        const msgType = String(msg.type || ''), responseUrl = fieldsOf(msg.payload).response_url;
         let acked = false;
         const sendAck = (result?: Record<string, unknown>) => {
           if (acked) return;
@@ -537,14 +538,14 @@ export class SlackBridge {
           sendAck(msgType === 'slash_commands' ? { response_type: 'ephemeral', text: '처리 중입니다…' } : undefined);
         }, 2500);
         deadline.unref?.();
-        this.handleInboundEnvelope({ type: msgType, payload: msg.payload, envelope_id: msg.envelope_id })
+        this.handleInboundEnvelope({ type: msgType, payload: msg.payload })
           .then((result) => {
             if (!acked) {
               sendAck(result);
-            } else if (msgType === 'slash_commands' && typeof msg.payload?.response_url === 'string' && /^https:\/\/hooks\.slack\.com\//.test(msg.payload.response_url)) {
+            } else if (msgType === 'slash_commands' && typeof responseUrl === 'string' && /^https:\/\/hooks\.slack\.com\//.test(responseUrl)) {
               const frame = socketAckFrame(msgType, String(msg.envelope_id || ''), result);
               if (frame.payload) {
-                void fetch(msg.payload.response_url, {
+                void fetch(responseUrl, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json; charset=utf-8' },
                   body: JSON.stringify(frame.payload),
@@ -563,8 +564,8 @@ export class SlackBridge {
       ws.addEventListener('error', () => {
         try { ws.close(); } catch { /* ignore */ }
       });
-    } catch (e: any) {
-      console.error(`slack socket connect failed: ${e?.message || e}`);
+    } catch (e) {
+      console.error(`slack socket connect failed: ${messageOf(e) || e}`);
       this.scheduleReconnect();
     }
   }

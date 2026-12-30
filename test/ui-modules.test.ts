@@ -1,0 +1,147 @@
+// Real case: a page script used a name another script defined, so a moved function or a changed load order blanked the page
+// with no failing test. The pages are ES modules now; these tests keep every import real, served and one-way.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
+import { STATIC } from '../src/lib/server-static.ts';
+import { appSource, importsOf, loadUi, moduleGraph, moduleScripts, pageGlobals, PUBLIC_DIR, stubElement } from './app-source.ts';
+
+const PAGES = fs.readdirSync(PUBLIC_DIR).filter((f) => f.endsWith('.html'));
+const SCRIPTS = fs.readdirSync(PUBLIC_DIR).filter((f) => f.endsWith('.js'));
+const read = (f: string) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8');
+
+test('every page starts from modules; the only classic script is the blocking theme boot', () => {
+  assert.deepEqual(moduleScripts('index.html'), ['app.js'], 'one entry, no load order to keep');
+  for (const p of PAGES) {
+    const classic = [...read(p).matchAll(/<script(?![^>]*type="module")[^>]*src="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(classic, ['/theme-boot.js'], p);
+  }
+});
+
+test('every module a page reaches is served, and no script is left out of every page', () => {
+  const reached = new Set(PAGES.flatMap(moduleScripts).flatMap(moduleGraph));
+  for (const f of reached) assert.equal(STATIC[`/${f}`], f, `${f} has a route in server-static.ts`);
+  assert.deepEqual(SCRIPTS.filter((f) => f !== 'theme-boot.js' && !reached.has(f)), []);
+  for (const [route, f] of Object.entries(STATIC)) assert.ok(fs.existsSync(path.join(PUBLIC_DIR, f)), `${route} → ${f}`);
+  const preloads = [...read('index.html').matchAll(/<link rel="modulepreload" href="\/([\w-]+\.js)">/g)].map((m) => m[1]);
+  assert.deepEqual(preloads, moduleGraph('app.js').filter((f) => f !== 'app.js').sort(), 'index.html preloads what app.js imports');
+});
+
+test('imports never go in a circle', () => {
+  const done = new Set<string>();
+  const visit = (f: string, trail: string[]) => {
+    assert.ok(!trail.includes(f), `${[...trail.slice(trail.indexOf(f)), f].join(' → ')}`);
+    if (done.has(f)) return;
+    for (const d of importsOf(f)) visit(d, [...trail, f]);
+    done.add(f);
+  };
+  for (const f of SCRIPTS) visit(f, []);
+});
+
+test('every name a script uses is its own, imported or the browser\'s; no import is unused or written to', () => {
+  const options: ts.CompilerOptions = {
+    allowJs: true, checkJs: true, noEmit: true, noUnusedLocals: true, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler, moduleDetection: ts.ModuleDetectionKind.Force, lib: ['lib.esnext.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'], types: [],
+  };
+  // Cannot find name (and "did you mean"), no such module or export, assignment to an import or a constant, unused.
+  const WIRING = new Set([2304, 2552, 2307, 2305, 2724, 2459, 2614, 2632, 2588, 2451, 6133, 6192, 6196]);
+  const wiring = (host: ts.CompilerHost, files: string[]) => {
+    const program = ts.createProgram(files, options, host);
+    return files.flatMap((f) => { const sf = program.getSourceFile(f)!; return [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)]; })
+      .filter((d) => d.category === ts.DiagnosticCategory.Error && (WIRING.has(d.code) || d.code < 2000))
+      .map((d) => `${path.basename(d.file!.fileName)}:${d.file!.getLineAndCharacterOfPosition(d.start!).line + 1} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
+  };
+  const files = SCRIPTS.map((f) => path.join(PUBLIC_DIR, f));
+  const host = ts.createCompilerHost(options);
+  assert.deepEqual(wiring(host, files), []);
+  // the check sees a broken import: the same modules with one export renamed
+  const broken = { ...host, getSourceFile: (f: string, v: ts.ScriptTarget | ts.CreateSourceFileOptions) => (path.basename(f) === 'app-team.js'
+    ? ts.createSourceFile(f, read('app-team.js').replace('export function teamBannersHtml', 'export function renamed'), v, true) : host.getSourceFile(f, v)) };
+  assert.ok(wiring(broken, files).some((d) => d.startsWith('app-home.js:') && d.includes('teamBannersHtml')));
+});
+
+test('modules share state through imports, never through window; the app state takes only the keys it declares', async () => {
+  assert.doesNotMatch(appSource, /\b(?:window|globalThis|self)\.\w+\s*=[^=]/);
+  for (const f of SCRIPTS.filter((x) => x !== 'theme-boot.js')) assert.doesNotMatch(read(f), /\bwindow\.(?:Dasks\w*|DoneTicker)\b|typeof DICT\b/, f);
+  const { S } = await loadUi(pageGlobals('/'));
+  const used = new Set([...appSource.matchAll(/(?<![\w.])S\.([a-zA-Z]+)\b/g)].map((m) => m[1]));
+  assert.deepEqual([...used].filter((k) => !Object.hasOwn(S, k)), []);
+  assert.throws(() => { S.notDeclared = 1; }, TypeError);
+});
+
+test('the page starts: static copy, one listener per event, first read, then the event stream', async () => {
+  const bound: string[] = [], fetched: string[] = [], streams: string[] = [];
+  const globals = pageGlobals('/?lang=ko#/home', {
+    fetch: async (u: string) => {
+      fetched.push(u);
+      const body = u === '/api/board' ? { version: 1, tasks: [], goals: [], links: [], projects: [], rollup: { pct: 0, goals: [] }, northstar: { title: 'N' } } : {};
+      return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+    },
+    EventSource: class { constructor(u: string) { streams.push(u); } addEventListener() {} },
+  });
+  const main = stubElement();
+  globals.document.querySelector = (q: string) => (q === '#main' ? main : stubElement());
+  globals.document.addEventListener = (k: string) => { bound.push(k); };
+  const app = await loadUi(globals);
+  for (let i = 0; i < 200 && !streams.length; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(globals.document.documentElement.lang, 'ko');
+  assert.equal(app.S.view, 'home');
+  assert.match(main.innerHTML, /home-wrap/);
+  assert.deepEqual(streams, ['/api/events']);
+  assert.deepEqual(['/api/session', '/api/board'].map((u) => fetched.filter((x) => x === u).length), [1, 1], 'each read once');
+  for (const k of ['submit', 'change', 'input', 'drop']) assert.equal(bound.filter((x) => x === k).length, 1, k);
+  assert.throws(() => app.noSuchName, /no module of the board page exports noSuchName/);
+});
+
+test('login state: whoever draws from it hears of every read, and a failed read keeps what was known', async () => {
+  let answer: () => Promise<Response> = async () => new Response(JSON.stringify({ logged_in: true, csrf: 'c1', member: 'mina' }), { headers: { 'Content-Type': 'application/json' } });
+  let online = false;
+  const app = await loadUi(pageGlobals('/', { fetch: () => (online ? answer() : new Promise(() => {})) }));
+  online = true;
+  const heard: boolean[] = [];
+  app.onAuthChange(() => heard.push(app.AUTH.in));
+  await app.refreshAuth();
+  assert.deepEqual([app.AUTH.in, app.AUTH.member], [true, 'mina']);
+  answer = async () => { throw new Error('offline'); };
+  await app.refreshAuth();
+  assert.deepEqual([app.AUTH.in, app.AUTH.known], [true, false]);
+  answer = async () => new Response('{}', { status: 401 });
+  await app.refreshAuth();
+  assert.deepEqual(heard, [true, true, false]);
+});
+
+test('login state: a read overtaken by a later read or a logout changes nothing; a lapse, a new role and a login each redraw', async () => {
+  const answers: ((status: number, body?: object) => void)[] = [];
+  let online = false;
+  const app = await loadUi(pageGlobals('/', { fetch: (u: string, init?: { method?: string }) => {
+    if (!online) return new Promise(() => {});
+    if (init?.method === 'POST') return Promise.resolve(new Response('{}')); // the logout
+    return new Promise((r) => { answers.push((status, body = {}) => r(new Response(JSON.stringify(body), { status }))); });
+  } }));
+  online = true;
+  const changes: boolean[] = [];
+  app.onAccessChange((left: boolean) => changes.push(left));
+  const alex = (role: string) => ({ logged_in: true, member: 'alex', role, team_mode: true });
+  const read = async (status: number, body?: object) => { const done = app.refreshAuth(); answers.pop()!(status, body); await done; };
+  await read(200, alex('owner')); await read(200, alex('owner'));
+  assert.deepEqual(changes, [false], 'the same answer again is no change');
+  await read(200, alex('member')); await read(401); await read(200, alex('member'));
+  assert.deepEqual(changes, [false, false, false, false], 'a role, a lapse, the same person back: redrawn, nobody left');
+
+  const slow = app.refreshAuth(), late = answers.pop()!;
+  await read(401);
+  late(200, alex('member')); await slow;
+  assert.equal(app.AUTH.in, false, 'the older read lands last and is dropped');
+
+  await read(200, alex('member'));
+  const old = app.refreshAuth(), stale = answers.pop()!, out = app.authClick();
+  answers.pop()!(200, alex('member'));
+  while (!answers.length) await new Promise((r) => setImmediate(r)); // logged out; the read after it is asked
+  stale(200, alex('member')); await old;
+  assert.deepEqual([app.AUTH.in, app.USER], [false, ''], 'a read from before the logout does not log in again');
+  answers.pop()!(401); await out;
+  assert.equal(app.AUTH.in, false);
+  assert.equal(changes.at(-1), true, 'a logout: the person left');
+});

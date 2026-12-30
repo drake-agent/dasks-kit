@@ -265,11 +265,11 @@ test('settle: a run that lost the card to a later run pushes nothing; a run that
       const state = emptyState();
       return {
         update: (fn: (x: typeof state) => void) => { fn(state); return state; }, log: () => {}, which: () => path.join(w.tmp, 'gitleaks'),
-        api: async (method: string, _route: string, body: any) => { if (method === 'GET') return current(); notes.push(body?.note ?? ''); return {}; },
+        api: async (method: string, _route: string, body: any) => { if (method === 'GET') return current(); notes.push(body?.note ?? ''); return { id: CARD, status: 'todo', claimed_by: '' }; },
       } as unknown as FlowEnv;
     };
     const keep = { ...record(), dir: path.join(w.tmp, 'gone') };
-    assert.equal(await settle(flow(() => ({ run_id: 'run-2' })), CARD, keep, 'the runner restarted mid-run', false), true);
+    assert.equal(await settle(flow(() => ({ id: CARD, run_id: 'run-2' })), CARD, keep, 'the runner restarted mid-run', false), true);
     assert.equal(w.onOrigin(), '', 'the later run owns the branch');
     assert.equal(keep.saved, '');
     assert.doesNotMatch(notes.join(), /Work (saved|not)/);
@@ -320,7 +320,7 @@ test('settle: a run that lost the card keeps its uncommitted files on this Mac (
     const r: RunRecord = { tool: 'claude', run_id: 'run-1', attempt: 1, job: 'j', machine: 'box', since: '', deadline: '', log: 'l', touches: [], repo: w.repo, dir: w.dir, branch: BRANCH, base: BASE, start_sha: '', pid: 0, phase: 'building' };
     const state = emptyState();
     const env = { update: (fn: (x: typeof state) => void) => { fn(state); return state; }, log: () => {}, which: () => path.join(w.tmp, 'gitleaks'),
-      api: async (method: string) => (method === 'GET' ? { run_id: 'run-2' } : {}) } as unknown as FlowEnv;
+      api: async () => ({ id: CARD, run_id: 'run-2', claimed_by: '' }) } as unknown as FlowEnv;
     assert.equal(await settle(env, CARD, r, 'fenced: another run claimed the card', false), true);
     assert.equal(w.onOrigin(), '', 'nothing pushed: the later run owns the branch');
     assert.ok(!fs.existsSync(w.dir), 'the card worktree is gone');

@@ -1,37 +1,14 @@
-'use strict';
+// The Today, Board and Connections screens.
+import { STUCK_MS, byPrio, ctxOf, isArchived, isTurn, needsYou, runningOf, runningOrder, turnAsk, turnKind, visibleTasks } from './app-cards.js';
+import { ago, esc, prioIcon, safeUrl, stamp } from './app-html.js';
+import { enumLabel, stLabel, t, tt } from './app-lang.js';
+import { closePanel, showPanel } from './app-panel.js';
+import { archiveNote, ctxHtml, limited, missionList, moreBtn, projectStrip, stuckBadge, turnSplitHtml } from './app-rows.js';
+import { D, PROPER, S, STATUSES, appName, appOf } from './app-state.js';
+import { teamBannersHtml } from './app-team.js';
+import { cardLead, plainResult, resultLine } from './app-text.js';
 
-// ---------- Today ----------
-// Today lists your turn in the same order as Home (turnOf: p0, then the longest wait).
-function needsYou() { return turnOf(S.data.tasks); }
-function byPrio(a, b) { return a.priority.localeCompare(b.priority) || b.updated.localeCompare(a.updated); }
-
-/** A "show original" toggle with the whole original text, when foldLog hid any line of it ('' otherwise). Closed at first; `key`
- *  (card id | section) keeps it open across live redraws once opened (S.rawOpen, the toggle listener). */
-const rawToggle = (text, key) => { const n = foldLog(text).hidden; return n > 0 ? `<details class="raw" data-raw="${esc(key)}"${S.rawOpen?.has(key) ? ' open' : ''}><summary>${esc(t('raw.show'))} · ${esc(t('raw.folded', { n }))}</summary><pre class="body">${esc(text)}</pre></details>` : ''; };
-/** Text without its log lines, then the "show original" toggle (only the toggle when every line was a log line). */
-const foldedText = (text, key) => `${esc(foldLog(text).plain)}${rawToggle(text, key)}`;
-/** "… PR https://github.com/o/r/pull/12 …" reads as "… PR o/r#12 …" in one-line summaries. */
-const shortPrs = (s) => String(s || '').replace(/https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\S*/g, '$1#$2');
-/** A result line in people's words: "human (claude): PR owner/repo#86 …" reads "Claude · PR owner/repo#86 …" (the agent
- *  by name). */
-const plainResult = (s) => shortPrs(s).replace(/^((?:human \((?:claude|codex)\):\s*)?)result:\s*/i, '$1').replace(/^human \((claude|codex)\):\s*/i, (_, a) => `${a[0].toUpperCase()}${a.slice(1).toLowerCase()} · `)
-  // A result line reads as a sentence: no "result:" label (stripped above, also after the agent name), a machine path shows its last part ("…/x.md"), and a PR ref
-  // said twice ("dasks#81 merged dasks#81") is said once.
-  .replace(/\S+/g, shortPath).replace(/^(.*\S)\s+(\S+)\s*$/, (all, head, last) => (sameRefBefore(head, last) ? head : all));
-/** One word of a result line: a machine path shows its last part ("…/x.md"); a URL (anything with "://") stays whole. */
-const shortPath = (w) => (w.includes('://') ? w : w.replace(/(?<![^(['"`])(?:~|\/(?:Users|home|private|tmp|var|opt))\/[^)'"`,]+/g, (m) => `…/${m.split('/').filter(Boolean).pop()}`));
-/** The line's last word is a PR ref the line already said, as a whole word (not dasks#810 vs dasks#81, not
- *  other/dasks#81 vs dasks#81). Word by word, so a long line costs one pass. */
-const sameRefBefore = (head, last) => /^[\w.-]+#\d+$/.test(last) && head.split(/\s+/).some((w) => bare(w) === last);
-/** A word without the brackets and quotes around it and the punctuation after it ("(dasks#81)," → "dasks#81"), in one pass from each end. */
-function bare(w) {
-  const open = '([{"\'`', close = ')]}"\'`.,;:'; // a leading dot belongs to the name (.github#81 is not github#81)
-  let i = 0, j = w.length;
-  while (i < j && open.includes(w[i])) i++;
-  while (j > i && close.includes(w[j - 1])) j--;
-  return w.slice(i, j);
-}
-function viewToday() {
+export function viewToday() {
   const needs = needsYou();
   const running = runningOf(S.data.tasks);
   const dayAgo = Date.now() - 24 * 3600_000;
@@ -76,7 +53,7 @@ function needItem(x) {
   const commenting = S.commenting === x.id;
   const btn = (action, key, primary) => `<button type="button" class="ds-button" data-variant="${primary ? 'primary' : 'secondary'}" data-action="${action}" data-id="${esc(x.id)}">${esc(t(key))}</button>`;
   const prsum = x.pr_summary && x.status === 'review' && ctxOf(x);
-  const more = p.more || prsum ? `<details class="need-more" data-need="${esc(x.id)}"${S.needOpen?.has(x.id) ? ' open' : ''}><summary class="more-link">${esc(t('need.more'))}</summary>
+  const more = p.more || prsum ? `<details class="need-more" data-need="${esc(x.id)}"${S.needOpen.has(x.id) ? ' open' : ''}><summary class="more-link">${esc(t('need.more'))}</summary>
       ${p.more ? ctxHtml(x) : ''}${prsum ? `<p class="need-prsum"><b>${esc(t('kv.prsum'))}</b> ${esc(x.pr_summary)}</p>` : ''}</details>` : '';
   return `<div class="item card need" data-id="${esc(x.id)}">
     <div class="top"><span class="chip app">${esc(appName(x.goal))}</span><span class="turn-tag">${esc(t(`turn.${turnKind(x)}`))}</span>${x.priority === 'p0' ? prioIcon(x.priority) : ''}<span class="need-age">${esc(ago(x.updated))}</span></div>
@@ -95,35 +72,14 @@ function needItem(x) {
 const ANSWER_MS = 10 * 60_000;
 function answeredLines() {
   const now = Date.now();
-  S.answered = (S.answered || []).filter((a) => now - a.at < ANSWER_MS);
+  S.answered = S.answered.filter((a) => now - a.at < ANSWER_MS);
   if (!S.answered.length) return '';
   return `<ul class="answered" role="status">${S.answered.slice(0, 3).map((a) => `<li><span aria-hidden="true">✓</span> ${esc(t(a.key, { title: a.title }))}</li>`).join('')}</ul>`;
 }
-function noteAnswered(id, key) {
+export function noteAnswered(id, key) {
   const x = D.task(id);
-  S.answered = [{ id, key, title: x ? tt(x) : id, at: Date.now() }, ...(S.answered || []).filter((a) => a.id !== id)];
+  S.answered = [{ id, key, title: x ? tt(x) : id, at: Date.now() }, ...S.answered.filter((a) => a.id !== id)];
 }
-
-/** Running cards older than this are flagged as possibly stalled. */
-const STUCK_MS = () => 6 * 3600_000;
-const PRIO_RANK = { p0: 0, p1: 1, p2: 2, p3: 3 };
-
-// ---------- Archive (old done, cancelled) ----------
-const ARCHIVE_MS = 7 * 86400000;
-/** Archived = cancelled, or done more than 7 days ago (by its last update). Hidden unless the toggle is on. */
-function isArchived(x) {
-  if (x.status === 'cancelled') return true;
-  return x.status === 'done' && Date.now() - Date.parse(x.updated) > ARCHIVE_MS;
-}
-function visibleTasks(tasks) { return S.archive ? tasks : tasks.filter((x) => !isArchived(x)); }
-/** One line with the count and the toggle; empty when nothing in `tasks` is archived. */
-function archiveNote(tasks) {
-  const n = tasks.filter(isArchived).length;
-  if (!n) return '';
-  return `<p class="archive-note"><button type="button" class="more-link" data-action="archive" aria-pressed="${S.archive}">${esc(t(S.archive ? 'archive.shown' : 'archive.hidden', { n }))}</button></p>`;
-}
-function toggleArchive() { S.archive = !S.archive; store('dasks.archive', S.archive ? '1' : '0'); render(); }
-function pageTasks(app) { return visibleTasks(S.data.tasks.filter((x) => x.goal === app)); }
 
 // ---------- Board ----------
 /** The cards of the board scope: every card for 'all', else one goal or one milestone. */
@@ -140,7 +96,7 @@ const isOpenCard = (x) => x.status !== 'done' && x.status !== 'cancelled' && !is
 const ageMs = (x) => Date.parse(x.created || x.updated) || 0;
 const boardOrder = (a, b) => String(a.priority || 'p3').localeCompare(String(b.priority || 'p3')) || ageMs(a) - ageMs(b) || a.id.localeCompare(b.id);
 const BOARD_CAP = 6;
-function viewBoard() {
+export function viewBoard() {
   if (S.scope !== 'all' && !D.goal(S.scope) && !D.milestone(S.scope)) S.scope = 'all';
   // The goal a scope belongs to: its chip is pressed and its milestones fill the select.
   const goal = D.goal(S.scope) || D.goals().find((g) => g.milestones.some((m) => m.id === S.scope)) || null;
@@ -237,7 +193,7 @@ function nodePos() {
 
 /** A two-word project name (Mobile App, Help Center) goes on two lines so it stays inside its ring. */
 const nodeText = (name) => (name.includes(' ') ? `<text class="two" y="-10">${name.split(' ').map((w, i) => `<tspan x="0" dy="${i ? 14 : 0}">${esc(w)}</tspan>`).join('')}</text>` : `<text y="-2">${esc(name)}</text>`);
-function viewConnections() {
+export function viewConnections() {
   const links = S.data.links;
   const { ids, pos } = nodePos();
   // One arrow per project pair and link type (a count when several cards link the same way), so the map stays readable.
@@ -300,7 +256,7 @@ function linkCard(l, i) {
     <div class="ends">${nodeLabel(l.from)}<span class="arrow">→ ${esc(t(`link.${l.type}`))} →</span>${nodeLabel(l.to)}</div>
     <div class="muted">${esc(l.note)}</div></div>`;
 }
-function renderLinkPanel() {
+export function renderLinkPanel() {
   const l = S.data.links[S.link];
   if (!l) { closePanel(); return; }
   const end = (id, key) => { const n = D.node(id); return `<section><h3>${esc(t(key))}</h3>
@@ -308,342 +264,4 @@ function renderLinkPanel() {
     <div class="mono muted" style="padding:0 14px">${esc(id)}</div></section>`; };
   showPanel(`<div class="kind">${esc(t('link'))} · ${esc(t(`link.${l.type}`))}</div><h2>${esc(l.note || `${l.from} → ${l.to}`)}</h2>${end(l.from, 'sec.from')}${end(l.to, 'sec.to')}
     <p class="muted" style="font-size:13px">${esc(t('conn.edit'))}</p>`, `link-${S.link}`);
-}
-
-// ---------- writes ----------
-/** Every write from this page names the version the user was looking at: if the card changed meanwhile (a new PR, a
- *  status move), the server answers 409 and nothing lands. Then say so and show the fresh card. */
-async function writeTask(id, body, okMsg) {
-  const x = D.task(id);
-  const guarded = { ...body, ...(x ? { expected_version: x.version ?? 0 } : {}) };
-  try {
-    // A card that asks the user (review, blocked-on-user) moves on only with a signed decision.
-    // A card waiting on a user decision (user_ask) is answered in /asks; a hand move needs no approve/reject receipt.
-    if (x && !x.user_ask && body.status && body.status !== x.status && ASKING.includes(x.status)) await decideFirst(x, body.status === 'done' ? 'approve' : 'reject');
-    await api(`/api/tasks/${encodeURIComponent(id)}`, guarded);
-  // A refused move (state rule) says why; only a version conflict means someone else changed the card.
-  } catch (e) { toast(e.status === 409 && e.rule !== 'transition' ? t('toast.changed') : e.message, true); await load(); return false; }
-  toast(okMsg);
-  // The write landed: a failed refresh after it must not hide that (the next live event or tick reloads).
-  try { await load(); } catch (e) { toast(e.message, true); }
-  return true;
-}
-const ASKING = ['review', 'blocked-on-user'];
-/** Record the decision for exactly the question this screen shows (the card's decision_request from the last board
- *  load, never one fetched now): if the card asks something else by now, the server answers 409 and nothing is signed.
- *  An earlier identical answer counts. */
-async function decideFirst(x, choice) {
-  const want = x.decision_request;
-  if (!want || want.card !== x.id || want.revision !== (x.version ?? 0)) throw Object.assign(new Error(t('toast.changed')), { status: 409 });
-  try { await api('/api/decisions', { card: want.card, revision: want.revision, scope: want.scope, choice }); }
-  catch (e) { if (!(e.status === 409 && e.data && e.data.decision && e.data.decision.choice === choice && e.data.decision.scope_hash === want.scope_hash)) throw e; }
-}
-async function setStatus(id, status) {
-  const x = D.task(id);
-  if (!x || x.status === status) return;
-  const body = { status };
-  // Moving a done card back to todo/doing, or a cancelled card anywhere, is a reopen; the server refuses it without the flag.
-  if (x.status === 'cancelled' || (x.status === 'done' && ['todo', 'doing'].includes(status))) body.reopen = true;
-  if (status === 'blocked-on-user' && !x.needs_user) {
-    const need = window.prompt(t('prompt.need'));
-    if (!need) { render(); return; }
-    body.needs_user = need;
-  }
-  await writeTask(id, body, t('toast.moved', { s: stLabel(status) }));
-}
-
-document.addEventListener('click', async (e) => {
-  const el = e.target.closest('[data-action],[data-lang]');
-  if (!el) return;
-  if (el.dataset.lang) { setLang(el.dataset.lang); return; }
-  const a = el.dataset.action, id = el.dataset.id;
-  if (a === 'auth') { el.disabled = true; try { await authClick(); } finally { el.disabled = false; } return; }
-  if (a === 'toggle') {
-    e.stopPropagation();
-    S.expanded.has(id) ? S.expanded.delete(id) : S.expanded.add(id);
-    store('dasks.expanded', JSON.stringify([...S.expanded]));
-    render();
-  } else if (a === 'tick-more') {
-    TICK.open = !TICK.open; renderDoneTicker(); $('#done-ticker [data-action="tick-more"]')?.focus({ preventScroll: true });
-  } else if (a === 'tick-ok') {
-    tickSeen();
-  } else if (a === 'sum-more') {
-    SUM.open = !SUM.open; renderSummary(); $('#day-summary [data-action="sum-more"]')?.focus({ preventScroll: true });
-  } else if (a === 'sum-ok') {
-    SUM.seen = S.summary?.at || ''; store(SUM_KEY, SUM.seen); SUM.open = false; renderSummary();
-  } else if (a === 'select') {
-    if (el.matches('input')) return;
-    e.preventDefault();
-    if (S.drawer && el.closest('#home-side')) S.drawer = false; // a card picked in the records drawer: the drawer goes first
-    // Focus goes back here on close; a card picked inside the panel (a blocker, a milestone's task) keeps the first one.
-    if (!el.closest('#panel')) S.opener = { id };
-    openPanel(id); if (S.view === 'goals' || S.view === 'home') render();
-  } else if (a === 'spec-unblock') {
-    await specUnblock(el);
-  } else if (a === 'qv-full' || a === 'qv-back') {
-    // Leaving full mode redraws the panel: unsaved edits there are only dropped after the user says so.
-    if (a === 'qv-back' && [...$('#panel').querySelectorAll('form')].some(formDirty) && !window.confirm(t('confirm.discard'))) return;
-    S.panelMode = a === 'qv-full' ? 'full' : 'quick'; renderPanel();
-    $(`#panel [data-action="${a === 'qv-full' ? 'qv-back' : 'qv-full'}"]`)?.focus({ preventScroll: true });
-  } else if (a === 'goto') {
-    S.selected = id; S.link = null; S.keepSelection = true; S.expanded.add(appOf(id));
-    const x = D.task(id); if (x) S.expanded.add(x.milestone);
-    location.hash = '#/goals';
-  } else if (a === 'select-app') {
-    S.selected = id; S.keepSelection = true; S.expanded.add(id); location.hash = '#/goals';
-  } else if (a === 'close-panel') closePanel();
-  else if (a === 'done') {
-    el.disabled = true;
-    // A green line says it went through (the reload drops the card from the list).
-    if (await writeTask(id, { status: 'done', if_status: 'review,blocked-on-user', note: t('note.fromToday') }, t('toast.done'))) { noteAnswered(id, 'need.answered.done'); render(); }
-  } else if (a === 'approve') {
-    el.disabled = true;
-    const x = D.task(id);
-    // The approval names what was approved: the version and the PR the user saw (only while it is still in review).
-    const pr = x && safeUrl(x.pr);
-    if (await writeTask(id, { status: 'done', if_status: 'review', note: `${t('note.approved')}${x && x.approvals !== 'none' ? ` (${enumLabel('appr', x.approvals)})` : ''}${pr ? ` ${pr}` : ''} v${x ? x.version ?? 0 : 0}` }, t('toast.approved'))) { noteAnswered(id, 'need.answered.approve'); render(); }
-  } else if (a === 'reset') {
-    // Retry cap reached: the user resets the attempt count with a one-line reason (the server requires one).
-    const reason = window.prompt(t('prompt.reset'));
-    if (!reason || !reason.trim()) return;
-    el.disabled = true;
-    const x = D.task(id);
-    try { await api(`/api/tasks/${encodeURIComponent(id)}/reset-attempts`, { reason: reason.trim(), ...(x ? { expected_version: x.version ?? 0 } : {}) }); toast(t('toast.reset')); }
-    catch (e) { toast(e.message, true); }
-    await load();
-  } else if (a === 'comment') { S.commenting = id; render(); const ta = document.querySelector('form[data-form="comment"] textarea'); ta && ta.focus(); }
-  else if (a === 'cancel-comment') { S.commenting = null; render(); }
-  else if (a === 'mode') { S.mode = el.dataset.mode; store('dasks.mode', S.mode); render(); }
-  else if (a === 'archive') toggleArchive();
-  else if (a === 'more') { const k = el.dataset.key; S.more.has(k) ? S.more.delete(k) : S.more.add(k); render(); }
-  else if (a === 'prog') {
-    const same = S.prog?.app === id && S.prog.kind === el.dataset.key;
-    S.prog = same ? null : { app: id, kind: el.dataset.key };
-    render(); refocus(`[data-action="prog"][data-id="${CSS.escape(id)}"][data-key="${CSS.escape(el.dataset.key)}"]`);
-  } else if (a === 'fold') {
-    const k = el.dataset.key; S.folders.has(k) ? S.folders.delete(k) : S.folders.add(k);
-    render(); refocus(`[data-action="fold"][data-key="${CSS.escape(k)}"]`);
-  } else if (a === 'drawer-open') { S.drawer = true; render(); refocus('#home-side [data-action="drawer-close"]'); }
-  else if (a === 'drawer-close') closeDrawer();
-  else if (a === 'scope-chip') { S.scope = el.dataset.scope; store('dasks.scope', S.scope); render(); }
-  else if (a === 'project-approve') {
-    el.disabled = true;
-    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
-    try { await api(`/api/projects/${encodeURIComponent(id)}/approve`, expected_version ? { expected_version } : {}); toast(t('team.approved', { id })); await load(); }
-    catch (err) { toast(err.message, true); el.disabled = false; }
-  } else if (a === 'project-archive') {
-    el.disabled = true;
-    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
-    try { await api(`/api/projects/${encodeURIComponent(id)}/archive`, expected_version ? { expected_version } : {}); toast(t('team.archived_ok', { id })); await load(); }
-    catch (err) { toast(err.message, true); el.disabled = false; }
-  } else if (a === 'team-tool') {
-    const k = el.dataset.key || null;
-    S.teamTool = S.teamTool === k ? null : k;
-    if (S.teamTool !== 'tokens') { S.teamMintedToken = ''; S.teamMintedPrompt = ''; }
-    if (S.teamTool !== 'slack') S.teamSyncCmd = '';
-    if (S.teamTool) await loadTeamToolData(S.teamTool);
-    render();
-  } else if (a === 'team-prompt-copy') {
-    if (S.teamMintedPrompt && navigator.clipboard) {
-      await navigator.clipboard.writeText(S.teamMintedPrompt).catch(() => {});
-      toast(t('team.tokens.prompt_copied'));
-    }
-  } else if (a === 'team-token-copy') {
-    if (S.teamMintedToken && navigator.clipboard) {
-      await navigator.clipboard.writeText(S.teamMintedToken).catch(() => {});
-      toast(t('team.tokens.copied'));
-    }
-  } else if (a === 'team-token-revoke') {
-    el.disabled = true;
-    try {
-      const r = await api(`/api/team/tokens/${encodeURIComponent(id)}/revoke`, {});
-      toast(r?.disconnected > 0 ? t('team.tokens.disconnected') : t('team.tokens.revoked'));
-      await loadTeamToolData('tokens'); render();
-    } catch (err) { toast(err.message, true); el.disabled = false; }
-  } else if (a === 'team-slack-stop') {
-    el.disabled = true;
-    try { await api(`/api/slack/syncs/${encodeURIComponent(id)}/stop`, {}); toast(t('team.slack.stopped')); await loadTeamToolData('slack'); render(); }
-    catch (err) { toast(err.message, true); el.disabled = false; }
-  } else if (a === 'team-delegate-cancel') {
-    el.disabled = true;
-    try { await api(`/api/delegates/${encodeURIComponent(id)}/cancel`, {}); toast(t('team.del.cancelled')); if (el.dataset.card) fillDelegate(el.dataset.card); await load(); }
-    catch (err) { toast(err.message, true); el.disabled = false; }
-  } else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
-  else if (a === 'board-stuck') { S.boardStuck = !S.boardStuck; render(); }
-  else if (a === 'link') { S.link = Number(el.dataset.i); S.selected = null; if (!el.closest('#panel')) S.opener = { link: S.link }; render(); }
-});
-
-// Stuck flags depend on the clock, not only on board changes: while the board or goals page is on screen, reload the
-// board once a minute (the normal load path: counts and chips redraw together). One reload at a time; nothing while the
-// tab is hidden or another view is open.
-async function boardTick() {
-  if (PAGE || !['board', 'goals'].includes(S.view) || document.hidden || boardTick.busy || loadsInFlight > 0) return false;
-  boardTick.busy = true;
-  try { await load(); } catch { /* the next tick or a live event retries */ } finally { boardTick.busy = false; }
-  return true;
-}
-setInterval(boardTick, 60_000);
-// Refresh live Listening status while the Agent tokens panel is open (only redraw when state changes, never while editing).
-setInterval(async () => {
-  if (S.teamTool !== 'tokens' || !AUTH.in || document.hidden) return;
-  const activeEl = document.activeElement;
-  if (activeEl && activeEl.closest?.('.team-tool-form')) return;
-  const prev = JSON.stringify((S.teamTokens || []).map((x) => [x.id, !!x.listening, x.revoked_at || '']));
-  await loadTeamToolData('tokens');
-  const next = JSON.stringify((S.teamTokens || []).map((x) => [x.id, !!x.listening, x.revoked_at || '']));
-  if (prev !== next) render();
-}, 5_000);
-// Folded <details> sections remember open/closed across live re-renders (toggle does not bubble: listen in capture).
-document.addEventListener('toggle', (e) => {
-  const d = e.target;
-  if (!(d instanceof HTMLDetailsElement)) return;
-  // Today: a card's folded context stays open across live reloads.
-  if (d.classList.contains('need-more')) { S.needOpen ??= new Set(); d.open ? S.needOpen.add(d.dataset.need) : S.needOpen.delete(d.dataset.need); return; }
-  if (d.classList.contains('today-proj')) { S.todayProjOpen = d.open; return; }
-  // Card panel: an opened "show original" stays open across live redraws of the same card.
-  if (d.classList.contains('raw') && d.dataset.raw) { S.rawOpen ??= new Set(); d.open ? S.rawOpen.add(d.dataset.raw) : S.rawOpen.delete(d.dataset.raw); return; }
-}, true);
-// Board search: re-render on each keystroke, but never mid-composition (a Korean syllable being typed would be lost).
-document.addEventListener('input', (e) => {
-  if (e.target.dataset?.action === 'board-q' && !e.isComposing) { S.q = e.target.value; render(); }
-});
-document.addEventListener('compositionstart', (e) => { if (e.target.dataset?.action === 'board-q') S.composing = true; });
-document.addEventListener('compositionend', (e) => {
-  if (e.target.dataset?.action === 'board-q') { S.composing = false; S.q = e.target.value; render(); }
-});
-document.addEventListener('change', async (e) => {
-  const el = e.target;
-  if (el.dataset.action === 'scope') { S.scope = el.value; store('dasks.scope', S.scope); render(); }
-  else if (el.dataset.action === 'set-status') await setStatus(el.dataset.id, el.value);
-});
-document.addEventListener('submit', async (e) => {
-  const f = e.target; e.preventDefault();
-  const fd = new FormData(f); const id = f.dataset.id;
-  const btn = f.querySelector('[type=submit]'); if (btn) btn.disabled = true;
-  try {
-    if (f.dataset.form === 'task') {
-      const { changed: body } = formChanges(f);
-      if (!Object.keys(body).length) { toast(t('nochange')); return; }
-      const sent = { ...body };
-      body.expected_version = Number(f.dataset.version || 0);
-      // Same rule as the board: done -> todo/doing and cancelled -> anything is a reopen.
-      const cur = D.task(id);
-      if (cur && body.status && body.status !== cur.status && (cur.status === 'cancelled' || (cur.status === 'done' && ['todo', 'doing'].includes(body.status)))) body.reopen = true;
-      let saved;
-      try { saved = await api(`/api/tasks/${encodeURIComponent(id)}`, body); }
-      catch (err) {
-        if (err.status === 409 && err.rule === 'transition') { toast(err.message, true); return; } // refused move: keep the form, say why
-        if (err.status === 409 && err.data?.decision_request) { toast(err.message, true); return; } // a decision this form must not sign: keep the form, say why
-        if (err.status === 409) { toast(t('toast.changed'), true); $('#panel').innerHTML = ''; await load(); return; }
-        throw err;
-      }
-      rebase(f, sent, saved.version);
-      toast(t('saved')); document.activeElement?.blur(); await load();
-    } else if (f.dataset.form === 'node') {
-      // Only what changed, with what it was: the server refuses (409) if an agent changed one of these fields meanwhile.
-      const { base, changed } = formChanges(f);
-      if (!Object.keys(changed).length) { toast(t('nochange')); return; }
-      const body = { expected: {} };
-      for (const [k, v] of Object.entries(changed)) { body[k] = k === 'done_criteria' ? v.split('\n').map((x) => x.trim()).filter(Boolean) : v; body.expected[k] = base[k]; }
-      try { await api(`/api/nodes/${encodeURIComponent(id)}`, body); }
-      catch (err) { if (err.status === 409) { toast(t('toast.changed'), true); $('#panel').innerHTML = ''; await load(); return; } throw err; }
-      rebase(f, changed);
-      toast(t('saved')); document.activeElement?.blur(); await load();
-    } else if (f.dataset.form === 'note' || f.dataset.form === 'comment') {
-      const note = String(fd.get('note') || '').trim(); if (!note) return;
-      await api(`/api/tasks/${encodeURIComponent(id)}`, { note }); S.commenting = null;
-      // Sent: the field is empty again, so the panel no longer counts as "being edited" and can refresh.
-      for (const el of f.querySelectorAll('textarea')) if (el.value.trim() === note) el.value = '';
-      toast(t('toast.comment')); document.activeElement?.blur(); await load();
-    } else if (f.dataset.form === 'team-propose') {
-      const payload = { id: String(fd.get('id') || '').trim(), title: String(fd.get('title') || '').trim(), why: String(fd.get('why') || '').trim(), repo: String(fd.get('repo') || '').trim() || undefined };
-      const r = await api('/api/projects', payload);
-      S.teamTool = null; toast(t('team.propose.ok', { id: r.project.id })); await load();
-    } else if (f.dataset.form === 'team-token') {
-      const ttlRaw = String(fd.get('ttl_sec') || '').trim();
-      const projRaw = String(fd.get('project_scope') || '').trim();
-      const payload = {
-        agent: String(fd.get('agent') || 'claude').trim(),
-        note: String(fd.get('note') || '').trim(),
-        ...(projRaw ? { project_scope: projRaw } : {}),
-        ...(ttlRaw ? { ttl_sec: Number(ttlRaw) } : {}),
-      };
-      const r = await api('/api/team/tokens', payload);
-      S.teamMintedToken = r.token || ''; S.teamMintedPrompt = r.connect_prompt || '';
-      await loadTeamToolData('tokens'); render();
-    } else if (f.dataset.form === 'team-slack-sync') {
-      const payload = { project_id: String(fd.get('project_id') || '').trim(), slack_channel: String(fd.get('slack_channel') || '').trim() };
-      const r = await api('/api/slack/syncs', payload);
-      S.teamSyncCmd = r.accept_command || ''; await loadTeamToolData('slack'); render();
-    } else if (f.dataset.form === 'team-delegate') {
-      const payload = { provider: String(fd.get('provider') || '').trim(), prompt: String(fd.get('prompt') || '').trim() };
-      const r = await api(`/api/tasks/${encodeURIComponent(id)}/delegate`, payload);
-      toast(t('team.del.started', { id: r.run.id })); fillDelegate(id); await load();
-    }
-  } catch (err) { toast(err.message, true); } finally { if (btn) btn.disabled = false; }
-});
-
-// drag & drop (desktop); touch uses the per-card status select
-document.addEventListener('dragstart', (e) => { const c = e.target.closest?.('[data-drag]'); if (!c) return; e.dataTransfer.setData('text/plain', c.dataset.drag); c.classList.add('dragging'); });
-document.addEventListener('dragend', (e) => { e.target.classList?.remove('dragging'); document.querySelectorAll('[data-drop].drop').forEach((c) => c.classList.remove('drop')); });
-document.addEventListener('dragover', (e) => { const col = e.target.closest?.('[data-drop]'); if (!col) return; e.preventDefault(); col.classList.add('drop'); });
-document.addEventListener('dragleave', (e) => { const col = e.target.closest?.('[data-drop]'); if (col && !col.contains(e.relatedTarget)) col.classList.remove('drop'); });
-document.addEventListener('drop', async (e) => {
-  const col = e.target.closest?.('[data-drop]'); if (!col) return;
-  e.preventDefault(); col.classList.remove('drop');
-  // A card dropped on the column it is already shown in does nothing: a review PR waiting for the user's OK sits under
-  // your turn (isTurn) while its status stays review, so a drop there must not write blocked-on-user (a reject).
-  const id = e.dataTransfer.getData('text/plain'), x = D.task(id);
-  if (x && (isTurn(x) ? 'blocked-on-user' : x.status) === col.dataset.drop) return;
-  await setStatus(id, col.dataset.drop);
-});
-/** Focus a control again after render() drew it anew (the old node is gone). */
-const refocus = (sel) => $(`#main ${sel}`)?.focus({ preventScroll: true });
-function closeDrawer() { S.drawer = false; render(); refocus('[data-action="drawer-open"]'); }
-document.addEventListener('keydown', (e) => {
-  const p = $('#panel'); const open = !p.hidden && p.classList.contains('open');
-  if (e.key === 'Escape' && open) { closePanel(); return; }
-  // Home: Esc closes the records drawer, then the open count list (the card panel above goes first).
-  if (e.key === 'Escape' && S.view === 'home' && S.drawer) { closeDrawer(); return; }
-  if (e.key === 'Escape' && S.view === 'home' && S.prog) {
-    const { app, kind } = S.prog; S.prog = null; render();
-    refocus(`[data-action="prog"][data-id="${CSS.escape(app)}"][data-key="${CSS.escape(kind)}"]`); return;
-  }
-  // The sheet (below 1024px) is modal: Tab cycles inside it.
-  if (e.key === 'Tab' && open && SHEET_MQ.matches) {
-    const f = [...p.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter((el) => el.offsetParent !== null);
-    if (!f.length) return;
-    const i = f.indexOf(document.activeElement);
-    if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); } else if (!e.shiftKey && (i < 0 || i === f.length - 1)) { e.preventDefault(); f[0].focus(); }
-    return;
-  }
-  // Cards that are not buttons (role="button") open with Enter or Space too.
-  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role="button"][data-action="select"]')) {
-    e.preventDefault(); e.target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-  }
-});
-$('#scrim').addEventListener('click', () => closePanel());
-
-// live reload via SSE
-let seen = null; // {boot, version} of the last event
-function connect() {
-  const es = new EventSource('/api/events');
-  es.addEventListener('hello', (e) => {
-    $('#live').classList.add('on');
-    // Reconnected (board restart, laptop sleep): reload if anything may have changed while we were away.
-    let d = {}; try { d = JSON.parse(e.data); } catch { /* no payload */ }
-    // First connection: compare with the board this page loaded (a write may have landed in between).
-    const was = seen || (S.data ? { boot: d.boot, version: S.data.version } : null);
-    if (!was || d.boot !== was.boot || d.version !== was.version) reloadSoon();
-    seen = d;
-    // A live update does not move the board version: read the open card's live window again, it may have changed.
-    if (S.selected && S.data && D.task(S.selected)) fillLive(S.selected);
-  });
-  es.addEventListener('change', (e) => { try { seen = JSON.parse(e.data); } catch { /* no payload */ } reloadSoon(); });
-  es.addEventListener('live', (e) => { let d = {}; try { d = JSON.parse(e.data); } catch { /* no payload */ } if (d.card && d.card === S.selected) fillLive(d.card); });
-  es.onerror = () => {
-    $('#live').classList.remove('on');
-    // The browser retries on its own, except after an error answer (e.g. 503): then open a new stream ourselves.
-    if (es.readyState === EventSource.CLOSED) setTimeout(connect, 10_000);
-  };
 }
