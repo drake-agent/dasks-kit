@@ -1,7 +1,8 @@
 // What a card's PR log does not say, found again: a log from before the board kept one or of an older format, a card file
-// changed outside the board, a write made while the card's history could not be read. Not part of an ordinary read or
-// write (pr-links.ts): those find a whole log that ends at the card. Pure: the caller brings the history, or null when it
-// cannot be read. What neither the log nor the history proves stays unknown; nobody guesses for good.
+// changed outside the board, a write made while the card's history could not be read. Also asked for a whole log that
+// ends at the card, when a write changes the PR or a change made by hand may be hidden (pr-links.ts). Pure: the caller
+// brings the history, or null when it cannot be read. What neither the log nor the history proves stays unknown;
+// nobody guesses for good.
 import { type LatestHead } from './handoff-types.ts';
 import { parseOptionalVersion, sameSha } from './handoff-values.ts';
 import {

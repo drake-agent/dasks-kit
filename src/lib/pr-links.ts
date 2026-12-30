@@ -2,10 +2,11 @@
 // commit the PR has left tells nothing about its latest. The one entry for writes (prLogFile) and reads (prFacts).
 //
 //   ordinary  Every board write stores the answer in the card's PR log (pr-log.ts), so a whole log that ends at what the card
-//             says now is used as it is, without git (timeline).
-//   recovery  Any other log is completed from the card's stored versions (pr-history.ts, pr-recovery.ts), and the next write
-//             that changes the log keeps the result: a card older than its log, a card file changed outside the board, or a
-//             change undone since that would matter all the same (mayHideAnEdit).
+//             says now is used as it is, without git (timeline), but for the last two cases below.
+//   recovery  Else the log is completed from the card's stored versions (pr-history.ts, pr-recovery.ts), and the next write
+//             that changes the log keeps the result: a card older than its log, or a card file changed outside the board; and,
+//             also with a whole log that ends at the card, a write that changes the PR, or a change by hand that may have been
+//             undone since and would matter all the same (mayHideAnEdit).
 import path from 'node:path';
 import * as boardFiles from './board-files.ts';
 import { type CommitRef, type LatestHead } from './handoff-types.ts';

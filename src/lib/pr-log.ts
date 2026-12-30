@@ -3,8 +3,9 @@
 //   links   the PRs the card linked, in order, each from the card version it was linked at
 //   heads   the commits, each with the PR it was named for; '' = work without a PR, which goes to the next one linked
 //   list    the card's file list and the PR it was listed for
-// A log that is whole and ends at what the card says is all a reader needs (pr-links.ts). What a log can miss, and how that
-// is found again, is in pr-recovery.ts. This file is the format and the rules of a write: no git, no other file.
+// Most reads and writes need no more than a whole log that ends at what the card says; pr-links.ts tells when the card's
+// history is asked all the same. What a log can miss, and how that is found again, is in pr-recovery.ts. This file is the
+// format and the rules of a write: no git, no other file.
 import { type LatestHead } from './handoff-types.ts';
 import { cardFile, parseOptionalVersion, sameSha, versionOf } from './handoff-values.ts';
 import { cardPr, samePr } from './pr-status.ts';
@@ -112,7 +113,8 @@ export const asLogged = ({ list, ...entries }: PrLog): PrTimeline => ({ ...entri
 /** One write of the board. names: the commit it names for the PR it leaves the card on. checkedAt: when the checks it records ran. */
 export interface BoardWrite { before: CardState; after: CardState; names?: { sha: string; source: 'touches_sha' | 'evidence' }; checkedAt?: string }
 
-/** The log a card is created with: whole from the start, so nothing is looked up while only the board changes the card. */
+/** The log a card is created with: whole from the start, as nothing is older than it. The history is still asked
+ *  when a write changes the PR, or when a change made by hand may be hidden (pr-links.ts). */
 export const createdLog = (t: Task): PrLog => ({ ...NO_LOG, links: [{ version: versionOf(t), pr: cardState(t).pr }], whole: true });
 
 /** The log after a write: whose every commit and the file list are is decided here and nowhere else.
