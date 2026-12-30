@@ -199,6 +199,7 @@ for (const late of ['refusal', 'reading of the card after a refusal', 'success']
   await panel(page).locator('[data-action="qv-back"]').click();
   await panel(page).locator('[data-action="qv-full"]').click();
   await field(page, 'task', 'title').fill('My new title');
+  const version = await form(page, 'task').getAttribute('data-version');
   await openFull(page, 'beta.t-search');
   await field(page, 'note', 'note').fill('For the search card');
   const redrawn = page.waitForResponse((r) => r.url().endsWith('/api/summary')); // the load after the answer was dealt with
@@ -208,9 +209,14 @@ for (const late of ['refusal', 'reading of the card after a refusal', 'success']
   await openFull(page, 'beta.t-login');
   await expect(field(page, 'task', 'title')).toHaveValue('My new title');
   await expect(conflict(page)).toHaveCount(0);
-  await save(page, 'task').click(); // drawn from an older version, so it is still checked against the board
-  await expect(conflict(page)).toContainText(late === 'success' ? 'Discarded title' : 'Their title');
+  await expect(form(page, 'task')).toHaveAttribute('data-version', String(version));
+  // The live update from the first write may already have arrived before this draft opened.
+  // Change the board after the new edit so the save must conflict in either ordering.
+  await board.agentEdits('beta.t-login', { title: 'Edited after reopening' });
+  await save(page, 'task').click();
+  await expect(conflict(page)).toContainText('Edited after reopening');
   await expect(field(page, 'task', 'title')).toHaveValue('My new title');
+  expect((await board.card('beta.t-login')).title).toBe('Edited after reopening');
 });
 for (const [kind, id, name, key] of [['card', 'beta.t-login', 'task', 'title'], ['goal', 'beta', 'node', 'why']]) test(`a ${kind} saved before a logout in another tab leaves the form of the next person alone`, async ({ page, context }) => {
   await page.goto(name === 'task' ? '/#/board' : '/#/goals');
