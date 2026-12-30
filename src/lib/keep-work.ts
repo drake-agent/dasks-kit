@@ -247,20 +247,19 @@ export function* reposIn(dir: string, ties: string): Generator<string[], { repos
   }
   return { repos, loose };
 }
-/** Are the files under `top` those of this index (`ls-files -s -z --debug`)? All it names are there, and one is the very file it was
- *  written for: with the number the disk gave that one, which no other file and no copy has, and no second name (a hard link). A file
- *  that came by a move keeps its number and text, but the disk notes the change (ctime); so does a chmod, as of a whole spec view,
- *  which leaves it read-only. */
+/** Are the files under `top` those of this index (`ls-files -s -z --debug`)? All it names are there, and one directly in `top` shows
+ *  that git wrote its entry there: it has the number the disk gave that file and no second name (a hard link), and it was not
+ *  moved since. A move changes the time of the file (ctime) and of the folder it comes to, whatever is done to it later: one of the
+ *  two is as old as the entry. A file in a folder shows nothing, as a move of that folder leaves no mark on it. */
 function isIndexOf(top: string, entries: string): boolean {
-  const real = fs.realpathSync(top), NS = 1_000_000_000n;
+  const cameIn = fs.statSync(top, { bigint: true }).mtimeNs;
   let shown = false;
-  for (const [, mode, name, cs, cn, ms, mn, id, flags] of entries.matchAll(/(\d+) [0-9a-f]+ \d\t([^\0]+)\0  ctime: (\d+):(\d+)\n  mtime: (\d+):(\d+)\n  dev: \d+\tino: (\d+)\n.*\n  size: \d+\tflags: ([0-9a-f]+)\n/g)) {
+  for (const [, mode, name, s, ns, id, flags] of entries.matchAll(/(\d+) [0-9a-f]+ \d\t([^\0]+)\0  ctime: (\d+):(\d+)\n.*\n  dev: \d+\tino: (\d+)\n.*\n  size: \d+\tflags: ([0-9a-f]+)\n/g)) {
     if (mode === '160000' || (parseInt(flags, 16) >>> 30) & 1) continue; // a submodule never set up, or left out on purpose (sparse)
-    const file = fs.lstatSync(path.join(top, name), { throwIfNoEntry: false, bigint: true });
+    const file = fs.lstatSync(path.join(top, name), { throwIfNoEntry: false, bigint: true }), written = BigInt(s) * 1_000_000_000n + BigInt(ns);
     if (!file) return false;
-    if (shown || !file.isFile() || file.nlink !== 1n || id === '0' || BigInt.asUintN(32, file.ino) !== BigInt(id)) continue; // git keeps 32 bits of it
-    const moved = file.mtimeNs === BigInt(ms) * NS + BigInt(mn) && file.ctimeNs !== BigInt(cs) * NS + BigInt(cn) && (file.mode & 0o222n) !== 0n;
-    shown = !moved && fs.realpathSync(path.join(top, name)) === path.join(real, name); // not by a link to another folder
+    if (name.includes('/') || !file.isFile() || file.nlink !== 1n || id === '0' || BigInt.asUintN(32, file.ino) !== BigInt(id)) continue; // git keeps 32 bits of it
+    shown ||= file.ctimeNs === written || cameIn <= written;
   }
   return shown;
 }

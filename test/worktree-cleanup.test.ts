@@ -900,7 +900,6 @@ test('a spec view stays for a checkout made from an ignored clone in it, or one 
       if (what === 'theirs') { git(other, 'worktree', 'prune'); assert.equal(git(at, 'show', ':README.md'), 'staged'); }
       execFileSync('chmod', ['-R', 'u+w', view]);
       if (x) x.remove(); else git(other, 'worktree', 'remove', '--force', at);
-      execFileSync('chmod', ['-R', 'a-w', view]); // as every view is until it is closed
       closeRepoView(w.repo, view);
       assert.deepEqual([fs.existsSync(view), known(w).includes(view)], [false, false], what);
     } finally { execFileSync('chmod', ['-R', 'u+w', w.tmp]); w.done(); }
@@ -1186,6 +1185,34 @@ test('a hard link, a moved file or a link to a folder next to a separate git fol
       if (how === 'all moved') { git(at, 'checkout', '-q', '-f', 'HEAD', '--', '.'); for (const f of ['README.md', 'd/f']) fs.renameSync(path.join(at, f), path.join(top, 'vendor/meta', f)); }
       if (spec) closeRepoView(w.repo, top); else assert.match(await w.clear(), /the repo at vendor\/meta\/\.git has its checkout in another folder.*It stays at /, told);
       assert.deepEqual([kept(w), git(at, 'show', ':README.md')], [[], how === 'all moved' ? 'one' : 'staged'], told);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: `mv outside/src vendor/meta/`: the files in it keep their numbers and times; or a moved file is saved again there.
+test('files moved next to a separate git folder, alone or with their folder, do not make it their place, whatever is done to them later', async () => {
+  const both = (from: string, to: string) => { for (const n of ['README.md', 'src']) fs.renameSync(path.join(from, n), path.join(to, n)); };
+  const moves: Record<string, (from: string, to: string) => void> = {
+    'a folder with all files': (from, to) => { git(from, 'rm', '-q', '--cached', 'README.md'); fs.renameSync(path.join(from, 'src'), path.join(to, 'src')); },
+    'a file and a folder': both,
+    'a folder, then a file': (from, to) => { fs.renameSync(path.join(from, 'src'), path.join(to, 'src')); fs.renameSync(path.join(from, 'README.md'), path.join(to, 'README.md')); },
+    'then touched': (from, to) => { both(from, to); for (const n of ['README.md', 'src/f']) fs.utimesSync(path.join(to, n), new Date(), new Date()); },
+    'then edited': (from, to) => { both(from, to); for (const n of ['README.md', 'src/f']) fs.appendFileSync(path.join(to, n), 'more'); },
+    'then read-only': (from, to) => { both(from, to); fs.chmodSync(path.join(to, 'README.md'), 0o444); fs.chmodSync(path.join(to, 'src/f'), 0o444); },
+    'then one written again outside': (from, to) => { both(from, to); git(from, 'checkout-index', '-u', 'src/f'); },
+  };
+  for (const [what, move] of Object.entries(moves)) for (const spec of [false, true]) {
+    const w = withIgnored(), top = spec ? path.join(w.tmp, 'views/v') : w.dir, to = path.join(top, 'vendor/meta'), at = path.join(w.tmp, 'outside'), told = `${what}${spec ? ', spec view' : ''}`;
+    try {
+      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      git(w.repo, 'checkout', '-q', '-b', 'src'); fs.mkdirSync(path.join(w.repo, 'src')); write(w.repo, 'src/f', 'f'); git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-qm', 'src'); git(w.repo, 'push', '-q', 'origin', 'src');
+      fs.mkdirSync(to, { recursive: true });
+      git(w.tmp, 'clone', '-q', '-b', 'src', `--separate-git-dir=${path.join(to, '.git')}`, w.bare, at);
+      write(at, 'src/f', 'staged'); git(at, 'add', 'src/f');
+      move(at, to);
+      const before = pointer(at), note = spec ? (closeRepoView(w.repo, top), '') : await w.clear();
+      assert.deepEqual([kept(w), pointer(at), git(at, 'show', ':src/f')], [[], before, 'staged'], `${told}: ${note}`);
+      if (!spec) assert.match(note, /the repo at vendor\/meta\/\.git has its checkout in another folder.*It stays at /, told);
     } finally { w.done(); }
   }
 });
