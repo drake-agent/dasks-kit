@@ -180,7 +180,7 @@ async function boundBy(ask: Ask, top: string, repo: string, own = false): Promis
     if (!isOwnFolder(top, at)) continue; // what a link leads to does not move
     let file: fs.Stats;
     try { file = fs.lstatSync(path.join(at, '.git')); } catch { continue; } // no repo there
-    const inner = file.isDirectory() ? fs.realpathSync(path.join(at, '.git')) : file.isFile() && !clones.includes(p) ? gitSide(at) : '';
+    const inner = file.isDirectory() ? fs.realpathSync(path.join(at, '.git')) : file.isFile() ? gitSide(at) : '';
     if (!inner) continue;
     if (!file.isDirectory() && !inner.startsWith(path.join(repo, 'modules') + path.sep)) return `another checkout is at ${p}, in place of the submodule; move that one with git worktree move first`;
     const deeper = await boundBy(ask, at, inner, file.isDirectory());
@@ -253,15 +253,16 @@ async function forgetLost(repo: string, dir: string, card: string, machine: stri
       continue;
     }
     const from = checkoutFrom(side);
-    if (from) {
-      notes.push(`The worktree at ${folder} is gone, but git keeps it: the checkout at ${from} was made from a submodule in it. Remove that one with git worktree remove first.`);
-      continue;
-    }
-    const unsaved = await unsavedInSide(side, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
+    const unsaved = from || await unsavedInSide(side, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
     if (unsaved) {
-      const aside = `${dir}.kept-${Date.now()}-${gitId(side)}`;
       const locked = await git(repo, ['worktree', 'lock', '--reason', MOVE_LOCK, folder]);
       if (lockOf(side) === null) { notes.push(`The folder of the worktree at ${folder} is gone; what git still has of it could not be locked: ${said(why(locked))}.`); continue; }
+      // A dependent checkout needs this exact path. Keep the lock until that checkout is removed.
+      if (from) {
+        notes.push(`The worktree at ${folder} is gone, but git keeps it: the checkout at ${from} was made from a submodule in it. Remove that one with git worktree remove first.`);
+        continue;
+      }
+      const aside = `${dir}.kept-${Date.now()}-${gitId(side)}`;
       side = renameSide(side);
       fs.mkdirSync(aside, { recursive: true });
       link(aside, side);
@@ -374,6 +375,17 @@ export async function addWorktree(repo: string, dir: string, args: string[]): Pr
 /** The folder the git side is of, as git has it. */
 const folderOf = (side: string) => path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()));
 const realFolder = (p: string) => path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+
+/** Find a specific checkout by its registration, even when the folder and its .git file are gone. */
+export function registeredSide(common: string, dir: string): string {
+  const all = path.join(common, 'worktrees');
+  const here = fs.existsSync(path.dirname(dir)) ? realFolder(dir) : path.resolve(dir);
+  for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
+    const side = path.join(all, id);
+    try { if (folderOf(side) === here) return side; } catch { continue; } // another checkout was removed
+  }
+  return '';
+}
 
 /** Tell the submodules of a worktree that its folder is now `to`, and that folder where they are. Their repos are in its git
  *  side, and each names its folder by path, and the folder it; `git worktree repair` leaves both as they were: git in a moved

@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
-import { checkoutFrom } from './keep-work.ts';
+import { checkoutFrom, registeredSide } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
 import { messageOf, statusOf } from './unknown.ts';
@@ -97,8 +97,22 @@ export function repoFacts(dir: string): string {
  *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). It stays while a
  *  checkout elsewhere was made from a submodule a hook set up in it: that one's index is in here. */
 export function closeRepoView(repo: string, dir: string): void {
-  const side = git(dir, 'rev-parse', '--absolute-git-dir');
-  if (repo && fs.existsSync(path.join(dir, '.git')) && side.ok && checkoutFrom(side.out)) return;
+  if (repo) {
+    const common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+    if (!common.ok) return;
+    const side = registeredSide(common.out, dir);
+    if (side) {
+      const reason = 'dasks spec: another checkout uses this view';
+      const file = path.join(side, 'locked');
+      const lock = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : null;
+      if (lock !== null && lock !== reason) return;
+      if (checkoutFrom(side)) {
+        if (lock === null) git(repo, 'worktree', 'lock', '--reason', reason, dir);
+        return;
+      }
+      if (lock === reason && !git(repo, 'worktree', 'unlock', dir).ok) return;
+    }
+  }
   setWritable(dir, true);
   const forgotten = !!repo && git(repo, 'worktree', 'remove', '--force', dir).ok;
   fs.rmSync(dir, { recursive: true, force: true });

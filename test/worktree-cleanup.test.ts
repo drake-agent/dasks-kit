@@ -607,6 +607,25 @@ test('a worktree made from a submodule keeps the submodule repo, with what is st
 // ---------- other people's checkouts ----------
 
 const pointer = (at: string) => fs.readFileSync(path.join(at, '.git'), 'utf8');
+
+// Real case: the developer removed a gitlink from the index but still works on a branch checked out there.
+test('an untracked linked checkout stays attached to its own index after cleanup and prune', async () => {
+  const w = withSub(), clone = path.join(w.tmp, 'another');
+  try {
+    fs.rmSync(w.sub, { recursive: true });
+    git(w.tmp, 'clone', '-q', w.bare, clone);
+    git(clone, 'worktree', 'add', '-q', '-b', 'other', w.sub);
+    git(w.dir, 'rm', '--cached', 'sub');
+    w.stage(w.sub);
+    const before = pointer(w.sub);
+    assert.match(await w.clear(), /another checkout is at sub/);
+    git(clone, 'worktree', 'prune');
+    assert.equal(pointer(w.sub), before);
+    assert.equal(git(w.sub, 'show', ':README.md'), 'staged');
+    assert.equal(fs.readFileSync(path.join(w.sub, 'README.md'), 'utf8'), 'on disk');
+  } finally { w.done(); }
+});
+
 // Real case: a developer worked on a submodule in a checkout of their own, and put it (or a link to it) in place of the runner's.
 test('a checkout of somebody else in place of a submodule keeps its .git file, by a link or itself', async () => {
   for (const how of ['link', 'link above it', 'their worktree there'] as const) for (const theirs of ['a linked worktree', 'a submodule of another worktree'] as const) {
@@ -700,6 +719,8 @@ test('the same when the runner\'s folder is gone: git keeps it, no new worktree 
     const note = await w.clear();
     assert.ok(note.includes(x.extra), note);
     x.intact(note);
+    git(w.repo, 'worktree', 'prune', '--expire', 'now');
+    x.intact('after pruning the parent repository');
     assert.deepEqual([known(w), kept(w)], [before, []]);
     await assert.rejects(addWorktree(w.repo, w.dir, ['-B', BRANCH, w.dir, 'origin/main']), /git still has an earlier worktree/);
     assert.equal(git(w.repo, 'rev-parse', BRANCH), tip);
@@ -718,6 +739,24 @@ test('a hook that makes a checkout from a submodule of the new worktree: the set
     assert.match(await w.clear(), /It stays at /);
     git(w.sub, 'worktree', 'remove', extra);
     assert.equal(await w.clear(), '');
+  } finally { w.done(); }
+});
+
+// Real case: a spec view was removed before the runner closed it. Another checkout still uses its submodule index.
+test('a missing spec view keeps dependent checkouts through cleanup and prune', () => {
+  const w = withSub(), view = path.join(w.tmp, 'views', 'view-1');
+  try {
+    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
+    git(view, 'submodule', '--quiet', 'update', '--init');
+    const x = extraFrom(w, path.join(view, 'sub'));
+    fs.rmSync(view, { recursive: true });
+    closeRepoView(w.repo, view);
+    x.intact('after closing a missing view');
+    git(w.repo, 'worktree', 'prune', '--expire', 'now');
+    x.intact('after pruning the parent repository');
+    git(x.extra, 'worktree', 'remove', '--force', x.extra);
+    closeRepoView(w.repo, view);
+    assert.ok(!known(w).includes(view));
   } finally { w.done(); }
 });
 
