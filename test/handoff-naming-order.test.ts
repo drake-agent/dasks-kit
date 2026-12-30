@@ -1,0 +1,116 @@
+// Which commit a card's PR is at is the one named last, in the order the writes were stored: also when a change made by hand
+// was undone since, or a write names the same commit again, so that neither the card nor its version, the checks or the
+// clock show the order. In git and in the SQLite store, in the process that read the card before and in a new one.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { A, AGENT, B, board, type Board, ID, PR, squash, STORES } from './handoff-board.ts';
+import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
+import { prLogFile } from '../src/lib/pr-links.ts';
+import { commitFiles, readTask, serializeTask, updateTask } from '../src/lib/write.ts';
+
+const C = 'c'.repeat(40), D = 'd'.repeat(40), LOG = 'data/pr-links/beta/t-old.json';
+const COMMIT = path.resolve(import.meta.dirname, '../src/lib/handoff-commit.ts'), WRITE = path.resolve(import.meta.dirname, '../src/lib/write.ts');
+const files = (sha: string) => ({ touches_actual: sha && `${sha[0]}.ts`, touches_sha: sha });
+const note = (b: Board) => updateTask(b.root, ID, {}, AGENT, { now: b.now(), appendNote: 'Still on it.' });
+const here = (b: Board) => b.read().summary.coverage.commit.current?.sha;
+/** As a new process tells it. */
+function cold(b: Board): string | undefined {
+  const code = `const { commitNow } = await import(process.argv[1]), { readTask } = await import(process.argv[2]);
+    process.stdout.write(commitNow(process.argv[3], readTask(process.argv[3], ${JSON.stringify(ID)}))?.sha ?? '')`;
+  return execFileSync(process.execPath, ['--input-type=module', '-e', code, COMMIT, WRITE, b.root], { encoding: 'utf8' }) || undefined;
+}
+/** Told alike by this process and a new one, and still after later writes and with the PR left and linked again. */
+function stays(b: Board, pr: string, want: string, what: string): void {
+  const told = (when: string) => {
+    assert.equal(here(b), want, `${what}: ${when}`);
+    if (boardBackend() === 'git') assert.equal(cold(b), want, `${what}: ${when}, cold`);
+  };
+  told('at once');
+  note(b); b.link(pr, { summary: 'As it is.' }); b.review(1, { head: want, verdict: 'clean', open: 0 }); told('after a note, a summary and a review');
+  b.link(PR(8)); assert.equal(here(b), undefined, `${what}: another PR`); b.link(pr); told('linked again');
+}
+
+// At another version the version tells, whatever the clock.
+const TIMES = [[0, true], [60_000, true], [0, false]] as const;
+for (const [name, on] of STORES) for (const [step, same] of TIMES) {
+  const kind = `${name}, step ${step}, version kept ${same}`;
+
+  test(`${kind}: a file list made and cleared by hand leaves the PR at the commit it named`, () => {
+    for (const [listed, warm] of [[true, true], [true, false], [false, true]]) on((b, exportNow) => {
+      const what = `listed before ${listed}, read before ${warm}`;
+      b.finish(PR(1)); if (listed) b.link(PR(1), files(A)); b.evidence(B); if (warm) assert.equal(here(b), B, what);
+      b.outside(files(C), { same }); exportNow(); b.outside(files(''), { same });
+      stays(b, PR(1), C, what);
+      b.evidence(B); assert.equal(here(b), B, `${what}: and checked again`);
+    }, step);
+  });
+
+  test(`${kind}: a PR linked by hand for a moment is at the commit it was at then, once the board links it`, () => {
+    for (const [older, warm] of [[true, false], [false, true]]) on((b, exportNow) => {
+      const what = `linked before ${older}, read before ${warm}`;
+      b.finish(PR(1)); if (older) { b.link(PR(2), files(D)); b.link(PR(1)); } b.link(PR(1), files(A));
+      b.outside({ pr: PR(2), ...files(B) }, { same }); exportNow(); b.outside({ pr: PR(1), ...files(A) }, { same });
+      if (warm) assert.equal(here(b), A, what);
+      b.link(PR(2)); stays(b, PR(2), B, what);
+      b.link(PR(1)); assert.equal(here(b), A, `${what}: the first one`);
+    }, step);
+  });
+
+  test(`${kind}: the same checks sent again after a file list changed and put back by hand name their commit again`, () => {
+    for (const warm of [true, false]) on((b, exportNow) => {
+      const what = `read before ${warm}`;
+      b.finish(PR(1)); b.link(PR(1), files(A)); b.evidence(B);
+      for (let round = 1; round <= 2; round++) {
+        b.outside(files(C), { same }); if (round === 2) exportNow(); b.outside(files(A), { same });
+        if (warm) assert.equal(here(b), A, `${what}, round ${round}: put back`);
+        b.evidence(B); assert.equal(here(b), B, `${what}, round ${round}`);
+      }
+      stays(b, PR(1), B, what);
+    }, step);
+  });
+}
+
+test('the same checks sent twice in one second are taken both times', () => {
+  const b = board({}, 0);
+  try { b.finish(PR(1)); b.evidence(B); b.evidence(B); assert.equal(here(b), B); } finally { b.cleanup(); }
+});
+
+test('the log still tells the order of checks sent again when the history before it is gone', () => {
+  const b = board({}, 0), away = () => { b.outside(files(C), { same: true }); b.outside(files(A), { same: true }); };
+  try {
+    b.finish(PR(1)); b.link(PR(1), files(A)); b.evidence(B); away(); b.evidence(B);
+    squash(b.root); assert.deepEqual([here(b), cold(b)], [B, B]);
+    away(); assert.deepEqual([here(b), cold(b)], [A, A], 'put back since');
+    b.evidence(B); stays(b, PR(1), B, 'and checked again');
+  } finally { b.cleanup(); }
+});
+
+test('a PR change written while git could not tell is completed once it can', () => {
+  const b = board({}, 0);
+  try {
+    b.finish(PR(2)); b.link(PR(2), files(D)); b.link(PR(1), files(A));
+    b.outside({ pr: PR(2), ...files(B) }, { same: true }); b.outside({ pr: PR(1), ...files(A) }, { same: true });
+    const repo = path.join(b.root, '.git'), away = path.join(b.root, 'not-git'), cur = readTask(b.root, ID);
+    const next = { ...cur, version: String(Number(cur.version) + 1), pr: PR(2), ...files('') };
+    fs.renameSync(repo, away);
+    const [log] = prLogFile(b.root, cur, { next });
+    fs.renameSync(away, repo);
+    commitFiles(b.root, [{ rel: cur.file, content: serializeTask(next) }, log], 'linked while git could not tell');
+    assert.equal(cold(b), B);
+  } finally { b.cleanup(); }
+});
+
+test('a log from before the board counted what it named reads as before, and counts from the next naming on', () => {
+  const b = board({}, 0);
+  try {
+    b.finish(PR(1)); b.link(PR(1), files(A)); b.evidence(B);
+    const { named, ...old } = JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8'));
+    assert.equal(named, 2);
+    commitFiles(b.root, [{ rel: LOG, content: JSON.stringify(old, null, 1) + '\n' }], 'as an older board left it'); squash(b.root);
+    b.outside(files(C), { same: true }); b.outside(files(A), { same: true }); assert.deepEqual([here(b), cold(b)], [A, A]);
+    b.evidence(B); stays(b, PR(1), B, 'checked again');
+  } finally { b.cleanup(); }
+});

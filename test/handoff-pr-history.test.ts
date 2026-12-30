@@ -373,7 +373,7 @@ test('without proof the blockers stay: a past that is cut off or unreadable', ()
   } finally { gone.cleanup(); }
 });
 
-test('an old card is looked up in git once, however often it is read, and a card of today only when its first PR takes work from before it', () => {
+test('an old card is looked up in git once, however often it is read, and a card of today when its first PR is linked', () => {
   const today = board(), C = 'c'.repeat(40);
   const lookups = (b: Board, write: () => void) => {
     const trace = path.join(b.root, 'trace.log'); process.env.GIT_TRACE = trace;
@@ -386,10 +386,10 @@ test('an old card is looked up in git once, however often it is read, and a card
       const id = createTask(today.root, { goal: 'beta', title: waiting ? 'Tested early' : 'Today' }, 'user', today.now()).id;
       const facts = () => readCardFacts(today.root, id), check = () => { writeEvidence(today.root, id, { ci_sha: C }, AGENT, { now: today.now() }); facts(); };
       if (waiting) check();
-      for (const pr of [PR(1), PR(2), PR(1)]) { updateTask(today.root, id, { pr, pr_summary: 'A PR' }, AGENT, opts()); facts(); check(); }
-      updateTask(today.root, id, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { ...opts(), appendNote: 'Ready.' });
+      updateTask(today.root, id, { pr: PR(1), pr_summary: 'A PR', touches_actual: 'c.ts', touches_sha: C }, AGENT, opts()); facts(); check();
+      updateTask(today.root, id, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { ...opts(), appendNote: 'Ready.' }); facts();
       updateTask(today.root, id, { summary: 'Done.' }, AGENT, opts()); assert.equal(facts().pr_head!.sha, B);
-    }), waiting ? 1 : 0, `waiting ${waiting}`);
+    }), 1, `waiting ${waiting}`);
   } finally { today.cleanup(); }
   const noted = board();
   try {

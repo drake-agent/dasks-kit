@@ -1,10 +1,11 @@
 // What a card's own stored versions tell of its PRs, for what the board's log (pr-links.ts) does not hold: cards and records
 // older than the log, and changes made to the card file outside the board. They tell the PRs it linked, the commits each of
-// them was at, and between which card versions each review pass came in. Read from git history, or from the SQLite store's
-// export repo plus its changes not exported yet, in the order they were written: within one second that order is the only
-// proof. Read only; nothing old is rewritten.
+// them was at, and between which card versions each review pass came in. The log is read as one of the
+// files: a write that names a commit again may change no other. Read from git history, or from the SQLite store's export repo
+// plus its changes not exported yet, in the order they were written: within one second that order is the only proof. Read
+// only; nothing old is rewritten.
 //
-// Bounded: one `git log` of the card's three files and one `cat-file` of the versions it names, each killed after GIT_MS. An
+// Bounded: one `git log` of the card's four files and one `cat-file` of the versions it names, each killed after GIT_MS. An
 // answer is kept while it ends at what the card says now or, for a caller to whom a change undone since would matter, until the
 // board's next commit; a failed read is `null` (unknown) and stops all lookups in that repo for RETRY_MS, so a slow or broken
 // git never holds up every card read.
@@ -31,8 +32,9 @@ export interface Place { pr: string; since: number; before: number | null; next:
 /** A card's review passes by number, and its evidence bundle, of which it has one at a time, by when and of what it was made. */
 export type RecordKey = number | string;
 export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorded_at?: unknown }): string => JSON.stringify([e.recorded_at, e.card_version, e.ci_sha]);
-/** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. */
-export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean }
+/** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. begins:
+ *  the head it begins at when it does not, unless named again since: all that is known of that one is that it was named by then. */
+export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; begins: PrHead | null }
 
 const GIT_MS = 2000;
 const RETRY_MS = 60_000;
@@ -79,7 +81,15 @@ function recordsIn(file: 'reviews' | 'evidence', text: string | null): { key: Re
   });
 }
 
-interface Files { card: string; reviews: string; evidence: string }
+/** What a stored log says the board named last, and how many times it had named one by then; null for a log without the count. */
+function namedIn(text: string | null): { count: number; head: LatestHead } | null {
+  try {
+    const { named, heads }: { named?: unknown; heads?: PrHead[] } = JSON.parse(text ?? '{}'), head = heads?.at(-1), count = parseOptionalVersion(named);
+    return count !== null && isPlaced(head) ? { count, head } : null;
+  } catch { return null; }
+}
+
+interface Files { card: string; reviews: string; evidence: string; log: string }
 /** One file as one write left it. `write` tells writes apart; `added`: the file was not there before; text null: removed.
  *  was: the card file before it. */
 interface Change { write: string; file: keyof Files; added: boolean; text: string | null; was?: string | null }
@@ -88,7 +98,7 @@ interface Change { write: string; file: keyof Files; added: boolean; text: strin
  *  the commit that brought the card (its `id:` line), with a PR or without. tip: the card file at `rev`, when asked for.
  *  Throws when git cannot tell. */
 function committed(repo: string, rev: string, files: Files, fileOf: (rel: string) => keyof Files, wantTip: boolean): { changes: Change[]; tip: string | null } {
-  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr)":', rev, '--', ...Object.values(files)],
+  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr|named)":', rev, '--', ...Object.values(files)],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_MS, killSignal: 'SIGKILL' });
   let write = '';
   const rows: { write: string; file: keyof Files; old: string; blob: string; added: boolean }[] = [];
@@ -108,9 +118,12 @@ class CardPast {
   heads: PrHead[] = [];
   places: PrHistory['places'] = new Map();
   whole = false;
+  begins: PrHistory['begins'] = null;
   last: StoredCard | null = null;
+  private named = 0;
 
   private name(head: PrHead): void {
+    if (this.begins && isHead(this.begins, head.pr, head.sha)) this.begins = null;
     this.heads = headNamed(this.heads, head);
     for (const place of this.places.values()) if (place && samePr(place.pr || place.next?.pr, head.pr)) place.named = head.sha;
   }
@@ -118,13 +131,16 @@ class CardPast {
   /** alone: the same write stored nothing else of the card. */
   card(c: Change, alone: boolean): void {
     const now = cardIn(c.text), was = this.last;
-    if (c.text === null) { this.links = [NEVER_LINKED]; this.heads = []; this.last = null; this.whole = true; return; } // a card made again under this id starts anew
+    if (c.text === null) { this.links = [NEVER_LINKED]; this.heads = []; this.begins = null; this.last = null; this.whole = true; return; } // a card made again under this id starts anew
     if (!now) return;
     // A file that first appears at a later version has a past nobody kept, whether or not it holds a PR then.
-    if (c.added) { this.whole = now.version <= 1; this.links = this.whole ? [NEVER_LINKED] : []; this.heads = []; }
+    if (c.added) { this.whole = now.version <= 1; this.links = this.whole ? [NEVER_LINKED] : []; this.heads = []; this.begins = null; }
     // A card file put back to an older version takes back the links made since.
     this.links = distinctLinks([...this.links.filter((l) => l.version <= now.version), { version: now.version, pr: now.pr }]);
-    if (now.pr) this.heads = headsLinked(this.heads, now.pr);
+    if (now.pr) {
+      this.heads = headsLinked(this.heads, now.pr);
+      if (this.begins) [this.begins] = headsLinked([this.begins], now.pr);
+    }
     for (const place of this.places.values()) if (place) {
       place.before ??= now.version;
       if (place.next && place.next.version > now.version) place.next = null; // taken back
@@ -134,6 +150,7 @@ class CardPast {
     const placed = alone && (c.added || !!was);
     if (now.sha && !(was && was.sha === now.sha && samePr(was.pr, now.pr)))
       this.name({ pr: now.pr, sha: now.sha, ...(placed ? { source: 'touches_sha', version: now.version } : {}) });
+    if (c.added && !this.whole && now.sha) this.begins = { pr: now.pr, sha: now.sha };
     this.last = now;
   }
 
@@ -144,9 +161,17 @@ class CardPast {
     this.name({ pr, sha, ...(alone && version !== null ? { source: 'evidence', version, at } : {}) });
   }
 
+  /** The board's own word on which commit a write named, also where it named the same one again and no other file shows it. */
+  log(c: Change): void {
+    const last = namedIn(c.text);
+    if (last && last.count !== this.named) this.name(last.head);
+    this.named = last?.count ?? 0;
+  }
+
   /** Places the records one write brought, once its card change, if any, is followed. A write of both is one card version on
    *  the old link or on the new: the version a record names tells which, unless the card kept its own. */
-  place(changes: Change[]): void {
+  place(write: Change[]): void {
+    const changes = write.filter((c) => c.file !== 'log');
     const changed = changes.find((c) => c.file === 'card'), was = changed ? cardIn(changed.was ?? null) : null, now = this.last;
     const placeOf = (version: number | null): Place | null => {
       if (!now || !this.links.length) return null;
@@ -160,7 +185,7 @@ class CardPast {
     };
     // The board creates a card before it has records: one that came with them has a past nobody kept, at any version.
     if (changed?.added && now && changes.length > 1) { this.whole = false; this.links = [{ version: now.version, pr: now.pr }]; }
-    for (const c of changes) if (c.file !== 'card') {
+    for (const c of changes) if (c.file === 'reviews' || c.file === 'evidence') {
       const records = recordsIn(c.file, c.text);
       if (c.file === 'evidence') for (const key of this.places.keys()) if (typeof key === 'string' && key !== records[0]?.key) this.places.delete(key); // replaced
       for (const { key, version } of records) if (!this.places.has(key)) this.places.set(key, placeOf(version)); // one edited since stays
@@ -170,7 +195,7 @@ class CardPast {
 
 function readHistory(root: string, files: Files): CardPast {
   const { repo, rev, pending } = boardFiles.fileHistory(root, Object.values(files));
-  const fileOf = (rel: string): keyof Files => (rel.endsWith(files.reviews) ? 'reviews' : rel.endsWith(files.evidence) ? 'evidence' : 'card');
+  const fileOf = (rel: string): keyof Files => (rel.endsWith(files.reviews) ? 'reviews' : rel.endsWith(files.evidence) ? 'evidence' : rel.endsWith(files.log) ? 'log' : 'card');
   const { changes: all, tip } = committed(repo, rev, files, fileOf, pending.some((c) => fileOf(c.rel) === 'card'));
   let was = tip;
   for (const c of pending) {
@@ -184,7 +209,8 @@ function readHistory(root: string, files: Files): CardPast {
   for (let i = 0, end = 0; i < all.length; i = end) {
     while (end < all.length && all[end].write === all[i].write) end++;
     const write = all.slice(i, end);
-    for (const c of write) if (c.file !== 'reviews') past[c.file](c, !(c.file === 'card' ? checkWrites : cardWrites).has(c.write));
+    for (const c of write) if (c.file === 'card' || c.file === 'evidence') past[c.file](c, !(c.file === 'card' ? checkWrites : cardWrites).has(c.write));
+    for (const c of write) if (c.file === 'log') past.log(c);
     past.place(write);
   }
   return past;
@@ -206,7 +232,7 @@ export function prHistory(root: string, id: string, card: StoredCard, { record, 
   if (hit?.asked === asked) return hit.past;
   if (Date.now() < (retryAt.get(root) ?? 0)) return null;
   try {
-    const past = readHistory(root, { card: cardFile('tasks', id, 'md'), reviews: cardFile('review-runs', id, 'jsonl'), evidence: cardFile('evidence', id, 'json') });
+    const past = readHistory(root, { card: cardFile('tasks', id, 'md'), reviews: cardFile('review-runs', id, 'jsonl'), evidence: cardFile('evidence', id, 'json'), log: cardFile('pr-links', id, 'json') });
     if (known.size >= MAX_CARDS) known.delete(known.keys().next().value!);
     known.set(key, { past, asked });
     return past;
