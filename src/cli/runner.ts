@@ -13,7 +13,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardRoot, configFile } from '../lib/config.ts';
 import { authHeader, boardUrl, dasksHome, machineName } from '../lib/connection.mjs';
-import { cardTouches, countAllOpenPrs, emptyState, isMainFix, parkStatus, pickCards, readParkKey, pickSpecCards, prHolds, projectRepos, runnerConfig, startedToday, type Candidate, type PrCount, type RunnerConfig, type RunnerState, type SpecCandidate, type Tool } from '../lib/runner.ts';
+import { isTool, type Tool } from '../lib/agent-command.ts';
+import { countAllOpenPrs, prHolds, type PrCount } from '../lib/open-pr-count.ts';
+import { cardTouches, isMainFix, pickCards, pickSpecCards, type Candidate, type SpecCandidate } from '../lib/runner-schedule.ts';
+import { projectRepos, runnerConfig, type RunnerConfig } from '../lib/runner-settings.ts';
+import { emptyState, startedToday, type RunnerState } from '../lib/runner-state.ts';
+import { parkStatus, readParkKey } from '../lib/skip-park.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, FENCED, handBack, resumeCard, routeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
 import { alarmParker, alarmPollMs, parkedCards, parkedRunFor, readParked } from '../lib/alarm-park.ts';
@@ -290,7 +295,7 @@ async function supersede(env: FlowEnv): Promise<void> {
 const prSaid = new Map<string, string>();
 async function prFirst(cfg: RunnerConfig, cands: Candidate[], repos: Map<string, string>): Promise<Map<string, string>> {
   if (cfg.pr_limit <= 0) return new Map();
-  const want = [...new Set(cands.filter((c) => c.lane === 'claude' || c.lane === 'codex').map((c) => repos.get(c.goal)).filter((r): r is string => !!r))];
+  const want = [...new Set(cands.filter((c) => isTool(c.lane)).map((c) => repos.get(c.goal)).filter((r): r is string => !!r))];
   // Async and a few at a time: kill timers and heartbeats keep running while gh is slow.
   const counts: Map<string, PrCount> = await countAllOpenPrs(want, which('gh'), { timeoutMs: Number(process.env.DASKS_PR_COUNT_TIMEOUT_MS) || undefined });
   for (const [repo, c] of counts) {
@@ -343,7 +348,7 @@ async function look(): Promise<void> {
   const titles = new Map<string, string>();
   for (const r of ready) {
     titles.set(r.id, r.title ?? '');
-    const eligible = (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal);
+    const eligible = isTool(r.lane) && repos.has(r.goal);
     const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [], hasSpec: false };
     const touches = eligible ? cardTouches(info.text) : [];
     let breakerWhy: string | undefined;
@@ -368,7 +373,7 @@ async function look(): Promise<void> {
     cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches,
       ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}), ...(breakerWhy ? { breaker: breakerWhy } : {}), ...(heavy ? { heavy: true } : {}) });
   }
-  const specQueue = cfg.spec ? queue.filter((r) => (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal)) : [];
+  const specQueue = cfg.spec ? queue.filter((r) => (r.spec_state === 'none' || r.spec_state === 'draft') && isTool(r.lane) && repos.has(r.goal)) : [];
   const held = await prFirst(cfg, [...cands, ...specQueue.map((r) => ({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, touches: [] }))], repos);
   update((s) => { s.held = Object.fromEntries([...held, ...versionHolds(queue)]); });
   // Read after the PR counts: a card may have finished while gh answered.
@@ -377,7 +382,7 @@ async function look(): Promise<void> {
   for (const [tool, until] of Object.entries(state.backoff)) if (until && Date.parse(until) <= now.getTime()) delete state.backoff[tool as Tool];
   const running = Object.entries(state.running).map(([card, r]) => ({ card, tool: r.tool, repo: r.repo, touches: r.touches, ...(r.heavy ? { heavy: true } : {}) }));
   // A red main's fix card still waiting for its spec takes the next free slot: no other build starts this look.
-  const fixSpecWaits = cfg.spec && queue.some((r) => isMainFix(r) && (r.spec_state === 'none' || r.spec_state === 'draft') && (r.lane === 'claude' || r.lane === 'codex') && repos.has(r.goal));
+  const fixSpecWaits = cfg.spec && queue.some((r) => isMainFix(r) && (r.spec_state === 'none' || r.spec_state === 'draft') && isTool(r.lane) && repos.has(r.goal));
   if (fixSpecWaits !== fixSpecSaid) { if (fixSpecWaits) log('a red main\'s fix card waits for its spec: only fix cards start until it has one'); fixSpecSaid = fixSpecWaits; }
   // A card parked here on its alarm is never started again as a new run (it would take over its worktree).
   const alarmParked = parkedCards(PARKED_FILE);

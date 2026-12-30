@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { alarmOf, alarmParker, MAX_RESUMES, parkedCards, parkedRunFor, pickSteps, readParked, resumePrompt, type Parked } from '../src/lib/alarm-park.ts';
-import { runnerRules } from '../src/lib/runner.ts';
+import { runnerRules } from '../src/lib/runner-prompts.ts';
 
 const rec = (card = 'beta.t-one') => ({ tool: 'claude', run_id: 'run-1', attempt: 1, job: 'runner-x', machine: 'mini', since: '2026-11-20T10:00:00Z', deadline: '2026-11-20T22:00:00Z',
   log: '/tmp/x.log', touches: [], repo: '/tmp/repo', dir: `/tmp/wt/${card}`, branch: `dasks/${card}`, base: 'origin/main', start_sha: 'a'.repeat(40), pid: 0, phase: 'building' } as any);

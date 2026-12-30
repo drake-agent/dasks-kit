@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
 import { BoardError, settle, storedPasses, type FlowEnv } from '../src/lib/run-flow.ts';
-import { emptyState, type RunRecord } from '../src/lib/runner.ts';
+import { emptyState, type RunRecord } from '../src/lib/runner-state.ts';
 
 const BRANCH = 'dasks/web.t-one', CARD = 'web.t-one', BASE = 'origin/main';
 const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];

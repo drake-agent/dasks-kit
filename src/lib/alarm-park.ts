@@ -7,7 +7,7 @@
 // read stops every alarm step until it can (nothing is released or started on a guess).
 import fs from 'node:fs';
 import path from 'node:path';
-import type { RunRecord } from './runner.ts';
+import { type RunRecord } from './runner-state.ts';
 
 export const ALARM_RESULT_RE = /^RESULT:\s*alarm\s+(a-[0-9a-f]{8})\b/;
 /** Resumes one run may get; the next fired alarm gives the card back with `alarm limit`. */

@@ -3,17 +3,21 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { MERGE_DIFFS, scannedClean } from './gitleaks-output.ts';
-import {
-  agentCommand, agentText, attemptVerdict, continuePrompt, countStart, fixPrompt, prBody, RATE_LIMITED, readCodeReview,
-  readParkKey, recheckPrompt, resumeLine, resultLine, reviewPrompt, runnerRules, followUpsEdit, type HistoryRow,
-  type Picked, type RunnerConfig, type RunRecord, type Tool,
-} from './runner.ts';
+import { agentCommand, otherTool, TOOL_NAME, type Tool } from './agent-command.ts';
+import { agentText, attemptVerdict, RATE_LIMITED, resultLine } from './agent-output.ts';
+import { readCodeReview } from './review-findings.ts';
+import { followUpsEdit, prBody } from './runner-pr-body.ts';
+import { continuePrompt, fixPrompt, recheckPrompt, resumeLine, reviewPrompt, runnerRules } from './runner-prompts.ts';
+import { type Building } from './runner-schedule.ts';
+import { type RunnerConfig } from './runner-settings.ts';
+import { countStart, type HistoryRow, type RunRecord } from './runner-state.ts';
+import { readParkKey } from './skip-park.ts';
 import { REVIEW_PASSES } from './review-runs.ts';
 import { supervise, worktreeStamp } from './supervise.ts';
 import { humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
-import { closeRepoView, openRepoView, repoSource, specLoop, TOOL_NAME as SPEC_TOOL_NAME, type AgentRun } from './spec-flow.ts';
+import { closeRepoView, openRepoView, repoSource, specLoop, type AgentRun } from './spec-flow.ts';
 import { keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
-import { SPEC_RETRIES, type SpecPicked } from './runner.ts';
+import { SPEC_RETRIES, type SpecPicked } from './runner-schedule.ts';
 import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
 import { claimWarnings } from './codemap/overlap.ts';
@@ -68,7 +72,6 @@ const keepLocalOnly = new WeakSet<RunRecord>();
 /** Runs whose changed worktree could not be set aside: settle leaves it in place rather than delete the files. */
 const keepWorktree = new WeakSet<RunRecord>();
 
-const TOOL_NAME: Record<Tool, string> = { claude: 'Claude', codex: 'Codex' };
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 const stamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
 
@@ -322,7 +325,7 @@ function updateOpenPr(env: FlowEnv, card: string, dir: string, pr: string, rv: R
  *  the board count (an earlier attempt of the card). Not clean after the last pass: `blocked`, and no further review.
  *  Null when the run was settled here. */
 async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg: RunnerConfig, tool: Tool, session: string, logFile: string, save: (p: Partial<RunRecord>) => void): Promise<ReviewResult | null> {
-  const reviewer: Tool = tool === 'claude' ? 'codex' : 'claude';
+  const reviewer = otherTool(tool);
   const out: ReviewResult = { note: `no cross-model review (${reviewer} is not installed)`, open: [], followUps: [], blocked: false, fixTexts: [] };
   if (!env.which(reviewer)) return out;
   const stored = await storedPasses(env, card);
@@ -391,7 +394,7 @@ async function parkSkipped(env: FlowEnv, card: string, r: RunRecord, reason: str
   env.log(`${card}: parked until the card changes (${oneLine(why, 200)})`);
 }
 
-export async function runCard(env: FlowEnv, p: Picked, cfg: RunnerConfig, title: string): Promise<void> {
+export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, title: string): Promise<void> {
   const { card, tool, repo } = p;
   const t0 = new Date();
   const job = `runner-${randomUUID()}`;
@@ -467,7 +470,7 @@ export async function resumeCard(env: FlowEnv, w: Wake, cfg: RunnerConfig, title
 }
 
 /** The build and everything after it (review, scan, push, draft PR, hand-back), or a park on a card alarm. */
-async function buildCard(env: FlowEnv, p: Picked, r: RunRecord, cfg: RunnerConfig, title: string, run: { prompt: string; session: string; resume: boolean; resumes: number }, t0: Date): Promise<void> {
+async function buildCard(env: FlowEnv, p: Building, r: RunRecord, cfg: RunnerConfig, title: string, run: { prompt: string; session: string; resume: boolean; resumes: number }, t0: Date): Promise<void> {
   const { card, tool, repo } = p;
   const { session } = run;
   const { dir, branch, log: logFile } = r;
@@ -618,7 +621,7 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
     out = await specLoop({
       card, title, goal: p.goal, lane: p.lane, cardText: body, view, drafter, author: `${drafter}@${env.machine}`,
       reviewer: reviewer ? { tool: reviewer, actor: `${reviewer}@${env.machine}` } : null,
-      noReviewer: env.which(drafter === 'claude' ? 'codex' : 'claude') ? 'Claude and Codex are one model family in this board\'s config (families)' : `only ${SPEC_TOOL_NAME[drafter]} is installed on ${env.machine}; a Mac with the other harness (or a person) must review it`,
+      noReviewer: env.which(otherTool(drafter)) ? 'Claude and Codex are one model family in this board\'s config (families)' : `only ${TOOL_NAME[drafter]} is installed on ${env.machine}; a Mac with the other harness (or a person) must review it`,
       families: env.families, run, api: env.api, log: env.log,
     });
   } catch (e: any) {

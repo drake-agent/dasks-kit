@@ -4,7 +4,7 @@ import { activeImportHold, openPrOverlap, plannedDirCoversFile, scheduleWithImpo
 import { importPairs } from '../src/lib/codemap/overlap.ts';
 import type { MapView } from '../src/lib/codemap/map.ts';
 import { isHeavyCard } from '../src/lib/build-queue.ts';
-import { pickCards, type Candidate, type PickInput } from '../src/lib/runner.ts';
+import { pickCards, type Candidate, type PickInput } from '../src/lib/runner-schedule.ts';
 
 test('plannedDirCoversFile: exact glob semantics, directory bounds, framework routes, and malformed ranges', () => {
   assert.equal(plannedDirCoversFile('src/lib/*.ts', 'src/lib/auth.ts'), true);

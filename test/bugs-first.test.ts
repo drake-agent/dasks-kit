@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readyQueue } from '../src/lib/ready.ts';
-import { pickCards, type Candidate } from '../src/lib/runner.ts';
+import { pickCards, type Candidate } from '../src/lib/runner-schedule.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';

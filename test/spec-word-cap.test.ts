@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { createTask, HttpError } from '../src/lib/write.ts';
 import { readSpec, specPaths, specWordErrors, specWords, SPEC_MAX_LATER_WORDS, SPEC_MAX_WORDS, writeSpec } from '../src/lib/specs.ts';
 import { SPEC_METHOD } from '../src/lib/spec-flow.ts';
-import { BUILD_METHOD_RULE, runnerRules } from '../src/lib/runner.ts';
+import { BUILD_METHOD_RULE, runnerRules } from '../src/lib/runner-prompts.ts';
 import { setAutoOk } from '../public/user-ask.js';
 import { tempRepo } from './helpers.ts';
 

@@ -11,7 +11,7 @@ import { depsOf } from './ready.ts';
 import { runBounded, why } from './proc.ts';
 import { cardPr } from './pr-status.ts';
 import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
-import { readCodeReview } from './runner.ts';
+import { readCodeReview } from './review-findings.ts';
 import { redact } from './redact.ts';
 
 // A line of its own; markdown around the key (`**rethink:**`, `**rethink**:`, a `- ` bullet) or a code span around the id

@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { HUMAN_STEP_RULE, humanStepLine, humanStepsOf, mergeHumanSteps, parseHumanStep } from '../src/lib/human-steps.ts';
-import { continuePrompt, fixPrompt, reviewPrompt, runnerRules } from '../src/lib/runner.ts';
+import { continuePrompt, fixPrompt, reviewPrompt, runnerRules } from '../src/lib/runner-prompts.ts';
 import { buildSummary, type SummaryInput } from '../src/lib/summary.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
