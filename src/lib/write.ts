@@ -254,6 +254,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     const action = opts.housekeeping ? 'rename' : opts.action ?? (next.status !== cur.status ? 'status' : opts.appendNote?.trim() && Object.keys(fields).length === 0 ? 'note' : i18nOnly ? 'i18n' : changes === 'edit now' ? 'now' : 'edit');
     const entry: Activity = { at: isoLocal(opts.now), actor, action, note: opts.appendNote?.trim() || (action === 'edit' ? changes.replace(/^edit /, '') : action === 'now' ? next.now || 'now cleared' : '') };
     if (next.status !== cur.status) { entry.from = cur.status; entry.to = next.status; }
+    if ((next.touches_sha ?? '') !== (cur.touches_sha ?? '')) entry.touches_sha = next.touches_sha ?? '';
     const serialized = serializeTask(next);
     const prepared = taskFromParsed(parseFrontmatter(serialized), cur.file, Buffer.byteLength(serialized));
     const extraFiles = typeof opts.extraFiles === 'function' ? opts.extraFiles(prepared) : opts.extraFiles ?? [];

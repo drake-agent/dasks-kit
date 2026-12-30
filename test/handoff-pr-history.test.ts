@@ -42,7 +42,9 @@ function board(first: Partial<Task> = {}, step = 60_000) {
     commitFiles(root, [{ rel: cur.file, content: serializeTask(next) }, { rel: activityRelPath(ID), content: activityContent(root, ID, { at, actor: AGENT, action, note }) }], `${AGENT}: ${ID} ${action}`);
   };
   return {
-    root, cleanup,
+    root, cleanup, now,
+    /** The log row a create leaves: with it every version of the card has its row. */
+    created: () => commitFiles(root, [{ rel: activityRelPath(ID), content: activityContent(root, ID, { at: isoLocal(now()), actor: AGENT, action: 'create', to: 'doing' }) }], `${AGENT}: create ${ID} (doing)`),
     old: {
       finish: (pr = '') => oldWrite('finish', { status: 'review', body: BODY, pr, pr_summary: pr && 'A PR' }),
       edit: (patch: Partial<Task>) => oldWrite('edit', patch),
@@ -139,6 +141,37 @@ for (const [name, on] of STORES) {
       assert.deepEqual([x.last!.actor, x.last!.action, x.own.map((c) => c.version)], ['codex@laptop', 'review', [undefined]]);
       assert.equal(x.summary.coverage.review.status, 'unlinked');
       b.link(PR(2)); assert.deepEqual([b.read().last!.actor, b.read().own.map((c) => c.action)], [AGENT, ['edit']], 'replaced since, by a write the log of links holds');
+    }, 0);
+  });
+
+  test(`${name}: within one second the card version tells whether the checks or the PR's head came last`, () => {
+    const files = { touches_actual: 'new.ts', touches_sha: B };
+    const told = (b: Board) => { const s = b.read().summary; return [s.coverage.commit.current, s.coverage.commit.status, s.coverage.review.status, b.read().blockers]; };
+    for (const reviewed of [true, false]) {
+      const clean = (b: Board) => { if (reviewed) b.review(1, { head: B, verdict: 'clean', open: 0 }); };
+      on((b) => { // red checks of A, then the PR moves to B
+        b.created(); b.finish(PR(1)); b.evidence(); updateTask(b.root, ID, files, AGENT, { now: b.now() }); clean(b); b.link(PR(1), { summary: 'At B.' });
+        assert.deepEqual(told(b), [{ sha: B, source: 'touches_sha' }, 'current', reviewed ? 'current' : 'absent', ['evidence_failed']], `checks first, reviewed: ${reviewed}`);
+      }, 0);
+      on((b) => { // the PR is at B, then checks of A come in
+        b.created(); b.finish(PR(1)); updateTask(b.root, ID, files, AGENT, { now: b.now() }); clean(b); b.evidence(); b.link(PR(1), { summary: 'Checked A.' });
+        assert.deepEqual(told(b), [{ sha: A, source: 'evidence' }, 'current', reviewed ? 'stale' : 'absent', ['evidence_failed']], `checks last, reviewed: ${reviewed}`);
+      }, 0);
+    }
+  });
+
+  test(`${name}: a write that moves the PR's head says so whatever its note or action`, () => {
+    const files = { touches_actual: 'new.ts', touches_sha: B };
+    for (const action of ['edit', 'finish'] as const) for (const last of ['head', 'checks'] as const) on((b) => {
+      b.created(); b.link(PR(1), { touches_actual: 'a.ts', touches_sha: A });
+      const move = () => updateTask(b.root, ID, action === 'finish' ? { ...files, status: 'review', result: 'see logs/run.log' } : files, AGENT, { now: b.now(), context: CTX, action, appendNote: 'B is ready.' });
+      if (last === 'head') { b.evidence(); move(); } else { move(); b.evidence(); }
+      const moved = readActivity(b.root, ID).at(-1)!;
+      assert.deepEqual([moved.note, moved.touches_sha], ['B is ready.', B]);
+      b.review(1, { head: B, verdict: 'clean', open: 0 }); b.link(PR(1), { summary: 'Done.' });
+      const { commit, review } = b.read().summary.coverage;
+      assert.deepEqual([commit.current!.sha, review.status], last === 'head' ? [B, 'current'] : [A, 'stale'], `${action}, ${last} last`);
+      assert.ok(b.read().blockers.includes('evidence_failed'));
     }, 0);
   });
 
@@ -316,6 +349,26 @@ test('a card with no PR in a history that lost its start is not a card that neve
   const fresh = board({}, 0);
   try { whole(fresh); first(fresh); } finally { fresh.cleanup(); }
   inStore(first, 0, whole);
+});
+
+test('a late review of a commit the PR had left never moves it back; one of a newer commit moves it on', () => {
+  const C = 'c'.repeat(40), clean = { verdict: 'clean', open: 0 };
+  const head = (b: Board, sha: string) => updateTask(b.root, ID, { touches_actual: `${sha[0]}.ts`, touches_sha: sha }, AGENT, { now: b.now() });
+  const cases: [string, (b: Board) => void, string, string][] = [
+    ['A checked, then B named', (b) => { b.evidence(); head(b, B); }, B, A],
+    ['A named, then B named', (b) => { head(b, A); head(b, B); }, B, A],
+    ['B named, then A checked', (b) => { head(b, B); b.evidence(); }, A, B],
+  ];
+  for (const step of [0, 60_000]) for (const [name, before, now, left] of cases) for (const last of [left, C]) {
+    const b = board({}, step);
+    try {
+      b.created(); b.finish(PR(1)); before(b);
+      b.review(1, { head: now, ...clean }); b.review(2, { head: last, ...clean });
+      // checks and a review of one second at one version have no known order: the checks count as later
+      const untold = step === 0 && name === 'B named, then A checked';
+      assert.equal(b.read().summary.coverage.commit.current!.sha, last === C && !untold ? C : now, `${name}, reviewed ${last[0]} last, step ${step}`);
+    } finally { b.cleanup(); }
+  }
 });
 
 test('a write that changes the PR keeps no half of the file list of the old one', () => {

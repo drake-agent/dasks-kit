@@ -61,8 +61,9 @@ export function rowVersions(log: Activity[], current: number, anchor: SummaryAnc
   return out;
 }
 
-/** Does this row say the write changed field k? An edit row lists its fields; a note is a person's own words. */
-export const wrote = (a: Activity, k: string) => a.action !== 'note' && (a.note ?? '').split(/,\s*/).includes(k);
+/** Did this write change the head commit of the card's PR? Rows from before they said so only list the field, and only when
+ *  they carry no note of their own. */
+export const movedHead = (a: Activity) => a.touches_sha !== undefined || (a.action !== 'note' && (a.note ?? '').split(/,\s*/).includes('touches_sha'));
 /** Was row k written after review r? By the row count the review recorded, while the capped log still counts from the
  *  start; else by time. The same second is unknown and counts as after: a review is never credited with what it may not
  *  have seen. */

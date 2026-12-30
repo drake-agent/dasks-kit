@@ -6,7 +6,7 @@
 import { type Activity, decisionLines } from './collab.ts';
 import { latestCommit } from './handoff-commit.ts';
 import { bareDecision, liveReview, ofCardPr, reviewRef, shownReview, sinceAnchor } from './handoff-facts.ts';
-import { isQuiet, NO_VERSION, QUIET_FIELDS, rowsAfterSummary, summaryRow, wrote } from './handoff-log.ts';
+import { isQuiet, NO_VERSION, QUIET_FIELDS, rowsAfterSummary, summaryRow, movedHead } from './handoff-log.ts';
 import {
   type CommitRef, type Coverage, type DecisionRef, type ReviewRef, type StaleReason, type SummaryAnchor, type WorkSummary,
   type WorkSummaryInput,
@@ -29,7 +29,7 @@ interface Facts extends Pick<WorkSummaryInput, 'evidence' | 'reviewRuns' | 'deci
 
 function commitCoverage({ t, log, a, row, evidence, reviewRuns, evidenceWhen, reviewWhen, flag }: Facts): Coverage<CommitRef> {
   const current = latestCommit(t, log, evidence, reviewRuns, a);
-  const touchedAt = log.findLastIndex((x) => wrote(x, 'touches_sha'));
+  const touchedAt = log.findLastIndex(movedHead);
   const touched: When = touchedAt < 0 || row === null ? 'unknown' : touchedAt > row ? 'after' : 'before';
   const when = current?.source === 'evidence' ? evidenceWhen : current?.source === 'review_run' ? reviewWhen : touched;
   const covered = a ? a.covered.commit : when === 'before' ? current : null;
