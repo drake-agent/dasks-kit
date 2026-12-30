@@ -366,8 +366,8 @@ test('git is asked nothing for ordinary cards and writes, once for a change by h
   const beat = () => updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }), reads = () => { for (let i = 0; i < 4; i++) b.read(); };
   try {
     b.review(); b.evidence(); // the first of them reads what came before the log
-    assert.equal(lookups(b, () => { for (let i = 0; i < 3; i++) { note(b); beat(); } }), 0, 'writes, while the work waits for a PR');
-    assert.equal(lookups(b, reads), 1, 'reads, while it waits');
+    assert.equal(lookups(b, () => { for (let i = 0; i < 3; i++) { note(b); b.read(); } }), 4, 'writes and reads, while a commit waits for a PR: once per commit of the board');
+    assert.equal(lookups(b, reads), 0, 'no more reads, while it waits');
     assert.equal(lookups(b, () => { other(); reads(); other(); reads(); }), 2, 'once per commit');
     assert.equal(lookups(b, () => { other(); b.link(PR(1), { summary: 'Linked.' }); }), 1, 'the first link');
     assert.equal(lookups(b, () => { list(b, A); }), 1, 'its first file list');

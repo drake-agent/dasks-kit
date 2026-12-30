@@ -91,13 +91,13 @@ function recordsIn(file: 'reviews' | 'evidence', text: string | null): { key: Re
 
 /** What a stored log says (PrLog in pr-links.ts). named, checked: how many writes named a commit, each then the last of `heads`,
  *  and recorded checks; 0 for none told. end: the card's last link. listed: undefined in format 1. */
-interface StoredLog { named: number; checked: number; heads: PrHead[]; end?: PrLink; listed?: string; listedFor?: string }
+interface StoredLog { named: number; checked: number; heads: PrHead[]; end?: PrLink; listed?: string; listedFor?: string; seen?: number }
 function logIn(text: string | null): StoredLog {
   try {
     const log = JSON.parse(text ?? '{}');
     return {
       named: parseOptionalVersion(log.named) ?? 0, checked: parseOptionalVersion(log.checked) ?? 0, heads: Array.isArray(log.heads) ? log.heads : [],
-      end: Array.isArray(log.links) ? log.links.at(-1) : undefined, listed: log.v === 2 ? String(log.listed ?? '') : undefined, listedFor: log.listed_for,
+      end: Array.isArray(log.links) ? log.links.at(-1) : undefined, listed: log.v === 2 ? String(log.listed ?? '') : undefined, listedFor: log.listed_for, seen: parseOptionalVersion(log.seen) ?? undefined,
     };
   } catch { return { named: 0, checked: 0, heads: [] }; }
 }
@@ -186,13 +186,14 @@ class CardPast {
   }
 
   /** A history cut off before a write that stored the card, its log and its checks at once: no order among the files. The log
-   *  is the facts up to the last card version it names; only what the card file shows beyond it is news. Commits and the file
+   *  is the facts up to the last card version it names or has seen; only what the card file shows beyond it is news. Commits and the file
    *  list the log holds without a PR go to the one the card has now, or still wait, when the card is at that very version; when
    *  versions came between, another PR may have taken them, so they are no known PR's, and nothing later brings them back. */
   begin(c: Change): void {
     const log = logIn(c.text), { pr, version, sha } = this.last!, { end } = log;
-    const known = Math.max(end?.version ?? -1, ...log.heads.filter(isPlaced).map((h) => h.version));
-    const waiting = !!end && !end.pr && !end.gap && known === version;
+    const known = Math.max(end?.version ?? -1, log.seen ?? -1, ...log.heads.filter(isPlaced).map((h) => h.version));
+    // A gap from an earlier cut says nothing of what was seen to wait since.
+    const waiting = !!end && !end.pr && (!end.gap || log.seen === version) && known === version;
     const heads = waiting ? (pr ? headsLinked(log.heads, pr) : log.heads) : log.heads.filter((h) => h.pr);
     // The card's file list is of the PR the log says; one the log does not hold is the latest word, for the card's PR.
     const held = log.listed === undefined ? log.heads.some((h) => !h.pr && sameSha(h.sha, sha)) : log.listed === sha;

@@ -341,6 +341,35 @@ test('in a history too long to be read whole, a commit named without a PR still 
   }
 });
 
+test('work without a PR still waits for the next one after board notes and a squash, unless a PR was linked by hand in between', () => {
+  // Real case: checks or a file list stored before the PR is opened, some notes on the card, and a squash of the board's history
+  for (const by of ['list', 'checks'] as const) for (const legacy of [false, true]) for (const hidden of ['no', 'at another version', 'at one version', 'at one version, between notes'] as const) {
+    const what = `${by}, legacy ${legacy}, PR 1 ${hidden}`, how = { same: hidden !== 'at another version' }, b = board({}, 0);
+    const away = () => { b.outside({ pr: PR(1), ...(by === 'list' ? files(A) : {}) }, how); b.outside({ pr: '' }, how); };
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); if (by === 'list') list(b, A); else b.evidence(A);
+      if (legacy) legacyLog(b);
+      if (hidden === 'at one version, between notes') note(b);
+      if (hidden !== 'no') away();
+      note(b); updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }); note(b); squash(b.root);
+      const want = hidden === 'no' ? A : B;
+      note(b); b.link(PR(2)); assert.deepEqual([here(b), cold(b)], [want, want], what);
+      squash(b.root); assert.deepEqual([here(b), cold(b)], [want, want], `${what}: squashed again`);
+      b.link(PR(3)); assert.equal(here(b), undefined, `${what}: another PR`); b.link(PR(2)); assert.equal(here(b), want, `${what}: linked again`);
+    } finally { b.cleanup(); }
+  }
+  // checked again between two squashes
+  const twice = board({}, 0);
+  try {
+    twice.finish(PR(2)); twice.link(PR(2), files(B)); twice.link('', files('')); twice.evidence(C); squash(twice.root); twice.evidence(A); note(twice); squash(twice.root);
+    twice.link(PR(2)); assert.deepEqual([here(twice), cold(twice)], [A, A], 'checked and squashed twice');
+  } finally { twice.cleanup(); }
+  // kept in the SQLite store after such a squash
+  for (const by of ['list', 'checks'] as const) inStore((b, exportNow) => { note(b); exportNow(); b.link(PR(2)); assert.equal(here(b), A, `store, ${by}`); }, 0, (b) => {
+    b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); if (by === 'list') list(b, A); else b.evidence(A); note(b); squash(b.root);
+  });
+});
+
 test('a PR change written while git could not tell is completed once it can', () => {
   const b = board({}, 0);
   try {
