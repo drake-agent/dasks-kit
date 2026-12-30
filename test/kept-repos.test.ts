@@ -257,6 +257,38 @@ for (const kind of KINDS) {
     } finally { w.done(); }
   });
 
+  // Real case: a hook sets up the submodules, and the branch then checked out no longer has one of them and ignores its folder. Git
+  // leaves the folder there, says nothing of it, and somebody works in it; a tool may have taken its `.git` file, or spelled it anew.
+  test(`${kind}: work in a submodule the project no longer has stays, with or without its .git file`, async () => {
+    for (const end of kind === 'card' ? ['clear', 'keep'] as const : ['clear'] as const) for (const pointer of ['there', 'lost', 'leads nowhere', 'in capitals'] as const) for (const work of ['announced', 'edited', 'new', 'new, no commit', 'none'] as const) {
+      const w = world(kind), told = `${kind}, ${end}, .git ${pointer}, ${work}`, at = path.join(w.dir, 'sub'), dot = path.join(at, '.git');
+      try {
+        git(w.repo, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+        git(w.repo, 'rm', '-q', '--cached', 'sub', '.gitmodules'); fs.rmSync(path.join(w.repo, '.gitmodules')); fs.appendFileSync(path.join(w.repo, '.gitignore'), 'sub/\n');
+        git(w.repo, 'commit', '-qam', 'no sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+        w.add(); git(w.dir, 'checkout', '-q', '--detach', 'origin/main~1'); git(w.dir, 'submodule', '--quiet', 'update', '--init');
+        git(w.dir, 'checkout', '-q', ...(kind === 'card' ? [BRANCH] : ['--detach', 'origin/main']));
+        assert.equal(git(w.dir, 'status', '--porcelain'), '', 'git shows nothing of it');
+        const name = work === 'announced' ? 'out/work.ts' : work === 'edited' ? 'README.md' : 'new.ts', text = 'the only copy';
+        if (work === 'new, no commit') { git(at, 'checkout', '-q', '--orphan', 'fresh'); git(at, 'rm', '-rq', '--cached', '.'); fs.rmSync(path.join(at, 'README.md')); fs.rmSync(path.join(at, '.gitignore')); }
+        if (work !== 'none') { fs.mkdirSync(path.dirname(path.join(at, name)), { recursive: true }); fs.writeFileSync(path.join(at, name), text); }
+        if (work === 'announced') git(at, 'add', '-f', '-N', name);
+        if (pointer === 'lost') fs.rmSync(dot);
+        if (pointer === 'leads nowhere') fs.writeFileSync(dot, 'gitdir: /nowhere/of/ours\n');
+        if (pointer === 'in capitals') { fs.renameSync(dot, `${dot}-`); fs.renameSync(`${dot}-`, path.join(at, '.GIT')); }
+        const note = end === 'keep' ? await keepLocal(w.repo, w.dir, 'box') : await w.clean();
+        if (end === 'keep') git(w.repo, 'worktree', 'prune', '--expire', 'now');
+        if (work === 'none') {
+          if (end === 'clear') { assert.equal(note, '', told); assert.equal(fs.existsSync(w.dir), false, told); } else assert.ok(fs.existsSync(w.dir), told);
+          continue;
+        }
+        const kept = fs.readdirSync(path.dirname(w.dir)).map((n) => path.join(path.dirname(w.dir), n));
+        assert.deepEqual(kept.map((k) => read(path.join(k, 'sub', name))), [text], `${told}: ${note}`);
+        assert.ok(note.includes(kept[0]), `${told}: ${note}`);
+      } finally { w.done(); }
+    }
+  });
+
   // Real case: the project's .git folder is on a disk that became read-only, or belongs to another user: git can lock nothing.
   test(`${kind}: a lock that fails is told, with the place that is at risk, and the next cleanup tries again`, async () => {
     const w = world(kind);
