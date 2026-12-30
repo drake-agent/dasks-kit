@@ -38,9 +38,10 @@ export const UNKNOWN_PR = 'unknown';
 export interface ListedFor { pr: string; version: number }
 /** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. begins:
  *  the head it begins at when it does not, unless named again since: all that is known of that one is that it was named by then.
- *  waited: the commits it holds that were named without a PR: with the PR they went to, or in none when that is unknown. last: the card as it ends. listed: whose
+ *  namings: each time it holds that a commit was named, with the PR then, '' for none: `heads` tells the PR it went to since, if known.
+ *  last: the card as it ends. listed: whose
  *  its file list is, null without one. */
-export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; begins: PrHead | null; waited: LatestHead[]; last: StoredCard | null; listed: ListedFor | null }
+export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; begins: PrHead | null; namings: LatestHead[]; last: StoredCard | null; listed: ListedFor | null }
 
 const GIT_MS = 2000;
 const RETRY_MS = 60_000;
@@ -140,14 +141,14 @@ class CardPast {
   places: PrHistory['places'] = new Map();
   whole = false;
   begins: PrHistory['begins'] = null;
-  waited: PrHistory['waited'] = [];
+  namings: PrHistory['namings'] = [];
   last: StoredCard | null = null;
   listed: ListedFor | null = null;
   counts = logIn(null);
   private checkedAgain = false;
 
   private name(head: PrHead): void {
-    if (!head.pr && isPlaced(head)) this.waited.push(head);
+    if (isPlaced(head)) this.namings.push(head);
     if (this.begins && isHead(this.begins, head.pr, head.sha)) this.begins = null;
     this.heads = headNamed(this.heads, head);
     for (const place of this.places.values()) if (place && samePr(place.pr || place.next?.pr, head.pr)) place.named = head.sha;
@@ -211,14 +212,18 @@ class CardPast {
     this.heads = [...others, ...heads, ...(news ? [{ pr, sha, source: 'touches_sha' as const, version }] : [])].reduce(headNamed, []);
     this.links = [{ version, pr }];
     this.begins = null; this.whole = false; this.counts = log;
-    this.waited.push(...log.heads.filter(isPlaced).filter((h) => !h.pr));
+    this.namings = log.heads.filter(isPlaced);
   }
 
   /** The board's own word that a write named a commit or recorded checks, also where they were the same again and no other
    *  file shows it. A lower count is an older log put back by hand: no news. */
   log(c: Change): void {
     const now = logIn(c.text), head = now.heads.at(-1);
-    if (now.named > this.counts.named && isPlaced(head)) this.name(head);
+    if (now.named > this.counts.named && isPlaced(head)) {
+      this.name(head);
+      // The board may list the same commit for another PR, which leaves the card file's list as it was.
+      if (this.last && head.source === 'touches_sha' && head.sha === this.last.sha) this.listed = { pr: head.pr, version: head.version };
+    }
     this.checkedAgain = now.checked > this.counts.checked;
     this.counts = now;
   }
@@ -281,6 +286,8 @@ interface Known { past: CardPast; asked: string }
 const known = new Map<string, Known>();
 /** Board -> when its history may be asked again after a failed read. */
 const retryAt = new Map<string, number>();
+/** Did the board's history fail to be read just now? What a card's log says without it may be a guess. */
+export const historyUnread = (root: string) => Date.now() < (retryAt.get(root) ?? 0);
 
 /** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold;
  *  checked: with the checks recorded that often. latest: it must hold every change up to the board's last commit; else one that
@@ -291,7 +298,7 @@ export function prHistory(root: string, id: string, card: StoredCard, { record, 
   if (hit && !latest && samePr(last?.pr, card.pr) && (!card.sha || last?.sha === card.sha) && (record === undefined || hit.past.places.has(record)) && (checked === undefined || hit.past.counts.checked === checked)) return hit.past;
   const asked = [card.version, card.pr, card.sha, headSha(root)].join('\n');
   if (hit?.asked === asked) return hit.past;
-  if (Date.now() < (retryAt.get(root) ?? 0)) return null;
+  if (historyUnread(root)) return null;
   try {
     const past = readHistory(root, { card: cardFile('tasks', id, 'md'), reviews: cardFile('review-runs', id, 'jsonl'), evidence: cardFile('evidence', id, 'json'), log: cardFile('pr-links', id, 'json') });
     if (known.size >= MAX_CARDS) known.delete(known.keys().next().value!);

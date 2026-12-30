@@ -94,7 +94,12 @@ function commitOf({ task: t, activity: log, evidence, reviewRuns, pr_head, unsur
 }
 
 /** The same for the card as it is stored now, with all a read of it goes by. */
-const stored = (root: string, t: Task) => commitOf({ ...readCardFacts(root, t.id), task: t, activity: readActivity(root, t.id), anchor: readAnchor(root, t) });
+function stored(root: string, t: Task): ReturnType<typeof commitOf> & { guessed: boolean } {
+  const facts = readCardFacts(root, t.id);
+  return { ...commitOf({ ...facts, task: t, activity: readActivity(root, t.id), anchor: readAnchor(root, t) }), guessed: !!facts.guessed };
+}
 export const commitNow = (root: string, t: Task): CommitRef | null => stored(root, t).commit;
+/** Is the card surely at this commit? Not while its history cannot be read: what it seems to be at may be a guess. */
+export function isAt(root: string, t: Task, sha: string): boolean { const { commit, guessed } = stored(root, t); return !guessed && !!commit && sameSha(commit.sha, sha); }
 /** Only when something proves it: null for a card whose file list and checks name two commits in no known order. */
 export function provenCommit(root: string, t: Task): CommitRef | null { const { commit, proven } = stored(root, t); return proven ? commit : null; }
