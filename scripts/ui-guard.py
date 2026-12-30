@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ui-guard: fail a change that adds a UI mistake a rule can name, in CSS, HTML, JS/TS markup and SwiftUI.
+"""ui-guard: fail a change that adds a UI mistake a rule can name, in CSS, HTML, JS/TS markup, Tailwind, SwiftUI and GPUI.
 
   ui-guard.py --base REF|auto   compare the working tree with REF; exit 1 when a rule has more hits than before
   ui-guard.py --list [RULE ...] every hit in the working tree (for a cleanup); exit 0
@@ -7,8 +7,8 @@
 
 There is no baseline file. The count of each rule is taken over the files the change touches, before and after: old
 hits stay allowed, a moved or split file changes nothing, and one more hit than before fails with its line.
---base auto: HEAD^1 for a pull request merge checkout under GitHub Actions, else the merge base with origin/main. No
-base on a pull request is an error (exit 2), elsewhere it prints SKIP and exits 0.
+--base auto: HEAD^1 for a pull request merge checkout under GitHub Actions, else the merge base with the default
+branch. No base on a pull request is an error (exit 2), elsewhere it prints SKIP and exits 0.
 
 An exception goes on the hit's line, or on the comment line right above it: `ui-ok: <why>` (8 or more characters).
 `.ui-guard.json` in the repo root may hold {"skip": ["glob", ...], "off": {"rule": "why", ...}}: files that are not
@@ -61,7 +61,8 @@ RULES = {
 CSS_EXT = (".css",)
 MARKUP_EXT = (".html", ".htm", ".js", ".mjs", ".ts", ".jsx", ".tsx")
 SWIFT_EXT = (".swift",)
-EXTENSIONS = CSS_EXT + MARKUP_EXT + SWIFT_EXT
+RUST_EXT = (".rs",)
+EXTENSIONS = CSS_EXT + MARKUP_EXT + SWIFT_EXT + RUST_EXT
 # Never product UI: dependencies, build output, generated or minified files, tests and their fixtures.
 SKIP_DIR = re.compile(r"(^|/)(node_modules|dist|build|vendor|\.build|\.dask|fixtures?|[Tt]ests?|__tests__|evidence|Evidence)/")
 SKIP_FILE = re.compile(r"\.min\.|\.(test|spec|e2e|config)\.[a-z]+$|\.d\.ts$|\.generated\.|Tests?\.swift$")
@@ -215,6 +216,43 @@ UNLABELLED_TYPES = {"hidden", "submit", "button", "reset", "image"}
 GLYPH_ONLY = re.compile(r"^[^\w가-힣]{1,2}$")
 
 
+# Tailwind classes, read in the string literals of a React file. The number of a spacing or pull is checked in code.
+SIDES = "(?:p|m)[xytrblse]?|gap(?:-[xy])?|space-[xy]"
+HUES = ("slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|"
+        "fuchsia|pink|rose")
+PAINTS = "bg|text|border|ring|fill|stroke|from|via|to|outline|shadow|decoration|accent|caret|divide"
+TAILWIND = [(rule, re.compile(r"(?<![\w./-])(?:%s)(?![\w-])" % pattern)) for rule, pattern in (
+    ("type-token", r"text-\[[\d.]+(?:px|rem)\]"),
+    ("weight-steps", r"font-(?:thin|extralight|light|extrabold|black)"),
+    ("sentence-case", r"uppercase|capitalize|tracking-wid(?:e|er|est)"),
+    ("color-token", r"(?:%s)-(?:(?:%s)-\d{2,3}|\[(?:#|rgb|hsl|oklch)[^\]]*\])(?:/\d+)?" % (PAINTS, HUES)),
+    ("radius-token", r"rounded(?:-[a-z]{1,2})?-\[[\d.]+(?:px|rem)\]"),
+    ("screen-height", r"(?:min-|max-)?h-(?:screen|\[100vh\])"),
+    ("layer-steps", r"z-\[\d{3,}\]"),
+    ("motion-token", r"duration-(?:\d{2,}|\[[\d.]+m?s\])"),
+    ("transition-all", r"transition-all"),
+)]
+TAILWIND_SPACE = re.compile(r"(?<![\w./-])(-?)(?:%s)-\[(-?)([\d.]+)px\]" % SIDES)
+CLASS_STRING = re.compile(r"\"([^\"\n]*)\"|'([^'\n]*)'|`([^`]*)`")
+
+
+def class_hits(code):
+    for m in CLASS_STRING.finditer(code):
+        words, start = m.group(m.lastindex), m.start(m.lastindex)
+        # Prose has capitals, full stops or Hangul outside [ ]; a class list has a hyphenated or lone lower-case word.
+        if re.search(r"[A-Z가-힣]|\.\s", re.sub(r"\[[^\]]*\]|\$\{[^}]*\}", "", words)):
+            continue
+        for rule, pattern in TAILWIND:
+            for hit in pattern.finditer(words):
+                yield rule, start + hit.start()
+        for hit in TAILWIND_SPACE.finditer(words):
+            size = float(hit.group(3))
+            if size not in SCALE and size < max(SCALE):
+                yield "spacing-scale", start + hit.start()
+            if (hit.group(1) or hit.group(2)) and size > PULL_LIMIT:
+                yield "negative-margin", start + hit.start()
+
+
 def balanced(text, at, pair="{}"):
     """The offset just past the bracket that closes the one at `at`, or None when it never closes."""
     depth = 0
@@ -290,15 +328,16 @@ def button_is_unnamed(inside):
 
 def tag_hits(text, code, name, at, attributes, spread, end):
     has = attributes.__contains__
-    named = spread or any(SCRIPT_NAMED.match(key) for key in attributes)
-    if name in ("input", "select", "textarea") and not named and not has("title"):
+    named = spread or any(value.strip() and SCRIPT_NAMED.match(key) for key, value in attributes.items())
+    titled = bool(attributes.get("title", "").strip())
+    if name in ("input", "select", "textarea") and not named and not titled:
         if attributes.get("type", "text") not in UNLABELLED_TYPES:
             opened, closed = code.rfind("<label", 0, at), code.rfind("</label", 0, at)
             linked = has("id") and ("{" in attributes["id"] or re.search(
                 r"(?:for|htmlFor)=[\"'{]+%s\b" % re.escape(attributes["id"]), code))
             if opened <= closed and not linked and not LABEL_HELPER.search(code[max(0, at - 240):at]):
                 yield "field-label"
-    if name == "button" and not named and not has("title"):
+    if name == "button" and not named and not titled:
         close = code.find("</button", end)
         if close >= 0 and button_is_unnamed(code[end:close]):
             yield "icon-button-label"
@@ -349,6 +388,8 @@ def markup_hits(text, path):
                     yield rule, m.start()
     for m in re.finditer(r">\s*(%s)" % EMOJI, code):
         yield "emoji-icon", m.start(1)
+    if path.endswith((".jsx", ".tsx")):
+        yield from class_hits(code)
     if not path.endswith((".html", ".htm")):
         own = set(OWN_POPUP.findall(code))
         for m in POPUP.finditer(code):
@@ -375,7 +416,8 @@ PULL = re.compile(r"\.padding\(\s*(?:\.\w+\s*,\s*|\[[^\]]*\]\s*,\s*)?-\s*(%s)\s*
 LAYER = re.compile(r"\.zIndex\(\s*(\d+)")
 SWIFT_EMOJI = re.compile(r'\b(?:Text|Label|Button)\(\s*"%s' % EMOJI)
 BUTTON = re.compile(r"\bButton\b(?=\s*[({])")
-NAMED = re.compile(r"\.(?:accessibilityLabel|accessibilityHidden|accessibilityElement|help)\b")
+# Strings are blanked by now, so an empty label `("")` reads as two spaces.
+NAMED = re.compile(r"\.(?:accessibilityLabel|accessibilityHidden|accessibilityElement|help)\b(?!\(  \))")
 WORDS = re.compile(r"\b(?:Text|Label|TextField|Link|LocalizedStringKey)\s*\(")
 
 
@@ -424,7 +466,7 @@ def swift_button_unnamed(code, at):
         m = re.match(r"\s*\.\w+", code[end:])
         if not m:
             return True
-        if NAMED.match(m.group().strip()):
+        if NAMED.match(code[end:].lstrip()):
             return False
         end += m.end()
         while True:
@@ -465,6 +507,32 @@ def swift_hits(text):
             yield "icon-button-label", m.start()
 
 
+# GPUI (Rust) ------------------------------------------------------------------------------------------------------
+
+RUST_NOISE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
+RUST_SIZE = re.compile(r"\.(text_size|rounded(?:_[a-z]+)?|gap(?:_[xy])?|[pm][xytrbl]?)\(\s*px\(\s*(-?)(%s)" % r"\d+(?:\.\d*)?")
+RUST_COLOR = re.compile(r"\b(?:rgba?\(\s*0x|hsla\(\s*[\d.])")
+
+
+def rust_hits(text):
+    if not re.search(r"\bgpui\b", text):
+        return
+    code = RUST_NOISE.sub(lambda m: spaces(m.group()), text)
+    for m in RUST_COLOR.finditer(code):
+        yield "color-token", m.start()
+    for m in RUST_SIZE.finditer(code):
+        size = float(m.group(3))
+        if m.group(1) == "text_size":
+            yield "type-token", m.start()
+        elif m.group(1).startswith("rounded"):
+            if 2 < size < 99:
+                yield "radius-token", m.start()
+        elif size not in SCALE and size < max(SCALE):
+            yield "spacing-scale", m.start()
+        elif m.group(2) and size > PULL_LIMIT:
+            yield "negative-margin", m.start()
+
+
 # Files and the comparison -----------------------------------------------------------------------------------------
 
 def scan(path, text):
@@ -473,6 +541,8 @@ def scan(path, text):
         found = css_hits(text)
     elif path.endswith(SWIFT_EXT):
         found = swift_hits(text)
+    elif path.endswith(RUST_EXT):
+        found = rust_hits(text)
     else:
         found = markup_hits(text, path)
     lines, out = text.split("\n"), []
@@ -524,7 +594,8 @@ def find_base(root, ref):
         return must(root, "merge-base", "HEAD", ref).strip() if git(root, "merge-base", "HEAD", ref)[1] else commit(ref)
     if pull and commit("HEAD^2"):
         return commit("HEAD^1")
-    base = git(root, "merge-base", "HEAD", "origin/main")[1].strip() if commit("origin/main") else ""
+    main = next((name for name in ("origin/main", "origin/HEAD") if commit(name)), None)
+    base = git(root, "merge-base", "HEAD", main)[1].strip() if main else ""
     if not base and pull:
         raise RuntimeError("no base commit on a pull request: check out with fetch-depth 2 or more")
     return base or None
