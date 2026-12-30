@@ -27,7 +27,7 @@ const RETRY_MS = 60_000;
 /** The newest changes of one card that are read. */
 const MAX_CHANGES = 500;
 const MAX_CARDS = 2000;
-/** The card had no PR from its start: before its first link, in a history that reaches back to its creation. */
+/** The card had no PR before this history's first version of it: known only when that version is the one it was created at. */
 const NEVER_LINKED: PrLink = { version: 0, pr: '' };
 
 /** `links` without the entries that change nothing: a PR sent again, or written another way. */
@@ -53,22 +53,20 @@ function passesIn(text: string | null): number[] {
 /** One file as one write left it. `write` tells writes apart; `added`: the file was not there before; text null: removed. */
 interface Change { write: string; rel: string; added: boolean; text: string | null }
 
-/** The committed changes of a card's PR line and review rows, oldest first, and the card file before the first of them
- *  (null when it starts here). Throws when git cannot tell. */
-function committed(repo: string, rev: string, card: string, reviews: string): { before: string | null; cut: boolean; changes: Change[] } {
-  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^pr:|"pass":', rev, '--', card, reviews],
+/** The committed changes of a card's PR line and review rows, oldest first, and always the commit that brought the card (its
+ *  `id:` line), with a PR or without. Throws when git cannot tell. */
+function committed(repo: string, rev: string, card: string, reviews: string): Change[] {
+  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr):|"pass":', rev, '--', card, reviews],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_MS, killSignal: 'SIGKILL' });
-  let write = '', commits = 0;
-  const rows: { write: string; rel: string; old: string; now: string; op: string }[] = [];
+  let write = '';
+  const rows: { write: string; rel: string; blob: string; added: boolean }[] = [];
   for (const line of raw.split('\n')) {
-    if (line.startsWith('commit ')) { write = line.slice(7); commits++; continue; }
-    const m = /^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\t(.+)$/.exec(line);
-    if (m) rows.push({ write, old: m[1], now: m[2], op: m[3], rel: m[4].endsWith(reviews) ? reviews : card });
+    if (line.startsWith('commit ')) { write = line.slice(7); continue; }
+    const m = /^:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) ([A-Z])\t(.+)$/.exec(line);
+    if (m) rows.push({ write, blob: m[1], added: m[2] === 'A', rel: m[3].endsWith(reviews) ? reviews : card });
   }
-  const first = rows.find((r) => r.rel === card);
-  const blobs = readBlobs(repo, [...(first ? [first.old] : []), ...rows.map((r) => r.now)], GIT_MS);
-  const text = (sha: string) => blobs.get(sha) ?? null;
-  return { before: first ? text(first.old) : null, cut: commits === MAX_CHANGES, changes: rows.map((r) => ({ write: r.write, rel: r.rel, added: r.op === 'A', text: text(r.now) })) };
+  const blobs = readBlobs(repo, rows.map((r) => r.blob), GIT_MS);
+  return rows.map(({ write, rel, added, blob }) => ({ write, rel, added, text: blobs.get(blob) ?? null }));
 }
 
 /** The card's links once this change of its file is in. */
@@ -76,20 +74,18 @@ function linksAfter(links: PrLink[], c: Change): PrLink[] {
   if (c.text === null) return [NEVER_LINKED]; // removed: a card made again under this id starts anew
   const now = linkIn(c.text);
   if (!now) return links;
-  // A file that first appears at a later version has a past nobody kept.
+  // A file that first appears at a later version has a past nobody kept, whether or not it holds a PR then.
   const past = !c.added ? links : now.version > 1 ? [] : [NEVER_LINKED];
   return distinctLinks([...past, now]);
 }
 
 function readHistory(root: string, card: string, reviews: string): PrHistory {
   const { repo, rev, pending } = boardFiles.fileHistory(root, [card, reviews]);
-  const { before, cut, changes } = committed(repo, rev, card, reviews);
-  const all = [...changes, ...pending.map((c): Change => ({ write: String(c.seq), rel: c.rel, added: false, text: c.content.toString('utf8') }))];
+  const all = committed(repo, rev, card, reviews);
+  for (const c of pending) all.push({ write: String(c.seq), rel: c.rel, added: !all.some((x) => x.rel === c.rel), text: c.content.toString('utf8') });
   // One write of both files does not say which came first.
   const inCardWrite = new Set(all.filter((c) => c.rel === card).map((c) => c.write));
-  // The card before its first change here tells its past: no PR since the start, unless older changes were cut off.
-  const start = linkIn(before);
-  let links: PrLink[] = start && (start.pr || cut) ? [start] : [NEVER_LINKED];
+  let links: PrLink[] = []; // nothing is known before the first version found
   const passes: PrHistory['passes'] = new Map();
   for (const c of all) {
     if (c.rel === card) {

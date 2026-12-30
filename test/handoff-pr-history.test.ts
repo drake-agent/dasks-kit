@@ -79,7 +79,8 @@ const STORES: [string, (run: Scenario, step?: number) => void][] = [
 ];
 /** The board's history as one commit: what came before it is gone. */
 const squash = (root: string) => git(root, 'reset', '-q', git(root, 'commit-tree', git(root, 'rev-parse', 'HEAD^{tree}'), '-m', 'squashed'));
-function inStore(run: Scenario, step?: number): void {
+/** before: what git holds when the store imports it. */
+function inStore(run: Scenario, step?: number, before: (b: Board) => void = () => {}): void {
   const b = board({}, step), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-pr-')), cfg = path.join(dir, 'config.json');
   const store = { mode: 'sqlite' as const, sqlite_path: path.join(dir, 'board.db') };
   fs.writeFileSync(cfg, JSON.stringify({ store }));
@@ -88,7 +89,7 @@ function inStore(run: Scenario, step?: number): void {
     assert.equal(r.status, 0, r.stdout + r.stderr);
   };
   try {
-    cli('import'); useBoardStore(b.root, { store });
+    before(b); cli('import'); useBoardStore(b.root, { store });
     run(b, () => cli('export'));
   } finally { closeSqliteBoard(); setBoardBackend('git'); b.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
 }
@@ -291,6 +292,30 @@ test('checks and reviews of an unknown PR block the card, but never name or conf
     known.finish(PR(2)); known.link(PR(2), { touches_actual: 'new.ts', touches_sha: B }); known.review(1, { head: B }); known.evidence();
     assert.deepEqual(known.read().summary.coverage.commit.current, { sha: A, source: 'evidence' });
   } finally { known.cleanup(); }
+});
+
+test('a card with no PR in a history that lost its start is not a card that never had one', () => {
+  const past = (b: Board) => { b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.edit({ pr: '', pr_summary: '' }); squash(b.root); };
+  const check = (b: Board) => {
+    b.link(PR(2), { touches_actual: 'new.ts', touches_sha: B });
+    const origins = () => { const f = readCardFacts(b.root, ID); return [f.evidence!.made_for, ...f.reviewRuns.map((r) => r.made_for)]; };
+    assert.deepEqual([origins(), b.read().blockers], [[null, null], BOTH]);
+    b.review(2, { head: B, verdict: 'clean', open: 0 }); b.link(PR(2), { summary: 'On the second PR.' });
+    const { commit, review } = b.read().summary.coverage;
+    assert.deepEqual([origins(), b.read().blockers], [[null, null, PR(2)], ['evidence_failed']]);
+    assert.deepEqual([commit.current, commit.status, review.status], [{ sha: B, source: 'touches_sha' }, 'current', 'current']);
+    // nothing proved that work to be of the second PR either, so replacing it sets nothing aside
+    b.link(PR(3)); assert.deepEqual([origins(), b.read().blockers], [[null, null, PR(2)], BOTH]);
+  };
+  const b = board({}, 0);
+  try { past(b); check(b); } finally { b.cleanup(); }
+  inStore(check, 0, past);
+  // the whole past is there: work from before the first link is of that PR
+  const whole = (c: Board) => { c.old.finish(); c.old.review(); c.old.evidence(); };
+  const first = (c: Board) => { c.link(PR(1)); const f = readCardFacts(c.root, ID); assert.deepEqual([f.evidence!.made_for, f.reviewRuns[0].made_for], [PR(1), PR(1)]); };
+  const fresh = board({}, 0);
+  try { whole(fresh); first(fresh); } finally { fresh.cleanup(); }
+  inStore(first, 0, whole);
 });
 
 test('a write that changes the PR keeps no half of the file list of the old one', () => {

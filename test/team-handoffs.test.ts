@@ -43,13 +43,15 @@ const evidence = (sha: string, hms: string, version = 1): EvidenceFacts => ({ ca
 const card = (over: Partial<Task> = {}): Task => task({ id: 'atlas.t-auth', owner: 'alex', version: '2', summary: 'Parser done.\nNext: wire the UI.', summary_by: 'claude--alex', summary_at: at('10:00:00'), ...over });
 
 interface World { task: Task; log: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; decisions: HumanDecisions }
-/** The anchor a write of this world's card would store, made by the real writer against real files. */
+/** The anchor a write of this world's card would store, made by the real writer against real files: the card committed as it
+ *  was created, without a PR, then its records. */
 function anchorOf(w: World): SummaryAnchor {
-  const { root, cleanup } = tempRepo();
+  const { root, cleanup } = tempRepo([{ ...w.task, version: '1', pr: '' }]);
   try {
     const put = (rel: string, s: string) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), s); };
     if (w.evidence) put('data/evidence/atlas/t-auth.json', JSON.stringify(w.evidence));
     if (w.reviewRuns.length) put('data/review-runs/atlas/t-auth.jsonl', w.reviewRuns.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    if (w.evidence || w.reviewRuns.length) { execFileSync('git', ['-C', root, 'add', 'data']); execFileSync('git', ['-C', root, 'commit', '-qm', 'records']); }
     return JSON.parse(summaryAnchorFile(root, w.task, w.log.map((a) => JSON.stringify(a)).join('\n') + '\n', w.log.at(-1)!.actor, w.log.at(-1)!.at, () => w.decisions).content);
   } finally { cleanup(); }
 }
