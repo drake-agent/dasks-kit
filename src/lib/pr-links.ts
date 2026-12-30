@@ -11,7 +11,7 @@ import path from 'node:path';
 import * as boardFiles from './board-files.ts';
 import { cardFile, parseOptionalVersion, sameSha, versionOf } from './handoff-values.ts';
 import {
-  bundleKey, cardIn, distinctLinks, headKey, headNamed, headsAt, headsLinked, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard, UNKNOWN_PR, waitsAt,
+  bundleKey, cardIn, distinctLinks, headNamed, headsAt, headsLinked, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard, UNKNOWN_PR, waitsAt,
 } from './pr-history.ts';
 import { cardPr, samePr } from './pr-status.ts';
 import { type CommitRef, type LatestHead } from './handoff-types.ts';
@@ -127,9 +127,11 @@ function mergedLinks(log: PrLog, past: PrHistory): PrLink[] {
 function mergedHeads(log: PrLog, past: PrHistory, links: PrLink[]): PrHead[] {
   // Work without a PR went with the next one linked, which the log may not have seen; when that is unknown it is no PR's.
   // A history that holds it knows the PR it went to, in the order things were stored. Else the log's versions tell, unless
-  // the card had no PR more than once at that one. It also corrects a PR the log gave it while it could not be read.
+  // the card had no PR more than once at that one. It also corrects a PR the log gave it while it could not be read:
+  // a file list made by hand is then in the log with the version it was found at, not the one it was made at.
+  const holds = (h: LatestHead) => past.waited.some((w) => w.sha === h.sha && w.source === h.source && (w.version === h.version || (!log.whole && h.source === 'touches_sha' && w.version < h.version)));
   const own = log.heads.flatMap((h): PrHead[] => {
-    if (isPlaced(h) && past.waited.has(headKey(h))) return [];
+    if (isPlaced(h) && holds(h)) return [];
     if (h.pr) return [h];
     if (isPlaced(h) && (past.whole || sameVersion(links, h.version, true))) return [];
     const pr = isPlaced(h) ? prAt(links, h.version, true) : links.at(-1)?.pr ? null : '';
@@ -189,7 +191,8 @@ function completed(root: string, id: string, log: PrLog, card: StoredCard, curre
     if (card.sha && !listedFor && log.links.length && (log.whole || log.listed !== undefined) && !listsHead(log, card) && !heads.some((h) => isPlaced(h) && isHead(h, card.pr, card.sha)))
       heads = headNamed(heads, { pr: card.pr, sha: card.sha, source: 'touches_sha', version: card.version });
   }
-  return { ...log, links, heads, whole: !!past, listedFor, ...(waits ? { seen: card.version } : {}) };
+  // What is left waiting without them is proven to, at the card's version: seen by the log, or a file list only the card shows.
+  return { ...log, links, heads, whole: !!past, listedFor, ...(!past && heads.some((h) => !h.pr) ? { seen: card.version } : {}) };
 }
 
 /** The commits the card's PR was at, in no known order, as its file list and last checks name them: those not in the log yet. */

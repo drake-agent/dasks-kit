@@ -507,6 +507,33 @@ test('while the history cannot be read, only work seen to wait at the version th
   }
 });
 
+test('a file list made by hand without a PR waits through board writes while the history cannot be read, and the history then tells who took it', () => {
+  // Real case: a person commits a file list to the card file, and git times out while an agent adds a note, stores work or links the PR
+  for (const before of ['a PR', 'checks'] as const) for (const act of ['note', 'link', 'list', 'checks'] as const) for (const taken of ['no', 'at one version', 'at another version'] as const) {
+    const b = board({}, 0), what = `after ${before}, ${act}, taken by PR 1 ${taken}`, newer = act === 'list' || act === 'checks', how = { same: taken === 'at one version' };
+    const at = (want: string | undefined, when: string) => assert.equal(b.read().summary.coverage.commit.current?.sha, want, `${what}: ${when}`);
+    try {
+      if (before === 'a PR') { b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); } else b.evidence(D);
+      b.outside(files(A)); if (taken !== 'no') { b.outside({ pr: PR(1) }, how); b.outside({ pr: '' }, how); }
+      unreadable(() => {
+        at(A, 'found'); if (act === 'note') note(b); if (act === 'list') list(b, C); if (act === 'checks') b.evidence(C);
+        at(newer ? C : A, 'written'); note(b); b.link(PR(2)); at(newer ? C : A, 'linked');
+      });
+      const left = before === 'a PR' ? B : undefined; // what PR 2 was at before
+      assert.equal(cold(b), newer ? C : taken === 'no' ? A : left, `${what}: readable again`);
+      b.outside({ pr: PR(1), ...files('') }); assert.equal(cold(b), taken === 'no' ? undefined : A, `${what}: PR 1`);
+    } finally { b.cleanup(); }
+  }
+  // older work another PR may have taken is not kept with it
+  const b = board({}, 0);
+  try {
+    b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); b.evidence(C); b.outside({ pr: PR(1) }); b.outside({ pr: '', ...files(A) });
+    unreadable(() => { note(b); b.link(PR(2)); }); squash(b.root); assert.equal(cold(b), A);
+    const { heads } = JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8')) as { heads: { sha: string }[] };
+    assert.ok(!heads.some((h) => h.sha === C)); assert.equal(readCardFacts(b.root, ID).evidence?.made_for, null); assert.deepEqual(b.read().blockers, ['evidence_failed']);
+  } finally { b.cleanup(); }
+});
+
 test('a PR change written while git could not tell is completed once it can', () => {
   const b = board({}, 0);
   try {
