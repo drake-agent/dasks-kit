@@ -11,7 +11,7 @@ import path from 'node:path';
 import * as boardFiles from './board-files.ts';
 import { cardFile, parseOptionalVersion, sameSha, versionOf } from './handoff-values.ts';
 import {
-  bundleKey, cardIn, distinctLinks, headKey, headNamed, headsLinked, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard,
+  bundleKey, cardIn, distinctLinks, headKey, headNamed, headsLinked, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard, UNKNOWN_PR,
 } from './pr-history.ts';
 import { cardPr, samePr } from './pr-status.ts';
 import { type CommitRef, type LatestHead } from './handoff-types.ts';
@@ -217,12 +217,16 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   let heads = head || leaves ? [...headsBefore(root, card, old), ...old.heads] : old.heads;
   const own = heads.filter((h) => samePr(h.pr, was)), stood = leaves && own.length && !own.some(isPlaced) ? standing() : null;
   if (stood) heads = headNamed(heads, { pr: was, ...stood, version: now.version });
-  // Work without a PR goes with this one, unless another may have come between: a history that was read left only what still waits.
-  if (!was && pr) heads = old.links.at(-1)?.gap && !old.whole ? heads.filter((h) => h.pr) : headsLinked(heads, pr);
+  // Work without a PR goes with this one, unless another may have come between: a history that was read left only what still
+  // waits. When it could not be read, nobody knows, and a commit named now must not vouch for the older ones: they are left to
+  // the history, if it can be read again.
+  const unread = !was && !old.whole && (pr ? !!old.links.at(-1)?.gap : !!head);
+  if (unread) heads = heads.filter((h) => h.pr);
+  if (!was && pr) heads = headsLinked(heads, pr);
   if (head) heads = headNamed(heads, { pr, sha: head, source: next === card ? 'evidence' : 'touches_sha', version: after.version, ...(at ? { at } : {}) });
-  const kept = after.sha === now.sha && !(head && next !== card) ? old.listedFor ?? was : pr; // whose the file list is after this write
+  const kept = after.sha === now.sha && !(head && next !== card) ? old.listedFor ?? (unread ? UNKNOWN_PR : was) : pr; // whose the file list is after this write
   // A commit named now, with none waiting before it, waits as of this write, whatever is unknown of the time before.
-  const first = !!head && !pr && old.heads.every((h) => h.pr), seen = first || old.seen === now.version ? after.version : old.seen;
+  const first = !!head && !pr && (unread || old.heads.every((h) => h.pr)), seen = first || (old.whole && old.seen === now.version) ? after.version : old.seen;
   const elsewhere = !!after.sha && !!kept && !samePr(kept, pr);
   const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha, named: (stored.named ?? 0) + (head ? 1 : 0), checked: (stored.checked ?? 0) + (at ? 1 : 0),
     ...(elsewhere ? { listedFor: kept } : {}), ...(elsewhere || (!pr && heads.some((h) => !h.pr)) ? { seen } : {}) });

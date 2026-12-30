@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import cp, { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { A, AGENT, B, board, type Board, git, ID, inStore, PR, squash, STORES } from './handoff-board.ts';
 import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
 import { readCardFacts } from '../src/lib/card-handoff.ts';
@@ -400,6 +401,34 @@ test('new work without a PR waits as of its own write, also after older work of 
       assert.deepEqual([here(b), cold(b)], [A, A], what);
       const heads = (JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8')) as { heads: { pr: string; sha: string }[] }).heads;
       assert.ok(!heads.some((h) => h.pr === PR(2) && h.sha === C), `${what}: the older one stays out`);
+    } finally { b.cleanup(); }
+  }
+});
+
+/** Runs a board write while the card's history cannot be read; the write itself is committed. */
+function unreadable(run: () => void): void {
+  const real = cp.execFileSync;
+  let asked = 0;
+  cp.execFileSync = ((cmd: string, args: string[], ...rest: []) => { if (cmd === 'git' && args.includes('log')) { asked++; throw new Error('no history now'); } return real(cmd, args, ...rest); }) as typeof cp.execFileSync;
+  syncBuiltinESMExports();
+  try { run(); } finally { cp.execFileSync = real; syncBuiltinESMExports(); }
+  assert.ok(asked, 'the history was asked');
+}
+
+test('a commit stored without a PR while the history could not be read still waits, and does not vouch for an older one', () => {
+  // Real case: git times out on a busy Mac just when new checks or a file list are stored, and the history is squashed before the next write
+  for (const by of ['list', 'checks'] as const) for (const cut of ['no', 'before the link', 'after the link'] as const) for (const taken of [true, false]) {
+    const b = board({}, 0), what = `${by}, cut ${cut}, the older one taken by PR 1 ${taken}`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C);
+      if (taken) { b.outside({ pr: PR(1) }); b.outside({ pr: '' }); }
+      unreadable(() => { if (by === 'list') list(b, A); else b.evidence(A); });
+      if (cut === 'before the link') squash(b.root);
+      b.outside({ pr: PR(2) }, same); if (cut === 'after the link') squash(b.root);
+      assert.equal(cold(b), A, what);
+      if (cut === 'no') { b.outside({ pr: PR(1) }); assert.equal(cold(b), taken ? C : undefined, `${what}: PR 1`); }
+      else { b.outside({ pr: '' }); b.outside({ pr: PR(1) }); assert.equal(cold(b), undefined, `${what}: PR 1, which nothing tells of`); }
+      b.outside({ pr: PR(2) }); assert.equal(cold(b), A, `${what}: linked again`);
     } finally { b.cleanup(); }
   }
 });

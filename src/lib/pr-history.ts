@@ -33,7 +33,7 @@ export interface Place { pr: string; since: number; before: number | null; next:
 export type RecordKey = number | string;
 export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorded_at?: unknown }): string => JSON.stringify([e.recorded_at, e.card_version, e.ci_sha]);
 /** The PR of a file list listed without one, when another PR may have taken it since: it is no PR's own, now or later. */
-const UNKNOWN_PR = 'unknown';
+export const UNKNOWN_PR = 'unknown';
 /** The PR a card's file list was listed for ('' = none yet: the next one linked; or UNKNOWN_PR), and the card's version then. */
 export interface ListedFor { pr: string; version: number }
 /** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. begins:
