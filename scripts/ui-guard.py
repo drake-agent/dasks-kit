@@ -547,11 +547,14 @@ def changed(root, base):
 
 
 def read(root, path):
-    try:
-        with open(os.path.join(root, path), encoding="utf-8") as f:
-            return f.read()
-    except (OSError, UnicodeDecodeError):
+    """The file as it is now. One a partial (sparse) checkout left out is unchanged on disk, so git has it."""
+    full = os.path.join(root, path)
+    if not os.path.lexists(full):
+        return must(root, "show", ":" + path)
+    if not os.path.isfile(full):  # a link to nothing, or a submodule
         return ""
+    with open(full, encoding="utf-8", errors="replace") as f:
+        return f.read()
 
 
 def compare(root, base, skip, off):
@@ -560,7 +563,7 @@ def compare(root, base, skip, off):
     new = []
     for old_path, path in changed(root, base):
         if old_path and scanned(old_path, skip):
-            for rule, _, line in scan(old_path, git(root, "show", "%s:%s" % (base, old_path))[1]):
+            for rule, _, line in scan(old_path, must(root, "show", "%s:%s" % (base, old_path))):
                 before[rule] += 1
                 old_lines[rule, line] += 1
         if path and scanned(path, skip):
