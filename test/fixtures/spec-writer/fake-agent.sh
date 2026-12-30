@@ -14,7 +14,7 @@ case "$prompt" in
     [ "$FAKE_SPEC_RATE" = "$me" ] && { echo "API Error: 429 rate_limit_error: you have hit your usage limit" >&2; exit 1; }
     n=$(( $(cat "$FAKE_DIR/$me.drafts" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_DIR/$me.drafts"
     [ "$FAKE_DRAFT" = empty ] && { echo "I could not find the code."; exit 0; }
-    [ "$FAKE_DRAFT" = sleep ] && { echo $$ > "$FAKE_DIR/draft.pid"; exec sleep 300; }
+    [ "$FAKE_DRAFT" = sleep ] && { echo $$ > "$FAKE_DIR/draft.pid.tmp"; mv "$FAKE_DIR/draft.pid.tmp" "$FAKE_DIR/draft.pid"; exec sleep 300; }
     { echo "pwd=$PWD"; echo "head=$(git rev-parse HEAD)"; ls -A; [ -w README.md ] && echo "README writable" || echo "README read-only"; } > "$FAKE_DIR/$me.view.$n"
     case "$prompt" in *"Revise the spec"*) spec "Revised after review." ;; *) spec "First draft." ;; esac
     exit 0 ;;
