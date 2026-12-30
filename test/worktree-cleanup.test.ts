@@ -40,6 +40,11 @@ const known = (w: World) => git(w.repo, 'worktree', 'list', '--porcelain').split
 
 /** A view of the repo as `dask spec` makes it, by a process that is gone. */
 const openView = (w: World) => openRepoView({ kind: 'local', path: w.repo }, path.join(w.tmp, 'views'), path.join(w.tmp, 'cache'), 'card', null, 'cli-123-').dir;
+/** A view at a path and commit of the test's choice, with the mark openRepoView gives one. */
+function addView(w: World, at: string, commit: string) {
+  git(w.repo, 'worktree', 'add', '-q', '--detach', at, commit);
+  fs.writeFileSync(path.join(git(at, 'rev-parse', '--absolute-git-dir'), 'dasks-view'), `${path.join(fs.realpathSync(path.dirname(at)), path.basename(at))}\n`);
+}
 /** Such a view, and its two cleanups: by the run that made it, and by a later one that finds it. */
 function viewed(ignore = '') {
   const w = world(), views = path.join(w.tmp, 'views');
@@ -80,6 +85,56 @@ test('a worktree of another repo in the place of a view is not the view: it stay
       git(b, 'worktree', 'remove', '--force', w.view);
       assert.equal(await w.close[by](), '', told); assert.equal(fs.existsSync(side), false, told);
     } finally { w.done(); }
+  }
+});
+
+// Real case: somebody removed a view with git, and made a worktree of their own at its path, of the same repo.
+test('another worktree of the same repo in the place of a view is not the view: it stays whole, and is not locked', async () => {
+  for (const by of BY) for (const how of ['removed', 'deleted'] as const) for (const work of ['ignored only', 'edited'] as const) {
+    const w = viewed('out/\n'), told = `${by}, ${how}, ${work}`;
+    try {
+      w.make();
+      if (how === 'removed') git(w.repo, 'worktree', 'remove', '--force', w.view); else fs.rmSync(w.view, { recursive: true });
+      git(w.repo, 'worktree', 'add', '-q', '-f', '--detach', w.view, 'HEAD');
+      w.put('out/only', 'mine'); if (work === 'edited') w.put('README.md', 'mine');
+      for (const f of ['README.md', 'out/only']) fs.chmodSync(path.join(w.view, f), 0o444);
+      const theirs = git(w.view, 'rev-parse', '--absolute-git-dir'), before = w.files();
+      for (let i = 0; i < 2; i++) {
+        const note = await w.close[by]();
+        git(w.repo, 'worktree', 'prune', '--expire', 'now');
+        assert.match(note, /was not removed: nothing shows that dask spec made it/, told);
+        assert.ok(note.includes(w.view) && note.includes(theirs), told);
+        assert.deepEqual([w.files(), git(w.view, 'rev-parse', '--absolute-git-dir'), lockOf(theirs)], [before, theirs, null], told);
+        for (const f of ['README.md', 'out/only']) assert.equal(fs.statSync(path.join(w.view, f)).mode & 0o777, 0o444, `${told}: ${f}`);
+      }
+      if (by !== 'its run') continue;
+      execFileSync('chmod', ['-R', 'u+w', w.view]); fs.rmSync(w.view, { recursive: true });
+      assert.deepEqual([await w.close[by](), known(w)], ['', []], `${told}: a folder that is gone is forgotten, marked or not`);
+    } finally { execFileSync('chmod', ['-R', 'u+w', w.tmp]); w.done(); }
+  }
+});
+
+// Real case: `git add -f -N out/new.ts` in a view, or in a submodule set up in it: git has the name only, the text is on disk alone.
+test('an ignored file somebody announced in a view, or in a submodule of it, keeps the view', async () => {
+  for (const by of BY) for (const where of ['', 'sub']) {
+    const w = world(), told = `${by}, ${where || 'the view'}`;
+    try {
+      fs.writeFileSync(path.join(w.repo, '.gitignore'), 'out/\n'); git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-qm', 'ignore'); git(w.repo, 'push', '-q', 'origin', 'main');
+      git(w.repo, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+      const dir = openView(w), at = path.join(dir, where), file = path.join(at, 'out/new.ts');
+      execFileSync('chmod', ['-R', 'u+w', dir]); git(dir, 'submodule', '--quiet', 'update', '--init');
+      const close = async () => by === 'its run' ? closeRepoView(w.repo, dir) : (await cleanStaleCliViews(path.dirname(dir), () => false)).kept.join();
+      fs.mkdirSync(path.dirname(file)); fs.writeFileSync(file, 'mine');
+      git(at, 'add', '-f', '-N', 'out/new.ts');
+      const note = await close();
+      git(w.repo, 'worktree', 'prune', '--expire', 'now');
+      assert.ok(fs.existsSync(file), `${told}: ${note}`);
+      assert.match(note, where ? /not removed: sub is in no commit/ : /not removed: out\/new\.ts is in no commit/, told); // git tells of a submodule as a whole
+      assert.deepEqual([fs.readFileSync(file, 'utf8'), git(at, 'ls-files', 'out')], ['mine', 'out/new.ts'], told);
+      git(at, 'reset', '-q'); // only ignored now, as build output is
+      assert.equal(await close(), '', told);
+      assert.equal(fs.existsSync(dir), false, told);
+    } finally { execFileSync('chmod', ['-R', 'u+w', w.tmp]); w.done(); }
   }
 });
 
@@ -244,7 +299,7 @@ for (const other of ['another card', 'a spec view'] as const)
     const w = world(), two = path.join(w.trees, 'web.t-two');
     try {
       w.add(w.dir, BRANCH); w.stage(w.dir);
-      if (other === 'another card') w.add(two, 'dasks/web.t-two'); else git(w.repo, 'worktree', 'add', '-q', '--detach', two, 'origin/main');
+      if (other === 'another card') w.add(two, 'dasks/web.t-two'); else addView(w, two, 'origin/main');
       const b = process_(w, other === 'another card' ? clearJs(w, two, 'web.t-two') : `const s = await import('./src/lib/spec-flow.ts'); await s.closeRepoView(${JSON.stringify(w.repo)}, ${JSON.stringify(two)});`, SLOW_PRUNE);
       const looked = path.join(w.tmp, 'looked');
       while (!fs.existsSync(looked) && b.p.exitCode === null) await new Promise((r) => setTimeout(r, 20));
@@ -496,7 +551,7 @@ test('a spec view goes with its git side, also when its folder is gone or only h
     const w = world(), view = path.join(w.tmp, 'views', 'view-1');
     try {
       w.add(w.dir, BRANCH); fs.rmSync(w.dir, { recursive: true });
-      git(w.repo, 'worktree', 'add', '-q', '--detach', view, 'origin/main');
+      addView(w, view, 'origin/main');
       if (state === 'gone') fs.rmSync(view, { recursive: true });
       if (state === 'without .git') fs.rmSync(path.join(view, '.git'));
       await closeRepoView(w.repo, view);
@@ -933,7 +988,7 @@ test('a hook that makes a checkout from a submodule of the new worktree: the set
 test('a missing spec view keeps dependent checkouts through cleanup and prune', async () => {
   const w = withSub(), view = path.join(w.tmp, 'views', 'view-1');
   try {
-    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
+    addView(w, view, BRANCH);
     git(view, 'submodule', '--quiet', 'update', '--init');
     const x = extraFrom(w, path.join(view, 'sub'));
     fs.rmSync(view, { recursive: true });
@@ -950,7 +1005,7 @@ test('a missing spec view keeps dependent checkouts through cleanup and prune', 
 test('a spec view stays while a checkout was made from a submodule in it', async () => {
   const w = withSub(), view = path.join(w.tmp, 'views', 'view-1');
   try {
-    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH); git(view, 'submodule', '--quiet', 'update', '--init');
+    addView(w, view, BRANCH); git(view, 'submodule', '--quiet', 'update', '--init');
     const x = extraFrom(w, path.join(view, 'sub'));
     await closeRepoView(w.repo, view);
     x.intact('view'); assert.ok(fs.existsSync(view));
@@ -1078,7 +1133,7 @@ test('a spec view stays for a checkout made from an ignored clone in it, one tha
   for (const what of ['clone', 'theirs', 'neither']) {
     const w = withIgnored(), view = path.join(w.tmp, 'views', 'view-1'), other = path.join(w.tmp, 'other');
     try {
-      git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
+      addView(w, view, BRANCH);
       fs.mkdirSync(path.join(view, 'vendor'));
       const at = path.join(view, 'vendor/dep');
       if (what === 'theirs') { git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at); w.stage(at); } else git(w.tmp, 'clone', '-q', w.bare, at);
@@ -1134,7 +1189,7 @@ test('an announced ignored file that a WIP commit kept aside does not have is ke
 test('a spec view git no longer knows stays for a checkout made from an ignored clone in it, and goes after that one', async () => {
   const w = withIgnored(), view = path.join(w.tmp, 'views', 'view-1');
   try {
-    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
+    addView(w, view, BRANCH);
     const side = git(view, 'rev-parse', '--absolute-git-dir'), dep = path.join(view, 'vendor/dep');
     git(w.tmp, 'clone', '-q', w.bare, dep);
     const x = extraFrom(w, dep);
@@ -1269,7 +1324,7 @@ test('a repo in an ignored folder whose checkout is elsewhere stays in place, wh
   for (const [inside, name, beside] of [[true, 'meta'], [false, 'meta'], [false, 'meta/.git'], [false, 'meta/.git', 'built.o'], [false, 'meta/.git', 'README.md'], [false, 'dep/.git/modules/x']] as const) for (const how of ['clear', 'keep', 'save', 'spec', 'spec, unregistered'] as const) {
     const w = withIgnored(), spec = how.startsWith('spec'), top = spec ? path.join(w.tmp, 'views', 'view-1') : w.dir, told = `${how}, ${name}${beside ? ` beside ${beside}` : ''}, checkout ${inside ? 'inside' : 'outside'}`;
     try {
-      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      if (spec) addView(w, top, BRANCH);
       const meta = path.join(top, 'vendor', name), at = inside ? path.join(top, 'vendor/dep') : path.join(w.tmp, 'outside');
       if (name.startsWith('dep/')) git(w.tmp, 'clone', '-q', w.bare, path.join(top, 'vendor/dep'));
       fs.mkdirSync(path.dirname(meta), { recursive: true });
@@ -1342,7 +1397,7 @@ test('a hard link, a moved file or a link to a folder next to a separate git fol
   for (const how of ['hard link', 'folder link', 'one moved', 'all moved']) for (const spec of [false, true]) {
     const w = withIgnored(), top = spec ? path.join(w.tmp, 'views/v') : w.dir, meta = path.join(top, 'vendor/meta/.git'), at = path.join(w.tmp, 'outside'), told = `${how}${spec ? ', spec view' : ''}`;
     try {
-      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      if (spec) addView(w, top, BRANCH);
       git(w.repo, 'checkout', '-q', '-b', 'deep'); fs.mkdirSync(path.join(w.repo, 'd')); write(w.repo, 'd/f', 'f'); git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-qm', 'deep'); git(w.repo, 'push', '-q', 'origin', 'deep');
       fs.mkdirSync(path.dirname(meta), { recursive: true });
       git(w.tmp, 'clone', '-q', '-b', 'deep', `--separate-git-dir=${meta}`, w.bare, at);
@@ -1372,7 +1427,7 @@ test('files moved next to a separate git folder, alone or with their folder, do 
   for (const [what, move] of Object.entries(moves)) for (const spec of [false, true]) {
     const w = withIgnored(), top = spec ? path.join(w.tmp, 'views/v') : w.dir, to = path.join(top, 'vendor/meta'), at = path.join(w.tmp, 'outside'), told = `${what}${spec ? ', spec view' : ''}`;
     try {
-      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      if (spec) addView(w, top, BRANCH);
       git(w.repo, 'checkout', '-q', '-b', 'src'); fs.mkdirSync(path.join(w.repo, 'src')); write(w.repo, 'src/f', 'f'); git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-qm', 'src'); git(w.repo, 'push', '-q', 'origin', 'src');
       fs.mkdirSync(to, { recursive: true });
       git(w.tmp, 'clone', '-q', '-b', 'src', `--separate-git-dir=${path.join(to, '.git')}`, w.bare, at);
@@ -1390,7 +1445,7 @@ test('a separate git folder without an index stays in place', async () => {
   for (const how of [['clone', '-q', '--no-checkout'], ['init', '-q']]) for (const spec of [false, true]) {
     const w = withIgnored(), top = spec ? path.join(w.tmp, 'views/v') : w.dir, meta = path.join(top, 'vendor/meta/.git'), at = path.join(w.tmp, 'outside'), told = `${how[0]}${spec ? ', spec view' : ''}`;
     try {
-      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      if (spec) addView(w, top, BRANCH);
       fs.mkdirSync(path.dirname(meta), { recursive: true });
       git(w.tmp, ...how, `--separate-git-dir=${meta}`, ...(how[0] === 'clone' ? [w.bare] : []), at);
       const note = spec ? (await closeRepoView(w.repo, top), '') : await w.clear();
@@ -1405,7 +1460,7 @@ test('a .git file whose repo cannot be reached keeps everything in place; one wh
   for (const how of ['clear', 'keep', 'save', 'spec', 'spec, no repo'] as const) {
     const w = withIgnored(), spec = how.startsWith('spec'), top = spec ? path.join(w.tmp, 'views/v') : w.dir, safe = path.join(w.tmp, 'safe'), other = path.join(safe, 'other'), at = path.join(top, 'vendor/theirs');
     try {
-      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      if (spec) addView(w, top, BRANCH);
       fs.mkdirSync(safe); git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at); w.stage(at);
       if (how === 'keep' || how === 'save') { git(top, 'checkout', '-q', '--detach'); write(top, 'work.txt', 'other work'); }
       fs.chmodSync(safe, 0);
@@ -1426,7 +1481,7 @@ test('a .git file whose repo cannot be reached keeps everything in place; one wh
 test('a worktree or view whose own repo cannot be reached is left as it is', async () => {
   const w = withIgnored(), view = path.join(w.tmp, 'views/v'), all = path.join(w.repo, '.git/worktrees');
   try {
-    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH); w.stage(w.dir);
+    addView(w, view, BRANCH); w.stage(w.dir);
     const before = pointer(w.dir);
     fs.chmodSync(all, 0);
     const note = await w.clear(); await closeRepoView('', view);
@@ -1543,7 +1598,7 @@ function behindLink(place: 'views' | 'trees') {
   const w = withSub(), home = path.join(w.tmp, 'real/home'), alias = path.join(w.tmp, 'alias'), dir = path.join(alias, place, CARD);
   git(w.repo, 'worktree', 'remove', '--force', '--force', w.dir);
   fs.mkdirSync(path.join(home, place), { recursive: true }); fs.symlinkSync(home, alias);
-  git(w.repo, 'worktree', 'add', '-q', '--detach', dir, BRANCH); git(dir, 'submodule', '--quiet', 'update', '--init');
+  addView(w, dir, BRANCH); git(dir, 'submodule', '--quiet', 'update', '--init');
   const side = git(dir, 'rev-parse', '--absolute-git-dir'), prune = () => git(w.repo, 'worktree', 'prune', '--expire', 'now');
   const close = () => place === 'views' ? closeRepoView(w.repo, dir) : clearWorktree({ repo: w.repo, dir, card: CARD, machine: 'box' });
   /** What is staged in the submodule, under the name git's part of the worktree has now. */

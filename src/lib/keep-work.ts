@@ -181,7 +181,8 @@ async function missingFrom(ask: Asker, top: string, sha: string, rel = '', gone 
     const own = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index') };
     await ask(['read-tree', sha], top, own);
     await git(top, ['-c', 'core.fsmonitor=false', 'update-index', '-q', '--really-refresh'], own); // exits 1 when a file differs
-    const changed = names(await ask(['diff-files', '--name-only', '--ignore-submodules=none', ...(gone ? [] : ['--diff-filter=d']), '-z'], top, own))[0]
+    // For a view, check each submodule's files below. Its dirty bit also covers files that have been deleted.
+    const changed = names(await ask(['diff-files', '--name-only', ...(gone ? ['--ignore-submodules=none'] : ['--ignore-submodules=dirty', '--diff-filter=d']), '-z'], top, own))[0]
       ?? names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], top, own))[0];
     if (changed) return path.join(rel, changed);
     // What somebody put in the index counts though it is ignored: announced only (add -N), its text is on disk and nowhere else.
@@ -289,12 +290,40 @@ async function mustStay(dir: string, side = gitSide(dir), searched?: ProcResult)
   const tied = await tiedBy(dir, side, searched);
   return tied && `The worktree was not moved or removed: ${tied}. It stays at ${dir}.`;
 }
+/** The first file in the checkout `top` that somebody only announced to the index of its git folder `at` (`git add -N`, also of an
+ *  ignored one), '' = none: its text is on disk and nowhere else. Both are given: what either says of the other can be lost. */
+const announcedIn = async (ask: Ask, at: string, top: string) =>
+  names(await ask(['--git-dir', at, '--work-tree', top, 'diff-files', '--name-only', '--ita-invisible-in-index', '--ignore-submodules=all', '--diff-filter=A', '-z'], top))[0] ?? '';
+/** The same for a spec view and each submodule checkout in it, down to the last one: found by its `.git` file (`ties`: what
+ *  `search` found), or by the folder its repo names when that file is gone. */
+async function announcedInView(ask: Ask, dir: string, side: string, ties: string): Promise<string> {
+  const checkouts: [string, string][] = side ? [[side, dir]] : [];
+  for (const file of names(ties)) if (path.basename(file) === '.git' && isFile(file)) checkouts.push([repoNamedIn(file), path.dirname(file)]);
+  for (const at of side ? moduleRepos(side) : []) {
+    const tree = await git(side, ['config', '--file', path.join(at, 'config'), 'core.worktree']);
+    if (tree.code !== 0 && tree.code !== 1) throw new Error(why(tree, 120)); // 1: not set
+    if (tree.out.trim()) checkouts.push([at, path.resolve(at, tree.out.trim())]);
+  }
+  for (const [at, top] of checkouts) {
+    if (!at || !isThere(at) || !isThere(top)) continue;
+    const file = await announcedIn(ask, at, top);
+    if (file) return `${path.relative(dir, path.join(top, file))} was added with git add -N, and its text is in no commit`;
+  }
+  return '';
+}
 /** Why a spec view must stay, '' = it need not: another checkout or repo is tied to it, or it has what no commit has. `side`: its
  *  git folder ('' = none), `common`: that of its repo ('' = unknown). Its files are a read-only copy of a commit until somebody works
  *  in it. Ignored ones are build output only where the folder is the view itself: its `.git` file names `side`. */
 export async function viewHolds(dir: string, side: string, common: string): Promise<string> {
-  const there = isThere(dir), tied = there ? await tiedBy(dir, side) : '';
-  if (tied) return tied;
+  const there = isThere(dir);
+  if (there) {
+    const searched = await search(dir), tied = await tiedBy(dir, side, searched);
+    if (tied) return tied;
+    if (side) {
+      const added = await announcedInView(asker(dir, side), dir, side, searched.out);
+      if (added) return added;
+    }
+  }
   const from = side && checkoutFrom(side), unsaved = from ? madeFromIt(from) : side && await unsavedInSide(side, '', dir);
   if (unsaved || !there) return unsaved;
   const own = !!side && sideNamedBy(dir) === fs.realpathSync(side);

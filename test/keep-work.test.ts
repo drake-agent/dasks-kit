@@ -786,6 +786,7 @@ test('a cleanup never touches the git side of another card whose folder is away,
     const aside = `${w.dir}.kept-1`, two = path.join(w.tmp, 'wt-two'), three = path.join(w.tmp, 'wt-three'), view = path.join(w.tmp, 'view');
     for (const [dir, branch] of [[two, 'two'], [three, 'three']]) w.g(w.repo, 'worktree', 'add', '-q', '-b', branch, dir, BASE);
     w.g(w.repo, 'worktree', 'add', '-q', '--detach', view, BASE);
+    fs.writeFileSync(path.join(w.g(view, 'rev-parse', '--absolute-git-dir'), 'dasks-view'), `${fs.realpathSync(view)}\n`); // as openRepoView marks one
     fs.renameSync(w.dir, aside);
     fs.rmSync(three, { recursive: true }); // its folder is gone, git still lists it
     for (const dir of [two, three]) assert.equal(await clearWorktree({ repo: w.repo, dir, card: 'web.t-two', machine: 'box' }), '');

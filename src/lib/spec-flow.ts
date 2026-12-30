@@ -105,8 +105,8 @@ const VIEW_LOCK = 'dasks spec: this view is still needed';
 /** Remove a view (also one a crashed run left behind, or whose folder is gone), and only it: never `git worktree prune`, which
  *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). It stays while a
  *  checkout or repo is tied to it (a hook sets up submodules and clones in it too), another folder is in its place, it has what no
- *  commit has, or nothing can say so. `repo` '' = nobody remembers it: the one its `.git` file names, and only
- *  a view that is marked as ours there (openRepoView) is touched at all. Answers why it stays and where, '' = it is gone. Never throws. */
+ *  commit has, or nothing can say so. A folder that git has as a worktree is touched only when it is marked as ours there (openRepoView):
+ *  somebody can have made another one at that path, of the same repo too. `repo` '' = the one its `.git` file names. Answers why it stays and where, '' = it is gone. Never throws. */
 export async function closeRepoView(repo: string, dir: string): Promise<string> {
   try { return await close(repo, dir); } catch (e) { return `The view at ${dir} was not removed: ${oneLine(messageOf(e), 200)}.`; }
 }
@@ -134,7 +134,7 @@ async function close(repo: string, dir: string): Promise<string> {
     other = `a worktree of another repo is in its place (${named}); remove that one with git worktree remove first`;
     if (!side) return stays(other);
   }
-  if (!repo && !isMarked(side, known)) return stays(`nothing shows that dask spec made it: it can be somebody's worktree (${side}); if nobody needs it, run git worktree remove ${known} in ${path.dirname(common)}`);
+  if (side && !other && fs.existsSync(dir) && !isMarked(side, known)) return stays(`nothing shows that dask spec made it: it can be somebody's worktree (${side}); if nobody needs it, run git worktree remove ${known} in ${path.dirname(common)}`);
   if (lock !== null && lock !== VIEW_LOCK) return stays(`it is locked (${oneLine(lock, 120)}); git's part of it is at ${side}`);
   const holds = other || await viewHolds(dir, side, common).catch((e: unknown) => `git could not read it (${oneLine(messageOf(e), 160)})`);
   // A retained view can be used again. Never chmod a different checkout that now occupies its path.
