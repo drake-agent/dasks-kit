@@ -11,7 +11,7 @@ import path from 'node:path';
 import * as boardFiles from './board-files.ts';
 import { cardFile, parseOptionalVersion, sameSha, versionOf } from './handoff-values.ts';
 import {
-  bundleKey, cardIn, distinctLinks, headNamed, headsAt, headsLinked, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard, UNKNOWN_PR, waitsAt,
+  bundleKey, cardIn, distinctLinks, headNamed, headsAt, headsLinked, historyUnread, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard, UNKNOWN_PR, waitsAt,
 } from './pr-history.ts';
 import { cardPr, samePr } from './pr-status.ts';
 import { type CommitRef, type LatestHead } from './handoff-types.ts';
@@ -59,6 +59,11 @@ const endsAt = (log: PrLog, card: StoredCard) => log.links.length > 0 && samePr(
 
 /** The PR the log says this file list is of: '' for the next one linked, undefined when it ends at another list. */
 const loggedFor = (log: PrLog, sha: string) => (sha && log.listed === sha ? log.listedFor ?? log.links.at(-1)?.pr : undefined);
+/** The commits of the log but those the stored versions know better: one named without a PR, with the PR it went to since; and,
+ *  in a log written while they could not be read, a file list the card showed then, which the log could only guess to be new
+ *  and of no PR: it is told by its commit, as the log has the version it was found at, not the one it was made at. */
+const trusted = (log: PrLog, past: PrHistory): PrHead[] => log.heads.filter((h) => !isPlaced(h) || !past.namings.some((n) => n.sha === h.sha && n.source === h.source
+  && ((!n.pr && n.version === h.version) || (!log.whole && h.source === 'touches_sha' && n.version <= h.version))));
 /** The PR the card's file list is of, when it is not the card's own. */
 function listedElsewhere(log: PrLog, card: StoredCard, past: PrHistory | null): string | undefined {
   if (!card.sha) return undefined;
@@ -67,7 +72,7 @@ function listedElsewhere(log: PrLog, card: StoredCard, past: PrHistory | null): 
     const { pr, version } = past.listed;
     // The board may list the same head for the next PR, which the card file does not show; nor does a cut-off history tell
     // whose the list it begins with was.
-    const again = log.heads.findLast((h) => isPlaced(h) && h.source === 'touches_sha' && h.version > version && sameSha(h.sha, card.sha))?.pr;
+    const again = trusted(log, past).findLast((h) => isPlaced(h) && h.source === 'touches_sha' && h.version > version && sameSha(h.sha, card.sha))?.pr;
     of = again || (past.begins && isHead(past.begins, pr, card.sha) && version === past.links[0].version && loggedFor(log, card.sha)) || pr;
   }
   return of && !samePr(of, card.pr) ? of : undefined;
@@ -126,12 +131,8 @@ function mergedLinks(log: PrLog, past: PrHistory): PrLink[] {
 /** Both lists of commits as one, in the order they were named. */
 function mergedHeads(log: PrLog, past: PrHistory, links: PrLink[]): PrHead[] {
   // Work without a PR went with the next one linked, which the log may not have seen; when that is unknown it is no PR's.
-  // A history that holds it knows the PR it went to, in the order things were stored. Else the log's versions tell, unless
-  // the card had no PR more than once at that one. It also corrects a PR the log gave it while it could not be read:
-  // a file list made by hand is then in the log with the version it was found at, not the one it was made at.
-  const holds = (h: LatestHead) => past.waited.some((w) => w.sha === h.sha && w.source === h.source && (w.version === h.version || (!log.whole && h.source === 'touches_sha' && w.version < h.version)));
-  const own = log.heads.flatMap((h): PrHead[] => {
-    if (isPlaced(h) && holds(h)) return [];
+  // When the stored versions do not hold it, the log's versions tell, unless the card had no PR more than once at that one.
+  const own = trusted(log, past).flatMap((h): PrHead[] => {
     if (h.pr) return [h];
     if (isPlaced(h) && (past.whole || sameVersion(links, h.version, true))) return [];
     const pr = isPlaced(h) ? prAt(links, h.version, true) : links.at(-1)?.pr ? null : '';
@@ -155,7 +156,8 @@ function mergedHeads(log: PrLog, past: PrHistory, links: PrLink[]): PrHead[] {
 /** The log made to say all that is known of a card that now reads `card`. pending: the log is of a write in progress, already
  *  ahead of the stored card. leaves: the card is about to get another PR, which it may have had by hand for a moment. */
 function reconciled(root: string, id: string, log: PrLog, card: StoredCard, { pending = false, leaves = false } = {}): PrLog {
-  const current = pending || (!leaves && endsAt(log, card) && !isOpen(root, id, log, card));
+  // A log written while the stored versions could not be read is never current: its end may be a guess.
+  const current = pending || (log.whole && !leaves && endsAt(log, card) && !isOpen(root, id, log, card));
   if (log.whole && current) return log;
   // A card from before the log is asked about once, unless what is found leaves it open.
   const taken = (latest: boolean): PrLog => {
@@ -290,14 +292,14 @@ function originIn(root: string, id: string, { links, heads, checked }: PrLog, ca
 
 /** What the card's PRs tell its handoff. cardText: the stored card file. originOf: which PR a record is of. head: the latest
  *  commit of the card's last PR, null when none was named, or an older record does not tell when. other_list: the card's file
- *  list is of another PR. pending: the PR log a write is about to store (prLogFile). */
-export function prFacts(root: string, id: string, cardText: string, pending?: string): { originOf: (record: RecordStamp) => RecordOrigin; head: LatestHead | null; other_list: boolean } {
+ *  list is of another PR. guessed: the stored versions could not be read. pending: the PR log a write is about to store (prLogFile). */
+export function prFacts(root: string, id: string, cardText: string, pending?: string): { originOf: (record: RecordStamp) => RecordOrigin; head: LatestHead | null; other_list: boolean; guessed?: true } {
   const card = cardIn(cardText || null) ?? { version: 0, pr: '', sha: '' };
   const log = reconciled(root, id, readLog(root, id, pending), card, { pending: pending !== undefined }), pr = log.links.at(-1)?.pr;
   const head = pr === undefined ? undefined : log.heads.findLast((h) => samePr(h.pr, pr));
-  const originOf = originIn(root, id, log, card), other_list = !!log.listedFor;
-  if (!isPlaced(head) || !card.pr || !isOpen(root, id, log, card)) return { originOf, head: isPlaced(head) ? head : null, other_list };
+  const originOf = originIn(root, id, log, card), other_list = !!log.listedFor, guessed = !log.whole && historyUnread(root) ? { guessed: true as const } : {};
+  if (!isPlaced(head) || !card.pr || !isOpen(root, id, log, card)) return { originOf, head: isPlaced(head) ? head : null, other_list, ...guessed };
   // A version does not order a review and a file list put back by hand at that version; the stored order does.
   const beforeHead = (r: RecordStamp) => { const named = r.pass === undefined ? undefined : prHistory(root, id, card, { record: r.pass })?.places.get(r.pass)?.named; return !!named && sameSha(named, head.sha); };
-  return { originOf: (r) => ({ ...originOf(r), ...(beforeHead(r) ? { before_head: true as const } : {}) }), head, other_list };
+  return { originOf: (r) => ({ ...originOf(r), ...(beforeHead(r) ? { before_head: true as const } : {}) }), head, other_list, ...guessed };
 }
