@@ -87,7 +87,7 @@ export async function keepLocal(repo: string, dir: string, machine: string): Pro
 }
 
 /** What removing the worktree would lose, '' = nothing: its files are those of its HEAD, or of a WIP commit kept aside for
- *  the card, and a ref holds its commits. Read from git and the disk now, never from what an earlier step said it saved.
+ *  the card, so is all it has staged, and a ref holds its commits. Read from git and the disk now, never from what an earlier step said it saved.
  *  Any doubt (a git step that fails) is a reason too. Ignored files do not count, as in the WIP commit. */
 async function unsavedIn(dir: string, card: string): Promise<string> {
   const ask = async (args: string[], cwd = dir, env?: NodeJS.ProcessEnv) => { const r = await git(cwd, args, env); if (r.code !== 0 || r.truncated) throw new Error(why(r) || `git ${args[0]} failed`); return r.out; };
@@ -99,16 +99,20 @@ async function unsavedIn(dir: string, card: string): Promise<string> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-clean-'));
   try {
     const own = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index') };
-    /** The first path that is not in commit `sha` as it is on disk. The worktree's own index is not asked: it stays behind
-     *  when the WIP commit moves the branch, and may hide changes. */
+    /** Paths staged in the worktree (its own index) otherwise than in commit `sha`; a staged deletion holds nothing. */
+    const stagedBeside = async (sha: string) => names(await ask(['diff-index', '--cached', '--name-only', '--no-renames', '--ignore-submodules=none', '--ita-invisible-in-index', '--diff-filter=d', '-z', sha]));
+    /** The first path that is not in commit `sha` as it is on disk, or as it is staged. */
     const missingFrom = async (sha: string): Promise<string> => {
       await ask(['read-tree', sha], dir, own);
       await git(dir, ['update-index', '-q', '--really-refresh'], own); // exits 1 when a file differs
       const changed = names(await ask(['diff-files', '--name-only', '--ignore-submodules=none', '-z'], dir, own))[0]
-        ?? names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], dir, own))[0]
-        // An ignored file someone added on purpose is work: it is in the worktree's index, and not in the commit.
-        ?? names(await ask(['diff-index', '--cached', '--name-only', '--no-renames', '--diff-filter=A', '-z', sha])).find((p) => fs.lstatSync(path.join(dir, p), { throwIfNoEntry: false }));
+        ?? names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], dir, own))[0];
       if (changed) return changed;
+      // The WIP commit takes the files on disk and leaves the index at its parent: only what is in neither would be lost.
+      let staged = await stagedBeside(sha);
+      const parent = staged.length ? await tipOf(dir, `${sha}^`) : '';
+      if (parent) { const beside = new Set(await stagedBeside(parent)); staged = staged.filter((p) => beside.has(p)); }
+      if (staged.length) return `a staged version of ${staged[0]}`;
       // A repo inside (a submodule, a clone) is only a pointer in the commit: its own commits must be on a remote of it.
       for (const p of names(await ask(['ls-files', '-s', '-z'], dir, own)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)))
         if (fs.existsSync(path.join(dir, p, '.git')) && (await ask(['rev-list', '--max-count=1', 'HEAD', '--all', '--not', '--remotes'], path.join(dir, p))).trim()) return p;
@@ -142,17 +146,35 @@ export async function clearWorktree(o: { repo: string; dir: string; card: string
   } catch (e) { return `The worktree at ${dir} could not be removed: ${said(messageOf(e))}.`; }
 }
 
-/** Files the WIP commit did not take stay on this Mac: the worktree moves aside, off the branch, so removing the card's
- *  worktree cannot delete them and the next run can still check the branch out. Answers the sentence for the note. */
+/** Does the folder still have its git side (index and HEAD), which lives in the repo and not in the folder? */
+function hasGitSide(dir: string): boolean {
+  const file = path.join(dir, '.git');
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+  const target = /^gitdir: (.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1];
+  if (!target) throw new Error('cannot locate the worktree index');
+  return !!fs.statSync(path.resolve(dir, target), { throwIfNoEntry: false });
+}
+
+/** Files the WIP commit did not take stay on this Mac: the worktree moves aside, off the branch and with what it has
+ *  staged, so removing the card's worktree cannot delete them and the next run can still check the branch out. Answers the
+ *  sentence for the note. */
 async function setAside(repo: string, dir: string, machine: string): Promise<string> {
   const head = await git(dir, ['rev-parse', 'HEAD']);
   const aside = `${dir}.kept-${Date.now()}`;
   const moved = head.code === 0 ? await git(repo, ['worktree', 'move', dir, aside]) : head;
   if (moved.code !== 0) {
-    // git will not move this worktree (submodules, say): the folder still can, and the prune frees the branch.
-    try { fs.renameSync(dir, aside); } catch (e) { return `The uncommitted files could not be set aside (${why(moved, 120)}; ${said(messageOf(e), 120)}).`; }
-    await git(repo, ['worktree', 'prune']);
-    return `The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`;
+    // git will not move this worktree (a lock, submodules): the folder still can, and git is told where it went. A prune
+    // would drop its index; it only frees the branch of a folder that has none any more.
+    const linked = hasGitSide(dir);
+    try {
+      fs.renameSync(dir, aside);
+      const told = linked ? await git(repo, ['worktree', 'repair', aside]) : null;
+      if (told && told.code !== 0) { fs.renameSync(aside, dir); throw new Error(why(told, 120)); }
+    } catch (e) { return `The uncommitted files could not be set aside (${why(moved, 120)}; ${said(messageOf(e), 120)}).`; }
+    if (!linked) {
+      await git(repo, ['worktree', 'prune']);
+      return `The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`;
+    }
   }
   const off = await git(aside, ['update-ref', '--no-deref', 'HEAD', head.out.trim()]);
   return off.code === 0 ? `The uncommitted files stay on ${machine} at ${aside}.` : `The uncommitted files stay on ${machine} at ${aside}, but it still holds the branch (${why(off, 120)}).`;

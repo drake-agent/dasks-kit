@@ -212,7 +212,7 @@ test('saveWork: unresolved conflicts are not committed', async () => {
   } finally { w.done(); }
 });
 
-test('saveWork: a worktree git will not move still leaves the folder, and the branch stays free', async () => {
+test('saveWork: a worktree git will not move is set aside all the same, and the branch stays free', async () => {
   const w = world();
   try {
     w.worktree();
@@ -221,10 +221,11 @@ test('saveWork: a worktree git will not move still leaves the folder, and the br
     w.g(w.dir, 'checkout', '-q', '--detach');
     fs.writeFileSync(path.join(w.dir, 'b.txt'), 'keep me');
     const note = await saveWork(w.input());
-    const aside = /stay on box at (\S+), as a plain folder\./.exec(note)?.[1] ?? '';
+    const aside = /stay on box at (\S+)\.$/.exec(note)?.[1] ?? '';
     assert.ok(aside, note);
     assert.equal(fs.readFileSync(path.join(aside, 'b.txt'), 'utf8'), 'keep me');
     assert.equal(fs.existsSync(w.dir), false);
+    w.g(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
   } finally { w.done(); }
 });
 
@@ -468,4 +469,85 @@ test('clearWorktree: a folder inside another repo is not judged by that repo', a
     const aside = fs.readdirSync(w.repo).find((n) => n.startsWith('wt.kept-'));
     assert.equal(fs.readFileSync(path.join(w.repo, aside!, 'half.txt'), 'utf8'), 'half done');
   } finally { w.done(); }
+});
+
+// Real case: a file was staged, then edited further; the WIP commit has the later text, and only the index the staged one.
+const stage = (w: ReturnType<typeof world>, staged: string, onDisk: string) => {
+  fs.writeFileSync(path.join(w.dir, 'README.md'), staged);
+  w.g(w.dir, 'add', 'README.md');
+  fs.writeFileSync(path.join(w.dir, 'README.md'), onDisk);
+};
+// Two worktrees git will not move: a locked one, and one with a submodule, whose index a prune drops once the folder moved.
+const FIXED = {
+  '': () => {},
+  ' (locked)': (w: ReturnType<typeof world>) => { w.g(w.repo, 'worktree', 'lock', w.dir); },
+  ' (with a submodule)': (w: ReturnType<typeof world>) => {
+    w.g(w.dir, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', w.bare, 'sub');
+    w.g(w.dir, ...id, 'commit', '-qm', 'submodule');
+  },
+};
+for (const [how, fix] of Object.entries(FIXED)) {
+  const keptIn = (w: ReturnType<typeof world>) => { assert.equal(asides(w).length, 1); assert.equal(fs.existsSync(w.dir), false); return path.join(w.tmp, asides(w)[0]); };
+  test(`staged text the WIP commit does not have stays staged in the worktree set aside${how}`, async () => {
+    const w = world();
+    try {
+      w.worktree();
+      fix(w);
+      stage(w, 'staged', 'further edits');
+      await saveWork(w.input({ gitleaks: null }));
+      assert.equal(w.g(w.repo, 'show', `${BRANCH}:README.md`), 'further edits', 'the WIP commit is made as before');
+      assert.match(await clearWorktree({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' }), /a staged version of README\.md is in no commit/);
+      const aside = keptIn(w);
+      w.g(w.repo, 'worktree', 'prune'); // as every later cleanup does
+      assert.equal(w.g(aside, 'show', ':README.md'), 'staged');
+      assert.equal(fs.readFileSync(path.join(aside, 'README.md'), 'utf8'), 'further edits');
+      w.g(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH); // the next run can still take the branch
+    } finally { w.done(); }
+  });
+  test(`settle: a version staged while the release waited is kept, though the file on disk is as committed${how}`, async () => {
+    const w = world();
+    try {
+      w.worktree();
+      fix(w);
+      const run = runnerFor(w);
+      assert.equal(await settle(run.env, CARD, run.start(run.record()), 'timeout', false), false);
+      stage(w, 'staged later', 'one\n');
+      run.board.up = true;
+      assert.equal(await settle(run.env, CARD, run.restarted(), 'timeout', false), true);
+      assert.equal(w.g(keptIn(w), 'show', ':README.md'), 'staged later');
+    } finally { w.done(); }
+  });
+  test(`settle: a run that lost its card keeps what it staged${how}`, async () => {
+    const w = world();
+    try {
+      w.worktree();
+      fix(w);
+      stage(w, 'staged', 'further edits');
+      const run = runnerFor(w, 'run-2');
+      run.board.up = true;
+      assert.equal(await settle(run.env, CARD, run.start(run.record()), 'fenced', false), true);
+      assert.equal(w.g(keptIn(w), 'show', ':README.md'), 'staged');
+    } finally { w.done(); }
+  });
+}
+
+test('clearWorktree: after a WIP commit an index that holds nothing more frees the worktree; a staged file gone from disk does not', async () => {
+  const cases: [string, boolean, (w: ReturnType<typeof world>) => void][] = [
+    ['nothing staged', false, (w) => { fs.writeFileSync(path.join(w.dir, 'README.md'), 'two\n'); }],
+    ['staged as on disk', false, (w) => { stage(w, 'two\n', 'two\n'); fs.writeFileSync(path.join(w.dir, 'new.txt'), 'n'); w.g(w.dir, 'add', 'new.txt'); }],
+    ['a staged deletion', false, (w) => { w.g(w.dir, 'rm', '-q', 'README.md'); }],
+    ['a file only announced (add -N)', false, (w) => { fs.writeFileSync(path.join(w.dir, 'new.txt'), 'n'); w.g(w.dir, 'add', '-N', 'new.txt'); }],
+    ['a staged file gone from disk', true, (w) => { stage(w, 'staged', ''); fs.rmSync(path.join(w.dir, 'README.md')); }],
+  ];
+  for (const [name, keeps, change] of cases) {
+    const w = world();
+    try {
+      w.worktree();
+      change(w);
+      const saved = await saveWork(w.input({ gitleaks: null })), note = await clearWorktree({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' });
+      assert.match(saved, /WIP commit/, name);
+      assert.equal(asides(w).length, keeps ? 1 : 0, `${name}: ${note}`);
+      assert.equal(fs.existsSync(w.dir), false, `${name}: ${note}`);
+    } finally { w.done(); }
+  }
 });

@@ -199,8 +199,12 @@ for (const stuck of [false, true]) test(`e2e: a new run never deletes what an ea
     fs.writeFileSync(path.join(w.home, '.dasks/worktrees/.metadata_never_index'), '');
     w.g(w.proj, 'worktree', 'add', '-q', '-b', `dasks/${w.card}`, dir, 'origin/main');
     if (stuck) {
-      // Git refuses to move a locked worktree. A plain folder would lose the staged version.
+      // A locked worktree needs repair after a filesystem move. Simulate Git refusing that repair.
       w.g(w.proj, 'worktree', 'lock', dir);
+      fs.writeFileSync(path.join(w.fake, 'git'), `#!/bin/sh
+if [ "$1 $2" = "worktree repair" ]; then echo "repair unavailable" >&2; exit 1; fi
+PATH="\${PATH#*:}" exec git "$@"
+`, { mode: 0o755 });
       fs.writeFileSync(path.join(dir, 'half.txt'), 'staged version');
       w.g(dir, 'add', 'half.txt');
     }
@@ -211,6 +215,7 @@ for (const stuck of [false, true]) test(`e2e: a new run never deletes what an ea
     assert.equal(fs.readFileSync(path.join(trees, at!, 'half.txt'), 'utf8'), 'half done');
     if (stuck) {
       assert.match(t.body, /could not set up the worktree/);
+      assert.match(r.out, /repair unavailable/);
       assert.equal(w.g(dir, 'show', ':half.txt'), 'staged version');
       assert.equal(w.read('claude.args'), '', 'no agent ran');
     }
