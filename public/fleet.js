@@ -63,10 +63,11 @@ async function refresh() {
 $('chat-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const box = ev.target.text, err = $('chat-err');
+  const sent = box.value;
   err.hidden = true;
-  const r = await fetch('/api/captain/chat', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': csrf }, body: JSON.stringify({ text: box.value }) });
+  const r = await fetch('/api/captain/chat', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': csrf }, body: JSON.stringify({ text: sent }) });
   const d = await r.json().catch(() => null);
-  if (r.ok && Number.isInteger(d?.seq)) { box.value = ''; return refresh(); }
+  if (r.ok && Number.isInteger(d?.seq)) { if (box.value === sent) box.value = ''; return refresh(); } // text typed since stays
   // An answer that does not show the message leaves it in the box: it may have been sent.
   err.textContent = r.ok ? tr('write.unknown') : tr('fleet.chat.err', { e: d?.error || r.status }); err.hidden = false;
   if (r.status === 401) await session();

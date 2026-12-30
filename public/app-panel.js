@@ -1,5 +1,6 @@
 // The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
 import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
+import { redraw } from './app-drafts.js';
 import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
@@ -605,7 +606,12 @@ export async function fillDelegate(id) {
           </div><div class="actions"><button type="submit" class="ds-button" data-variant="secondary" data-size="sm">${esc(t('team.del.launch'))}</button></div></form>`
         : `<p class="empty">${esc(t('team.del.need_official'))}</p>`;
     }
-    el.innerHTML = `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`;
+    // The answer may come while something is being typed: then only the runs change and the form stays, even next to a
+    // running one, as that text is for the next run.
+    if ([...el.querySelectorAll('form')].some(formDirty)) {
+      for (const run of el.querySelectorAll('.del-run')) run.remove();
+      el.querySelector('h3').insertAdjacentHTML('afterend', runsHtml);
+    } else redraw(el, `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`);
   } catch { /* optional */ }
 }
 

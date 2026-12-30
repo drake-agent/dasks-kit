@@ -12,6 +12,7 @@ import { closeDrawer, load, refocus, render, setLang, toggleArchive } from './ap
 import { D, S, appOf } from './app-state.js';
 import { store } from './app-storage.js';
 import { loadTeamToolData, sendTeamForm, toggleTeamTool } from './app-team.js';
+import { showsNote } from './app-text.js';
 
 async function onClick(e) {
   const el = e.target.closest('[data-action],[data-lang]');
@@ -190,7 +191,8 @@ async function sendForm(f, draft) {
     toast(t('saved')); document.activeElement?.blur(); await load();
   } else if (f.dataset.form === 'note' || f.dataset.form === 'comment') {
     const note = String(fd.get('note') || '').trim(); if (!note) return;
-    await write(`/api/tasks/${encodeURIComponent(id)}`, { note }, (r) => r.id === id);
+    const was = D.task(id)?.version;
+    await write(`/api/tasks/${encodeURIComponent(id)}`, { note }, (r) => showsNote(r, id, was, note));
     // Sent: the field is empty again, so the panel no longer counts as "being edited" and can refresh, and Today closes the
     // comment. A newer text stays open, with its focus.
     if (settle(draft, fd)) { if (f.dataset.form === 'comment') S.commenting = null; document.activeElement?.blur(); }

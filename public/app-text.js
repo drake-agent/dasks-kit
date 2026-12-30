@@ -14,6 +14,21 @@ export function isLogLine(line) {
     || (kv !== null && isPathToken(kv[1])) || isPathToken(s)
     || s.startsWith('$ ') || /^\[?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(s);
 }
+const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+/** Whether `card`, the board's answer to a comment on card `id` at `version`, shows it: a newer version whose notes hold
+ *  "- <time> <who>: <note>". The board writes a note on one line and cuts that line at 500 characters. */
+export function showsNote(card, id, version, note) {
+  if (card.id !== id || !(Number(card.version) > Number(version ?? 0))) return false;
+  const said = oneLine(note);
+  return String(card.body ?? '').split('\n').some((line) => {
+    const m = /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2} [^:\s]+: (.+)$/.exec(line.trimEnd());
+    if (!m) return false;
+    const kept = oneLine(m[1]);
+    return kept === said || (line.length >= 500 && said.startsWith(kept.slice(0, -1))); // the cut may split a character
+  });
+}
+/** Whether `project`, the board's answer to a proposal, is the one `sent`: its id, title, purpose and repository. */
+export const showsProposal = (project, sent) => !!project && ['id', 'title', 'why', 'repo'].every((k) => oneLine(project[k]) === oneLine(sent[k]));
 /** Text without its log lines: { plain (the other lines, trimmed), hidden (how many lines were dropped) }. */
 export function foldLog(text) {
   const lines = String(text ?? '').split('\n');

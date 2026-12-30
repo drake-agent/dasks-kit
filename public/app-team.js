@@ -4,6 +4,7 @@ import { esc } from './app-html.js';
 import { t } from './app-lang.js';
 import { AUTH, USER, api, write } from './app-session.js';
 import { S } from './app-state.js';
+import { showsProposal } from './app-text.js';
 
 /** Inline Team workspace tool panel (Propose project, Agent tokens, Slack channel sync). */
 function teamToolPanelHtml() {
@@ -98,8 +99,8 @@ const said = (fd, name) => String(fd.get(name) || '').trim();
  *  nowhere when the form was closed meanwhile. Returns what the board answered. */
 export async function sendTeamForm(kind, draft, fd) {
   if (kind === 'team-propose') {
-    const id = said(fd, 'id');
-    const r = await write('/api/projects', { id, title: said(fd, 'title'), why: said(fd, 'why'), repo: said(fd, 'repo') || undefined }, (x) => x.project?.id === id);
+    const sent = { id: said(fd, 'id'), title: said(fd, 'title'), why: said(fd, 'why'), repo: said(fd, 'repo') || undefined };
+    const r = await write('/api/projects', sent, (x) => showsProposal(x.project, sent));
     if (settle(draft, fd)) S.teamTool = null;
     return r;
   }

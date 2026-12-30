@@ -6,9 +6,13 @@ upgrade replaces the kit; the board's files are brought up to the new kit's sche
 ## Schema versions
 
 `data/schema.json` in the data repo says which version the board's files follow (`{"schema": 3}`); a new board starts at
-the kit's version. Steps so far: 0 → 1 writes the file (a board created before versioning has none); 1 → 2 drops three
-retired review fields (`review_verdict`, `review_pass`, `review_cap`) from task files. At start the
-server runs the kit's migrations (`src/lib/migrate.ts`) in order, from the board's version up to the kit's:
+the kit's version.
+
+- 0 → 1 creates the schema file on boards that predate versioning.
+- 1 → 2 removes three retired review fields (`review_verdict`, `review_pass`, `review_cap`) from task files.
+- 2 → 3 updates only the schema version. It signals that the board can contain `kind: bug` cards, which older kits cannot load.
+
+At startup the server runs the kit's migrations (`src/lib/migrate.ts`) in order, from the board's version up to the kit's.
 
 1. It takes a backup of the whole data repo first: `.git/dasks-backups/<time>-schema-<from>.bundle` (every ref and all
    history). With the SQLite store it is a checked copy of the db instead (`<time>-schema-<from>.db`, docs/storage.md
@@ -49,7 +53,9 @@ but `/api/health` is not ready (`schema.ok: false`) until it is fixed.
 
 1. Stop the board: `launchctl bootout gui/$(id -u)/dev.dasks.server`.
 2. Put the kit back: `git checkout <previous tag or commit>` in the kit folder (or the previous release folder).
-3. If a migration ran, put the board back too, since the older kit refuses the newer schema. Either reset to the commit
+3. If a migration ran, put the board back too, since the older kit refuses the newer schema. This also applies to
+   2 → 3. Lowering the number in `data/schema.json` alone would make the older kit skip every `kind: bug` card.
+   Either reset to the commit
    before the first `dasks: board schema` commit, which keeps everything written before the upgrade:
 
    ```bash
