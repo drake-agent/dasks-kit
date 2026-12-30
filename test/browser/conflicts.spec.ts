@@ -109,6 +109,39 @@ test('a refusal that comes late leaves another card alone; the refused edits are
   expect((await board.card('beta.t-login')).title).toBe('My later title');
 });
 
+// Real case: a person saves a card, changes their mind and discards, then writes something new while the first save is still
+// on its way. Its refusal belongs to the discarded text, so it must not touch the new one.
+for (const way of ['opening another card', 'closing the panel']) test(`a refusal of a discarded save leaves the newer text alone, after ${way}`, async ({ page, board }) => {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-login');
+  await field(page, 'task', 'title').fill('Old draft');
+  await board.agentEdits('beta.t-login', { title: 'Their title' });
+  const release = await holdPosts(page, '**/api/tasks/beta.t-login');
+  await save(page, 'task').click();
+  page.once('dialog', (d) => d.accept());
+  await panel(page).locator('[data-action="qv-back"]').click();
+  await expect(form(page, 'task')).toHaveCount(0);
+  await openFull(page, 'beta.t-login');
+  await field(page, 'task', 'title').fill('New draft');
+  if (way === 'opening another card') await openFull(page, 'beta.t-search');
+  else { await page.keyboard.press('Escape'); await expect(panel(page)).toBeHidden(); }
+  // Every notice from here on, however short.
+  await toast(page).evaluate((el) => {
+    const said: string[] = []; Object.assign(window, { said });
+    new MutationObserver(() => said.push(el.textContent ?? '')).observe(el, { childList: true, characterData: true, subtree: true });
+  });
+  const answered = page.waitForResponse((r) => r.status() === 409);
+  // The refusal reads the card, then the page reloads the board: once that is in, the refusal is dealt with.
+  const reloaded = answered.then(() => page.waitForResponse((r) => new URL(r.url()).pathname === '/api/board'));
+  release();
+  await reloaded;
+  await openFull(page, 'beta.t-login');
+  await expect(field(page, 'task', 'title')).toHaveValue('New draft');
+  await expect(conflict(page)).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { said: string[] }).said.filter((x) => x.includes('prevented the save')))).toEqual([]);
+});
+
 for (const [kind, id, key, mine, theirs] of [['goal', 'beta', 'why', 'My reason', 'Their reason'], ['milestone', 'beta.m1', 'done_criteria', 'My check', 'Their check']]) test(`a ${kind} that changed meanwhile keeps the edits, on screen and after another panel`, async ({ page, server }) => {
   const theirsNow = async (value: string) => { const r = await server.post(`/api/nodes/${id}`, { [key]: key === 'done_criteria' ? [value] : value }, 'codex@desktop'); expect(r.status, await r.text()).toBe(200); };
   await page.goto('/#/goals');
