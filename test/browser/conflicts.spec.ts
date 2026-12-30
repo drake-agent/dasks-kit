@@ -232,9 +232,11 @@ for (const [kind, id, name, key] of [['card', 'beta.t-login', 'task', 'title'], 
   await expect(toast(page)).toHaveText('Saved');
   await expect(field(page, name, next)).toBeFocused();
   await expect(form(page, name)).not.toHaveAttribute('data-base', /Of the first person/);
-  const request = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/' + id));
+  const reply = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/' + id));
   await save(page, name).click();
-  const sent = (await request).postDataJSON();
+  const response = await reply;
+  expect(response.status()).toBe(name === 'task' ? 409 : 200);
+  const sent = response.request().postDataJSON();
   expect(sent).toHaveProperty(next, 'next-edit');
   expect(sent).not.toHaveProperty(key);
 });
