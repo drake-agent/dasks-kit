@@ -62,6 +62,7 @@ test('server release route: open and ready → review; draft, closed or a failin
     ['beta.t-draft', PR, '{"state":"OPEN","isDraft":true}', 'todo'],
     ['beta.t-closed', PR, '{"state":"CLOSED","isDraft":false}', 'todo'],
     ['beta.t-broken', PR, 'FAIL', 'todo'],
+    ['beta.t-lists', PR, '{"state":["OPEN"],"isDraft":false}', 'todo'],
     ['beta.t-nolink', 'https://example.com/o/r/pull/3', '{"state":"OPEN","isDraft":false}', 'todo'],
   ];
   for (const [id, pr, answer, want] of cases) {
