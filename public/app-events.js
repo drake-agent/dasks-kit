@@ -189,8 +189,8 @@ async function sendForm(f, draft) {
     let saved;
     try { saved = await write(`/api/tasks/${encodeURIComponent(id)}`, body, (r) => r.id === id); }
     catch (err) {
-      if (err.status === 409 && err.rule === 'transition') { toast(err.message, true); return; } // refused move: keep the form, say why
-      if (err.status === 409 && err.data?.decision_request) { toast(err.message, true); return; } // a decision this form must not sign: keep the form, say why
+      if (err.status === 409 && err.rule === 'transition') { if (holds(f, draft)) toast(err.message, true); return; } // refused move: keep the form, say why
+      if (err.status === 409 && err.data?.decision_request) { if (holds(f, draft)) toast(err.message, true); return; } // a decision this form must not sign: keep the form, say why
       if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; }
       throw err;
     }
