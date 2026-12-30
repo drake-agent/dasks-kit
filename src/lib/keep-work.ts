@@ -95,6 +95,8 @@ const asker = (dir: string): Ask => async (args, cwd = dir, env) => {
   return r.out;
 };
 const names = (s: string) => s.split('\0').filter(Boolean);
+/** The paths an index has as a pointer to a commit only: submodules, and clones somebody added. */
+const pointers = async (ask: Ask, top: string, env?: NodeJS.ProcessEnv) => names(await ask(['ls-files', '-s', '-z'], top, env)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1));
 
 /** What only this repo of its own has (a submodule, a clone; `at`: its git folder), '' = nothing. A commit that no remote
  *  branch of it has: on a local ref or HEAD, or on none (made detached and left again, only a reflog or an old pointer of the
@@ -142,7 +144,7 @@ async function missingFrom(ask: Ask, top: string, sha: string, rel = ''): Promis
     if (changed) return path.join(rel, changed);
     const staged = await stagedBeside((args) => ask(args, top), sha);
     if (staged) return `a staged version of ${path.join(rel, staged)}`;
-    for (const p of names(await ask(['ls-files', '-s', '-z'], top, own)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1))) {
+    for (const p of await pointers(ask, top, own)) {
       const at = path.join(top, p), here = path.join(rel, p), st = fs.lstatSync(at, { throwIfNoEntry: false });
       if (!st) continue;
       if (!st.isDirectory()) return here;
@@ -155,6 +157,46 @@ async function missingFrom(ask: Ask, top: string, sha: string, rel = ''): Promis
     return '';
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
+
+/** A checkout somebody made from a repo in this git folder (`git worktree add` in a submodule or a clone, by the folder it is
+ *  in), '' = none. Its index is in here and its `.git` file names this very path: renaming or deleting it breaks that one. */
+export function checkoutFrom(repo: string, own = false): string {
+  for (const at of [...(own ? [repo] : []), ...moduleRepos(repo)]) {
+    const all = path.join(at, 'worktrees');
+    for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
+      try { return folderOf(path.join(all, id)); } catch { return path.join(all, id); }
+    }
+  }
+  return '';
+}
+/** Why the worktree at `top` (git folder `repo`) must stay where it is and as it is, '' = it need not: a checkout elsewhere was
+ *  made from a repo in it, or somebody else's checkout has the place of a submodule. git knows either by path. */
+async function boundBy(ask: Ask, top: string, repo: string, own = false): Promise<string> {
+  const from = checkoutFrom(repo, own);
+  if (from) return `the checkout at ${from} was made from a submodule or clone in it; remove that one with git worktree remove first`;
+  const clones = names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], top)).filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1));
+  for (const p of [...await pointers(ask, top), ...clones]) {
+    const at = path.join(top, p);
+    if (!isOwnFolder(top, at)) continue; // what a link leads to does not move
+    let file: fs.Stats;
+    try { file = fs.lstatSync(path.join(at, '.git')); } catch { continue; } // no repo there
+    const inner = file.isDirectory() ? fs.realpathSync(path.join(at, '.git')) : file.isFile() ? gitSide(at) : '';
+    if (!inner) continue;
+    if (!file.isDirectory() && !inner.startsWith(path.join(repo, 'modules') + path.sep)) return `another checkout is at ${p}, in place of the submodule; move that one with git worktree move first`;
+    const deeper = await boundBy(ask, at, inner, file.isDirectory());
+    if (deeper) return deeper;
+  }
+  return '';
+}
+/** A checkout whose dependencies Git cannot list must stay in place for a later retry. */
+async function mustStay(dir: string): Promise<string> {
+  const side = gitSide(dir);
+  if (!side) return '';
+  const bound = await boundBy(asker(dir), dir, side);
+  return bound && `The worktree was not moved or removed: ${bound}. It stays at ${dir}.`;
+}
+/** Is `at` a folder under `top` itself, by no link on the way? */
+const isOwnFolder = (top: string, at: string) => { try { return fs.realpathSync(at) === path.join(fs.realpathSync(top), path.relative(top, at)); } catch { return false; } };
 
 /** What removing the worktree would lose, '' = nothing: its files are those of its HEAD, or of a WIP commit kept aside for
  *  the card, so is all it has staged, and a ref holds its commits. Read from git and the disk now, never from what an earlier step said it saved.
@@ -210,11 +252,17 @@ async function forgetLost(repo: string, dir: string, card: string, machine: stri
       notes.push(`The worktree at ${folder} is gone, but git does not forget it: locked (${said(lock)}).`);
       continue;
     }
-    const unsaved = await unsavedInSide(side, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
+    const from = checkoutFrom(side);
+    const unsaved = from || await unsavedInSide(side, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
     if (unsaved) {
-      const aside = `${dir}.kept-${Date.now()}-${gitId(side)}`;
       const locked = await git(repo, ['worktree', 'lock', '--reason', MOVE_LOCK, folder]);
       if (lockOf(side) === null) { notes.push(`The folder of the worktree at ${folder} is gone; what git still has of it could not be locked: ${said(why(locked))}.`); continue; }
+      // A dependent checkout needs this exact path. Keep the lock until that checkout is removed.
+      if (from) {
+        notes.push(`The worktree at ${folder} is gone, but git keeps it: the checkout at ${from} was made from a submodule in it. Remove that one with git worktree remove first.`);
+        continue;
+      }
+      const aside = `${dir}.kept-${Date.now()}-${gitId(side)}`;
       side = renameSide(side);
       fs.mkdirSync(aside, { recursive: true });
       link(aside, side);
@@ -237,6 +285,8 @@ export async function clearWorktree(o: { repo: string; dir: string; card: string
     const { note: earlier, stuck } = await finishMove(repo, dir, machine);
     if (stuck) return earlier;
     if (fs.existsSync(dir)) {
+      const bound = await mustStay(dir);
+      if (bound) return bound;
       const unsaved = await unsavedIn(dir, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
       if (unsaved) {
         const kept = await setAside(repo, dir, machine, card);
@@ -303,12 +353,18 @@ function link(folder: string, side: string): void {
 }
 /** Make the card's worktree at `dir` (`args`: the rest of `git worktree add`), with a git side of its own name before anybody
  *  works in it: a prune that judged an earlier worktree of that name may still be about to delete by it. One that does so until
- *  then makes this fail, with nothing in it yet; a stop in between leaves what relink ends. */
+ *  then makes this fail, with nothing in it yet; a stop in between leaves what relink ends. Fails too, changing nothing, while git
+ *  keeps an earlier worktree of the path, or when a hook made another checkout from a submodule of the new one. */
 export async function addWorktree(repo: string, dir: string, args: string[]): Promise<void> {
+  const known = await git(repo, ['worktree', 'list', '--porcelain', '-z']);
+  if (known.code !== 0 || known.truncated) throw new Error(`git worktree list: ${why(known)}`);
+  if (known.out.split('\0').includes(`worktree ${realFolder(dir)}`)) throw new Error(`git still has an earlier worktree at ${dir}`);
   const added = await git(repo, ['worktree', 'add', ...args], undefined, PUSH_MS);
   if (added.code !== 0) throw new Error(`git worktree add: ${why(added)}`);
   const side = gitSide(dir);
   if (!side || folderOf(side) !== realFolder(dir)) throw new Error('the new worktree lost its index');
+  const from = checkoutFrom(side);
+  if (from) throw new Error(`the checkout at ${from} was made from a submodule of the new worktree, which so cannot get a name of its own; remove that one with git worktree remove first`);
   const assigned = renameSide(side);
   link(dir, assigned);
   // A post-checkout hook may already have initialized these repos under the old Git id.
@@ -319,6 +375,17 @@ export async function addWorktree(repo: string, dir: string, args: string[]): Pr
 /** The folder the git side is of, as git has it. */
 const folderOf = (side: string) => path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()));
 const realFolder = (p: string) => path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+
+/** Find a specific checkout by its registration, even when the folder and its .git file are gone. */
+export function registeredSide(common: string, dir: string): string {
+  const all = path.join(common, 'worktrees');
+  const here = fs.existsSync(path.dirname(dir)) ? realFolder(dir) : path.resolve(dir);
+  for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
+    const side = path.join(all, id);
+    try { if (folderOf(side) === here) return side; } catch { continue; } // another checkout was removed
+  }
+  return '';
+}
 
 /** Tell the submodules of a worktree that its folder is now `to`, and that folder where they are. Their repos are in its git
  *  side, and each names its folder by path, and the folder it; `git worktree repair` leaves both as they were: git in a moved
@@ -338,8 +405,20 @@ async function pointSubmodules(side: string, from: string, to: string): Promise<
       const told = await git(side, ['config', '--file', config, 'core.worktree', path.relative(at, here)]);
       if (told.code !== 0) throw new Error(why(told, 120));
     }
-    if (fs.lstatSync(path.join(here, '.git'), { throwIfNoEntry: false })?.isFile()) link(here, at);
+    if (await isCheckoutOf(at, here, side, now)) link(here, at);
   }
+}
+/** Is the folder `here` the checkout of our submodule repo `at`, whose `.git` file may still name an earlier place of it? Not
+ *  when a link leads there, or its file names any other repo: that is somebody else's checkout, and its file stays as it is.
+ *  The earlier place can be another worktree's by now (git gives a free id again): then it is ours unless that repo has it. */
+async function isCheckoutOf(at: string, here: string, side: string, top: string): Promise<boolean> {
+  if (!fs.lstatSync(path.join(here, '.git'), { throwIfNoEntry: false })?.isFile() || !isOwnFolder(top, here)) return false;
+  const named = path.resolve(here, /^gitdir: (.+)$/m.exec(fs.readFileSync(path.join(here, '.git'), 'utf8'))?.[1] ?? '');
+  const [id, ...rest] = path.relative(path.dirname(side), named).split(path.sep);
+  if (gitId(id) !== gitId(side) || rest.join(path.sep) !== path.relative(side, at)) return false;
+  if (named === at || !fs.existsSync(named)) return true;
+  const tree = await git(side, ['config', '--file', path.join(named, 'config'), 'core.worktree']);
+  return tree.code === 0 && path.resolve(named, tree.out.trim()) !== here;
 }
 
 /** Files the WIP commit did not take stay on this Mac: the worktree moves aside, off the branch and with what it has
@@ -353,6 +432,8 @@ async function setAside(repo: string, dir: string, machine: string, card: string
     try { fs.renameSync(dir, aside); } catch (e) { return not(messageOf(e)); }
     return [`The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`, await forgetLost(repo, dir, card, machine)].filter(Boolean).join(' ');
   }
+  const bound = await mustStay(dir);
+  if (bound) return bound;
   const locked = await git(repo, ['worktree', 'lock', '--reason', MOVE_LOCK, dir]), lock = lockOf(side);
   if (lock === null) return not(`it could not be locked first: ${why(locked, 120)}`);
   // Off the branch first: a move that stops half way then holds up no later run.
