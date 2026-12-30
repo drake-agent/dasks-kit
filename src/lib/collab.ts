@@ -114,7 +114,8 @@ export function holderOf(t: Pick<Task, 'status' | 'owner' | 'claimed_by'>): stri
 
 // ---------- activity log ----------
 // One JSON line per write, in data/activity/<app>/<t-…>.jsonl, committed together with the task file.
-export interface Activity { at: string; actor: string; action: string; from?: string; to?: string; note?: string }
+// touches_sha: the head commit of the card's PR when the write changed it ('' = cleared); a note may hide it otherwise.
+export interface Activity { at: string; actor: string; action: string; from?: string; to?: string; note?: string; touches_sha?: string }
 export const MAX_ACTIVITY = 200;
 
 export function activityRelPath(id: string): string {
@@ -135,6 +136,7 @@ export function activityContent(root: string, id: string, entry: Activity): stri
   const clean: Activity = { at: entry.at, actor: entry.actor, action: entry.action };
   if (entry.from) clean.from = entry.from;
   if (entry.to) clean.to = entry.to;
+  if (entry.touches_sha !== undefined) clean.touches_sha = entry.touches_sha;
   if (entry.note) clean.note = entry.note.replace(/\s+/g, ' ').trim().slice(0, 200);
   const all = [...readActivity(root, id, MAX_ACTIVITY - 1), clean];
   return all.map((a) => JSON.stringify(a)).join('\n') + '\n';

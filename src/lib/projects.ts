@@ -43,16 +43,19 @@ export function proposerMemberOf(actor: string, ownerMemberOverride?: string): s
   return p ? p.via : actor;
 }
 
+/** A proposal as sent (POST /api/projects): proposeProject checks every field and ignores any other. */
 export interface ProposeProjectInput {
-  id: string;
-  title: string;
-  title_ko?: string;
-  title_en?: string;
-  why?: string;
-  repo?: string;
-  slack_channel?: string;
-  milestone?: { id?: string; title?: string; done_criteria?: string[]; due?: string };
+  id?: unknown;
+  title?: unknown;
+  title_ko?: unknown;
+  title_en?: unknown;
+  why?: unknown;
+  repo?: unknown;
+  slack_channel?: unknown;
+  /** The first milestone {id?, title?, done_criteria?, due?}; anything but an object counts as none sent. */
+  milestone?: unknown;
 }
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
 export interface ProjectSummary {
   id: string;
@@ -151,10 +154,11 @@ export function proposeProject(root: string, input: ProposeProjectInput, actor: 
       }
     }
 
-    const mId = String(input.milestone?.id || `${id}.m1`).trim();
-    const mTitle = cleanTitle(String(input.milestone?.title || 'Kickoff & Prototype'), 'milestone title');
-    const mCrit = Array.isArray(input.milestone?.done_criteria) && input.milestone!.done_criteria.length
-      ? input.milestone!.done_criteria.map((s) => String(s).trim()).filter(Boolean)
+    const first = isRecord(input.milestone) ? input.milestone : {};
+    const mId = String(first.id || `${id}.m1`).trim();
+    const mTitle = cleanTitle(String(first.title || 'Kickoff & Prototype'), 'milestone title');
+    const mCrit = Array.isArray(first.done_criteria) && first.done_criteria.length
+      ? first.done_criteria.map((s: unknown) => String(s).trim()).filter(Boolean)
       : ['Working prototype verified with passing checks'];
 
     const doc: Record<string, unknown> = {
@@ -168,7 +172,7 @@ export function proposeProject(root: string, input: ProposeProjectInput, actor: 
       ...(repo ? { repo } : {}),
       ...(team.mode === 'team' ? { lifecycle: 'proposed', proposed_by: proposer, proposed_at: at, version: 1 } : {}),
       ...(slackChannel ? { slack_channel: slackChannel } : {}),
-      milestones: [{ id: mId, title: mTitle, done_criteria: mCrit, due: String(input.milestone?.due || ''), status: 'active' }],
+      milestones: [{ id: mId, title: mTitle, done_criteria: mCrit, due: String(first.due || ''), status: 'active' }],
     };
 
     commitFiles(root, [{ rel, content: YAML.stringify(doc, { lineWidth: 0 }) }], `${actor}: project ${id} proposed`, { [rel]: null });

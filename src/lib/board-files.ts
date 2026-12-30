@@ -54,6 +54,13 @@ export function storeHead(root: string): string | null { return backend === 'sql
 /** Where the board's git history is: in sqlite mode the store's export repo (the checkout's data/ commits stop at the
  *  import), else `root`. For the git-history readers (digest.ts, the decisions witness). */
 export function historyRoot(root: string): string { return storeHead(root) === null ? root : store.exportRepo() ?? root; }
+/** The whole written past of some board files: the git history up to `rev` in `repo`, then the store's changes it does not
+ *  hold yet, oldest first (none in git mode). */
+export function fileHistory(root: string, rels: string[]): { repo: string; rev: string; pending: { seq: number; rel: string; content: Buffer }[] } {
+  if (storeHead(root) === null) return { repo: root, rev: 'HEAD', pending: [] };
+  const { exportHead, changes } = store.unexportedChanges(rels);
+  return { repo: historyRoot(root), rev: exportHead, pending: changes };
+}
 /** sqlite mode: files under a folder (`data/tasks`) with the change that last wrote each. */
 export const storeList = (relDir: string) => store.listUnder(relDir);
 

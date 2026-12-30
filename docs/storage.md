@@ -61,7 +61,7 @@ The server:
 - builds the spec index from the store (its head is `sqlite:<seq>`, so the index rebuilds after every write);
 - skips the `data/` file watcher and its 2-second sweep, the start-up git recovery and the write journal (nothing edits
   the store by hand; the 10-minute full reload stays);
-- reads git history (the digest, the decisions witness history) from the store's export repo; the witness check also
+- reads git history (the digest, the decisions witness history, the PR links of an old card) from the store's export repo; the witness check also
   counts the store's current witness, which may not be exported yet;
 - before a schema migration, keeps a checked copy of the db (`.git/dasks-backups/<time>-schema-<n>.db`, below)
   instead of a git bundle;

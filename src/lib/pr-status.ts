@@ -14,15 +14,16 @@ export const PR_TIMEOUT_MS = 20_000;
 export const PR_PARALLEL = 4;
 export const PR_SWEEP_MAX = 60;
 export const PR_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*$/;
-const CARD_PR_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#]\S*)?$/;
+const CARD_PR_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#]\S*)?$/i;
 
-/** A card's `pr` value read as its PR: the plain `https://github.com/<owner>/<repo>/pull/<n>`, or null. A sub page
+/** A card's `pr` value read as its PR: the plain `https://github.com/<owner>/<repo>/pull/<n>`, or null. In lower
+ *  case, as the case of scheme, host, owner and repo means nothing: two values name one PR exactly when these are equal. A sub page
  *  (`/files`, `/commits`, `/checks`), a query or a fragment after the number counts as the same PR; PR #0, another host
  *  or a space does not. The one rule every reader of a card's PR link shares (triage, the release, rethink, the file
  *  list). */
 export function cardPr(v: unknown): string | null {
   const m = CARD_PR_RE.exec(String(v ?? '').trim());
-  return m ? `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}` : null;
+  return m ? `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}`.toLowerCase() : null;
 }
 
 /** Do two `pr` values name the same PR (or both none)? By cardPr; any other text by its own words. */

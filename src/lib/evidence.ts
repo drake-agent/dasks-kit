@@ -8,7 +8,7 @@ import { hasKeyShape } from './secret-shapes.ts';
 import { redact } from './redact.ts';
 import { activeLeaseFor, assertLeaseHeld } from './leases-store.ts';
 import { isHumanActor } from './team.ts';
-import { type PrStamp, prStamp } from './card-handoff.ts';
+import { prLogFile, type PrStamp, prStamp } from './pr-links.ts';
 import * as boardFiles from './board-files.ts';
 
 function looksLikeSecret(text: string): boolean {
@@ -63,8 +63,9 @@ export function evidenceRelPath(cardId: string): string {
   return path.join('data', 'evidence', m[1], `${m[2]}.json`);
 }
 
-/** The stored bundle without the PR it was recorded on: that is for card-handoff.ts, and may name a PR the card dropped. */
-function withoutPrStamp(stored: EvidenceBundle & Partial<PrStamp>): EvidenceBundle {
+/** The stored bundle without the PR it was recorded on: that is for the handoff (pr-links.ts), and may name a PR the card
+ *  dropped. Bundles of one kit version also hold a swap count. */
+function withoutPrStamp(stored: EvidenceBundle & Partial<PrStamp> & { pr_replaced?: unknown }): EvidenceBundle {
   const { card_pr: _pr, pr_replaced: _count, ...bundle } = stored;
   return bundle;
 }
@@ -159,7 +160,7 @@ export function writeEvidence(
       recorded_at: isoLocal(opts.now),
       ...prStamp(cur),
     };
-    commitFiles(root, [{ rel, content: JSON.stringify(bundle, null, 2) + '\n' }], `${actor}: ${cardId} evidence recorded`);
+    commitFiles(root, [{ rel, content: JSON.stringify(bundle, null, 2) + '\n' }, ...(cur.pr && !bundle.ci_sha ? [] : prLogFile(root, cur, { head: bundle.ci_sha, at: bundle.recorded_at }))], `${actor}: ${cardId} evidence recorded`);
     return withoutPrStamp(bundle);
   });
 }

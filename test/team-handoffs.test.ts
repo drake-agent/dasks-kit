@@ -37,19 +37,21 @@ const at = (hms: string) => `2026-12-01T${hms}+09:00`;
 
 // ---------- pure fixtures ----------
 const row = (hms: string, actor: string, action: string, more: Partial<Activity> = {}): Activity => ({ at: at(hms), actor, action, ...more });
-const review = (pass: number, head: string, hms: string, more: Partial<ReviewFacts> = {}): ReviewFacts => ({ pass, head, verdict: 'clean', open: 0, noted: 0, reviewer: 'gpt', actor: 'codex--mina', ts: at(hms), ...more });
+const review = (pass: number, head: string, hms: string, more: Partial<ReviewFacts> = {}): ReviewFacts => ({ pass, head, verdict: 'clean', open: 0, noted: 0, reviewer: 'gpt', actor: 'codex--mina', ts: at(hms), card_pr: '', ...more });
 const approval = (revision: number, hms: string, more: Partial<DecisionRef> = {}): DecisionRef => ({ id: `A-${revision}`, source: 'approval', choice: 'approve', who: 'mina', at: at(hms), revision, verified: true, ...more });
-const evidence = (sha: string, hms: string, version = 1): EvidenceFacts => ({ card_version: version, ci_sha: sha, checks: [], recorded_by: 'claude--alex', recorded_at: at(hms), card: 'atlas.t-auth' } as EvidenceFacts);
+const evidence = (sha: string, hms: string, version = 1): EvidenceFacts => ({ card_version: version, ci_sha: sha, checks: [], recorded_by: 'claude--alex', recorded_at: at(hms), card: 'atlas.t-auth', card_pr: '' });
 const card = (over: Partial<Task> = {}): Task => task({ id: 'atlas.t-auth', owner: 'alex', version: '2', summary: 'Parser done.\nNext: wire the UI.', summary_by: 'claude--alex', summary_at: at('10:00:00'), ...over });
 
 interface World { task: Task; log: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; decisions: HumanDecisions }
-/** The anchor a write of this world's card would store, made by the real writer against real files. */
+/** The anchor a write of this world's card would store, made by the real writer against real files: the card committed as it
+ *  was created, without a PR, then its records. */
 function anchorOf(w: World): SummaryAnchor {
-  const { root, cleanup } = tempRepo();
+  const { root, cleanup } = tempRepo([{ ...w.task, version: '1', pr: '' }]);
   try {
     const put = (rel: string, s: string) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), s); };
     if (w.evidence) put('data/evidence/atlas/t-auth.json', JSON.stringify(w.evidence));
     if (w.reviewRuns.length) put('data/review-runs/atlas/t-auth.jsonl', w.reviewRuns.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    if (w.evidence || w.reviewRuns.length) { execFileSync('git', ['-C', root, 'add', 'data']); execFileSync('git', ['-C', root, 'commit', '-qm', 'records']); }
     return JSON.parse(summaryAnchorFile(root, w.task, w.log.map((a) => JSON.stringify(a)).join('\n') + '\n', w.log.at(-1)!.actor, w.log.at(-1)!.at, () => w.decisions).content);
   } finally { cleanup(); }
 }
@@ -575,7 +577,7 @@ test('card panel: summary, evidence rows and the delta, in the quick and the ful
 test('card panel: every handoff string exists in both languages, for every code the server sends', () => {
   const { DICT } = loadApp();
   assert.deepEqual(Object.keys(DICT.en).sort(), Object.keys(DICT.ko).sort());
-  const src = fs.readFileSync(path.join(ROOT, 'src/lib/card-handoff.ts'), 'utf8');
+  const src = ['work-summary', 'handoff-delta', 'handoff-next'].map((f) => fs.readFileSync(path.join(ROOT, `src/lib/${f}.ts`), 'utf8')).join('\n');
   const need = [
     ...[...src.matchAll(/'((?:commit|review|decision|card|evidence|summary)_[a-z]+)'/g)].map((m) => m[1]).filter((c) => !/^(review_run|review_open|decision_state|evidence_failed|card_updated_)$/.test(c)).map((c) => `ho.why.${c}`),
     ...[...src.matchAll(/(?:to|open)\((?:'[a-z]+'|[a-zA-Z]+), '([a-z_]+)'|back\('([a-z_]+)'/g)].map((m) => `ho.n.${m[1] ?? m[2]}`), ...['missing', 'cancelled', 'restricted'].map((k) => `ho.dep.${k}`),
@@ -678,7 +680,7 @@ test('review rows: the board stamps the card version and row count itself; a cli
     assert.equal(out.card_version, Number(readTask(root, t.id).version)); assert.equal(out.activity_count, readActivity(root, t.id).length);
     updateTask(root, t.id, {}, 'user', { appendNote: 'use v2', now });
     const x = readTask(root, t.id), f = readCardFacts(root, t.id);
-    const d = buildHandoffDelta({ task: x, anchor: null, activity: readActivity(root, t.id), evidence: f.evidence, reviewRuns: f.reviewRuns, decisions: VERIFIED(), messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: SOLO });
+    const d = buildHandoffDelta({ task: x, anchor: null, activity: readActivity(root, t.id), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, unsure: f.unsure, decisions: VERIFIED(), messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: SOLO });
     assert.equal(d.from_version, out.card_version); assert.deepEqual(d.changes_since_last_agent.map((c) => c.note), ['use v2']);
     for (const k of ['card_version', 'activity_count']) assert.throws(() => parseReviewRun(pass(2, A, { [k]: 1 })), /unknown field/);
   } finally { cleanup(); }
@@ -838,11 +840,13 @@ test('work_summary: a late review of an old commit never rewinds commit coverage
   assert.deepEqual(codes(ws), ['review_pr']);
   assert.equal(ws.state, 'stale');
   assert.equal(nextCode(swapped), 'review');
-  // even without card_pr (older review row), a pr edit row after the review marks it stale
-  const legacySwap: World = { ...swapped, reviewRuns: [review(1, A, '10:05:00')] };
-  const lws = summary(legacySwap, anchorOf(legacySwap));
+  // an older review row stores no PR: once the card's history tells it was the first one, the same holds
+  const legacySwap: World = { ...swapped, reviewRuns: [review(1, A, '10:05:00', { made_for: 'https://x/pull/1' })] };
+  const lws = summary(legacySwap, anchorOf(swapped));
   assert.equal(lws.coverage.commit.status, 'absent');
   assert.deepEqual(codes(lws), ['review_pr']);
+  // the log alone cannot tell a replaced PR from a first one, so an unknown PR keeps the findings
+  for (const made_for of [null, undefined]) assert.equal(nextCode({ ...swapped, reviewRuns: [review(1, A, '10:05:00', { verdict: 'open', open: 1, made_for })] }), 'fix_findings');
   // first PR creation after review (normal runner flow: card_pr === '') keeps review and commit current
   const firstPr: World = {
     ...base,
@@ -860,7 +864,7 @@ test('work_summary: a late review of an old commit never rewinds commit coverage
   // replaced PR with old PR #1 failing CI and open review ignores old PR #1 evidence/findings on PR #2
   const oldPrRed: World = {
     ...swapped,
-    evidence: failing(A, '09:50:00'),
+    evidence: { ...failing(A, '09:50:00'), card_pr: 'https://x/pull/1' },
     reviewRuns: [review(1, A, '10:05:00', { verdict: 'open', open: 2, card_pr: 'https://x/pull/1', card_version: 3, activity_count: 3 })],
   };
   const ows = summary(oldPrRed, anchorOf(oldPrRed));
@@ -873,11 +877,11 @@ test('work_summary: a late review of an old commit never rewinds commit coverage
   const runnerReplaced: World = {
     task: card({ status: 'review', pr: 'https://x/pull/2', touches_sha: '', version: '4', summary: 'Replaced PR.', summary_by: 'claude--alex', summary_at: at('10:10:00') }),
     log: [row('09:00:00', 'alex', 'create', { to: 'todo' }), row('09:10:00', 'claude--alex', 'claim', { from: 'todo', to: 'doing' }), row('09:45:00', 'claude--alex', 'finish', { from: 'doing', to: 'review' }), row('10:10:00', 'claude--alex', 'edit', { note: 'pr, summary' })],
-    evidence: failing(A, '09:50:00'),
-    reviewRuns: [review(1, A, '09:40:00', { verdict: 'open', open: 1, card_pr: '', card_version: 2, activity_count: 2 })],
+    evidence: { ...failing(A, '09:50:00'), card_pr: 'https://x/pull/1' },
+    reviewRuns: [review(1, A, '09:40:00', { verdict: 'open', open: 1, card_pr: '', made_for: 'https://x/pull/1', card_version: 2, activity_count: 2 })],
     decisions: VERIFIED(),
   };
-  const rws = summary(runnerReplaced, anchorOf(runnerReplaced));
+  const rws = summary(runnerReplaced, anchorOf({ ...runnerReplaced, reviewRuns: runnerReplaced.reviewRuns.map((r) => ({ ...r, card_pr: 'https://x/pull/1' })) }));
   assert.equal(rws.coverage.commit.status, 'absent'); assert.deepEqual(codes(rws), ['review_pr']);
   assert.deepEqual(delta(runnerReplaced).blockers, []); assert.equal(delta(runnerReplaced).next_responsible.code, 'review');
   // same-second CI failure recorded on the replacement PR at v4 stays active after a later `now` bump to v5
@@ -910,7 +914,7 @@ function written(create: Record<string, unknown> = {}) {
     review: (n: number, sha = A, more: Record<string, unknown> = { verdict: 'open', open: 1 }) => appendReviewRun(root, id, parseReviewRun(pass(n, sha, more)), 'codex@laptop', now),
     read: () => {
       const t = readTask(root, id), f = readCardFacts(root, id);
-      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, id), evidence: f.evidence, reviewRuns: f.reviewRuns, decisions: VERIFIED() };
+      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, id), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, unsure: f.unsure, decisions: VERIFIED() };
       const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: SOLO });
       return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base) };
     },
@@ -975,8 +979,8 @@ test('real writes: a PR given at creation, one unlinked first, and a log that fo
   } finally { c.cleanup(); }
 });
 
-test('real writes: records from before the board counted PR swaps still belong to the PR they were made on', () => {
-  const strip = (r: any) => { delete r.card_pr; delete r.pr_replaced; delete r.card_version; delete r.activity_count; return r; };
+test('real writes: records stored without their PR still belong to the one they were made on', () => {
+  const strip = (r: any) => { delete r.card_pr; return r; };
   const c = written();
   try {
     c.finish(PR(1)); c.review(1); c.evidence();
@@ -991,12 +995,12 @@ test('real writes: records from before the board counted PR swaps still belong t
   for (const more of [{}, { card_pr: '' }]) assert.deepEqual(delta({ ...first, reviewRuns: [review(1, A, '09:40:00', { verdict: 'open', open: 1, ...more })] }).blockers.map((b) => b.kind), BOTH);
 });
 
-test('the PR a record was made on stays on the board: clients cannot set the swap count, and evidence replies leave the link out', () => {
+test('the PR a record was made on stays on the board: clients cannot set it, and evidence replies leave the link out', () => {
   const c = written();
   try {
     c.finish(PR(1));
     assert.throws(() => c.edit({ pr_replaced: '9' }), /not editable/);
-    assert.throws(() => parseReviewRun(pass(1, A, { pr_replaced: 0 })), /unknown field/);
+    for (const k of ['card_pr', 'made_for', 'pr_replaced']) assert.throws(() => parseReviewRun(pass(1, A, { [k]: '' })), /unknown field/);
     for (const e of [c.evidence(), readEvidence(c.root, c.id)]) assert.doesNotMatch(JSON.stringify(e), /pull|pr_replaced|card_pr/);
     c.finish(PR(2));
     assert.doesNotMatch(JSON.stringify([readActivity(c.root, c.id), c.read()]), /pull\/1/, 'the old link is told nowhere');

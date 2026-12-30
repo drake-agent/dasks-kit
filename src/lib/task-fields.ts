@@ -4,9 +4,8 @@ import { loadGoals, parseFrontmatter, taskFromParsed } from './load.ts';
 import { checkTask } from './check.ts';
 import {
   goalIdsOf, normProject, MAX_TITLE_LEN, isTaskId, MAX_TASK_BYTES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS,
-  type Board, type Task, TASK_ALL_FIELDS, TASK_ID_RE, TASK_OPTIONAL_FIELDS,
+  type Board, type SpecFields, type Task, TASK_ALL_FIELDS, TASK_ID_RE, TASK_OPTIONAL_FIELDS,
 } from './schema.ts';
-import { type SpecFields } from './spec-facts.ts';
 import { normNow } from './now-line.ts';
 import { type Context } from './collab.ts';
 import { normStage } from './stage.ts';
@@ -27,7 +26,7 @@ export function taskRelPath(id: string): string {
 export function serializeTask(t: Partial<Task>): string {
   const fm: Record<string, unknown> = {};
   for (const k of TASK_ALL_FIELDS) {
-    const v = (t as any)[k];
+    const v = t[k];
     // blocked_spec_version 0 is a real baseline (a block set before any spec); empty = no block.
     if (k === 'blocked_spec_version' ? v === undefined || v === null || v === '' : (TASK_OPTIONAL_FIELDS as readonly string[]).includes(k) && !v) continue;
     fm[k] = k === 'version' ? Number(v) : v ?? '';
@@ -40,6 +39,8 @@ export function serializeTask(t: Partial<Task>): string {
 }
 
 const EDITABLE = ['title', 'title_ko', 'title_en', 'milestone', 'owner', 'lane', 'kind', 'status', 'priority', 'pr', 'pr_summary', 'result', 'needs_user', 'approvals', 'started_at', 'depends_on', 'next_owner', 'secrets', 'summary', 'now', 'touches_actual', 'touches_sha', 'project', 'stage'] as const;
+/** The card fields a write sets, normalized (strPatch). */
+export type TaskFields = Partial<Pick<Task, typeof EDITABLE[number]>>;
 
 export interface TaskPatch { [k: string]: unknown }
 
@@ -152,7 +153,7 @@ export function capField(k: string, v: string): void {
 }
 
 /** Fields that only change how a title reads in one language: such an edit keeps `updated` (it is not progress). */
-export const I18N_ONLY = ['title_ko', 'title_en'];
+export const I18N_ONLY = ['title_ko', 'title_en'] as const;
 
 export function readTask(root: string, id: string): Task {
   return readTaskRaw(root, id).task;
@@ -164,10 +165,10 @@ export function readTaskRaw(root: string, id: string): { task: Task; raw: Buffer
   let buf: Buffer;
   try { buf = boardFiles.readFileSync(abs); } catch { throw new HttpError(404, `no task "${id}"`); }
   try { return { task: taskFromParsed(parseFrontmatter(buf.toString('utf8')), rel, buf.length), raw: buf }; }
-  catch (e: any) { throw new HttpError(409, `task file is unparseable: ${e.message}`); }
+  catch (e) { throw new HttpError(409, `task file is unparseable: ${(e as Error).message}`); }
 }
 
-export const TOUCHES_FIELDS = ['touches_actual', 'touches_sha'];
+export const TOUCHES_FIELDS = ['touches_actual', 'touches_sha'] as const;
 /** A task's size as the write limit judges it: the PR file list is left out (TOUCHES_CAP bounds it), so storing it never
  *  makes a write fail. */
 export const sizeOf = (t: Task) => Buffer.byteLength(serializeTask({ ...t, touches_actual: '', touches_sha: '' }));
@@ -226,13 +227,20 @@ export function compactNotes(root: string, t: Task, keepTail = 0): { rel: string
   return { rel, content: prev.replace(/\s*$/, '\n') + notes.slice(0, k).map((i) => lines[i]).join('\n') + '\n' };
 }
 
-export function strPatch(patch: TaskPatch): Record<string, string> {
+/** normProject, refusing a bad value as a 400. */
+export function projectField(v: unknown): string {
+  try { return normProject(v); } catch (e) { throw new HttpError(400, (e as Error).message, { rule: 'project' }); }
+}
+
+/** The fields of a request, each a known one and normalized. Whether a status, lane or kind exists is judged on the whole
+ *  card, before it is written (validateOrThrow). */
+export function strPatch(patch: TaskPatch): TaskFields {
   const out: Record<string, string> = {};
   for (let [k, v] of Object.entries(patch)) {
     if (!(EDITABLE as readonly string[]).includes(k)) throw new HttpError(400, `field "${k}" is not editable`);
     if (k === 'depends_on') v = normDeps(v);
     if (k === 'secrets') v = normDeps(v);
-    if (k === 'project') { try { v = normProject(v); } catch (e: any) { throw new HttpError(400, e.message, { rule: 'project' }); } }
+    if (k === 'project') v = projectField(v);
     if (k === 'touches_actual') { const n = normTouchesValue(v); if (n === null) throw new HttpError(400, 'touches_actual must be a string or a list of paths'); v = n; }
     if (k === 'touches_sha' && typeof v === 'string') { v = v.trim().toLowerCase(); if (v && !SHA_RE.test(v as string)) throw new HttpError(400, 'touches_sha must be a 40-hex commit or empty'); }
     if (v !== null && typeof v !== 'string') throw new HttpError(400, `field "${k}" must be a string`);
@@ -245,7 +253,7 @@ export function strPatch(patch: TaskPatch): Record<string, string> {
   }
   // A cleared file list clears its commit too: it no longer describes any head.
   if (out.touches_actual === '' && out.touches_sha === undefined) out.touches_sha = '';
-  return out;
+  return out as TaskFields;
 }
 
 /** The handoff summary: lines trimmed, blank lines dropped, at most 5 lines of ≤200 characters (≤1000 in all).
@@ -266,7 +274,7 @@ export function normDeps(v: unknown): string {
   return [...new Set(arr.map((s) => s.trim()).filter(Boolean))].join(', ');
 }
 
-export const TITLE_FIELDS = ['title', ...I18N_ONLY];
+export const TITLE_FIELDS: readonly string[] = ['title', ...I18N_ONLY];
 
 const WRITE_LIMIT = MAX_TASK_BYTES * 2;
 

@@ -80,7 +80,7 @@ export function blockSpec(root: string, id: string, body: Record<string, unknown
     gate(); // after 400 and 404
     const sv = currentSpecVersion(root, id);
     assertVersions(t, sv, body);
-    return write(root, id, t, { spec_state: 'blocked', blocked_by: actor, blocked_at: isoNow(now), block_note: body.block_note, blocked_spec_version: sv }, actor, 'spec-block', now);
+    return write(root, id, t, { spec_state: 'blocked', blocked_by: actor, blocked_at: isoNow(now), block_note: body.block_note as string, blocked_spec_version: sv }, actor, 'spec-block', now);
   });
 }
 

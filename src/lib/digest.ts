@@ -1,35 +1,15 @@
 // State-change digest from git history: only status changes, grouped by app, one line each.
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 import { loadBoard, parseFrontmatter } from './load.ts';
 import { loadConfig } from './config.ts';
 import { stuckReport, STUCK_REASONS } from './stuck.ts';
 import { replacedOnBoard } from './rethink.ts';
-import { commitFiles, git, GIT_BOUND, HttpError, isoLocal, withRepoLock } from './write.ts';
+import { commitFiles, git, GIT_TIMEOUT_MS, HttpError, isoLocal, withRepoLock } from './write.ts';
 import * as boardFiles from './board-files.ts';
+import { readBlobs } from './git-blobs.ts';
 
 export interface DigestLine { app: string; ts: string; text: string }
-
-/** Many `<rev>:<path>` blobs in ONE git process (`cat-file --batch`), not one process per file. Missing blobs (added/deleted files, the root commit's parent) map to null. */
-function showFiles(root: string, specs: string[]): Map<string, string | null> {
-  const out = new Map<string, string | null>();
-  const uniq = [...new Set(specs)].filter((x) => !/[\r\n]/.test(x));
-  if (!uniq.length) return out;
-  const buf = execFileSync('git', ['-C', root, 'cat-file', '--batch'], { input: uniq.join('\n') + '\n', maxBuffer: 512 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'], ...GIT_BOUND });
-  let pos = 0;
-  for (const spec of uniq) {
-    const nl = buf.indexOf(10, pos);
-    const header = buf.subarray(pos, nl).toString('utf8');
-    pos = nl + 1;
-    const m = /^[0-9a-f]+ (\w+) (\d+)$/.exec(header);
-    if (!m) { out.set(spec, null); continue; } // "<spec> missing"
-    const size = Number(m[2]);
-    out.set(spec, m[1] === 'blob' ? buf.subarray(pos, pos + size).toString('utf8') : null);
-    pos += size + 1;
-  }
-  return out;
-}
 
 /** The "- (N older notes: …)" line a task keeps when old notes move to data/notes/: not a note itself. */
 const ARCHIVE_MARKER = /^- \(\d+ older notes: /;
@@ -90,7 +70,7 @@ export function collectChanges(board: string, since: { rev?: string; iso?: strin
         changes.push({ sha, ts, actor, op: m[1], file: m[2] });
     }
   }
-  const blobs = showFiles(root, changes.flatMap((c) => [...(c.op === 'A' ? [] : [`${c.sha}^:${c.file}`]), ...(c.op === 'D' ? [] : [`${c.sha}:${c.file}`])]));
+  const blobs = readBlobs(root, changes.flatMap((c) => [...(c.op === 'A' ? [] : [`${c.sha}^:${c.file}`]), ...(c.op === 'D' ? [] : [`${c.sha}:${c.file}`])]), GIT_TIMEOUT_MS);
   const blob = (spec: string) => blobs.get(spec) ?? null;
   const lines: DigestLine[] = [];
   for (const { sha, ts, actor, op, file } of changes) {

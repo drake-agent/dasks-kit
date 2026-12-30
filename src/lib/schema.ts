@@ -87,7 +87,7 @@ export const MAX_BLOCK_NOTE_BYTES = 1024;
 // `claim_seen`: the claim holder's last own write (the claim lease heartbeat).
 // `now` + `now_by` / `now_at` / `now_lint`: the now line, what the agent is doing right now.
 // `touches_actual` + `touches_sha`: the files the card's PR head changes and that head's commit (lib/touches-actual.ts).
-// `pr_replaced`: how often the linked PR was replaced or unlinked, counted by the server (lib/card-handoff.ts madeForOldPr).
+// `pr_replaced`: a count one kit version kept on cards; accepted, no longer written (lib/pr-links.ts logs the links).
 // `stage` + `stage_at` / `stage_by`: where the card's work stands (lib/stage.ts); the server stamps who and when.
 const TASK_EXTRA_FIELDS = ['started_at', 'version', 'claimed_by', 'claimed_at', 'claim_seen', 'title_ko', 'title_en', 'idea', 'depends_on', 'next_owner', 'run_id', 'attempt', 'reset_epoch', 'pushed', 'secrets', 'summary', 'summary_by', 'summary_at', 'now', 'now_by', 'now_at', 'now_lint', 'touches_actual', 'touches_sha', 'pr_replaced', 'project', 'stage', 'stage_at', 'stage_by', ...SPEC_TASK_FIELDS] as const;
 export const TASK_OPTIONAL_FIELDS = ['pr', ...TASK_EXTRA_FIELDS] as const;
@@ -187,7 +187,7 @@ export interface Task {
    *  the PR. The board's claim check holds a doing card on this list instead of its planned `touches:`. */
   touches_actual?: string;
   touches_sha?: string;
-  /** How often this card's linked PR was replaced or unlinked (server-stamped; linking the first PR does not count). */
+  /** A count one kit version kept: accepted on a card, no longer written or read. */
   pr_replaced?: string;
   /** Card stage (lib/stage.ts) and who/when it last changed (server-stamped; the alive beat never moves stage_at). */
   stage?: Stage | '';
@@ -207,6 +207,21 @@ export interface Task {
   body: string;
   file: string; // repo-relative path
   bytes: number;
+  /** In memory only. The frontmatter keys the card was read with and those a write sets since (withFields); check() tells a
+   *  missing required field and a stored spec field by them. */
+  __present?: string[];
+  /** In memory only: frontmatter keys that are no card field, for check() to report. */
+  __unknown?: string[];
+}
+
+/** The server-only spec fields of a card; undefined removes one. */
+export type SpecFields = Partial<Pick<Task, typeof SPEC_TASK_FIELDS[number]>>;
+
+/** The card with these fields set, undefined removing one: the one place a write changes which keys a card holds. */
+export function withFields(t: Task, fields: Partial<Task>): Task {
+  const present = new Set(t.__present);
+  for (const [k, v] of Object.entries(fields)) if (v === undefined) present.delete(k); else present.add(k);
+  return { ...t, ...fields, __present: [...present] };
 }
 
 export interface Milestone {

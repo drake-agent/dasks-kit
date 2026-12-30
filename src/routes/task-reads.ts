@@ -40,8 +40,7 @@ function visibleActivity(req: http.IncomingMessage, t: Task): Activity[] {
 /** What the next one on the card needs (src/lib/card-handoff.ts): the summary against its evidence, and the delta since
  *  the last agent. `t` carries the spec fields as committed. Messages are read here and passed in as information only. */
 function cardHandoff(req: http.IncomingMessage, t: Task, activity: Activity[], lastOutcome: ReturnType<typeof taskOutcomes>[number] | null) {
-  const { evidence, reviewRuns } = readCardFacts(ROOT, t.id);
-  const base = { task: t, anchor: readAnchor(ROOT, t), activity, evidence, reviewRuns, decisions: humanDecisions(t.id) };
+  const base = { task: t, anchor: readAnchor(ROOT, t), activity, ...readCardFacts(ROOT, t.id), decisions: humanDecisions(t.id) };
   return {
     work_summary: buildWorkSummary(base),
     handoff_delta: buildHandoffDelta({ ...base, messages: readMessages(ROOT, t.id), ask: liveAsk(t), lastOutcome,
@@ -65,7 +64,7 @@ export async function taskReads(req: http.IncomingMessage, res: http.ServerRespo
     if (!t) return send(res, 404, { error: 'not found' });
     const who = rawActor(req);
     if (mr[2] === 'participants') {
-      return send(res, 200, { card: id, note: 'names are labels, not identities', participants: participants(id, t as any, readMessages(ROOT, id)) });
+      return send(res, 200, { card: id, note: 'names are labels, not identities', participants: participants(id, t, readMessages(ROOT, id)) });
     }
     const f = parseFilter(url.searchParams);
     if (mr[2] === 'messages') {

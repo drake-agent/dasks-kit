@@ -136,12 +136,14 @@ test('ideas: add, edit with versions, drop/reopen, promote = task + links both w
     assert.equal(status(() => promoteIdea(root, 'beta', 'beta.i-group-boards-2', {}, 'helper')), 409, 'dropped ideas are not promoted');
     assert.equal(updateIdea(root, 'beta', 'beta.i-group-boards-2', { status: 'open' }, 'helper').status, 'open');
     assert.equal(status(() => updateIdea(root, 'beta', a.id, { status: 'promoted' }, 'helper')), 400);
-    // promote: one commit with the task, its activity, its (empty) claim history, the ideas file and the idea activity
+    // promote: one commit with the task, its activity, its (empty) claim history, its PR log, the ideas file and the idea activity
     const before = Number(git(root, ['rev-list', '--count', 'HEAD']));
     const { idea, task } = promoteIdea(root, 'beta', a.id, { priority: 'p3' }, 'codex@desktop', { expectedVersion: 2 });
     assert.equal(Number(git(root, ['rev-list', '--count', 'HEAD'])), before + 1, 'one commit');
     assert.deepEqual(git(root, ['show', '--name-only', '--format=', 'HEAD']).trim().split('\n').sort(),
-      ['data/activity/beta/t-group-boards.jsonl', 'data/activity/ideas/beta.jsonl', 'data/claims/beta/t-group-boards.json', 'data/ideas/beta.json', 'data/tasks/beta/t-group-boards.md']);
+      ['data/activity/beta/t-group-boards.jsonl', 'data/activity/ideas/beta.jsonl', 'data/claims/beta/t-group-boards.json', 'data/ideas/beta.json', 'data/pr-links/beta/t-group-boards.json', 'data/tasks/beta/t-group-boards.md']);
+    assert.deepEqual(JSON.parse(git(root, ['show', 'HEAD:data/pr-links/beta/t-group-boards.json'])),
+      { v: 1, card: task.id, whole: true, links: [{ version: 1, pr: '' }], heads: [] }, 'the PR log of a new card: whole, no PR, no commit');
     assert.match(git(root, ['log', '-1', '--format=%s']), /^codex@desktop: create beta\.t-group-boards \(todo\) from idea beta\.i-group-boards/);
     assert.equal(idea.status, 'promoted'); assert.equal(idea.promoted_task_id, task.id); assert.equal(idea.promoted_by, 'codex@desktop');
     const t = readTask(root, task.id);

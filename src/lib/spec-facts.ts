@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { gitCommonDir, GIT_BOUND, gitTimeoutNamed, HttpError } from './write-commit.ts';
 import { parseFrontmatter, taskFromParsed } from './load.ts';
-import { familyFor, TASK_ID_RE, type Family, type SpecReview, type SpecState, type Task } from './schema.ts';
+import { familyFor, TASK_ID_RE, type Family, type SpecFields, type SpecReview, type SpecState, type Task } from './schema.ts';
 import { readActivity } from './collab.ts';
 import { checkCard } from './contract.ts';
 import { currentSpecVersion, readSpecUnlocked, sectionOf, SECTIONS, specPaths, type SpecView } from './spec-read.ts';
@@ -319,7 +319,7 @@ export function fieldsAfterSpecWrite(t: Task, spec: { text: string; version: num
 }
 
 // ---------- review / block / unblock ----------
-export type SpecFields = Partial<Record<'spec_state' | 'blocked_by' | 'blocked_at' | 'block_note' | 'blocked_spec_version' | 'spec_review', unknown>>;
+export type { SpecFields };
 
 // Card header fields as agents and the spec state read them: the first `key:` line at a line start, up to a `#` comment.
 

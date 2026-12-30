@@ -4,7 +4,7 @@
 //   data/decisions/asks.jsonl      the signed answers (same format and key as the approve/reject ledger, its own file)
 import path from 'node:path';
 import { HttpError, readTask, updateTask, withRepoLock } from './write.ts';
-import { isClosedStatus, TASK_ID_RE, type SpecReview, type Task } from './schema.ts';
+import { isClosedStatus, TASK_ID_RE, type SpecFields, type SpecReview, type Task } from './schema.ts';
 import { readActivity } from './collab.ts';
 import { currentSpec, fieldsAfterSpecWrite, isBlocked, stateOf } from './spec-state.ts';
 import { currentSpecVersion, isoNow, prepareSpecWrite } from './specs.ts';
@@ -121,7 +121,7 @@ function planAnswer(root: string, id: string, choice: string, comment: string, e
   if (!opt) throw new HttpError(409, `choice must be ${choicesOf(a).join(' | ')}`);
   const sp = currentSpec(root, id);
   const extra: { rel: string; content: string }[] = [];
-  let specFields: Record<string, unknown> | undefined;
+  let specFields: SpecFields | undefined;
   let autoOk = false;
   let carried = '';
   const whoLabel = actor === 'user' ? 'the user' : actor;
