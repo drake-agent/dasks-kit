@@ -86,3 +86,24 @@ test('server: GET /api/review-triage buckets review cards from gh (server side, 
     assert.equal(n, 3, 'one gh call per distinct PR');
   } finally { await srv.stop(); cleanup(); fs.rmSync(bin, { recursive: true, force: true }); }
 });
+
+// gh writes its own state under HOME (~/.local/state/gh). One that outlived the server wrote into a folder already
+// being removed (ENOTEMPTY).
+test('server: a gh that still reads PR status ends when the server stops', async () => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-triage-stop-'));
+  const pidFile = path.join(bin, 'pid');
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 60\n`, { mode: 0o755 });
+  const { root, cleanup } = tempRepo([task({ id: 'beta.t-slow', status: 'review', pr: 'https://github.com/o/r/pull/1' })]);
+  const srv = await serve(root, { DASKS_GH: path.join(bin, 'gh') });
+  let pid = 0;
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  try {
+    await until(() => (pid = Number(fs.readFileSync(pidFile, 'utf8').trim())) > 0, 15000);
+    await srv.stop();
+    await until(() => !alive(), 3000).catch(() => assert.fail('gh outlived the server'));
+  } finally {
+    if (pid && alive()) process.kill(pid, 'SIGKILL');
+    if (srv.proc.exitCode === null && srv.proc.signalCode === null) await srv.stop();
+    cleanup(); fs.rmSync(bin, { recursive: true, force: true });
+  }
+});

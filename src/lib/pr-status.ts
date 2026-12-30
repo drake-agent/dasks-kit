@@ -105,7 +105,7 @@ export class PrStatusCache {
     const one = async (pr: string) => {
       const at = new Date().toISOString();
       if (!gh) { this.map.set(pr, { ok: false, at, error: 'gh is not installed' }); return; }
-      const r = await runBounded(gh, ['pr', 'view', pr, '--json', 'state,headRefOid,statusCheckRollup,updatedAt'], { timeoutMs: PR_TIMEOUT_MS, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
+      const r = await runBounded(gh, ['pr', 'view', pr, '--json', 'state,headRefOid,statusCheckRollup,updatedAt'], { timeoutMs: PR_TIMEOUT_MS, stopWithParent: true, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
       this.map.set(pr, r.code === 0 ? parsePrView(r.out, at) : { ok: false, at, error: `gh pr view failed (${why(r, 160)})` });
     };
     await Promise.all(Array.from({ length: Math.min(PR_PARALLEL, queue.length) }, async () => { for (let p = queue.shift(); p; p = queue.shift()) await one(p); }));
