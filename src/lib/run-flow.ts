@@ -16,7 +16,7 @@ import { REVIEW_PASSES } from './review-runs.ts';
 import { supervise, worktreeStamp } from './supervise.ts';
 import { humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { closeRepoView, openRepoView, repoSource, specLoop, type AgentRun } from './spec-flow.ts';
-import { clearWorktree, keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
+import { clearWorktree, hasUnfinishedMove, keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
 import { SPEC_RETRIES, type SpecPicked } from './runner-schedule.ts';
 import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
@@ -563,9 +563,9 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
     gitOk(repo, 'fetch', '-q', 'origin');
     const base = defaultBase(repo);
     fs.mkdirSync(env.worktreesDir, { recursive: true });
-    // An earlier attempt may have left its worktree here because it could not be set aside: still so, no build starts.
+    // An earlier attempt may have left its worktree here because it could not be set aside, or half moved: still so, no build starts.
     const left = await dropWorktree(env, card, r);
-    if (fs.existsSync(dir)) throw new Error(left);
+    if (fs.existsSync(dir) || hasUnfinishedMove(dir)) throw new Error(left);
     // An earlier attempt's saved branch, here or on origin, is the start; docs/runner.md "Stopped builds keep their work".
     const start = await pickStart(repo, branch, base, card);
     if (start.aside) env.log(`${card}: an earlier local tip of ${branch} is not part of this run's start; kept at ${start.aside}`);

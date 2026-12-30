@@ -21,6 +21,10 @@ const git = (cwd: string, args: string[], env?: NodeJS.ProcessEnv, timeoutMs = G
 const tipOf = async (repo: string, ref: string) => { const r = await git(repo, ['rev-parse', '-q', '--verify', `${ref}^{commit}`]); return r.code === 0 ? r.out.trim() : ''; };
 const countAfter = async (repo: string, from: string, to: string) => { const r = await git(repo, ['rev-list', '--count', `${from}..${to}`]); return r.code === 0 ? Number(r.out) : 0; };
 const contains = async (repo: string, tip: string, sha: string) => (await git(repo, ['merge-base', '--is-ancestor', sha, tip])).code === 0;
+/** The full name of the branch checked out in `dir`, '' = none. */
+const branchOf = async (dir: string) => (await git(dir, ['symbolic-ref', '-q', 'HEAD'])).out.trim();
+/** Paths of the repos inside (submodules, clones), from `ls-files -s -z`. */
+const gitlinks = (ls: string) => ls.split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1));
 const said = (s: string, n = 200) => redact(s.replace(/\s+/g, ' ').trim()).slice(0, n);
 
 /** The only branches the runner pushes: dasks/<card>, never the default branch. */
@@ -114,7 +118,7 @@ async function unsavedIn(dir: string, card: string): Promise<string> {
       if (parent) { const beside = new Set(await stagedBeside(parent)); staged = staged.filter((p) => beside.has(p)); }
       if (staged.length) return `a staged version of ${staged[0]}`;
       // A repo inside (a submodule, a clone) is only a pointer in the commit: its own commits must be on a remote of it.
-      for (const p of names(await ask(['ls-files', '-s', '-z'], dir, own)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)))
+      for (const p of gitlinks(await ask(['ls-files', '-s', '-z'], dir, own)))
         if (fs.existsSync(path.join(dir, p, '.git')) && (await ask(['rev-list', '--max-count=1', 'HEAD', '--all', '--not', '--remotes'], path.join(dir, p))).trim()) return p;
       return '';
     };
@@ -125,12 +129,15 @@ async function unsavedIn(dir: string, card: string): Promise<string> {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
-/** The one way a card's worktree is removed: only when nothing in it would be lost (unsavedIn). Else it is set aside, and
+/** The one way a card's worktree is removed: first a move that a stopped cleanup left half done is finished, and when it
+ *  cannot be, nothing is removed. Then only when nothing in the worktree would be lost (unsavedIn). Else it is set aside, and
  *  when that fails too it stays where it is. Answers what was kept and where, '' = the worktree is gone and nothing had
  *  to be kept. Never throws. */
 export async function clearWorktree(o: { repo: string; dir: string; card: string; machine: string }): Promise<string> {
   const { repo, dir, card, machine } = o;
   try {
+    const earlier = await finishEarlier(repo, dir, card);
+    if (earlier.failed) return earlier.failed;
     if (fs.existsSync(dir)) {
       const unsaved = await unsavedIn(dir, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
       if (unsaved) {
@@ -142,42 +149,146 @@ export async function clearWorktree(o: { repo: string; dir: string; card: string
       if (removed.code !== 0) return `The worktree at ${dir} could not be removed: ${said(why(removed))}.`;
     }
     await git(repo, ['worktree', 'prune']);
-    return '';
+    return earlier.kept ? `The uncommitted files stay on ${machine} at ${earlier.kept}.` : '';
   } catch (e) { return `The worktree at ${dir} could not be removed: ${said(messageOf(e))}.`; }
 }
 
-/** Does the folder still have its git side (index and HEAD), which lives in the repo and not in the folder? */
-function hasGitSide(dir: string): boolean {
+const RUNNER_LOCK = 'dasks runner: moving this worktree aside';
+
+/** The folder's git side (index, HEAD, its submodules' repos), which lives in the repo and not in the folder. '' = it has none any more. */
+function gitSide(dir: string): string {
   const file = path.join(dir, '.git');
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return '';
   const target = /^gitdir: (.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1];
   if (!target) throw new Error('cannot locate the worktree index');
-  return !!fs.statSync(path.resolve(dir, target), { throwIfNoEntry: false });
+  const side = path.resolve(dir, target);
+  return fs.existsSync(side) ? fs.realpathSync(side) : '';
+}
+/** gitSide of a linked worktree only: a clone or a submodule has no place recorded in it. */
+function worktreeSide(dir: string): string {
+  if (!fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })?.isFile()) return '';
+  const side = gitSide(dir);
+  return side && fs.existsSync(path.join(side, 'gitdir')) ? side : '';
+}
+/** Where git thinks the worktree is. */
+const placeOf = (side: string) => path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()));
+const isSame = (a: string, b: string) => fs.existsSync(a) && fs.existsSync(b) && fs.realpathSync(a) === fs.realpathSync(b);
+/** The reason of the worktree's lock, null = not locked. */
+const lockOf = (side: string) => { const file = path.join(side, 'locked'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : null; };
+const isUnfinished = (side: string, folder: string) => !isSame(placeOf(side), folder) || lockOf(side) === RUNNER_LOCK;
+
+/** The card's kept folders with a git side of their own, newest first. A folder kept without one can still name a side
+ *  that a later worktree got under the same name: that one is not its own. */
+function keptWorktrees(dir: string): { folder: string; side: string }[] {
+  const parent = path.dirname(dir), start = `${path.basename(dir)}.kept-`, taken = new Set<string>();
+  const times = fs.existsSync(parent) ? fs.readdirSync(parent).filter((n) => n.startsWith(start)).map((n) => n.slice(start.length)).filter((t) => /^\d+$/.test(t)) : [];
+  return times.sort((a, b) => Number(b) - Number(a)).flatMap((t) => {
+    const folder = path.join(parent, start + t), side = worktreeSide(folder);
+    if (!side || taken.has(side)) return [];
+    const at = placeOf(side);
+    if (!isSame(at, folder) && fs.existsSync(at) && worktreeSide(at) === side) return [];
+    taken.add(side);
+    return [{ folder, side }];
+  });
+}
+/** Is a move of this card's worktree (setAside) still half done? */
+export const hasUnfinishedMove = (dir: string) => keptWorktrees(dir).some(({ folder, side }) => isUnfinished(side, folder));
+
+/** Tell git where the worktree is now, and do not go on until its record says so. */
+async function tellPlace(repo: string, folder: string, side: string): Promise<void> {
+  if (isSame(placeOf(side), folder)) return;
+  const told = await git(repo, ['worktree', 'repair', folder]);
+  if (!isSame(placeOf(side), folder)) throw new Error(why(told, 120));
+}
+/** Release the runner's own lock; a person's stays. */
+async function unlock(repo: string, folder: string, side: string): Promise<void> {
+  if (lockOf(side) !== RUNNER_LOCK) return;
+  const r = await git(repo, ['worktree', 'unlock', folder]);
+  if (lockOf(side) === RUNNER_LOCK) throw new Error(`the runner's lock stays: ${why(r, 120)}`);
+}
+/** A submodule's repo names its folder by a path, which git does not mend after a move: no git command would run there. */
+async function pointSubmodules(folder: string): Promise<void> {
+  const ls = await git(folder, ['ls-files', '-s', '-z']);
+  if (ls.code !== 0 || ls.truncated) throw new Error(why(ls, 120));
+  for (const p of gitlinks(ls.out)) {
+    const sub = path.join(folder, p);
+    if (!fs.lstatSync(path.join(sub, '.git'), { throwIfNoEntry: false })?.isFile()) continue;
+    const side = gitSide(sub);
+    if (!side) continue;
+    const setting = ['config', '-f', path.join(side, 'config'), 'core.worktree'], named = await git(folder, setting);
+    if (named.code !== 0) continue; // it names no folder
+    if (!isSame(path.resolve(side, named.out.trim()), sub)) {
+      const set = await git(folder, [...setting, path.relative(side, fs.realpathSync(sub))]);
+      if (set.code !== 0) throw new Error(why(set, 120));
+    }
+    await pointSubmodules(sub);
+  }
+}
+/** The rest of a move once the folder has its new name: git knows the place, the submodules work, the branch is free, the
+ *  runner's lock is off. Each step can run again after a stop. */
+async function finishMove(repo: string, folder: string, side: string): Promise<void> {
+  await tellPlace(repo, folder, side);
+  if (fs.existsSync(path.join(side, 'modules'))) await pointSubmodules(folder);
+  const head = await tipOf(folder, 'HEAD');
+  if (head && await branchOf(folder)) {
+    const off = await git(folder, ['update-ref', '--no-deref', 'HEAD', head]);
+    if (off.code !== 0) throw new Error(`it still holds the branch: ${why(off, 120)}`);
+  }
+  await unlock(repo, folder, side);
+}
+
+/** Finish what a stopped cleanup of this card (never of another one, which may be running now) left half done. Answers
+ *  the folder of a move it finished, or why one failed and where the files are. */
+async function finishEarlier(repo: string, dir: string, card: string): Promise<{ kept?: string; failed?: string }> {
+  let at = dir, kept: string | undefined;
+  try {
+    const here = worktreeSide(dir);
+    if (here && isUnfinished(here, dir)) { await tellPlace(repo, dir, here); await unlock(repo, dir, here); }
+    for (const { folder, side } of keptWorktrees(dir)) {
+      at = folder;
+      // After a stop under a person's lock, only the card's branch still tells.
+      if (!isUnfinished(side, folder) && await branchOf(folder) !== `refs/heads/dasks/${card}`) continue;
+      await finishMove(repo, folder, side);
+      kept ??= folder;
+    }
+    return { kept };
+  } catch (e) { return { failed: `Nothing was removed: an earlier move of the worktree could not be finished (${said(messageOf(e), 160)}). The files are at ${at}.` }; }
 }
 
 /** Files the WIP commit did not take stay on this Mac: the worktree moves aside, off the branch and with what it has
  *  staged, so removing the card's worktree cannot delete them and the next run can still check the branch out. Answers the
- *  sentence for the note. */
+ *  sentence for the note.
+ *  git will not move every worktree (a lock, submodules). The folder still can, and git is told where it went; until it
+ *  knows, a prune by any process would drop the git side, so the worktree is locked from before the rename. A stop in
+ *  between is finished by the card's next cleanup (finishEarlier). */
 async function setAside(repo: string, dir: string, machine: string): Promise<string> {
   const head = await git(dir, ['rev-parse', 'HEAD']);
   const aside = `${dir}.kept-${Date.now()}`;
   const moved = head.code === 0 ? await git(repo, ['worktree', 'move', dir, aside]) : head;
+  const side = gitSide(moved.code === 0 ? aside : dir);
   if (moved.code !== 0) {
-    // git will not move this worktree (a lock, submodules): the folder still can, and git is told where it went. A prune
-    // would drop its index; it only frees the branch of a folder that has none any more.
-    const linked = hasGitSide(dir);
+    const failed = (e: unknown) => `The uncommitted files could not be set aside (${why(moved, 120)}; ${said(messageOf(e), 120)}).`;
+    if (side) {
+      const locked = await git(repo, ['worktree', 'lock', '--reason', RUNNER_LOCK, dir]);
+      if (lockOf(side) === null) return failed(new Error(why(locked, 120)));
+    }
     try {
       fs.renameSync(dir, aside);
-      const told = linked ? await git(repo, ['worktree', 'repair', aside]) : null;
-      if (told && told.code !== 0) { fs.renameSync(aside, dir); throw new Error(why(told, 120)); }
-    } catch (e) { return `The uncommitted files could not be set aside (${why(moved, 120)}; ${said(messageOf(e), 120)}).`; }
-    if (!linked) {
-      await git(repo, ['worktree', 'prune']);
+      if (side) await tellPlace(repo, aside, side);
+    } catch (e) {
+      try {
+        if (!fs.existsSync(dir)) fs.renameSync(aside, dir);
+        if (side) { await tellPlace(repo, dir, side); await unlock(repo, dir, side); }
+      } catch (back) { return `${failed(e)} Putting them back is not finished either (${said(messageOf(back), 120)}); they are at ${fs.existsSync(dir) ? dir : aside}.`; }
+      return failed(e);
+    }
+    if (!side) {
+      await git(repo, ['worktree', 'prune']); // frees the branch of a folder that has no git side any more
       return `The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`;
     }
   }
-  const off = await git(aside, ['update-ref', '--no-deref', 'HEAD', head.out.trim()]);
-  return off.code === 0 ? `The uncommitted files stay on ${machine} at ${aside}.` : `The uncommitted files stay on ${machine} at ${aside}, but it still holds the branch (${why(off, 120)}).`;
+  try { await finishMove(repo, aside, side); } catch (e) { return `The uncommitted files stay on ${machine} at ${aside}, but the move is not finished (${said(messageOf(e), 160)}).`; }
+  return `The uncommitted files stay on ${machine} at ${aside}.`;
 }
 
 async function save({ repo, dir, branch, base, card, machine, reason, gitleaks }: SaveInput): Promise<string> {
