@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { A, AGENT, B, board, type Board, ID, inStore, PR, squash, STORES } from './handoff-board.ts';
+import { A, AGENT, B, board, type Board, git, ID, inStore, PR, squash, STORES } from './handoff-board.ts';
 import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
 import { readCardFacts } from '../src/lib/card-handoff.ts';
 import { prLogFile } from '../src/lib/pr-links.ts';
@@ -283,6 +283,61 @@ for (const [what, work, listed, want] of BEFORE) test(`a PR linked by hand after
     };
     const b = board({}, 0); try { setup(b); told(b); } finally { b.cleanup(); }
     if (cut === 'after the link') inStore((x) => told(x), 0, setup);
+  }
+});
+
+for (const cut of ['after the link', 'before the link', 'before the link, and again after it', 'no'] as const)
+  test(`a file list made without a PR and kept while PR 1 was linked for a moment is not taken for PR 2, history cut off: ${cut}`, () => {
+    // Real case: a person edits only the pr line of a card file, commits it each time, and then squashes the board's history
+    for (const legacy of [false, true]) for (const noted of [false, true]) {
+      const name = `legacy ${legacy}, noted ${noted}`;
+      const setup = (b: Board) => {
+        b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, A); if (legacy) legacyLog(b);
+        b.outside({ pr: PR(1) }); b.outside({ pr: '' });
+        if (cut.startsWith('before')) squash(b.root);
+        if (noted) { note(b); b.read(); }
+        b.outside({ pr: PR(2) }, same); if (cut.includes('after')) squash(b.root);
+      };
+      const told = (b: Board) => {
+        const at = (want: string | undefined, what: string) => { assert.equal(here(b), want, `${name}: ${what}`); if (boardBackend() === 'git') assert.equal(cold(b), want, `${name}: ${what}, cold`); };
+        at(B, 'linked'); note(b); b.link(PR(2), { summary: 'As it is.' }); at(B, 'written since');
+        b.outside({ pr: PR(3) }, same); at(undefined, 'nor of a PR linked by hand later'); b.outside({ pr: PR(2) }, same); at(B, 'and back');
+        b.link(PR(3)); at(undefined, 'nor by the board'); b.link(PR(2)); at(B, 'linked again');
+      };
+      const b = board({}, 0); try { setup(b); told(b); } finally { b.cleanup(); }
+      if (cut.includes('after')) inStore((x) => told(x), 0, setup);
+    }
+  });
+
+test('a file list of unknown origin becomes the PR\'s own once it is written for it, by hand or by the board', () => {
+  // Real case: after such a squash the runner stores the list of the PR's head again, or a person commits a new one
+  for (const [what, write, want] of [
+    ['the same by the board', (b: Board) => list(b, A), A], ['another by the board', (b: Board) => list(b, C), C], ['another by hand', (b: Board) => b.outside(files(C), same), C],
+  ] as const) {
+    const b = board({}, 0);
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, A); b.outside({ pr: PR(1) }); b.outside({ pr: '' }); b.outside({ pr: PR(2) }, same); squash(b.root);
+      assert.equal(here(b), B, what); write(b); assert.deepEqual([here(b), cold(b)], [want, want], what);
+      note(b); b.link(PR(1)); b.link(PR(2)); assert.equal(here(b), want, `${what}: linked again`);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('in a history too long to be read whole, a commit named without a PR still goes to the first PR linked after it only', () => {
+  // Real case: a card whose file list was committed by hand more than 500 times, all but the newest of them out of reach
+  for (const n of [2, 502]) {
+    const b = board({}, 0);
+    try {
+      b.finish(PR(3)); b.link(PR(3), files(C));
+      const cur = readTask(b.root, ID), ref = git(b.root, 'symbolic-ref', 'HEAD'), file = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+      const commits = Array.from({ length: n }, (_, i) => `commit ${ref}\ncommitter T <t@example.com> ${1_800_000_000 + i} +0000\n${file('by hand')}${i ? '' : `from ${ref}^0\n`}M 100644 inline ${cur.file}\n${file(serializeTask({ ...cur, ...files(i % 2 ? C : D), version: String(Number(cur.version) + i + 1) }))}`);
+      execFileSync('git', ['-C', b.root, 'fast-import', '--quiet'], { input: commits.join('') }); git(b.root, 'reset', '-q', '--hard');
+      assert.equal(Number(git(b.root, 'rev-list', '--count', 'HEAD', '--', cur.file)) > 500, n > 500); assert.equal(here(b), C, `${n} changes`);
+      b.link(PR(2), files(B)); b.link('', files('')); b.evidence(A); b.outside({ pr: PR(1), ...files(A) }, same); b.outside({ pr: '', ...files('') }, same);
+      b.link(PR(2)); assert.deepEqual([here(b), cold(b), readCardFacts(b.root, ID).evidence?.made_for], [B, B, PR(1)], `${n} changes: PR 2`);
+      b.link(PR(1)); assert.equal(here(b), A, `${n} changes: PR 1`);
+      b.link('', files('')); note(b); b.evidence(D); b.outside({ pr: PR(2) }, same); assert.deepEqual([here(b), cold(b)], [D, D], `${n} changes: checked at a later version`);
+    } finally { b.cleanup(); }
   }
 });
 

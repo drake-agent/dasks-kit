@@ -11,7 +11,7 @@ import path from 'node:path';
 import * as boardFiles from './board-files.ts';
 import { cardFile, parseOptionalVersion, sameSha, versionOf } from './handoff-values.ts';
 import {
-  bundleKey, cardIn, distinctLinks, headNamed, headsLinked, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard,
+  bundleKey, cardIn, distinctLinks, headKey, headNamed, headsLinked, isHead, isPlaced, prHistory, type PrHead, type PrHistory, type PrLink, type StoredCard,
 } from './pr-history.ts';
 import { cardPr, samePr } from './pr-status.ts';
 import { type CommitRef, type LatestHead } from './handoff-types.ts';
@@ -25,7 +25,7 @@ export const prStamp = (t: Pick<Task, 'pr'>): PrStamp => ({ card_pr: t.pr?.trim(
  *  the card was created with its log or its stored versions were taken in. listed: the head its file list named then, undefined in format 1.
  *  named: how many writes named a head, each then the last of `heads`: so one that names the same again is in the history too.
  *  checked: the same for the writes that recorded checks, with a commit or without.
- *  listedFor: the PR that list is of, when it is not the card's: a change of only the link, by hand, leaves the list behind.
+ *  listedFor: the PR that list is of, when it is not the card's, or that this is unknown (pr-history.ts): a change of only the link, by hand, leaves the list behind.
  *  seen: with listedFor, the card's version up to which every change is taken in. */
 interface PrLog { links: PrLink[]; heads: PrHead[]; whole: boolean; listed?: string; named?: number; checked?: number; listedFor?: string; seen?: number }
 /** The newest heads kept per card. */
@@ -125,10 +125,11 @@ function mergedLinks(log: PrLog, past: PrHistory): PrLink[] {
 /** Both lists of commits as one, in the order they were named. */
 function mergedHeads(log: PrLog, past: PrHistory, links: PrLink[]): PrHead[] {
   // Work without a PR went with the next one linked, which the log may not have seen; when that is unknown it is no PR's.
-  // A history from the card's creation or from a snapshot holds it, with the PR it went to: the log's versions could only guess.
+  // A history that holds it knows the PR it went to, in the order things were stored. Else the log's versions tell, unless
+  // the card had no PR more than once at that one.
   const own = log.heads.flatMap((h): PrHead[] => {
     if (h.pr) return [h];
-    if (past.whole || past.snapshot) return [];
+    if (isPlaced(h) && (past.whole || past.waited.has(headKey(h)) || sameVersion(links, h.version, true))) return [];
     const pr = isPlaced(h) ? prAt(links, h.version, true) : links.at(-1)?.pr ? null : '';
     return pr === null ? [] : [{ ...h, pr }];
   });
