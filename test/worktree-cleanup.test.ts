@@ -7,8 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { addWorktree, clearWorktree } from '../src/lib/keep-work.ts';
+import { addWorktree, clearWorktree, keepLocal } from '../src/lib/keep-work.ts';
 import { closeRepoView } from '../src/lib/spec-flow.ts';
+import { world as runnerWorld } from './runner-rig.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..'), CARD = 'web.t-one', BRANCH = `dasks/${CARD}`;
 const REAL_GIT = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
@@ -125,6 +126,48 @@ if [ "$CALL" = "worktree repair" ]; then while read -r s; do [ -f "$s/gitdir" ] 
       assert.equal(git(at, 'show', ':README.md'), 'staged', 'the next worktree of the card shares nothing with it');
     } finally { w.done(); }
   }
+});
+
+// Real case: another checkout with the same basename reuses the Git id after the first runner stops mid-move.
+for (const locked of [false, true]) test(`relink after another checkout reused the Git id (locked: ${locked})`, async () => {
+  const w = world(), other = path.join(w.tmp, 'other', CARD);
+  try {
+    w.add(w.dir, BRANCH);
+    w.stage(w.dir);
+    git(w.repo, 'worktree', 'lock', '--reason', 'dasks runner: setting this worktree aside', w.dir);
+    git(w.dir, 'update-ref', '--no-deref', 'HEAD', git(w.dir, 'rev-parse', 'HEAD'));
+    const original = git(w.dir, 'rev-parse', '--absolute-git-dir');
+    fs.renameSync(original, original + '.kept-111');
+    git(w.repo, 'worktree', 'add', ...(locked ? ['--lock'] : []), '-q', '-b', 'other', other, 'origin/main');
+    assert.equal(git(other, 'rev-parse', '--absolute-git-dir'), original);
+    fs.writeFileSync(path.join(other, 'README.md'), 'other stage');
+    git(other, 'add', 'README.md');
+    const note = await w.clear();
+    assert.equal(git(other, 'show', ':README.md'), 'other stage');
+    assert.equal(git(other, 'branch', '--show-current'), 'other');
+    assert.equal(kept(w).length, 1, note);
+    assert.equal(git(kept(w)[0], 'show', ':README.md'), 'staged');
+    git(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+  } finally { w.done(); }
+});
+
+// Real case: a plain folder kept after losing its index still has a .git file, and Git reuses that name in another home.
+test('an old kept folder cannot claim a reused index while its new owner is moving', async () => {
+  const w = world(), other = path.join(w.tmp, 'other', CARD);
+  try {
+    w.add(w.dir, BRANCH);
+    const pointer = fs.readFileSync(path.join(w.dir, '.git'));
+    git(w.repo, 'worktree', 'remove', w.dir);
+    const aside = w.dir + '.kept-1';
+    fs.mkdirSync(aside);
+    fs.writeFileSync(path.join(aside, '.git'), pointer);
+    w.add(other, 'other');
+    git(w.repo, 'worktree', 'lock', '--reason', 'dasks runner: setting this worktree aside', other);
+    const before = git(w.repo, 'worktree', 'list', '--porcelain');
+    await w.clear();
+    assert.equal(git(w.repo, 'worktree', 'list', '--porcelain'), before);
+    assert.equal(git(other, 'branch', '--show-current'), 'other');
+  } finally { w.done(); }
 });
 
 // Real case: the Mac restarts between two steps of the move that are no git call: the git side has its new name, and the
@@ -256,6 +299,80 @@ test('a spec view goes with its git side, also when its folder is gone or only h
   }
 });
 
+// Real case: a prune of somebody else judged the card's last worktree lost, and deletes by its name once the next build runs.
+test('a new worktree does not take the name an earlier one had in git: a late delete of that name takes nothing', async () => {
+  const w = world(), sides = path.join(w.repo, '.git/worktrees'), late = () => fs.rmSync(path.join(sides, CARD), { recursive: true, force: true });
+  try {
+    const seen = new Set<string>();
+    for (const args of [['-b', BRANCH, w.dir, 'origin/main'], [w.dir, BRANCH], ['-B', BRANCH, w.dir, 'origin/main']]) {
+      await addWorktree(w.repo, w.dir, args);
+      const id = path.basename(git(w.dir, 'rev-parse', '--absolute-git-dir'));
+      assert.ok(id !== CARD && !seen.has(id), id); seen.add(id);
+      late();
+      assert.deepEqual([git(w.dir, 'status', '--porcelain'), git(w.dir, 'symbolic-ref', '--short', 'HEAD'), known(w)], ['', BRANCH, [w.dir]]);
+      git(w.repo, 'worktree', 'prune');
+      assert.equal(await w.clear(), '');
+      assert.deepEqual([known(w), kept(w)], [[], []]);
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    await addWorktree(w.repo, w.dir, [w.dir, BRANCH]); w.stage(w.dir);
+    late();
+    const note = await w.clear();
+    assert.equal(git(kept(w)[0], 'show', ':README.md'), 'staged', note);
+    await assert.rejects(addWorktree(w.repo, w.dir, [w.dir, 'no-such-branch']), /git worktree add: /);
+    assert.equal(fs.existsSync(w.dir), false);
+  } finally { w.done(); }
+});
+
+test('e2e: that late delete during a build: the build commits and its PR opens', async () => {
+  const w = await runnerWorld();
+  try {
+    fs.writeFileSync(path.join(w.fake, 'claude'), `#!/bin/bash
+rm -rf "${w.proj}/.git/worktrees/${w.card}"
+mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt" && echo "RESULT: built src/a/built.txt"
+`, { mode: 0o755 });
+    const r = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.pr], ['review', 'https://github.com/example/proj/pull/7'], r.out);
+  } finally { await w.stop(); }
+});
+
+// Real case: the runner ends, or that delete falls, between `git worktree add` and the new name.
+test('a new worktree whose setup did not end is taken up or cleared by the next cleanup, and the card gets another', async () => {
+  for (const state of ['not renamed', 'not linked', 'deleted before the new name'] as const) {
+    const w = world(), sides = path.join(w.repo, '.git/worktrees');
+    try {
+      if (state === 'deleted before the new name') {
+        const a = process_(w, `const k = await import('./src/lib/keep-work.ts'); await k.addWorktree(${JSON.stringify(w.repo)}, ${JSON.stringify(w.dir)}, ['-b', ${JSON.stringify(BRANCH)}, ${JSON.stringify(w.dir)}, 'origin/main']).catch((e) => process.stdout.write('failed: ' + e.message));`,
+          'if [ "$CALL" = "worktree add" ]; then "$GIT" "$@"; rm -rf "$SIDES"/*; exit 0; fi');
+        assert.match(await a.ended, /^failed: /);
+      } else {
+        w.add(w.dir, BRANCH);
+        if (state === 'not linked') fs.renameSync(path.join(sides, CARD), path.join(sides, `${CARD}.kept-1`));
+      }
+      git(w.repo, 'worktree', 'prune');
+      await w.clear();
+      assert.equal(fs.existsSync(w.dir), false, state);
+      if (state !== 'deleted before the new name') assert.deepEqual([kept(w), known(w)], [[], []], state);
+      await addWorktree(w.repo, w.dir, [w.dir, BRANCH]);
+      assert.equal(git(w.dir, 'status', '--porcelain'), '');
+    } finally { w.done(); }
+  }
+});
+
+test('a lost worktree made that way in an earlier home: what its git side has is kept', async () => {
+  const w = world(), old = path.join(w.tmp, 'old-home', CARD);
+  try {
+    fs.mkdirSync(path.dirname(old));
+    await addWorktree(w.repo, old, ['-b', BRANCH, old, 'origin/main']); w.stage(old);
+    fs.rmSync(old, { recursive: true });
+    const note = await w.clear();
+    assert.equal(kept(w).length, 1, note);
+    assert.equal(git(kept(w)[0], 'show', ':README.md'), 'staged');
+    assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /^locked/m);
+    await addWorktree(w.repo, w.dir, [w.dir, BRANCH]);
+  } finally { w.done(); }
+});
+
 // ---------- R2: commits only a repo inside has ----------
 
 /** A worktree with submodule `sub`, both as their remotes have them. */
@@ -352,6 +469,76 @@ test('the same one level down: files where a submodule of a submodule was never 
   } finally { w.done(); }
 });
 
+/** The same with submodule `in` of `sub`, all pushed. */
+function withDeepSub() {
+  const w = withSub(), inner = path.join(w.sub, 'in');
+  git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
+  git(w.dir, 'commit', '-qam', 'deep');
+  return { ...w, inner };
+}
+type DeepWorld = ReturnType<typeof withDeepSub>;
+/** Settings that only say what git shows, in every repo of the worktree. */
+const HIDE: Record<string, (w: DeepWorld) => void> = {
+  'as set up': () => {},
+  'status.showUntrackedFiles=no': (w) => { for (const at of [w.dir, w.sub, w.inner]) git(at, 'config', 'status.showUntrackedFiles', 'no'); },
+  'submodule.<name>.ignore=all': (w) => { git(w.dir, 'config', 'submodule.sub.ignore', 'all'); git(w.sub, 'config', 'submodule.in.ignore', 'all'); },
+  'diff.ignoreSubmodules=all': (w) => { for (const at of [w.dir, w.sub]) git(at, 'config', 'diff.ignoreSubmodules', 'all'); },
+  'ignore = all in .gitmodules': (w) => { // committed, as a project does it
+    git(w.sub, 'config', '-f', '.gitmodules', 'submodule.in.ignore', 'all'); git(w.sub, 'commit', '-qam', 'quiet'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
+    git(w.dir, 'config', '-f', '.gitmodules', 'submodule.sub.ignore', 'all'); git(w.dir, 'add', '-f', 'sub', '.gitmodules'); git(w.dir, 'commit', '-qm', 'quiet');
+  },
+};
+const WORK: Record<string, [(at: string) => void, (at: string) => string]> = {
+  'a new file': [(at) => fs.writeFileSync(path.join(at, 'mine.txt'), 'mine'), (at) => fs.readFileSync(path.join(at, 'mine.txt'), 'utf8')],
+  'an edited file': [(at) => fs.writeFileSync(path.join(at, 'README.md'), 'mine'), (at) => fs.readFileSync(path.join(at, 'README.md'), 'utf8')],
+  'a version only staged': [(at) => { const f = path.join(at, 'README.md'), old = fs.readFileSync(f); fs.writeFileSync(f, 'mine'); git(at, 'add', 'README.md'); fs.writeFileSync(f, old); }, (at) => git(at, 'show', ':README.md')],
+};
+// Real case: a project or a person quiets git for a submodule; an agent worked in it, and the cleanup asked git from outside.
+for (const [how, hide] of Object.entries(HIDE)) test(`work in a submodule keeps the worktree at any depth, whatever git is set to show: ${how}`, async () => {
+  for (const [what, [make, read]] of Object.entries(WORK)) for (const deep of [false, true]) {
+    const w = withDeepSub(), rel = deep ? 'sub/in' : 'sub', told = `${what} in ${rel}`;
+    try {
+      hide(w);
+      make(path.join(w.dir, rel));
+      const note = await w.clear();
+      assert.equal(kept(w).length, 1, `${told}: ${note}`);
+      assert.match(note, /The worktree was not removed: .*(sub|modules)/, told);
+      assert.equal(read(path.join(kept(w)[0], rel)), 'mine', told);
+    } finally { w.done(); }
+  }
+});
+
+test('the settings alone keep nothing, and a run that lost its card keeps the same work', async () => {
+  for (const hide of Object.values(HIDE)) {
+    const w = withDeepSub();
+    try { hide(w); assert.equal(await keepLocal(w.repo, w.dir, 'box'), ''); assert.equal(await w.clear(), ''); assert.deepEqual([kept(w), fs.existsSync(w.dir)], [[], false]); } finally { w.done(); }
+  }
+  const w = withDeepSub();
+  try {
+    HIDE['submodule.<name>.ignore=all'](w); WORK['a new file'][0](w.inner);
+    const note = await keepLocal(w.repo, w.dir, 'box');
+    assert.ok(note.includes(kept(w)[0] ?? '-'), note);
+    assert.equal(WORK['a new file'][1](path.join(kept(w)[0], 'sub/in')), 'mine');
+  } finally { w.done(); }
+});
+
+// Real case: a disk cleaner took the checkout, or the submodule was deinitialized; its index is still in the repo.
+test('files staged in a submodule are kept when its files are gone: with the whole worktree, or by a deinit', async () => {
+  for (const gone of ['worktree', 'deinit']) for (const deep of [false, true]) {
+    const w = withDeepSub(), told = `${gone}, ${deep ? 'sub/in' : 'sub'}`;
+    try {
+      WORK['a version only staged'][0](deep ? w.inner : w.sub);
+      if (gone === 'worktree') fs.rmSync(w.dir, { recursive: true });
+      else { git(w.dir, 'submodule', '--quiet', 'deinit', '-f', 'sub'); assert.equal(git(w.dir, 'status', '--porcelain'), ''); }
+      const note = await w.clear();
+      assert.match(note, new RegExp(`staged submodule files in modules/sub${deep ? '/modules/in' : ''}`), told);
+      const repo = path.join(git(kept(w)[0], 'rev-parse', '--absolute-git-dir'), 'modules/sub', deep ? 'modules/in' : '');
+      assert.equal(git(w.tmp, '--git-dir', repo, '--work-tree', w.tmp, 'show', ':README.md'), 'mine', told);
+      git(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+    } finally { w.done(); }
+  }
+});
+
 test('a submodule that moved only between commits of its remote does not keep the worktree', async () => {
   const w = withSub();
   try {
@@ -365,112 +552,14 @@ test('a submodule that moved only between commits of its remote does not keep th
   } finally { w.done(); }
 });
 
-// ---------- Pass 3: names never used twice, and every repo inside read by itself ----------
-
-// Real case: a prune of the developer's own looked at the old worktree, was held up, and deletes by its name once the card's
-// next build is under way at the same path.
-test('a prune held up since before a worktree was set aside takes neither the kept one nor the next build', async () => {
-  const w = withSub();
+// Real case: a developer looks at another version of a submodule in a worktree of it, stages a file there, and the card ends.
+test('a worktree made from a submodule keeps the submodule repo, with what is staged there', async () => {
+  const w = withSub(), beside = path.join(w.tmp, 'beside');
   try {
-    const sides = path.join(w.repo, '.git/worktrees'), seen = fs.readdirSync(sides);
-    w.stage(w.dir);
-    for (let build = 0; build < 2; build++) {
-      assert.match(await w.clear(), /stay on box at /);
-      await addWorktree(w.repo, w.dir, BRANCH);
-      for (const id of seen) fs.rmSync(path.join(sides, id), { recursive: true, force: true }); // as delete_git_dir does
-      assert.ok(fs.readdirSync(sides).every((id) => !seen.includes(id)));
-      seen.push(...fs.readdirSync(sides).filter((id) => !id.includes('.kept-')));
-      assert.equal(git(w.dir, 'symbolic-ref', 'HEAD'), `refs/heads/${BRANCH}`);
-      assert.equal(git(w.dir, 'status', '--porcelain'), '');
-      assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /^locked/m);
-      git(w.dir, 'submodule', '--quiet', 'update', '--init');
-      w.stage(w.dir);
-      assert.equal(kept(w).length, build + 1);
-      for (const at of kept(w)) assert.equal(git(at, 'show', ':README.md'), 'staged');
-    }
-  } finally { w.done(); }
-});
-
-// Real case: the Mac restarts while a build's worktree is being made.
-for (const [when, at] of [
-  ['made, not in its place', 'if [ "$CALL" = "worktree add" ]; then "$GIT" "$@"; kill -9 $PPID; exit 1; fi'],
-  ['in its place, git not told', 'if [ "$CALL" = "worktree repair" ]; then kill -9 $PPID; exit 1; fi'],
-  ['still locked', 'if [ "$CALL" = "worktree unlock" ]; then kill -9 $PPID; exit 1; fi'],
-] as const) test(`a new worktree the runner did not live to finish (${when}) is cleared, and the next one is made`, async () => {
-  const w = withSub();
-  try {
-    fs.rmSync(w.dir, { recursive: true }); assert.equal(await w.clear(), '');
-    const run = process_(w, `const k = await import('./src/lib/keep-work.ts'); await k.addWorktree(${JSON.stringify(w.repo)}, ${JSON.stringify(w.dir)}, ${JSON.stringify(BRANCH)});`, at);
-    await run.ended;
-    assert.equal(run.p.signalCode, 'SIGKILL');
-    assert.equal(await w.clear(), '');
-    assert.deepEqual([fs.readdirSync(w.trees), known(w)], [[], []]);
-    await addWorktree(w.repo, w.dir, BRANCH);
-    assert.deepEqual([known(w), git(w.dir, 'status', '--porcelain')], [[w.dir], '']);
-  } finally { w.done(); }
-});
-
-// Real case: a big repo's submodule is set to hide its new files or its changes so that `git status` stays quick, and an
-// agent works in it: the project around it looks clean.
-test('new, changed and staged files in a submodule at any depth keep the worktree, whatever its settings hide', async () => {
-  const put = (at: string, text: string) => fs.writeFileSync(path.join(at, 'README.md'), text);
-  for (const deep of [false, true]) for (const what of ['new', 'changed', 'staged and changed', 'staged, then put back'] as const) {
-    const w = withSub();
-    try {
-      if (deep) {
-        git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
-        git(w.dir, 'commit', '-qam', 'deep');
-        git(w.sub, 'config', 'submodule.in.ignore', 'all');
-      }
-      const at = deep ? path.join(w.sub, 'in') : w.sub;
-      git(w.dir, 'config', 'submodule.sub.ignore', 'all');
-      git(at, 'config', 'status.showUntrackedFiles', 'no');
-      if (what === 'new') fs.writeFileSync(path.join(at, 'mine.txt'), 'mine');
-      else {
-        if (what !== 'changed') { put(at, 'staged'); git(at, 'add', 'README.md'); }
-        put(at, what === 'staged, then put back' ? git(at, 'show', 'HEAD:README.md') + '\n' : 'on disk');
-      }
-      const note = await w.clear(), told = `${what}, ${deep}: ${note}`;
-      assert.equal(kept(w).length, 1, told);
-      const there = path.join(kept(w)[0], deep ? 'sub/in' : 'sub');
-      if (what === 'new') assert.equal(fs.readFileSync(path.join(there, 'mine.txt'), 'utf8'), 'mine', told);
-      if (what.startsWith('staged')) assert.equal(git(there, 'show', ':README.md'), 'staged', told);
-      if (what.endsWith('changed')) assert.equal(fs.readFileSync(path.join(there, 'README.md'), 'utf8'), 'on disk', told);
-    } finally { w.done(); }
-  }
-});
-
-// Real case: somebody deletes a card's folder by hand (or takes the submodule out) with files staged in the submodule.
-test('files staged in a submodule are kept when the folder, or only the submodule, is gone', async () => {
-  for (const gone of ['folder', 'submodule'] as const) for (const deep of [false, true]) {
-    const w = withSub();
-    try {
-      if (deep) {
-        git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
-        git(w.dir, 'commit', '-qam', 'deep');
-      }
-      const at = deep ? path.join(w.sub, 'in') : w.sub;
-      fs.writeFileSync(path.join(at, 'README.md'), 'staged'); git(at, 'add', 'README.md');
-      if (gone === 'folder') fs.rmSync(w.dir, { recursive: true }); else git(w.dir, 'submodule', '--quiet', 'deinit', '-f', 'sub');
-      const module = deep ? 'modules/sub/modules/in' : 'modules/sub';
-      assert.match(await w.clear(), new RegExp(`a staged version of README\\.md in ${module}`));
-      const side = git(kept(w)[0], 'rev-parse', '--absolute-git-dir'), repo = path.join(side, module);
-      assert.equal(git(w.repo, '--git-dir', repo, '--work-tree', repo, 'show', ':README.md'), 'staged');
-      await addWorktree(w.repo, w.dir, BRANCH);
-    } finally { w.done(); }
-  }
-});
-
-// Real case: a person locked the card's worktree, whose folder is away (a USB disk), or git cannot be told of a kept one.
-test('no new worktree is made where git still has one', async () => {
-  const w = world(), away = path.join(w.tmp, 'away');
-  try {
-    w.add(w.dir, BRANCH); w.stage(w.dir);
-    git(w.repo, 'worktree', 'lock', '--reason', 'on a USB disk', w.dir);
-    fs.renameSync(w.dir, away);
-    await assert.rejects(addWorktree(w.repo, w.dir, 'other', 'origin/main'), /git still has a worktree at/);
-    assert.deepEqual([fs.readdirSync(w.trees), known(w)], [[], [w.dir]]);
-    fs.renameSync(away, w.dir);
-    assert.equal(git(w.dir, 'show', ':README.md'), 'staged');
+    git(w.sub, 'worktree', 'add', '-q', '--detach', beside);
+    fs.writeFileSync(path.join(beside, 'README.md'), 'staged beside'); git(beside, 'add', 'README.md');
+    const blob = git(beside, 'rev-parse', ':README.md');
+    assert.match(await w.clear(), /worktrees of a submodule in modules\/sub/);
+    assert.equal(git(path.join(kept(w)[0], 'sub'), 'cat-file', 'blob', blob), 'staged beside');
   } finally { w.done(); }
 });
