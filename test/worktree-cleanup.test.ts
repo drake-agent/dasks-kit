@@ -151,6 +151,27 @@ for (const locked of [false, true]) test(`relink after another checkout reused t
   } finally { w.done(); }
 });
 
+// Real case: a delayed prune removed the new index during setup and another checkout claimed the same id before retry.
+test('a reused id with no matching index leaves the files aside and lets the next build start', async () => {
+  const w = world(), other = path.join(w.tmp, 'other', CARD);
+  try {
+    w.add(w.dir, BRANCH);
+    w.stage(w.dir);
+    const index = git(w.dir, 'rev-parse', '--absolute-git-dir');
+    fs.rmSync(index, { recursive: true });
+    w.add(other, 'other');
+    assert.equal(git(other, 'rev-parse', '--absolute-git-dir'), index);
+    w.stage(other);
+    assert.match(await w.clear(), /as a plain folder/);
+    assert.equal(fs.readFileSync(path.join(kept(w)[0], 'README.md'), 'utf8'), 'on disk');
+    assert.equal(fs.existsSync(path.join(kept(w)[0], '.git')), false);
+    assert.equal(await w.clear(), '');
+    await addWorktree(w.repo, w.dir, [w.dir, BRANCH]);
+    assert.equal(git(other, 'branch', '--show-current'), 'other');
+    assert.equal(git(other, 'show', ':README.md'), 'staged');
+  } finally { w.done(); }
+});
+
 // Real case: a plain folder kept after losing its index still has a .git file, and Git reuses that name in another home.
 test('an old kept folder cannot claim a reused index while its new owner is moving', async () => {
   const w = world(), other = path.join(w.tmp, 'other', CARD);
@@ -477,6 +498,24 @@ function withDeepSub() {
   return { ...w, inner };
 }
 type DeepWorld = ReturnType<typeof withDeepSub>;
+
+// Real case: a project's post-checkout hook initializes nested submodules before worktree add returns.
+test('a post-checkout hook can set up submodules before the runner assigns its own Git id', async () => {
+  const w = withDeepSub();
+  try {
+    const commits = [w.sub, w.inner].map((at) => git(at, 'rev-parse', 'HEAD'));
+    git(w.repo, 'worktree', 'remove', '--force', w.dir);
+    const hooks = path.join(w.tmp, 'hooks');
+    fs.mkdirSync(hooks);
+    git(w.repo, 'config', 'core.hooksPath', hooks);
+    fs.writeFileSync(path.join(hooks, 'post-checkout'), '#!/bin/sh\ngit -c protocol.file.allow=always submodule update --init --recursive\n', { mode: 0o755 });
+    await addWorktree(w.repo, w.dir, [w.dir, BRANCH]);
+    for (const [i, at] of [w.sub, w.inner].entries()) {
+      assert.equal(git(at, 'rev-parse', 'HEAD'), commits[i]);
+      assert.equal(git(at, 'status', '--porcelain'), '');
+    }
+  } finally { w.done(); }
+});
 /** Settings that only say what git shows, in every repo of the worktree. */
 const HIDE: Record<string, (w: DeepWorld) => void> = {
   'as set up': () => {},
