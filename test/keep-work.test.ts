@@ -8,6 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { clearWorktree, keepLocal, pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
 import { BoardError, settle, storedPasses, type FlowEnv } from '../src/lib/run-flow.ts';
 import { emptyState, type RunRecord } from '../src/lib/runner-state.ts';
+import { closeRepoView } from '../src/lib/spec-flow.ts';
 import { world as runnerWorld } from './runner-rig.ts';
 
 const BRANCH = 'dasks/web.t-one', CARD = 'web.t-one', BASE = 'origin/main';
@@ -729,6 +730,53 @@ test('clearWorktree: a plain folder kept earlier does not take over the git side
     assert.equal(fs.readFileSync(path.join(w.tmp, plain, 'old.txt'), 'utf8'), 'old');
     w.g(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
   } finally { w.done(); }
+});
+
+// Real case: two cards of one repo end at the same time. A repo-wide prune that looked at this card before it was locked
+// deletes its git side once its folder moves, so another card's cleanup, or a spec run's, may only touch its own worktree.
+test('a cleanup never touches the git side of another card whose folder is away, locked or not; its own it clears', async () => {
+  const w = heldWorld();
+  try {
+    const aside = `${w.dir}.kept-1`, two = path.join(w.tmp, 'wt-two'), three = path.join(w.tmp, 'wt-three'), view = path.join(w.tmp, 'view');
+    for (const [dir, branch] of [[two, 'two'], [three, 'three']]) w.g(w.repo, 'worktree', 'add', '-q', '-b', branch, dir, BASE);
+    w.g(w.repo, 'worktree', 'add', '-q', '--detach', view, BASE);
+    fs.renameSync(w.dir, aside);
+    fs.rmSync(three, { recursive: true }); // its folder is gone, git still lists it
+    for (const dir of [two, three]) assert.equal(await clearWorktree({ repo: w.repo, dir, card: 'web.t-two', machine: 'box' }), '');
+    closeRepoView(w.repo, view);
+    assert.equal(w.g(aside, 'show', ':README.md'), 'staged');
+    assert.equal(w.g(w.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 2, 'the checkout and the moved one');
+    w.g(w.repo, 'worktree', 'add', '-q', three, 'three');
+    fs.renameSync(aside, w.dir);
+    w.wrap('');
+    w.cleanup();
+    w.isKept();
+  } finally { w.done(); }
+});
+
+// Real case: a developer commits in a submodule and in the project, looks at the version before, and the card ends there.
+test('clearWorktree: a submodule commit that only a commit of the project names is kept, with or without a reflog', async () => {
+  for (const reflog of [true, false]) {
+    const w = world();
+    try {
+      w.worktree();
+      FIXED[' (with a submodule)'](w);
+      const sub = path.join(w.dir, 'sub');
+      w.g(sub, 'checkout', '-q', '--detach');
+      const local = w.commit(sub, 'n.txt', 'only here');
+      w.commit(w.dir, 'a.txt', 'a', 'uses the submodule commit');
+      w.g(w.dir, 'checkout', '-q', '--detach', 'HEAD~1');
+      w.g(w.dir, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'update');
+      assert.equal(w.g(w.dir, 'status', '--porcelain'), '');
+      if (!reflog) fs.rmSync(path.join(w.g(sub, 'rev-parse', '--absolute-git-dir'), 'logs'), { recursive: true });
+      assert.match(await clearWorktree(clear(w)), /local submodule commits in modules\/sub/);
+      const at = path.join(w.tmp, asides(w)[0]);
+      w.g(at, 'checkout', '-q', '--detach', BRANCH);
+      w.g(at, 'submodule', '--quiet', 'update');
+      assert.equal(w.g(path.join(at, 'sub'), 'rev-parse', 'HEAD'), local);
+      assert.equal(fs.readFileSync(path.join(at, 'sub/n.txt'), 'utf8'), 'only here');
+    } finally { w.done(); }
+  }
 });
 
 // Real case: the Mac restarts during a cleanup, and git cannot repair the worktree when the runner comes back.
