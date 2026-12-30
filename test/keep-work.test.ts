@@ -39,6 +39,51 @@ function world(wt = 'wt') {
   return { tmp, g, bare, repo, other, dir, commit, input, worktree, onOrigin, done: () => fs.rmSync(tmp, { recursive: true, force: true }) };
 }
 
+// Real case: a developer stages a dependency fix on a side branch or stashes it before returning to a clean checkout.
+for (const kind of ['branch', 'stash']) test(`an ignored clone with a clean worktree still owns its local ${kind}`, async () => {
+  const w = world();
+  try {
+    w.worktree();
+    w.commit(w.dir, '.gitignore', 'vendor/\n');
+    const dep = path.join(w.dir, 'vendor/dep');
+    w.g(w.dir, 'clone', '-q', w.bare, dep);
+    if (kind === 'branch') {
+      w.g(dep, 'checkout', '-qb', 'side');
+      w.commit(dep, 'README.md', 'mine');
+      w.g(dep, 'checkout', '-q', 'main');
+    } else {
+      fs.writeFileSync(path.join(dep, 'README.md'), 'mine');
+      w.g(dep, ...id, 'stash', 'push', '-q');
+    }
+    assert.equal(w.g(dep, 'status', '--porcelain'), '');
+    const note = await clearWorktree(w.input());
+    const kept = fs.readdirSync(w.tmp).find(n => n === 'wt' || n.startsWith('wt.kept-'));
+    assert.ok(kept && note.includes(kept), note);
+    assert.equal(w.g(path.join(w.tmp, kept, 'vendor/dep'), 'show', `${kind === 'branch' ? 'side' : 'refs/stash'}:README.md`), 'mine');
+  } finally { w.done(); }
+});
+
+// Real case: an interrupted build mixes public edits with ignored scratch files explicitly added to the local index.
+test('a WIP push saves the ordinary edit and leaves both kinds of ignored additions on this machine', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    w.commit(w.dir, '.gitignore', 'out/\n');
+    fs.mkdirSync(path.join(w.dir, 'out'));
+    for (const name of ['forced', 'intent']) fs.writeFileSync(path.join(w.dir, 'out', name), name);
+    w.g(w.dir, 'add', '-f', 'out/forced');
+    w.g(w.dir, 'add', '-f', '-N', 'out/intent');
+    fs.writeFileSync(path.join(w.dir, 'README.md'), 'ordinary');
+    const saved = await saveWork(w.input());
+    await clearWorktree(w.input());
+    assert.equal(w.g(w.bare, 'show', `${BRANCH}:README.md`), 'ordinary', saved);
+    assert.equal(w.g(w.bare, 'ls-tree', '-r', '--name-only', BRANCH, 'out'), '');
+    const kept = fs.readdirSync(w.tmp).find(n => n.startsWith('wt.kept-'));
+    assert.ok(kept && saved.includes(kept), saved);
+    for (const name of ['forced', 'intent']) assert.equal(fs.readFileSync(path.join(w.tmp, kept, 'out', name), 'utf8'), name);
+  } finally { w.done(); }
+});
+
 test('pickStart: no saved branch starts from the default branch', async () => {
   const w = world();
   try {

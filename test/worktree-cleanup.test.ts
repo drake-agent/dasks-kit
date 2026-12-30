@@ -779,7 +779,9 @@ function withIgnored() {
   for (const at of [w.sub, w.dir]) { git(at, 'checkout', '-q', '-B', at === w.dir ? BRANCH : 'ignores'); fs.writeFileSync(path.join(at, '.gitignore'), 'vendor/\nout/\n'); git(at, 'add', '-A'); git(at, 'commit', '-qm', 'ignore'); if (at === w.sub) { git(at, 'push', '-q', 'origin', 'ignores'); git(at, 'fetch', '-q'); } }
   const out = (at: string, name = 'built.js') => { fs.mkdirSync(path.join(at, 'out'), { recursive: true }); fs.writeFileSync(path.join(at, 'out', name), 'mine'); return path.join(at, 'out', name); };
   const clone = (rel: string, ...how: string[]) => { const at = path.join(w.dir, rel); fs.mkdirSync(path.dirname(at), { recursive: true }); git(w.tmp, 'clone', '-q', ...how, w.bare, at); return at; };
-  return { ...w, out, clone };
+  /** A clone with a submodule, as its remote has it: nothing in it is only here. */
+  const cloneWithSub = (rel: string) => { const at = clone(rel); git(at, 'submodule', '--quiet', 'add', w.bare, 'in'); git(at, 'commit', '-qm', 'in'); git(at, 'push', '-q', 'origin', 'HEAD:with-sub'); git(at, 'fetch', '-q'); return at; };
+  return { ...w, out, clone, cloneWithSub };
 }
 type IgnoredWorld = ReturnType<typeof withIgnored>;
 
@@ -787,7 +789,7 @@ type IgnoredWorld = ReturnType<typeof withIgnored>;
 test('a checkout made from a repo in an ignored folder keeps the worktree in place, wherever the repo is', async () => {
   const repos: Record<string, (w: IgnoredWorld) => string> = {
     'a clone': (w) => w.clone('vendor/dep'), 'deeper, in an ignored folder of a clone': (w) => { w.clone('vendor/dep'); return w.clone('vendor/dep/out/a/b/dep'); }, 'a bare clone': (w) => w.clone('vendor/cache/dep.git', '--bare'),
-    'in an ignored folder of a submodule': (w) => w.clone('sub/vendor/dep'), 'a submodule of a clone': (w) => { const at = w.clone('vendor/dep'); git(at, 'submodule', '--quiet', 'add', w.bare, 'in'); return path.join(at, 'in'); },
+    'in an ignored folder of a submodule': (w) => w.clone('sub/vendor/dep'), 'a submodule of a clone': (w) => path.join(w.cloneWithSub('vendor/dep'), 'in'),
   };
   for (const [what, make] of Object.entries(repos)) {
     const w = withIgnored();
@@ -823,8 +825,7 @@ test('a checkout of another repo in an ignored folder keeps the worktree in plac
 test('ignored output still goes: clones nobody depends on, links, and .git files that lead nowhere', async () => {
   const w = withIgnored(), outside = path.join(w.tmp, 'outside');
   try {
-    w.out(w.dir); w.out(w.sub); const dep = w.clone('vendor/dep'); w.clone('vendor/cache/dep.git', '--bare');
-    git(dep, 'submodule', '--quiet', 'add', w.bare, 'in');
+    w.out(w.dir); w.out(w.sub); w.cloneWithSub('vendor/dep'); w.clone('vendor/cache/dep.git', '--bare');
     git(w.tmp, 'clone', '-q', w.bare, outside); const x = extraFrom(w, outside);
     fs.symlinkSync(outside, path.join(w.dir, 'vendor/link')); // a clone elsewhere that others depend on
     for (const [name, text] of [['dead', 'gitdir: ../../../nowhere/.git/modules/x\n'], ['empty', ''], ['odd', 'not a pointer']]) { fs.mkdirSync(path.join(w.dir, 'vendor', name)); fs.writeFileSync(path.join(w.dir, 'vendor', name, '.git'), text); }
@@ -951,5 +952,72 @@ test('a spec view git no longer knows stays for a checkout made from an ignored 
     x.remove();
     closeRepoView(w.repo, view);
     assert.equal(fs.existsSync(view), false);
+  } finally { w.done(); }
+});
+
+// ---------- work in a clone git ignores ----------
+
+const write = (at: string, name: string, text: string) => fs.writeFileSync(path.join(at, name), text);
+const commitIn = (at: string, text = 'mine') => { write(at, 'mine.txt', text); git(at, 'add', 'mine.txt'); git(at, 'commit', '-qm', 'mine'); return git(at, 'rev-parse', 'HEAD'); };
+// Real case: an agent fixed a dependency in its clone under vendor/, staged or committed the fix there, and the run was stopped.
+test('work in a clone in an ignored folder keeps the worktree: staged, edited, or a commit no remote has', async () => {
+  const works: Record<string, (at: string) => (now: string) => void> = {
+    'staged, the file on disk as before': (at) => { const old = fs.readFileSync(path.join(at, 'README.md')); write(at, 'README.md', 'mine'); git(at, 'add', 'README.md'); fs.writeFileSync(path.join(at, 'README.md'), old); return (now) => assert.equal(git(now, 'show', ':README.md'), 'mine'); },
+    'a new file staged, gone from disk': (at) => { write(at, 'mine.txt', 'mine'); git(at, 'add', 'mine.txt'); fs.rmSync(path.join(at, 'mine.txt')); return (now) => assert.equal(git(now, 'show', ':mine.txt'), 'mine'); },
+    'an edited file': (at) => { write(at, 'README.md', 'mine'); return (now) => assert.equal(fs.readFileSync(path.join(now, 'README.md'), 'utf8'), 'mine'); },
+    'a commit on its branch': (at) => { const sha = commitIn(at); return (now) => assert.equal(git(now, 'rev-parse', 'HEAD'), sha); },
+    'a commit on another branch': (at) => { git(at, 'checkout', '-q', '-b', 'fix'); const sha = commitIn(at); git(at, 'checkout', '-q', '-'); return (now) => assert.equal(git(now, 'rev-parse', 'fix'), sha); },
+    'a commit made detached and left': (at) => { const back = git(at, 'rev-parse', 'HEAD'); git(at, 'checkout', '-q', '--detach'); const sha = commitIn(at); git(at, 'checkout', '-q', back); return (now) => assert.equal(git(now, 'cat-file', '-t', sha), 'commit'); },
+    'a commit only a local tag has': (at) => { const back = git(at, 'rev-parse', 'HEAD'); git(at, 'checkout', '-q', '--detach'); const sha = commitIn(at); git(at, 'tag', 'mine'); git(at, 'checkout', '-q', back); return (now) => assert.equal(git(now, 'rev-parse', 'mine'), sha); },
+    'a stash': (at) => { write(at, 'README.md', 'mine'); git(at, 'stash', '-q'); return (now) => assert.equal(git(now, 'show', 'stash@{0}:README.md'), 'mine'); },
+  };
+  for (const [what, make] of Object.entries(works)) for (const where of what.startsWith('staged') || what === 'a commit made detached and left' ? ['vendor/dep', 'vendor/dep/in', 'sub/vendor/dep'] : ['vendor/dep']) {
+    const w = withIgnored(), told = `${what}, in ${where}`;
+    try {
+      if (where === 'vendor/dep/in') w.cloneWithSub('vendor/dep'); else w.clone(where);
+      const check = make(path.join(w.dir, where));
+      assert.equal(git(w.dir, 'status', '--porcelain'), '', told);
+      const note = await w.clear();
+      assert.equal(kept(w).length, 1, `${told}: ${note}`);
+      assert.match(note, /The worktree was not removed: .*vendor/, told);
+      assert.ok(note.includes(kept(w)[0]), told);
+      check(path.join(kept(w)[0], where));
+      git(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+    } finally { w.done(); }
+  }
+});
+
+test('a run that lost its card keeps such work too', async () => {
+  const w = withIgnored();
+  try {
+    const sha = commitIn(w.clone('vendor/dep')), note = await keepLocal(w.repo, w.dir, 'box');
+    assert.ok(note.includes(kept(w)[0] ?? '-'), note);
+    assert.equal(git(path.join(kept(w)[0], 'vendor/dep'), 'rev-parse', 'HEAD'), sha);
+  } finally { w.done(); }
+});
+
+// Real case: package managers and build scripts clone their dependencies in one of these ways, on every build.
+test('clones as build tools make them go with the worktree, with what a build left in them', async () => {
+  const w = withIgnored(), up = path.join(w.tmp, 'up.git'), src = path.join(w.tmp, 'src'), url = `file://${up}`, v = path.join(w.dir, 'vendor');
+  try {
+    // The dependency: a release only a tag has, and a commit only a pull request has.
+    git(w.tmp, 'init', '-q', '--bare', '-b', 'main', up); git(up, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    git(w.tmp, 'clone', '-q', up, src); git(src, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+    write(src, 'a', '1'); git(src, 'add', '-A'); git(src, 'commit', '-qm', '1'); git(src, 'push', '-q', 'origin', 'main');
+    git(src, 'checkout', '-q', '--detach'); write(src, 'r', 'r'); git(src, 'add', '-A'); git(src, 'commit', '-qm', 'release'); git(src, 'tag', 'v1'); git(src, 'push', '-q', 'origin', 'v1'); const sha = git(src, 'rev-parse', 'HEAD');
+    git(src, 'checkout', '-q', 'main'); git(src, 'checkout', '-q', '--detach'); write(src, 'p', 'p'); git(src, 'add', '-A'); git(src, 'commit', '-qm', 'pull request'); git(src, 'push', '-q', 'origin', 'HEAD:refs/pull/1/head');
+    fs.mkdirSync(v);
+    git(v, 'clone', '-q', url, 'full');
+    git(v, 'clone', '-q', url, 'at-tag'); git(path.join(v, 'at-tag'), 'checkout', '-q', 'v1');
+    git(v, 'clone', '-q', '--depth', '1', '--branch', 'v1', url, 'shallow-tag');
+    git(v, 'init', '-q', 'by-commit'); git(path.join(v, 'by-commit'), 'fetch', '-q', '--depth', '1', url, sha); git(path.join(v, 'by-commit'), 'checkout', '-q', 'FETCH_HEAD');
+    git(v, 'clone', '-q', '--mirror', url, 'mirror.git'); git(v, 'clone', '-q', '--shared', 'mirror.git', 'from-mirror'); git(path.join(v, 'from-mirror'), 'checkout', '-q', 'v1');
+    git(v, 'clone', '-q', '--no-checkout', url, 'no-files');
+    git(v, 'clone', '-q', url, 'updated'); git(path.join(v, 'updated'), 'reset', '-q', '--hard', 'v1'); git(path.join(v, 'updated'), 'reset', '-q', '--hard', 'origin/main'); git(path.join(v, 'updated'), 'pull', '-q', '--ff-only', 'origin', 'main');
+    git(v, 'init', '-q', 'never-used');
+    fs.mkdirSync(path.join(v, 'fixture/.git'), { recursive: true }); write(path.join(v, 'fixture/.git'), 'HEAD', 'no repo');
+    for (const name of ['full', 'at-tag', 'from-mirror']) { fs.mkdirSync(path.join(v, name, 'build')); write(path.join(v, name, 'build'), 'a.o', 'output'); }
+    const note = await w.clear();
+    assert.deepEqual([note, kept(w), fs.existsSync(w.dir)], ['', [], false]);
   } finally { w.done(); }
 });
