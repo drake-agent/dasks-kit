@@ -87,10 +87,11 @@ export async function keepLocal(repo: string, dir: string, machine: string, card
   } catch (e) { return `Work not kept: ${said(messageOf(e))}.`; }
 }
 
-/** One git call that must succeed with all its output; it throws otherwise. */
+/** One git call that must succeed with all its output; it throws otherwise. It reads repos somebody else set up: it runs no
+ *  monitor of theirs, and gets nothing from their remote (a partial clone fetches what it lacks). */
 type Ask = (args: string[], cwd?: string, env?: NodeJS.ProcessEnv) => Promise<string>;
 const asker = (dir: string): Ask => async (args, cwd = dir, env) => {
-  const r = await git(cwd, args, env);
+  const r = await git(cwd, ['-c', 'core.fsmonitor=false', ...args], { ...(env ?? process.env), GIT_ALLOW_PROTOCOL: 'none' });
   if (r.code !== 0 || r.truncated) throw new Error(why(r) || `git ${args[0]} failed`);
   return r.out;
 };
@@ -98,48 +99,35 @@ const names = (s: string) => s.split('\0').filter(Boolean);
 /** The paths an index has as a pointer to a commit only: submodules, and clones somebody added. */
 const pointers = async (ask: Ask, top: string, env?: NodeJS.ProcessEnv) => names(await ask(['ls-files', '-s', '-z'], top, env)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1));
 
-/** What only this repo of its own has (a submodule, a clone; `at`: its git folder), '' = nothing. A commit that no remote
- *  branch of it has: on a local ref or HEAD, or on none (made detached and left again, only a reflog or an old pointer of the
- *  repo around it names it); an unreachable one counts whoever made it, nobody can say that it is elsewhere. Or a file staged
- *  in its index. Asked of the git folder alone: the files may be gone. */
-async function onlyInRepo(ask: Ask, at: string): Promise<string> {
+/** What only this repo of its own has (a submodule, a clone, bare or not; `at`: its git folder), '' = nothing. A commit that no
+ *  remote branch of it has: on a local branch, a tag or HEAD, or on none (made detached and left again, or in a checkout that is
+ *  gone); nobody can say that such a one is elsewhere. Only a remote branch says so: a tag, FETCH_HEAD, the list of shallow commits
+ *  and the text of a log are written by local steps too. Or a file staged in its index. Asked of the git folder alone: the files
+ *  may be gone. `kind`: for the note. */
+async function onlyInRepo(ask: Ask, at: string, kind = ' submodule'): Promise<string> {
   const its: Ask = (args, _cwd, env) => ask(['--git-dir', at, '--work-tree', at, ...args], undefined, env);
-  if ((await its(['rev-list', '--max-count=1', 'HEAD', '--all', '--not', '--remotes'])).trim()
-    || /^unreachable commit /m.test(await its(['fsck', '--unreachable', '--no-reflogs', '--connectivity-only', '--no-progress'], undefined, { ...process.env, LC_ALL: 'C' }))) return 'local submodule commits'; // its words are translated
-  if (await stagedBeside(its, 'HEAD')) return 'staged submodule files';
+  if ((await its(['rev-list', '--max-count=1', '--all', '--not', '--remotes'])).trim() // --all has HEAD too
+    || /^unreachable commit /m.test(await its(['fsck', '--unreachable', '--no-reflogs', '--connectivity-only', '--no-progress'], undefined, { ...process.env, LC_ALL: 'C' }))) return `local${kind} commits`; // its words are translated
+  if (await hasCommit(at) ? await stagedBeside(its, ['HEAD']) : await its(['ls-files', '-z'])) return `staged${kind} files`;
   const trees = path.join(at, 'worktrees'); // checkouts made from it: each has an index in here too
-  return fs.existsSync(trees) && fs.readdirSync(trees).length ? 'worktrees of a submodule' : '';
+  return fs.existsSync(trees) && fs.readdirSync(trees).length ? `worktrees of a${kind || ' clone'}` : '';
 }
-/** The same for a repo in an ignored folder, which goes with the worktree unless somebody worked in it. Build tools clone at a
- *  tag, a bare commit, or from a mirror, and what they fetched is no work: only a commit on a branch or HEAD that no remote branch
- *  or tag has, nor the list of commits that came without their parents (`fetch --depth 1 <url> <commit>`), or one the log of HEAD
- *  says was made here (tagged, or left again), and staged files. FETCH_HEAD proves nothing: `git pull . fix` writes it too. */
-async function madeInRepo(ask: Ask, at: string): Promise<string> {
-  const its: Ask = (args, _cwd, env) => ask(['--git-dir', at, '--work-tree', at, ...args], undefined, env);
-  const any = async (tips: string[], known: string[]) => (await its(['rev-list', '--max-count=1', '--ignore-missing', ...tips, '--not', '--remotes', ...known])).trim() !== '';
-  const others = ['--exclude=refs/remotes/*', '--exclude=refs/tags/*', '--all'];
-  if ((await git(at, ['--git-dir', at, 'rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code !== 0) // no commit yet
-    return await any(others, ['--tags']) ? 'local commits' : (await its(['ls-files', '-z'])) ? 'staged files' : '';
-  const cut = path.join(at, 'shallow'), known = ['--tags', ...(fs.existsSync(cut) ? names(fs.readFileSync(cut, 'utf8').replaceAll('\n', '\0')) : [])];
-  const made = (await its(['log', '-g', '--format=%H %gs', 'HEAD', '--'])).split('\n').filter((l) => l && !/^\S+ (?:clone|checkout|fetch|reset|pull\b[^:]*: Fast-forward)/.test(l)).map((l) => l.split(' ')[0]);
-  if (await any(['HEAD', ...others], known) || (made.length && await any([...new Set(made)], []))) return 'local commits';
-  return await stagedBeside(its, 'HEAD') ? 'staged files' : '';
-}
+const hasCommit = async (at: string) => (await git(at, ['--git-dir', at, '--work-tree', at, 'rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code === 0; // its own folder can be gone
 /** The first repo under `modules` of a git folder with such a thing, and what; '' = none. A submodule that was removed or
  *  deinitialized still has its repo there. */
-async function onlyInModules(ask: Ask, side: string, only = onlyInRepo): Promise<string> {
-  for (const at of moduleRepos(side)) { const what = await only(ask, at); if (what) return `${what} in ${path.relative(side, at)}`; }
+async function onlyInModules(ask: Ask, side: string): Promise<string> {
+  for (const at of moduleRepos(side)) { const what = await onlyInRepo(ask, at); if (what) return `${what} in ${path.relative(side, at)}`; }
   return '';
 }
-/** The first path staged in the worktree's own index otherwise than in commit `sha`, '' = none; a staged deletion holds
- *  nothing. The WIP commit takes the files on disk and leaves the index at its parent: only what is in neither would be lost. */
-async function stagedBeside(ask: Ask, sha: string): Promise<string> {
-  const beside = async (c: string) => names(await ask(['diff-index', '--cached', '--name-only', '--no-renames', '--ignore-submodules=none', '--ita-invisible-in-index', '--diff-filter=d', '-z', c]));
-  const staged = await beside(sha);
-  if (!staged.length) return '';
-  const parent = (await ask(['rev-list', '--parents', '--max-count=1', sha])).trim().split(' ')[1];
-  const also = parent ? new Set(await beside(parent)) : null;
-  return staged.find((p) => !also || also.has(p)) ?? '';
+/** The first path staged in an index as none of these commits has it, '' = none; a staged deletion holds nothing. */
+async function stagedBeside(ask: Ask, commits: string[]): Promise<string> {
+  let left: string[] | null = null;
+  for (const c of commits) {
+    const beside = new Set(names(await ask(['diff-index', '--cached', '--name-only', '--no-renames', '--ignore-submodules=none', '--ita-invisible-in-index', '--diff-filter=d', '-z', c])));
+    left = left ? left.filter((f) => beside.has(f)) : [...beside];
+    if (!left.length) return '';
+  }
+  return left?.[0] ?? '';
 }
 const keptTips = async (ask: Ask, card: string) => (await ask(['for-each-ref', '--format=%(objectname)', `refs/dasks/kept/${card}/`])).split('\n').filter(Boolean);
 const isHeld = async (ask: Ask, sha: string) => !!(await ask(['for-each-ref', '--count=1', '--contains', sha])).trim();
@@ -148,14 +136,13 @@ const isHeld = async (ask: Ask, sha: string) => !!(await ask(['for-each-ref', '-
  *  repo inside it has (a submodule, a clone: only a pointer in the commit), asked the same way down to the last one. '' = none.
  *  Each checkout is compared by itself, through a new index of `sha`: what git says of a repo from outside follows the settings
  *  of both (`submodule.<name>.ignore`, `status.showUntrackedFiles`), and those are about what to show. `rel`: where `top` is.
- *  `only`: what counts in a repo inside. In an ignored clone (madeInRepo) new files are build output, and a deletion holds nothing. */
-async function missingFrom(ask: Ask, top: string, sha: string, rel = '', only = onlyInRepo): Promise<string> {
-  const ignored = only === madeInRepo;
+ *  `ignored`: it is a clone in an ignored folder, where new files are build output, and a deletion holds nothing. */
+async function missingFrom(ask: Ask, top: string, sha: string, rel = '', ignored = false): Promise<string> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-clean-'));
   try {
     const own = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index') };
     await ask(['read-tree', sha], top, own);
-    await git(top, ['update-index', '-q', '--really-refresh'], own); // exits 1 when a file differs
+    await git(top, ['-c', 'core.fsmonitor=false', 'update-index', '-q', '--really-refresh'], own); // exits 1 when a file differs
     const changed = names(await ask(['diff-files', '--name-only', ...(ignored ? ['--ignore-submodules=untracked', '--diff-filter=d'] : ['--ignore-submodules=none']), '-z'], top, own))[0]
       ?? (ignored ? '' : names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], top, own))[0]);
     if (changed) return path.join(rel, changed);
@@ -163,7 +150,7 @@ async function missingFrom(ask: Ask, top: string, sha: string, rel = '', only = 
     const added = names(await ask(['diff-index', '--cached', '--name-only', '--no-renames', '--ita-visible-in-index', '--ignore-submodules=none', '--diff-filter=A', '-z', sha], top))
       .find((p) => fs.lstatSync(path.join(top, p), { throwIfNoEntry: false }));
     if (added) return path.join(rel, added);
-    const staged = await stagedBeside((args) => ask(args, top), sha);
+    const staged = await stagedBeside((args) => ask(args, top), [sha, 'HEAD']); // a WIP commit kept aside leaves the index at HEAD
     if (staged) return `a staged version of ${path.join(rel, staged)}`;
     for (const p of await pointers(ask, top, own)) {
       const at = path.join(top, p), here = path.join(rel, p), st = fs.lstatSync(at, { throwIfNoEntry: false });
@@ -171,8 +158,8 @@ async function missingFrom(ask: Ask, top: string, sha: string, rel = '', only = 
       if (!st.isDirectory()) return here;
       if (!fs.existsSync(path.join(at, '.git'))) { if (fs.readdirSync(at).length) return here; continue; } // never set up: git shows no file there
       const repo = (await ask(['rev-parse', '--absolute-git-dir'], at)).trim();
-      if (await only(ask, repo) || await onlyInModules(ask, repo, only)) return here;
-      const deeper = await missingFrom(ask, at, 'HEAD', here, only);
+      if (await onlyInRepo(ask, repo) || await onlyInModules(ask, repo)) return here;
+      const deeper = await missingFrom(ask, at, 'HEAD', here, ignored);
       if (deeper) return deeper;
     }
     return '';
@@ -195,18 +182,44 @@ const madeFrom = (id: string) => { try { return folderOf(id); } catch { return i
  *  ignore rule or index says what git needs; it follows no link: what one leads to does not move. */
 export const tieSearch = (dir: string) => ['-P', dir, '(', '-name', '.git', '(', '-type', 'f', '-o', '-type', 'd', ')', '-o', '-name', 'HEAD', '-type', 'f', '-o', '-path', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'];
 const search = (dir: string) => runBounded('find', tieSearch(dir), { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
-/** The repos tieSearch found that belong to a checkout, and nothing in their place says to which: neither bare, nor the `.git` folder
- *  next to its files, nor a submodule's under its parent (`git clone --separate-git-dir`, by any name). The checkout has the path of the repo
- *  and not the other way round, so it can be anywhere. */
-export function looseRepos(ties: string): string[] {
-  const repos = names(ties).filter((f) => path.basename(f) === 'HEAD').map((f) => path.dirname(f)).filter((r) => ['objects', 'refs'].every((n) => fs.existsSync(path.join(r, n))));
-  const isBare = (r: string) => { try { return /^\s*bare\s*=\s*true\s*$/im.test(fs.readFileSync(path.join(r, 'config'), 'utf8')); } catch { return false; } };
-  const besideFiles = (r: string) => path.basename(r) === '.git' && (fs.readdirSync(path.dirname(r)).length > 1 || !fs.existsSync(path.join(r, 'index')));
-  return repos.filter((r) => !besideFiles(r) && !repos.some((q) => r.startsWith(path.join(q, 'modules') + path.sep)) && !isBare(r));
+/** Every repo among what tieSearch found under `dir`, and the first one that nothing shows to have its files where it is: deleting
+ *  or moving it would take the index of a checkout that can be anywhere, as only that one has the path of the other (`git clone
+ *  --separate-git-dir`, by any name). Shown is it for a repo without an index that is bare or named `.git`; for a submodule's that
+ *  names its folder in here; and for a `.git` whose index was written for a file next to it: it has the number the disk gave that
+ *  very file, which no other file and no copy has. Yields git commands and gets their answers, for callers that may wait and
+ *  those that may not. A repo that is itself a file of the project (a test's data) is none. */
+export function* reposIn(dir: string, ties: string): Generator<string[], { repos: string[]; loose: string }, { code: number | null; out: string }> {
+  const found = [...new Set(names(ties).map((f) => path.basename(f) === 'HEAD' ? path.dirname(f) : f))].filter((r) => ['HEAD', 'objects', 'refs'].every((n) => fs.existsSync(path.join(r, n))));
+  const repos: string[] = [];
+  let loose = '';
+  for (const at of found) {
+    const top = path.dirname(at), named = path.basename(at) === '.git', setting = (...key: string[]) => ['--git-dir', at, 'config', '--file', path.join(at, 'config'), ...key];
+    if (!named && (yield ['-C', top, 'ls-files', '--error-unmatch', '--', path.join(path.basename(at), 'HEAD')]).code === 0) continue;
+    repos.push(at);
+    let here: boolean;
+    if (found.some((r) => at.startsWith(path.join(r, 'modules') + path.sep))) {
+      const tree = yield setting('core.worktree');
+      here = tree.code === 0 && path.resolve(at, tree.out.trim()).startsWith(dir + path.sep);
+    } else if (!fs.existsSync(path.join(at, 'index'))) here = named || (yield setting('--type=bool', 'core.bare')).out.trim() === 'true';
+    else here = named && isIndexOf(top, (yield ['-C', top, '-c', 'core.fsmonitor=false', '--git-dir', at, '--work-tree', top, 'ls-files', '-z', '--debug']).out);
+    if (!here) loose ||= at;
+  }
+  return { repos, loose };
 }
-/** Asks git whether such a repo is only files of the project around it (a test's data): it exits 0 then. */
-export const trackedArgs = (repo: string) => ['-C', path.dirname(repo), 'ls-files', '--error-unmatch', '--', path.join(path.basename(repo), 'HEAD')];
-const looseNote = (dir: string, repo: string) => `the repo at ${path.relative(dir, repo)} has its checkout in another folder, which would lose it; delete both, or move the repo out, first`;
+/** Is one of the files under `top` the very one its entry in the index (`ls-files -z --debug`) was written for? */
+function isIndexOf(top: string, entries: string): boolean {
+  for (const [, name, id] of entries.matchAll(/([^\0]+)\0  ctime: .*\n  mtime: .*\n  dev: \d+\tino: (\d+)\n.*\n.*\n/g)) {
+    const file = fs.lstatSync(path.join(top, name), { throwIfNoEntry: false, bigint: true });
+    if (file && id !== '0' && BigInt.asUintN(32, file.ino) === BigInt(id)) return true; // git keeps 32 bits of it
+  }
+  return false;
+}
+async function reposOf(dir: string, ties: string) {
+  const asks = reposIn(dir, ties);
+  let next = asks.next();
+  while (!next.done) next = asks.next(await git(dir, next.value));
+  return next.value;
+}
 /** Why the worktree at `dir` must stay where it is and as it is, '' = it need not. `side`: its git folder ('' = none), `ties`: what
  *  tieSearch found. A checkout elsewhere has its index in here, or one in here has it elsewhere. */
 export function boundBy(dir: string, side: string, ties: string): string {
@@ -216,7 +229,7 @@ export function boundBy(dir: string, side: string, ties: string): string {
   const ours = [fs.realpathSync(dir), ...(side ? [path.join(side, 'modules')] : [])];
   for (const file of names(ties)) {
     const folder = path.dirname(file);
-    if (path.basename(file) === 'HEAD') continue; // looseRepos
+    if (path.basename(file) === 'HEAD') continue; // reposIn
     if (path.basename(file) === 'gitdir') {
       if (fs.existsSync(path.join(folder, '../../HEAD'))) return made(madeFrom(folder));
     } else if (folder !== dir && fs.lstatSync(file).isFile()) {
@@ -232,7 +245,8 @@ export function boundBy(dir: string, side: string, ties: string): string {
 async function mustStay(dir: string, side = gitSide(dir), searched?: ProcResult): Promise<string> {
   const found = searched ?? await search(dir);
   let bound = found.code !== 0 || found.truncated ? `part of it cannot be read (${said(why(found, 120))})` : boundBy(dir, side, found.out);
-  if (!bound) for (const repo of looseRepos(found.out)) if ((await git(dir, trackedArgs(repo))).code !== 0) { bound = looseNote(dir, repo); break; }
+  const loose = !bound && (await reposOf(dir, found.out)).loose;
+  if (loose) bound = `the repo at ${path.relative(dir, loose)} has its checkout in another folder, as nothing here shows otherwise; delete both, or move the repo out, first`;
   return bound && `The worktree was not moved or removed: ${bound}. It stays at ${dir}.`;
 }
 /** Is `at` a folder under `top` itself, by no link on the way? */
@@ -241,8 +255,8 @@ const isOwnFolder = (top: string, at: string) => { try { return fs.realpathSync(
 /** What removing the worktree would lose, '' = nothing: its files are those of its HEAD, or of a WIP commit kept aside for
  *  the card, so is all it has staged, and a ref holds its commits. Read from git and the disk now, never from what an earlier step said it saved.
  *  Any doubt (a git step that fails) is a reason too. Ignored files do not count, as in the WIP commit, unless they were added to
- *  an index on purpose; a clone in an ignored folder counts when somebody worked in it (madeInRepo). `searched`: tieSearch's
- *  answer, when it was asked just now. */
+ *  an index on purpose; a repo in an ignored folder, bare or not, counts when it has what no remote branch of it has
+ *  (onlyInRepo). `searched`: tieSearch's answer, when it was asked just now. */
 async function unsavedIn(dir: string, card: string, searched?: ProcResult): Promise<string> {
   const ask = asker(dir);
   // A folder git does not know as a worktree would be answered for by a repo around it.
@@ -255,15 +269,14 @@ async function unsavedIn(dir: string, card: string, searched?: ProcResult): Prom
   let saved = !first;
   if (!saved) for (const sha of await keptTips(ask, card)) if (!await missingFrom(ask, dir, sha)) { saved = true; break; }
   if (!saved) return `${first} is in no commit`;
-  // The clones in ignored folders, which no index names: no commit of the card has anything of them.
+  // The repos in ignored folders, which no index names: no commit of the card has anything of them.
   const found = searched ?? await search(dir);
   if (found.code !== 0 || found.truncated) return 'part of it cannot be read';
-  for (const repo of names(found.out).filter((p) => path.basename(p) === '.git' && fs.lstatSync(p).isDirectory())) {
-    if (!['HEAD', 'objects', 'refs'].every((n) => fs.existsSync(path.join(repo, n)))) continue; // git takes it for no repo either
-    const top = path.dirname(repo), rel = path.relative(dir, top);
-    const made = await madeInRepo(ask, repo) || await onlyInModules(ask, repo, madeInRepo);
+  for (const repo of (await reposOf(dir, found.out)).repos) {
+    const named = path.basename(repo) === '.git', top = named ? path.dirname(repo) : repo, rel = path.relative(dir, top);
+    const made = await onlyInRepo(ask, repo, '');
     if (made) return `${made} of the clone at ${rel}`;
-    const work = (await git(top, ['rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code === 0 && await missingFrom(ask, top, 'HEAD', rel, madeInRepo);
+    const work = named && await hasCommit(repo) && await missingFrom(ask, top, 'HEAD', rel, true);
     if (work) return `${work} is in no commit`;
   }
   return '';
@@ -277,9 +290,9 @@ async function unsavedInSide(side: string, card: string): Promise<string> {
   if (!await isHeld(ask, head)) return 'no branch holds its last commit';
   const local = await onlyInModules(plain, side);
   if (local) return local;
-  const first = await stagedBeside(ask, head);
+  const first = await stagedBeside(ask, [head]);
   if (!first) return '';
-  for (const sha of await keptTips(ask, card)) if (!await stagedBeside(ask, sha)) return '';
+  for (const sha of await keptTips(ask, card)) if (!await stagedBeside(ask, [sha, head])) return '';
   return `a staged version of ${first} is in no commit`;
 }
 
@@ -608,7 +621,14 @@ async function save({ repo, dir, branch, base, card, machine, reason, gitleaks }
   if (!wip.sha && onOrigin.code === 0 && onOrigin.out.split(/\s/)[0] === tip) return tell(`Work saved: branch ${branch} on origin @ ${tip.slice(0, 7)}.`);
   const here = (n: number) => (n ? `${n} commit(s) stay on local branch ${branch} on ${machine}` : 'The branch has no other commits');
   const before = wip.sha ? await countAfter(repo, base, head) : commits;
-  const moveBranch = async () => wip.sha ? (await git(repo, ['update-ref', '-m', 'dasks runner: wip', ref, wip.sha, head])) : null;
+  const moveBranch = async () => {
+    if (!wip.sha) return null;
+    const moved = await git(repo, ['update-ref', '-m', 'dasks runner: wip', ref, wip.sha, head]);
+    // The index follows, as with any commit, so that what differs from HEAD later was staged by somebody. Git changes nothing in
+    // it when it has a version that neither commit has: the cleanup finds that one.
+    if (moved.code === 0 && await tipOf(dir, 'HEAD') === wip.sha) await git(dir, ['read-tree', '-i', '-m', head, wip.sha]);
+    return moved;
+  };
 
   if (!pushableBranch(branch, base)) return tell(`Work not pushed: refusing to push ${branch}; the runner pushes only its dasks/ branches. ${here(before)}.`);
   if (!gitleaks) {
