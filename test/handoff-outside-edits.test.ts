@@ -260,6 +260,21 @@ for (const [name, on] of STORES) {
     });
   });
 
+  test(`${REAL} (${name}): a file list written for the PR and put back in a later commit is still found after a board write`, () => {
+    for (const same of [false, true]) for (const step of [0, 60_000]) on((b, exportNow) => {
+      const what = `version kept ${same}, step ${step}`;
+      onSecond(b); b.outside({ pr: PR(3) }, { same }); note(b); assert.equal(at(b), undefined, what); exportNow();
+      b.outside({ pr: PR(1), touches_sha: C }); b.outside({ pr: PR(3), touches_sha: B });
+      for (let i = 0; i < 2; i++) assert.equal(at(b), 'b', what);
+      both(b, { head: B }, what); note(b); both(b, { head: B }, `${what}: noted`);
+      b.link(PR(1)); assert.equal(at(b), 'c', `${what}: PR 1`); b.link(PR(3)); assert.equal(at(b), 'b', `${what}: and back`);
+      // the same while the card has no PR: the list is then of the next one linked
+      b.link(PR(2)); list(b, B); b.outside({ pr: '' }, { same }); note(b); assert.equal(at(b), undefined, `${what}: unlinked`);
+      b.outside({ pr: PR(1), touches_sha: C }); b.outside({ pr: '', touches_sha: B });
+      b.link(PR(4)); assert.equal(at(b), 'b', `${what}: PR 4`); both(b, { head: B }, `${what}: PR 4`);
+    }, step);
+  });
+
   test(`${REAL} (${name}): controls, a file list changed with the PR or after it, or written before any PR, does count`, () => {
     for (const same of [false, true]) {
       on((b) => { onSecond(b); b.outside({ pr: PR(1), touches_sha: C }, { same }); assert.deepEqual([at(b), b.read().blockers], ['c', BOTH], 'together'); both(b, { head: C }, 'together'); });
