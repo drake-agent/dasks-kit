@@ -475,6 +475,38 @@ test('work seen to wait is kept through board notes while the history cannot be 
   } finally { b.cleanup(); }
 });
 
+test('while the history cannot be read, only work seen to wait at the version the card is at counts, for a link and for a read', () => {
+  // Real case: git times out on a busy Mac while an agent stores work and links the PR, or a person linked another PR by hand
+  const at = (b: Board) => b.read().summary.coverage.commit.current?.sha;
+  for (const by of ['list', 'checks'] as const) for (const hidden of ['no', 'at another version', 'at one version'] as const) for (const older of [true, false]) {
+    const b = board({}, 0), what = `${by}, PR 1 ${hidden}, older work ${older}`, moved = hidden === 'at another version';
+    const store = () => { if (by === 'list') list(b, A); else b.evidence(A); };
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); if (older) list(b, C); store();
+      if (hidden !== 'no') { b.outside({ pr: PR(1) }, { same: !moved }); b.outside({ pr: '' }, { same: !moved }); }
+      unreadable(() => {
+        assert.equal(at(b), moved ? undefined : A, `${what}: read without a PR`);
+        if (moved) assert.ok(b.read().blockers.length === (by === 'checks' ? 1 : 0), `${what}: failed checks go on blocking`);
+        b.link(PR(2)); assert.equal(at(b), moved ? B : A, `${what}: linked`);
+      });
+      if (by === 'checks') assert.equal(readCardFacts(b.root, ID).evidence?.made_for, null, `${what}: whose the checks are is not told`);
+      // readable again, the history tells which PR had it first
+      const mine = hidden === 'no';
+      assert.equal(cold(b), mine ? A : B, `${what}: readable again`);
+      b.outside({ pr: PR(1), ...files('') }); assert.equal(cold(b), mine ? undefined : A, `${what}: PR 1`);
+    } finally { b.cleanup(); }
+  }
+  // squashed before it could be read again: new work linked at once stays with its PR
+  for (const by of ['list', 'checks'] as const) {
+    const b = board({}, 0);
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C);
+      unreadable(() => { if (by === 'list') list(b, A); else b.evidence(A); note(b); b.link(PR(2)); note(b); });
+      squash(b.root); assert.equal(cold(b), A, `${by}: squashed`);
+    } finally { b.cleanup(); }
+  }
+});
+
 test('a PR change written while git could not tell is completed once it can', () => {
   const b = board({}, 0);
   try {

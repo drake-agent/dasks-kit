@@ -324,7 +324,8 @@ test('at the first link, waiting work is of that PR only when the stored version
         const next = { ...cur, version: '2', pr: PR(2) }, [log] = prLogFile(b.root, cur, { next });
         fs.renameSync(away, repo);
         commitFiles(b.root, [{ rel: cur.file, content: serializeTask(next) }, log], 'linked while git could not tell');
-        assert.deepEqual([origins(b).reviews, origins(b).head, b.read().blockers], [[null], undefined, BOTH], what);
+        // until it can, the commit goes by the log, which saw it wait at this very version; the history then gives it to PR 1
+        assert.deepEqual([origins(b).reviews, origins(b).head, b.read().blockers], [[null], A, BOTH], what);
         assert.deepEqual(cold(b), { evidence: PR(1), reviews: [PR(1)] }, `${what}: readable again`);
         continue;
       }
