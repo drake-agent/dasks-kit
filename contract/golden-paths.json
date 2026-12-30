@@ -67,8 +67,8 @@
   ],
   "ownerHashes": {
     "src/lib/auth.ts": "4b6896b423e402b555fa2ea22138a6ad94f8ac7493872dabc6b041a71310906c",
-    "src/lib/board-files.ts": "bfc4f2df9e8d4beca6d8c43bedc4eed462779680a944ce0fb87829564d5266b2",
-    "src/lib/board-sqlite.ts": "d48586ac5f7e6d3bdb8fc93f2a10e58954a18f12220788054540aea056ce87f8",
+    "src/lib/board-files.ts": "c128995683fc78f76ebf0ecd7d3698e9bc51d0a777d3f346e11598dec9255a93",
+    "src/lib/board-sqlite.ts": "230c0ec50404626a50704223ae73642603cce554d99d705cdc684ef8905023a3",
     "src/lib/claim-guard.ts": "554d2c2d594dfe3fc5eb28c209129b63bd2c68a630f08b101ba2f449c34f7f2f",
     "src/lib/decisions.ts": "5d9e4c91b7f57810abc91cda22add159968f72d01fee2fceaf3d6c756a5c1efb",
     "src/lib/lease.ts": "3edd36c9b09198ac546beff5e46916cae96bba193fe9cc935b7a0f60358741c1",
