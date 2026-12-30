@@ -1,7 +1,7 @@
 // What a stopped build leaves for the next attempt. saveWork runs before the card goes back: it turns uncommitted changes
 // into a WIP commit, scans, pushes the card branch and answers with the sentence the card's note carries. pickStart runs
-// before the next build, on any Mac: it finds the saved branch and says where the worktree starts. Neither ever throws
-// (a failed save must not hold up the hand-back), every git step has a deadline, and nothing here blocks the runner.
+// before the next build, on any Mac: it finds the saved branch and says where the worktree starts. A failed save never
+// holds up hand-back. A failed backup stops the next build before it can reset the branch. Every git step has a deadline.
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -294,38 +294,74 @@ async function mustStay(dir: string, side = gitSide(dir), searched?: ProcResult)
  *  ignored one), '' = none: its text is on disk and nowhere else. Both are given: what either says of the other can be lost. */
 const announcedIn = async (ask: Ask, at: string, top: string) =>
   names(await ask(['--git-dir', at, '--work-tree', top, 'diff-files', '--name-only', '--ita-invisible-in-index', '--ignore-submodules=all', '--diff-filter=A', '-z'], top))[0] ?? '';
-/** The same for a spec view and each submodule checkout in it, down to the last one: found by its `.git` file (`ties`: what
- *  `search` found), or by the folder its repo names when that file is gone. */
-async function announcedInView(ask: Ask, dir: string, side: string, ties: string): Promise<string> {
-  const checkouts: [string, string][] = side ? [[side, dir]] : [];
-  for (const file of names(ties)) if (path.basename(file) === '.git' && isFile(file)) checkouts.push([repoNamedIn(file), path.dirname(file)]);
-  for (const at of side ? moduleRepos(side) : []) {
+/** Does the project itself have every file in `top` as it is? Then files of its own replaced the submodule there. */
+async function isTracked(ask: Ask, top: string): Promise<boolean> {
+  const here = path.dirname(top), name = path.basename(top), of = async (...how: string[]) => ask(['--literal-pathspecs', ...how, '-z', '--', name], here);
+  return names(await of('ls-files')).some((f) => f.startsWith(`${name}/`)) && !await of('status', '--porcelain=v1', '--untracked-files=all', '--ignored');
+}
+/** The submodule checkouts under `dir`: the git folder of each, and its files. Found by the `.git` file next to the files (`ties`: what
+ *  `search` found), or by the repos in `side`, which name their folder. So one is found with either lost, and whatever the project has
+ *  of it now: a branch without the submodule, or a `git rm --cached`, leaves the files there. `lost`: why files here may be those of a
+ *  submodule repo that has its files nowhere it says, '' = none are: ones with a broken `.git` file, or, when the repo does not even
+ *  say where, ignored ones. */
+async function checkoutsIn(ask: Ask, dir: string, side: string, ties: string): Promise<{ checkouts: [at: string, top: string][]; lost: string }> {
+  const real = fs.realpathSync(dir), found = new Map<string, string>(), repos = side ? [...moduleRepos(side)] : [];
+  const add = async (at: string, top: string) => {
+    if (!fs.statSync(top, { throwIfNoEntry: false })?.isDirectory()) return;
+    const folder = fs.realpathSync(top);
+    if (folder.startsWith(real + path.sep) && !found.has(folder) && (isFile(path.join(folder, '.git')) || !await isTracked(ask, folder))) found.set(folder, at);
+  };
+  const stray: string[] = []; // with files, and a .git file that leads nowhere: moved, or its repo is gone
+  for (const file of names(ties)) {
+    const top = path.dirname(file), at = path.basename(file) === '.git' && top !== dir && isFile(file) ? repoNamedIn(file) : '';
+    if (at && isThere(at)) await add(repos.find((r) => fs.realpathSync(r) === fs.realpathSync(at)) ?? at, top);
+    else if (at && fs.readdirSync(top).length > 1) stray.push(path.relative(dir, top));
+  }
+  let lost = '';
+  for (const at of repos) {
     const tree = await git(side, ['config', '--file', path.join(at, 'config'), 'core.worktree']);
-    if (tree.code !== 0 && tree.code !== 1) throw new Error(why(tree, 120)); // 1: not set
-    if (tree.out.trim()) checkouts.push([at, path.resolve(at, tree.out.trim())]);
+    if (tree.code !== 0 && tree.code !== 1) throw new Error(why(tree, 120)); // 1: not set, as git submodule deinit leaves it
+    const place = tree.out.trim();
+    if (place) await add(at, path.resolve(at, place));
+    if ([...found].some(([top, a]) => a === at && fs.readdirSync(top).length) || !(await ask(['--git-dir', at, '--work-tree', at, 'ls-files', '-z']))) continue;
+    if (stray.length) lost ||= `the files in ${stray[0]} cannot be compared with a commit: its .git file leads nowhere, and the submodule repo at ${at} has lost its folder; lead the one to the other, or delete the files once nobody needs them, first`;
+    if (!place) for (const top of [real, ...found.keys()]) {
+      const ignored = names(await ask(['status', '--porcelain=v1', '-z', '--ignored'], top)).find((l) => l.startsWith('!! ') && l.includes('/'));
+      if (ignored) lost ||= `nothing says where the files of the submodule repo at ${at} are, and they can be among the ignored ones (${path.relative(real, path.join(top, ignored.slice(3)))}); set its core.worktree, or delete that repo once nobody needs it, first`;
+    }
+  }
+  return { checkouts: [...found].map(([top, at]) => [at, top]), lost };
+}
+/** What the submodule checkouts under `dir` have that no commit has, '' = nothing: the one question for a card's worktree and a spec
+ *  view (`view`: a file that is not there any more holds nothing). One with files that cannot be compared, as its `.git` file, its
+ *  place or its HEAD is lost, counts too. */
+async function workInCheckouts(ask: Asker, dir: string, side: string, ties: string, view: boolean): Promise<string> {
+  const real = fs.realpathSync(dir), { checkouts, lost } = await checkoutsIn(ask, dir, side, ties);
+  for (const [at, top] of view ? [[side, real], ...checkouts] : checkouts) { // first, as this can name the file though the .git file is lost
+    const file = await announcedIn(ask, at, top);
+    if (file) return `${path.relative(real, path.join(top, file))} was added with git add -N, and its text is in no commit`;
   }
   for (const [at, top] of checkouts) {
-    if (!at || !isThere(at) || !isThere(top)) continue;
-    const file = await announcedIn(ask, at, top);
-    if (file) return `${path.relative(dir, path.join(top, file))} was added with git add -N, and its text is in no commit`;
+    if (!fs.readdirSync(top).length) continue; // as git leaves one that is not set up
+    const rel = path.relative(real, top), file = path.join(top, '.git'), named = isFile(file) ? repoNamedIn(file) : '';
+    if (!named || !isThere(named) || fs.realpathSync(named) !== fs.realpathSync(at)) return `the files in ${rel} cannot be compared with a commit: they were a submodule, and its .git file does not lead to ${at}`;
+    if (!await hasCommit(at)) return `the files in ${rel} cannot be compared with a commit: the submodule repo at ${at} has none checked out`;
+    if (fs.realpathSync((await ask(['rev-parse', '--show-toplevel'], top)).trim()) !== top) return `the files in ${rel} cannot be compared with a commit: the submodule repo at ${at} names another folder`;
+    const work = await missingFrom(ask, top, 'HEAD', rel, !view);
+    if (work) return `${work} is in no commit`;
   }
-  return '';
+  return lost;
 }
 /** Why a spec view must stay, '' = it need not: another checkout or repo is tied to it, or it has what no commit has. `side`: its
  *  git folder ('' = none), `common`: that of its repo ('' = unknown). Its files are a read-only copy of a commit until somebody works
  *  in it. Ignored ones are build output only where the folder is the view itself: its `.git` file names `side`. */
 export async function viewHolds(dir: string, side: string, common: string): Promise<string> {
-  const there = isThere(dir);
-  if (there) {
-    const searched = await search(dir), tied = await tiedBy(dir, side, searched);
-    if (tied) return tied;
-    if (side) {
-      const added = await announcedInView(asker(dir, side), dir, side, searched.out);
-      if (added) return added;
-    }
-  }
+  const there = isThere(dir), searched = there ? await search(dir) : undefined, tied = searched ? await tiedBy(dir, side, searched) : '';
+  if (tied) return tied;
   const from = side && checkoutFrom(side), unsaved = from ? madeFromIt(from) : side && await unsavedInSide(side, '', dir);
-  if (unsaved || !there) return unsaved;
+  if (unsaved || !searched) return unsaved;
+  const inside = side && await workInCheckouts(asker(dir, side), dir, side, searched.out, true);
+  if (inside) return inside;
   const own = !!side && sideNamedBy(dir) === fs.realpathSync(side);
   const file = own ? await missingFrom(asker(dir, side), dir, 'HEAD', '', false) : await notInRepo(dir, common);
   return file && `${file} is in no commit${own ? '' : ', and its .git does not say whose folder this is now'}`;
@@ -369,17 +405,9 @@ async function unsavedIn(dir: string, card: string, searched?: ProcResult): Prom
   let saved = !first;
   if (!saved) for (const sha of await keptTips(ask, card)) if (!await missingFrom(ask, dir, sha)) { saved = true; break; }
   if (!saved) return `${first} is in no commit`;
-  // And every checkout in here, by its .git and not by an index: a submodule that was taken out of the project is still there.
   const found = searched ?? await search(dir);
   if (found.code !== 0 || found.truncated) return 'part of it cannot be read';
-  for (const file of names(found.out).filter((f) => path.basename(f) === '.git' && path.dirname(f) !== dir)) {
-    const top = path.dirname(file), rel = path.relative(dir, top), repo = isFile(file) ? repoNamedIn(file) : '';
-    if (!repo || !isThere(repo) || !await hasCommit(repo)) continue;
-    if (fs.realpathSync((await ask(['rev-parse', '--show-toplevel'], top)).trim()) !== fs.realpathSync(top)) return `the checkout at ${rel} cannot be read`;
-    const work = await missingFrom(ask, top, 'HEAD', rel);
-    if (work) return `${work} is in no commit`;
-  }
-  return '';
+  return side && workInCheckouts(ask, dir, side, found.out, false);
 }
 
 /** The same for a worktree whose folder is gone: what only its git side has (staged files, its submodules' commits and
@@ -805,9 +833,12 @@ export async function pickStart(repo: string, branch: string, base: string, card
   const localOk = !!local && await usable(repo, local, base);
   if (remoteOk && localOk && await contains(repo, local, remote) && local !== remote) return { from: 'local', sha: local };
   const setAside = async (): Promise<string | undefined> => {
-    if (!local || !await countAfter(repo, base, local)) return undefined;
+    if (!local || await contains(repo, base, local)) return undefined;
     const ref = keptRef(card, local);
-    return (await git(repo, ['update-ref', ref, local])).code === 0 ? ref : undefined;
+    // The caller resets the branch with -B. Require a durable ref first, without overwriting a different backup.
+    const kept = await git(repo, ['update-ref', ref, local, '']);
+    if (kept.code !== 0 && await tipOf(repo, ref) !== local) throw new Error(`cannot keep local tip of ${branch}: ${why(kept, 120)}`);
+    return ref;
   };
   if (remoteOk) return { from: 'origin', sha: remote, ...(local && !await contains(repo, remote, local) ? { aside: await setAside() } : {}) };
   if (localOk) return { from: 'local', sha: local };

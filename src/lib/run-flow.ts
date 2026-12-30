@@ -148,10 +148,11 @@ function commitsAfter(repo: string, from: string, branch: string): number {
   try { return Number(git(repo, 'rev-list', '--count', `${from}..refs/heads/${branch}`)); } catch { return 0; }
 }
 
-function history(env: FlowEnv, card: string, r: RunRecord, outcome: HistoryRow['outcome'], detail: string, pr?: string) {
+/** Limit the summary on its own. The next person needs the complete recovery path, even on a deeply nested checkout. */
+function history(env: FlowEnv, card: string, r: RunRecord, outcome: HistoryRow['outcome'], detail: string, pr = '', kept = '') {
   env.update((s) => {
     delete s.running[card];
-    s.history.push({ card, tool: r.tool, started: r.since, ended: new Date().toISOString(), outcome, detail: oneLine(detail, 1000), log: r.log, ...(pr ? { pr } : {}) });
+    s.history.push({ card, tool: r.tool, started: r.since, ended: new Date().toISOString(), outcome, detail: `${oneLine(detail, 300)}${kept && ` ${kept}`}`, log: r.log, ...(pr ? { pr } : {}) });
     s.history = s.history.slice(-50);
   });
 }
@@ -194,7 +195,7 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
     const elapsedMs = Math.max(0, Date.now() - (Date.parse(r.since) || Date.now()));
     await env.onFailure?.(card, reason, elapsedMs).catch((e: unknown) => env.log(`${card}: breaker update skipped (${oneLine(messageOf(e), 160)})`));
   }
-  history(env, card, r, outcome, `${oneLine(reason, 150)}${kept ? ` ${kept}` : where}`);
+  history(env, card, r, outcome, oneLine(reason, 150), '', kept || r.saved);
   return true;
 }
 
@@ -261,7 +262,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
       const inReview = now.status === 'review' && now.run_id === r.run_id;
       const stays = inReview ? await dropWorktree(env, card, r) : '';
       env.log(`${card}: draft PR ${pr}; the card was changed since (${now.status}${now.pr ? `, ${oneLine(String(now.pr), 200)}` : ''}) and stays as it is`);
-      history(env, card, r, inReview ? 'review' : 'error', `the card was changed since the hand-back began; ${summary}${stays && ` ${stays}`}`, pr);
+      history(env, card, r, inReview ? 'review' : 'error', `the card was changed since the hand-back began; ${summary}`, pr, stays);
       return true;
     }
     seen(read);
@@ -316,7 +317,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
   const stays = await dropWorktree(env, card, r);
   env.log(`${card}: draft PR ${pr}; card moved to review`);
   await env.onSuccess?.(card).catch(() => {});
-  history(env, card, r, 'review', `${summary}${stays && ` ${stays}`}`, pr);
+  history(env, card, r, 'review', summary, pr, stays);
   return true;
 }
 
@@ -729,8 +730,8 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
   let view;
   try {
     if (!src) throw new Error(`project ${p.goal} has no repo`);
-    view = openRepoView(src, env.viewsDir, env.cacheDir, card, env.which('gh'));
-    save({ repo: view.repo, dir: view.dir, base: view.base, start_sha: view.sha });
+    view = openRepoView(src, env.viewsDir, env.cacheDir, card, env.which('gh'), '', save); // where it is, also when a hook fails or this runner dies meanwhile
+    save({ base: view.base, start_sha: view.sha });
     fs.appendFileSync(logFile, `# ${card} spec run: read-only view of ${view.label} at ${view.base} (${view.sha}) in ${view.dir}${view.note ? `; ${view.note}` : ''}\n`);
   } catch (e) {
     fs.appendFileSync(logFile, `view: ${messageOf(e)}\n`);
@@ -773,5 +774,5 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
   if (!await releaseRun(env, card, r, `claim: #${job} closed (runner spec). ${out.note} Log: ${logFile}`, false)) return;
   const kept = await dropWorktree(env, card, r);
   env.log(`${card}: ${out.note}`);
-  history(env, card, r, out.state === 'ready' ? 'spec-ready' : 'spec-draft', `${oneLine(out.note)}${kept && ` ${kept}`}`);
+  history(env, card, r, out.state === 'ready' ? 'spec-ready' : 'spec-draft', out.note, '', kept);
 }

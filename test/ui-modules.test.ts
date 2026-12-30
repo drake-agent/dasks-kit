@@ -171,6 +171,13 @@ test('a write is done only when the board says so; any other answer throws the s
   assert.deepEqual(await send(), { id: 'beta.t-a', version: '2' });
 });
 
+test('the rules for an answer to a write are pure, in one module that the board page and /asks share', () => {
+  assert.deepEqual(importsOf('write-replies.js'), []);
+  assert.doesNotMatch(read('write-replies.js'), /\b(?:document|window|fetch|localStorage|FormData)\b|\blet\b(?! at\b)|\bawait\b/);
+  for (const page of ['index.html', 'asks.html']) assert.ok(moduleScripts(page).flatMap(moduleGraph).includes('write-replies.js'), page);
+  for (const f of SCRIPTS.filter((x) => x !== 'write-replies.js')) assert.doesNotMatch(read(f), /(?:function|const) shows(?:[A-Z]\w*)?\b/, f);
+});
+
 test('every write of the board page goes through write(), which checks the answer', () => {
   assert.doesNotMatch(appSource, /\bapi\((?:`[^`]*`|'[^']*'),/);
   assert.ok((appSource.match(/\bawait write\(/g) ?? []).length >= 15);

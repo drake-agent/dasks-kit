@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { appendDecision, GENESIS, verifyLedger } from '../src/lib/decisions.ts';
+import { appendDecision, GENESIS, readLedger, verifyLedger } from '../src/lib/decisions.ts';
 import { readHead } from '../src/lib/ledger-head.ts';
 
 const VERIFY = path.resolve(import.meta.dirname, '../bin/verify-decisions.ts');
@@ -18,6 +18,22 @@ function verifyCli(ledger: string, keyFile: string, extra: string[] = ['--head',
   try { return { code: 0, out: execFileSync(process.execPath, [VERIFY, '--key', keyFile, ...extra, ledger], { encoding: 'utf8', stdio: 'pipe' }) }; }
   catch (e: any) { return { code: e.status as number, out: String(e.stdout) + String(e.stderr) }; }
 }
+
+// Real case: the card filter dereferenced a null row, while an unfiltered read served it as a decision.
+test('decision reads reject damaged rows without serving a partial history or echoing its contents', () => {
+  const d = tmp(), file = path.join(d, 'ledger.jsonl');
+  try {
+    const first = appendDecision(file, KEY, input('shared.t-a'));
+    const second = appendDecision(file, KEY, input('shared.t-b'));
+    assert.deepEqual(readLedger(file), [first, second]);
+    for (const bad of ['null', '{', JSON.stringify({ ...second, card: null }), JSON.stringify({ ...second, revision: '2' })]) {
+      const text = JSON.stringify(first) + '\n' + bad + '\n';
+      fs.writeFileSync(file, text);
+      assert.throws(() => readLedger(file), { status: 503, message: 'decision ledger row 2 is damaged' });
+      assert.equal(fs.readFileSync(file, 'utf8'), text);
+    }
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
 
 test('append: chain starts at genesis, each prev = sha256 of the previous line, HMAC over the rest', () => {
   const d = tmp(); const f = path.join(d, 'decisions/ledger.jsonl');

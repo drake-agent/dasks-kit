@@ -4,9 +4,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { showsEdit, showsUnblocked } from '../public/write-replies.js';
 import { readActivity } from '../src/lib/collab.ts';
 import { LIVE_CHECK_LANE } from '../src/lib/done-line.ts';
-import { type Task } from '../src/lib/schema.ts';
+import { resetAttempts } from '../src/lib/outcome.ts';
+import { SPEC_STATES, type Task } from '../src/lib/schema.ts';
+import { blockSpec, unblockSpec } from '../src/lib/spec-state.ts';
 import { writeSpec } from '../src/lib/specs.ts';
 import { HttpError, readTask, type TaskPatch, updateTask, type UpdateOpts } from '../src/lib/write.ts';
 import { task, tempRepo } from './helpers.ts';
@@ -193,5 +196,65 @@ test('a full card moves its older notes to the archive in the same commit, and k
     assert.match(t.body, /## Failure\n```\nline one\nline two\n```/);
     const archived = b.lastCommit().files.filter((f) => !/tasks\/beta\/t-smpl\.md$|activity\/beta\/t-smpl\.jsonl$/.test(f));
     assert.ok(archived.some((f) => fs.readFileSync(path.join(b.root, f), 'utf8').includes('n'.repeat(180))), archived.join());
+  } finally { b.cleanup(); }
+});
+
+// publicTask exposes the file's revision as a number on both the GET and POST routes.
+const wireCard = (card: Task) => ({ ...card, version: Number(card.version || 0) });
+
+// Real case: an old copy of the card answered a save, and the page took it for the save. What the page takes as its own change
+// (public/write-replies.js) is held here to what a write really returns.
+test('the page knows its edit by the card a write returns: the text as typed, or nothing to change; an old copy never', () => {
+  const b = board({ id: ID });
+  try {
+    const typed = ['  spaced  ', 'two  spaces', 'a: b # c', 'null', '12', 'e\u0301', 'a\r\nb', 'a\n\nb\n', '\n lead', 'trail  \nnext', ''];
+    const edits = [...typed.map((needs_user) => ({ needs_user })), { title: ' My  title ', owner: ' mina ' }, { lane: 'codex', priority: 'p0' }, { status: 'doing' }, { status: 'done', owner: 'alex' }, { status: 'cancelled' }];
+    for (const sent of edits) {
+      const old = readTask(b.root, ID), now = b.update(sent, { expectedVersion: Number(old.version || 0), reopen: true }, 'user');
+      const what = JSON.stringify(sent), shows = (card: object) => showsEdit(card, ID, old.version, { ...sent, expected_version: 1, reopen: true });
+      assert.equal(shows(wireCard(now)), true, what);
+      for (const [name, card] of Object.entries({ 'the old card': old, 'only the id': { id: ID }, 'a newer card without the edit': { ...old, version: 99 }, 'no version': { ...now, version: undefined }, 'an older version': { ...now, version: Number(old.version || 0) - 1 }, 'another card': { ...now, id: 'beta.t-other' } }))
+        assert.equal(shows(card), false, `${what}: ${name}`);
+      for (const k of Object.keys(sent)) for (const none of [undefined, null]) assert.equal(shows({ ...wireCard(now), [k]: none }), false, `${what}: ${k} is ${none}`);
+    }
+    const now = readTask(b.root, ID), sent = { title: now.title }, same = b.update(sent, {}, 'user');
+    assert.equal(same.version, now.version);
+    assert.equal(showsEdit(wireCard(same), ID, Number(now.version), sent), true, 'nothing to change');
+    for (const version of [null, true, '1', [1], 1.5, Number.MAX_SAFE_INTEGER + 1])
+      assert.equal(showsEdit({ ...same, version }, ID, 0, sent), false, 'a malformed version cannot confirm an edit');
+    assert.equal(showsEdit(wireCard(same), ID, Number(now.version), { ...sent, note: 'and a note' }), false, 'a note always makes a version');
+  } finally { b.cleanup(); }
+});
+
+test('the page knows a close the board stores otherwise: to be checked where it runs, or out of the retry lane', () => {
+  const live = board({ id: ID, status: 'review', pr: PR }), capped = board({ id: ID, lane: 'failed-terminal' });
+  try {
+    writeSpec(live.root, ID, { text: LIVE_SPEC, expected: 0, note: '' }, 'helper');
+    const before = readTask(live.root, ID), sent = { status: 'done', lane: 'codex', note: 'ok' }, waits = live.update({ status: 'done', lane: 'codex' }, { appendNote: 'ok' }, 'user');
+    assert.deepEqual([waits.status, waits.lane], ['review', LIVE_CHECK_LANE]);
+    assert.equal(showsEdit(wireCard(waits), ID, before.version, sent), true);
+    assert.equal(showsEdit({ ...before, version: 99 }, ID, before.version, sent), false, 'review alone is no close');
+    assert.equal(showsEdit(wireCard(waits), ID, before.version, { status: 'cancelled' }), false);
+
+    const old = readTask(capped.root, ID), closed = capped.update({ status: 'cancelled', lane: 'codex' }, {}, 'user');
+    assert.deepEqual([closed.status, closed.lane], ['cancelled', 'none']);
+    assert.equal(showsEdit(wireCard(closed), ID, old.version, { status: 'cancelled', lane: 'codex' }), true);
+    assert.equal(showsEdit({ ...old, version: 99, lane: 'none' }, ID, old.version, { status: 'cancelled', lane: 'codex' }), false);
+  } finally { live.cleanup(); capped.cleanup(); }
+});
+
+test('the page knows a reset of the attempts and a lifted Spec block by the newer card', () => {
+  const b = board({ id: ID, lane: 'failed-terminal', attempt: '3' });
+  try {
+    const capped = readTask(b.root, ID), reset = resetAttempts(b.root, ID, 'again', 'user');
+    const sent = { status: 'todo', note: 'again' };
+    assert.deepEqual([showsEdit(wireCard(reset), ID, capped.version, sent), showsEdit(wireCard(capped), ID, capped.version, sent)], [true, false]);
+    writeSpec(b.root, ID, { text: LIVE_SPEC, expected: 0, note: '' }, 'helper');
+    const blocked = blockSpec(b.root, ID, { expected_version: Number(readTask(b.root, ID).version), expected_spec_version: 1, block_note: 'Wrong page: it is the other one.' }, 'user');
+    const lifted = unblockSpec(b.root, ID, { expected_version: Number(blocked.version), expected_spec_version: 1 }, 'user');
+    const shows = (card: Partial<ReturnType<typeof wireCard>>) => showsUnblocked(card, ID, blocked.version);
+    assert.deepEqual([blocked.spec_state, shows(wireCard(lifted)), shows(wireCard(blocked)), shows({ id: ID })], ['blocked', true, false, false]);
+    for (const state of SPEC_STATES) assert.equal(shows({ ...wireCard(lifted), spec_state: state }), state !== 'blocked', state);
+    for (const state of [undefined, null, '', 'lifted', true, ['ready']]) assert.equal(shows({ ...wireCard(lifted), spec_state: state } as object), false, `${JSON.stringify(state)} says nothing`);
   } finally { b.cleanup(); }
 });

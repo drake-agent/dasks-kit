@@ -10,8 +10,8 @@ import { buildStage, handsOffNote, handsOffOn, personOnly } from './hands-off.ts
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
 import {
-  type OutcomeKind, type OutcomeInput, type OutcomeRecord, type Route, parseOutcome, ledgerRel, allOutcomes, taskOutcomes,
-  withHandoff, failedRuns, causedRuns, infraRuns, assertRetryAllowed,
+  type OutcomeKind, type OutcomeInput, type OutcomeRecord, type Route, parseOutcome, outcomeRel, runIdOf, allOutcomes, taskOutcomes,
+  withHandoff, countRuns, assertRetryAllowed,
 } from './outcome-history.ts';
 export {
   type OutcomeKind, OUTCOME_CAUSES, type OutcomeCause, type OutcomeInput, type OutcomeRecord, looksLikeToken, parseLines,
@@ -49,7 +49,7 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
   const input = parseOutcome(body);
   return withRepoLock(root, () => {
     const cur = readTask(root, id);
-    const outcomes = taskOutcomes(root, id);
+    const all = allOutcomes(root), outcomes = all.filter((o) => o.id === id);
     const epoch = Number(cur.reset_epoch || 0);
     // A done or cancelled card is closed: outcome-or-fail (every launcher job end calls it) never writes there, stale ids
     // included, and answers with the stored response for its key or the card as it is.
@@ -75,11 +75,11 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
     const implicit = cur.started_at ? `${id}:${cur.started_at}`
       : lastImplicit && payload(lastImplicit, lastImplicit.job) === payload(input, lastImplicit.job) ? lastImplicit.job : `${id}:version-${cur.version || 0}`;
     const job = input.job ?? (cur.run_id ? `${id}:${cur.run_id}` : implicit);
-    const runId = cur.run_id ?? `implicit:${job}`;
+    const runId = runIdOf({ job, run_id: cur.run_id });
     const attempt = cur.run_id ? Number(cur.attempt) : outcomes.find((o) => o.job === job)?.attempt ?? outcomes.length + 1;
-    const rel = ledgerRel(cur.run_id ? JSON.stringify([id, runId, attempt]) : job);
+    const rel = outcomeRel({ id, job, run_id: runId, attempt });
     let previous = outcomes.find((o) => cur.run_id ? o.run_id === runId && o.attempt === attempt : o.job === job);
-    const global = allOutcomes(root).find((o) => o.job === job);
+    const global = all.find((o) => o.job === job);
     if (global && global.id !== id) throw new HttpError(409, 'job belongs to another card', { rule: 'outcome-job' });
     // outcome-or-fail only asks whether this never-started card already has an outcome, so later edits do not matter here.
     if (missingOnly && !previous && !cur.run_id) previous = outcomes.find((o) => o.job === implicit) ?? anyImplicit;
@@ -123,9 +123,10 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
     const cfg = loadConfig(root);
     const caused = state === 'failed' && !!cause;
     const infra = caused && cause === 'infra';
-    const failures = failedRuns(root, cur) + (state === 'failed' && !caused ? 1 : 0);
-    const causedCount = causedRuns(root, cur) + (caused && !infra ? 1 : 0);
-    const infraCount = infraRuns(root, cur) + (infra ? 1 : 0);
+    const runs = countRuns(outcomes, cur); // the rows read above: nothing is stored in between, under this lock
+    const failures = runs.failed + (state === 'failed' && !caused ? 1 : 0);
+    const causedCount = runs.caused + (caused && !infra ? 1 : 0);
+    const infraCount = runs.infra + (infra ? 1 : 0);
     // The runner's job_end write already moved the card for this run: record the outcome but keep the status. The caps
     // are not applied as a move here either (done -> blocked-on-user is not a legal move); the failed run still counts,
     // so the next claim is refused at the cap (assertRetryAllowed).

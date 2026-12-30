@@ -152,7 +152,7 @@ test.describe('quick picks', () => {
     await page.route('**/api/asks', (r) => r.fulfill({ json: { items: [item] } }));
     await page.route('**/api/asks/beta.t-ship/answer', async (r) => {
       s.sent.push(r.request().postDataJSON());
-      if (s.sent.length > 1) return r.fulfill({ json: { effect: 'respec', task: { id: item.card } } });
+      if (s.sent.length > 1) return r.fulfill({ json: { effect: 'respec', auto_ok: false, ask: { id: 'k1', answer: { choice: 'B', effect: 'respec', comment: r.request().postDataJSON().comment ?? '' } }, task: { id: item.card, version: 2 } } });
       await until; return r.fulfill({ status, json: REFUSED[status] });
     });
     const known = page.waitForResponse((r) => r.url().endsWith('/api/session'));

@@ -11,13 +11,12 @@ import { readReviewRuns } from '../lib/review-runs.ts';
 import { goalOf, isClosedStatus, isTaskId, type Task } from '../lib/schema.ts';
 import { parseVersionParam, readSpec } from '../lib/specs.ts';
 import { closeIds } from '../lib/task-reads.ts';
-import { HttpError } from '../lib/write.ts';
-import { rawActor, tokenCardScope, tokenProjectScope } from './access.ts';
+import { HttpError } from '../lib/write-commit.ts';
+import { boardCard, cardIdOf, rawActor, tokenCardScope, tokenProjectScope } from './access.ts';
 import { safeDecode, send } from './http.ts';
 import { humanDecisions } from './human-decisions.ts';
 import { cardOf, flagParam, type ReadRequest } from './read-request.ts';
 import { board, lessonsForTask, liveAsk, liveWindows, publicTask, ROOT } from './runtime.ts';
-import { boardCard, cardIdOf } from './write-request.ts';
 
 /** May this token read that card? Asked before the board is: a scoped token must not learn even whether a card outside its
  *  scope exists. */
@@ -32,9 +31,16 @@ function visibleActivity(req: http.IncomingMessage, t: Task): Activity[] {
   const hidden = (a: Activity) => a.action === 'unblocked' && (blind || (String(a.note ?? '').match(/[a-z0-9]+\.t-[a-z0-9-]+/g) ?? []).some((id) => !mayRead(req, id)));
   return readActivity(ROOT, t.id).map((a) => (hidden(a) ? HIDDEN_ROW : a));
 }
-/** The items and alarms a card read carries; none when their store cannot be read (their own routes say so). */
+/** The items a card read carries, when available. */
 const itemsOf = (id: string) => { try { return itemsView(ROOT, id).items; } catch { return []; } };
-const alarmsOf = (id: string) => { try { return cardAlarms(ROOT, id); } catch { return []; } };
+/** Keep the card readable and its alarms array compatible, but distinguish an unavailable store from no alarms. */
+function alarmFields(id: string) {
+  try { return { alarms: cardAlarms(ROOT, id) }; }
+  catch (e) {
+    if (!(e instanceof HttpError && e.status === 503)) throw e;
+    return { alarms: [], alarms_unavailable: true };
+  }
+}
 
 /** What the next one on the card needs (src/lib/card-handoff.ts): the summary against its evidence, and the delta since
  *  the last agent. `t` carries the spec fields as committed. Messages are read here and passed in as information only. */
@@ -75,7 +81,7 @@ export function getCard({ req, res, url }: ReadRequest, m: RegExpExecArray) {
     ...card, ...cardHandoff(req, committed, log, outcomes.at(-1) ?? null),
     activity, activity_total: all.length, activity_omitted: all.length - activity.length,
     outcomes, routes: outcomes.flatMap((o) => (o.route ? [o.route] : [])), handoff, lessons: lessonsForTask(t.goal, handoff),
-    ...(progress ? { items_progress: progress } : {}), alarms: alarmsOf(id),
+    ...(progress ? { items_progress: progress } : {}), ...alarmFields(id),
   });
 }
 

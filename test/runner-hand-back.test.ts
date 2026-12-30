@@ -137,6 +137,25 @@ for (const verb of ['finish', 'release'] as const)
     } finally { close(); await w.stop(); }
   });
 
+test('e2e: the team links another PR before the hand-back is confirmed: the run history still says where files left uncommitted are', async () => {
+  const w = await world({ FAKE_AGENT: 'leftover' }), pr = 'https://github.com/example/proj/pull/8';
+  let on = true;
+  const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429, lost: true } : null));
+  try {
+    const first = await w.runner('--once');
+    assert.ok(w.state().running[w.card]?.handback, first.out);
+    await teamWrites(w, '', { pr, expected_version: (await w.get()).version });
+    on = false;
+    const next = await w.runner('--once'), trees = path.join(w.home, '.dasks/worktrees');
+    assert.deepEqual([(await w.get()).pr, w.state().running], [pr, {}], next.out);
+    const left = fs.readdirSync(trees).filter((n) => n.startsWith(`${w.card}.kept-`)), { detail } = w.state().history.at(-1);
+    assert.equal(left.length, 1, next.out);
+    assert.match(detail, /^the card was changed since the hand-back began; built .* The worktree was not removed: /);
+    assert.ok(detail.length > 300, 'longer than a detail alone may be, and whole');
+    assert.ok(detail.endsWith(` at ${fs.realpathSync(path.join(trees, left[0]))}.`), detail);
+  } finally { close(); await w.stop(); }
+});
+
 for (const edit of [{ pr: 'https://github.com/example/proj/pull/8', summary: 'The team handed over PR 8 instead.' }, { summary: 'The team wrote this summary.' }, { summary: '' }, { pr: '', pr_summary: '' }] as { pr?: string; pr_summary?: string; summary?: string }[])
   test(`e2e: the finish never landed and the team sets ${JSON.stringify(edit)} on the card in work: a retry that reads half the card writes nothing, the next hands back and keeps the edit`, async () => {
     const w = await world();

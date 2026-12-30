@@ -11,7 +11,7 @@ import { resolveRunnerConfig } from '../lib/runner-config.ts';
 import { parseSlackPermalink, slackPermalink } from '../lib/slack.ts';
 import { readSummary } from '../lib/summary.ts';
 import { cardForThread, linkForCard, listChannelSyncs, listUndelivered } from '../lib/sync-store.ts';
-import { corruptJournalHelp, corruptJournals } from '../lib/write.ts';
+import { corruptJournalHelp, corruptJournals } from '../lib/write-commit.ts';
 import { safeDecode, send } from './http.ts';
 import { type ReadRequest } from './read-request.ts';
 import {

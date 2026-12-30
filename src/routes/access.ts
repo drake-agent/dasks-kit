@@ -4,7 +4,8 @@ import path from 'node:path';
 import { cardPr } from '../lib/pr-status.ts';
 import { runOf } from '../lib/run-fence.ts';
 import { capFile } from '../lib/file-cap.ts';
-import { HttpError, readTask, sanitizeActor, type UpdateOpts } from '../lib/write.ts';
+import { readTask, type UpdateOpts } from '../lib/task-fields.ts';
+import { HttpError, sanitizeActor } from '../lib/write-commit.ts';
 import { pickContext } from '../lib/collab.ts';
 import { type Task, ACTOR_RE, isTaskId, cardOwner } from '../lib/schema.ts';
 import { requireHuman, sessionCookie, tailscaleLoginOf } from '../lib/auth.ts';
@@ -24,7 +25,7 @@ import { handsOffOn, handsOffWrite } from '../lib/hands-off.ts';
 import { type Body } from '../lib/bodies.ts';
 import {
   ROOT, cfg, TEAM_MODE, TEAM_PUBLIC_ORIGIN, tailscaleProxyReq, tokenOwnerMember, tokenIdOf, tokenExpiresMs, humanSecrets,
-  sessionsOrNull, LEDGER, checkActiveTeamToken, boardDecision, ledgerHead,
+  sessionsOrNull, LEDGER, checkActiveTeamToken, board, boardDecision, ledgerHead,
 } from './runtime.ts';
 import { safeDecode } from './http.ts';
 import { prStatus } from './services.ts';
@@ -344,6 +345,19 @@ export function resolveToken(req: http.IncomingMessage, p: string, actor: string
 
 export function taskOrThrow(id: string): void {
   if (!isTaskId(id)) throw new HttpError(400, 'bad task id');
+}
+
+/** The card id of a path segment; 400 when it is not one. */
+export function cardIdOf(segment: string): string {
+  const id = safeDecode(segment);
+  taskOrThrow(id);
+  return id;
+}
+/** The board's card of that id; 404 when there is none. */
+export function boardCard(id: string): Task {
+  const card = board.tasks.find((t) => t.id === id);
+  if (!card) throw new HttpError(404, 'not found');
+  return card;
 }
 
 /** src/lib/park.ts: a machine's blocked-on-user write without a real decision goes back to the card's owner. Called under the repo

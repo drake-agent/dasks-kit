@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { clearWorktree, saveWork } from '../src/lib/keep-work.ts';
+import { clearWorktree, keepLocal, saveWork } from '../src/lib/keep-work.ts';
 import { closeRepoView } from '../src/lib/spec-flow.ts';
 
 const CARD = 'web.t-one', BRANCH = `dasks/${CARD}`, KINDS = ['card', 'spec'] as const;
@@ -185,6 +185,81 @@ for (const kind of KINDS) {
           fs.writeFileSync(pointer, contents);
         }
         await goes(w, told);
+      } finally { w.done(); }
+    }
+  });
+
+  // Real case: `git rm --cached sub` and `sub/` in .gitignore, or a hook that sets up the submodules and then switches to a branch
+  // without them: git leaves the files there, and no commit, index or status of the project names them any more.
+  test(`${kind}: work in a submodule the project has no pointer to any more stays, though its .git file or setting is lost; without any it goes`, async () => {
+    const w = world(kind), middle = w.at('middle.git'), made = w.at('middle'); // one for all: only the worktree is made anew
+    const works: Record<string, [file: string, make: (sub: string) => void]> = {
+      announced: ['out/work.ts', (sub) => { fs.mkdirSync(path.join(sub, 'out')); fs.writeFileSync(path.join(sub, 'out/work.ts'), 'mine'); git(sub, 'add', '-f', '-N', 'out/work.ts'); }],
+      edited: ['README.md', (sub) => fs.writeFileSync(path.join(sub, 'README.md'), 'mine')],
+      'edited in its own submodule': ['deep/README.md', (sub) => fs.writeFileSync(path.join(sub, 'deep/README.md'), 'mine')],
+      new: ['work.ts', (sub) => fs.writeFileSync(path.join(sub, 'work.ts'), 'mine')],
+      staged: ['README.md', (sub) => { fs.writeFileSync(path.join(sub, 'README.md'), 'mine'); git(sub, 'add', 'README.md'); }],
+      none: ['README.md', () => {}],
+    };
+    const losses: Record<string, (sub: string, module: string) => void> = {
+      nothing: () => {}, 'its .git file': (sub) => fs.rmSync(path.join(sub, '.git')), 'where its .git file leads': (sub) => fs.writeFileSync(path.join(sub, '.git'), 'gitdir: ../nowhere\n'),
+      'its setting': (_sub, module) => { git(w.tmp, 'config', '--file', path.join(module, 'config'), '--unset', 'core.worktree'); },
+      'both': (sub, module) => { fs.rmSync(path.join(sub, '.git')); git(w.tmp, 'config', '--file', path.join(module, 'config'), '--unset', 'core.worktree'); },
+      'what its HEAD names': (_sub, module) => fs.writeFileSync(path.join(module, 'HEAD'), 'ref: refs/heads/gone\n'),
+    };
+    try {
+      git(w.tmp, 'clone', '-q', '--bare', w.bare, middle); git(w.tmp, 'clone', '-q', middle, made);
+      git(made, 'submodule', '--quiet', 'add', w.bare, 'deep'); git(made, 'commit', '-qm', 'deep'); git(made, 'push', '-q', 'origin', 'main');
+      git(w.repo, 'submodule', '--quiet', 'add', '--name', 'libs/other', middle, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main'); // its name is not its path
+      git(w.repo, 'rm', '-q', '--cached', 'sub'); fs.appendFileSync(path.join(w.repo, '.gitignore'), 'sub/\n'); git(w.repo, 'add', '.gitignore'); git(w.repo, 'commit', '-qm', 'without it'); git(w.repo, 'push', '-q', 'origin', 'HEAD:without');
+      const ends = kind === 'spec' ? { closed: w.clean } : { cleared: w.clean, 'its card lost': async () => { const note = await keepLocal(w.repo, w.dir, 'box'); git(w.repo, 'worktree', 'prune', '--expire', 'now'); return note; } };
+      for (const [work, [rel, make]] of Object.entries(works)) for (const [loss, lose] of Object.entries(losses)) for (const [end, run] of Object.entries(ends)) {
+        if (!['nothing', 'its .git file'].includes(loss) && !['edited', 'none'].includes(work)) continue; // each kind of work, then each loss
+        const told = `${kind}, ${work}, lost: ${loss}, ${end}`, around = path.dirname(w.dir), sub = path.join(w.dir, 'sub');
+        w.add(); git(w.dir, 'submodule', '--quiet', 'update', '--init', '--recursive');
+        if (kind === 'card') { git(w.dir, 'rm', '-q', '--cached', 'sub'); fs.appendFileSync(path.join(w.dir, '.gitignore'), 'sub/\n'); git(w.dir, 'add', '.gitignore'); git(w.dir, 'commit', '-qm', 'without it'); }
+        else git(w.dir, 'checkout', '-q', '--detach', 'origin/without');
+        assert.equal(git(w.dir, 'status', '--porcelain'), '', told);
+        make(sub); lose(sub, path.join(w.side(), 'modules/libs/other'));
+        const text = read(path.join(sub, rel)), note = await run();
+        const left = fs.readdirSync(around).map((n) => path.join(around, n));
+        if (work === 'none' && ['nothing', 'its setting'].includes(loss)) {
+          assert.equal(note, '', told);
+          if (end !== 'its card lost') assert.deepEqual(left, [], told); // that end only looks: the cleanup after it removes
+        } else {
+          assert.deepEqual(left.map((k) => read(path.join(k, 'sub', rel))), [text], `${told}: ${note}`);
+          assert.ok(note.includes(left[0]), `${told}: ${note}`);
+          if (kind === 'spec') assert.ok(/ sub\b/.test(note) || note.includes('modules/libs/other'), `${told}: ${note}`);
+        }
+        for (const k of left) { execFileSync('chmod', ['-R', 'u+w', k]); fs.rmSync(k, { recursive: true }); }
+        fs.rmSync(path.join(w.repo, '.git/worktrees'), { recursive: true, force: true }); if (kind === 'card') git(w.repo, 'branch', '-q', '-D', BRANCH);
+      }
+    } finally { w.done(); }
+  });
+
+  // Real case: `mkdir vendor && mv sub vendor/sub`: its .git file and the setting of its repo are paths, and both lead nowhere then.
+  test(`${kind}: a submodule moved by hand stays with its work; one taken out, or replaced by files of the project, holds nothing`, async () => {
+    const cases: Record<string, [stays: boolean, (w: World, sub: string) => void]> = {
+      'moved into an ignored folder': [true, (w, sub) => { fs.writeFileSync(path.join(sub, 'README.md'), 'mine'); fs.mkdirSync(w.vendor); fs.renameSync(sub, path.join(w.vendor, 'sub')); }],
+      'moved, its setting lost too': [true, (w, sub) => { const config = path.join(w.side(), 'modules/sub/config'); fs.writeFileSync(path.join(sub, 'README.md'), 'mine'); fs.mkdirSync(w.vendor); fs.renameSync(sub, path.join(w.vendor, 'sub')); git(w.tmp, 'config', '--file', config, '--unset', 'core.worktree'); }],
+      'moved, and files of the project in its place': [true, (w, sub) => { fs.writeFileSync(path.join(sub, 'README.md'), 'mine'); fs.mkdirSync(w.vendor); fs.renameSync(sub, path.join(w.vendor, 'sub')); fs.mkdirSync(sub); fs.writeFileSync(path.join(sub, 'own'), 'own'); git(w.dir, 'add', 'sub'); git(w.dir, 'commit', '-qm', 'own'); }],
+      'deleted': [false, (_w, sub) => fs.rmSync(sub, { recursive: true })],
+      'deinitialized': [false, (w, sub) => { git(w.dir, 'checkout', '-q', '--detach', 'origin/main'); git(w.dir, 'submodule', '--quiet', 'deinit', '-f', 'sub'); assert.deepEqual(fs.readdirSync(sub), []); if (kind === 'card') git(w.dir, 'checkout', '-q', BRANCH); }],
+      'replaced by files of the project': [false, (w, sub) => { fs.rmSync(sub, { recursive: true }); fs.mkdirSync(sub); fs.writeFileSync(path.join(sub, 'own'), 'own'); git(w.dir, 'add', 'sub'); git(w.dir, 'commit', '-qm', 'own'); }],
+    };
+    for (const [what, [stays, make]] of Object.entries(cases)) {
+      const w = world(kind), told = `${kind}, ${what}`, sub = path.join(w.dir, 'sub');
+      try {
+        git(w.repo, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+        w.add(); git(w.dir, 'submodule', '--quiet', 'update', '--init');
+        git(w.dir, 'rm', '-q', '--cached', 'sub'); git(w.dir, 'commit', '-qm', 'without it');
+        make(w, sub);
+        if (kind === 'spec') git(w.repo, 'branch', 'hold', git(w.dir, 'rev-parse', 'HEAD')); // the commit itself is not what is at risk here
+        assert.equal(git(w.dir, 'status', '--porcelain'), '', told);
+        const note = await w.clean(), around = path.dirname(w.dir), left = fs.readdirSync(around).map((n) => path.join(around, n));
+        if (!stays) { assert.deepEqual([note, left], ['', []], told); continue; }
+        assert.deepEqual(left.map((k) => read(path.join(k, 'vendor/sub/README.md'))), ['mine'], `${told}: ${note}`);
+        assert.ok(note.includes('the files in vendor/sub cannot be compared') && note.includes(left[0]), `${told}: ${note}`);
       } finally { w.done(); }
     }
   });

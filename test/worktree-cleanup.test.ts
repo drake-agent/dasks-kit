@@ -25,6 +25,7 @@ function world() {
   git(tmp, 'init', '-q', '--bare', '-b', 'main', bare);
   git(tmp, 'clone', '-q', bare, repo);
   git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  git(repo, 'config', 'core.hooksPath', path.join(repo, '.git/hooks')); // not those of whoever runs the tests
   fs.writeFileSync(path.join(repo, 'README.md'), 'one\n');
   git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'init'); git(repo, 'push', '-q', 'origin', 'main');
   fs.mkdirSync(trees);
@@ -94,8 +95,8 @@ test('another worktree of the same repo in the place of a view is not the view: 
     const w = viewed('out/\n'), told = `${by}, ${how}, ${work}`;
     try {
       w.make();
-      if (how === 'removed') git(w.repo, 'worktree', 'remove', '--force', w.view); else fs.rmSync(w.view, { recursive: true });
-      git(w.repo, 'worktree', 'add', '-q', '-f', '--detach', w.view, 'HEAD');
+      if (how === 'removed') git(w.repo, 'worktree', 'remove', '--force', '--force', w.view); else fs.rmSync(w.view, { recursive: true }); // twice, as it is locked
+      git(w.repo, 'worktree', 'add', '-q', '-f', '-f', '--detach', w.view, 'HEAD');
       w.put('out/only', 'mine'); if (work === 'edited') w.put('README.md', 'mine');
       for (const f of ['README.md', 'out/only']) fs.chmodSync(path.join(w.view, f), 0o444);
       const theirs = git(w.view, 'rev-parse', '--absolute-git-dir'), before = w.files();
@@ -129,7 +130,7 @@ test('an ignored file somebody announced in a view, or in a submodule of it, kee
       const note = await close();
       git(w.repo, 'worktree', 'prune', '--expire', 'now');
       assert.ok(fs.existsSync(file), `${told}: ${note}`);
-      assert.match(note, where ? /not removed: sub is in no commit/ : /not removed: out\/new\.ts is in no commit/, told); // git tells of a submodule as a whole
+      assert.ok(note.includes(`was not removed: ${path.join(where, 'out/new.ts')} was added with git add -N, and its text is in no commit.`), `${told}: ${note}`);
       assert.deepEqual([fs.readFileSync(file, 'utf8'), git(at, 'ls-files', 'out')], ['mine', 'out/new.ts'], told);
       git(at, 'reset', '-q'); // only ignored now, as build output is
       assert.equal(await close(), '', told);
@@ -1678,7 +1679,10 @@ test('a view git lost the way to stays, and its note says what a prune would tak
         git(w.repo, 'worktree', 'repair', dir); git(w.repo, 'worktree', 'prune', '--expire', 'now');
         assert.equal(git(dir, 'show', ':README.md'), 'staged', told);
         git(dir, 'reset', '-q', '--hard');
-      } else { git(w.repo, 'worktree', 'prune', '--expire', 'now'); fs.writeFileSync(path.join(dir, 'README.md'), 'one\n'); } // an edit would keep it
+      } else {
+        git(w.repo, 'worktree', 'prune', '--expire', 'now'); assert.ok(fs.existsSync(path.join(side, 'index')), `${told}: locked since it was made`);
+        fs.rmSync(side, { recursive: true }); fs.writeFileSync(path.join(dir, 'README.md'), 'one\n'); // an edit would keep it
+      }
       if (end === 'git side gone' && by === 'the next dask spec') { assert.match(await close(), /nothing in it shows that dask spec made it/, told); assert.ok(fs.existsSync(dir), told); continue; }
       assert.equal(await close(), '', told);
       assert.deepEqual([fs.existsSync(dir), fs.existsSync(side)], [false, false], told);

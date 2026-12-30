@@ -21,13 +21,13 @@ import { stuckReport } from '../lib/stuck.ts';
 import { intakeReport } from '../lib/task-fields.ts';
 import { etagMatches, filterTaskList, pageTasks, parseTaskQuery, projectTask } from '../lib/task-reads.ts';
 import { versionRows, versionTargets } from '../lib/version-mode.ts';
-import { HttpError } from '../lib/write.ts';
+import { HttpError } from '../lib/write-commit.ts';
 import { rawActor, startCursorCaller, tokenActor, tokenProjectScope } from './access.ts';
 import { BOARD_REPLY_MS, cachedReply, SECURITY_HEADERS, send, sendReply } from './http.ts';
 import { flagParam, knownGoals, listParam, type ReadRequest, specFactsOf } from './read-request.ts';
 import {
-  board, BOOT, cfg, headOf, lastDoneCached, publicTask, readKey, replaced, ROOT, servedCache, servedCard, servedCards,
-  specIndex, stallKey, TEAM_MODE, version,
+  board, BOOT, cfg, headOf, lastDoneCached, publicTask, readKey, replaced, ROOT, servedCard, servedCards,
+  specIndex, stallKey, TEAM_MODE, version, warmCards,
 } from './runtime.ts';
 
 /** When the card last moved to done, as an ISO time; null when it never did. */
@@ -92,20 +92,18 @@ export function getTasks({ req, res, url }: ReadRequest) {
     return res.end();
   }
   res.setHeader('ETag', etag);
-  // The shared build of every served card, only while it is current: a page alone never pays for every card.
-  const warm = () => (servedCache?.key === readKey() ? servedCache.cards : null);
   // A whole list (no limit) is built and gzipped once per read key and query, in the reply cache /api/board uses. Only
   // the unfiltered list builds every served card; a filtered one uses that build when it is current, else only its own.
   if (opts.limit === null) {
     const all = !['lane', 'goal', 'milestone', 'kind', 'owner'].some((k) => q.get(k)) && (listParam(q, 'status')?.includes('all') ?? true);
     return sendReply(req, res, () => cachedReply(`tasks?${q.toString()}`, () => `${readKey()}|${q.toString()}`, Infinity, () => {
-      const cards = all ? servedCards() : warm();
+      const cards = all ? servedCards() : warmCards();
       return JSON.stringify(filterTaskList(board.tasks, q).map((t) => projectTask(cards?.get(t) ?? publicTask(t), opts.fields)));
     }));
   }
   const { page, next } = pageTasks(filterTaskList(board.tasks, q), opts.limit, opts.cursor);
   if (next) res.setHeader('X-Next-Cursor', next);
-  const cards = warm();
+  const cards = warmCards(); // the shared build only while it is current: a page alone never pays for every card
   return send(res, 200, page.map((t) => projectTask(cards?.get(t) ?? publicTask(t), opts.fields)));
 }
 

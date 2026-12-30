@@ -4,7 +4,7 @@ import { esc } from './app-html.js';
 import { t } from './app-lang.js';
 import { AUTH, USER, api, write } from './app-session.js';
 import { S } from './app-state.js';
-import { showsProposal } from './app-text.js';
+import { showsProposal, showsSync } from './write-replies.js';
 
 /** Inline Team workspace tool panel (Propose project, Agent tokens, Slack channel sync). */
 function teamToolPanelHtml() {
@@ -113,8 +113,8 @@ export async function sendTeamForm(kind, draft, fd) {
     await loadTeamToolData('tokens');
     return r;
   }
-  const project_id = said(fd, 'project_id');
-  const r = await write('/api/slack/syncs', { project_id, slack_channel: said(fd, 'slack_channel') }, (x) => x.sync?.project_id === project_id);
+  const sent = { project_id: said(fd, 'project_id'), slack_channel: said(fd, 'slack_channel') };
+  const r = await write('/api/slack/syncs', sent, (x) => showsSync(x.sync, sent));
   if (!formOf(draft)) return r;
   settle(draft, fd);
   S.teamSyncCmd = r.accept_command || '';

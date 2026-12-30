@@ -15,13 +15,16 @@ const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
 /** A write whose answer does not say it was made: a login page, a proxy, a cut reply. It may have landed, so nobody reports
  *  it done, drops what was typed or sends it again unasked; the answer itself is never shown. */
 const unconfirmed = () => Object.assign(new Error(t('write.unknown')), { unconfirmed: true });
-/** Change something on the board. `shows` tells from the board's answer that this very change was made. `owner`: whose change
+/** Change something on the board. `shows` tells from the board's answer that this very change was made; where the answer does
+ *  not say, it asks the board (a promise). `owner`: whose change
  *  it is, taken before the first await of a change made in steps. */
 export async function write(path, body, shows, owner = era) {
   const r = await api(path, body, owner);
-  if (!shows(r)) throw unconfirmed();
+  if (!await shows(r)) throw unconfirmed();
   return r;
 }
+/** A name for one request, which its answer repeats. Not randomUUID: a board on plain http has none. */
+export const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 /** One request to the board; with a `body` it is a write, sent through write(). */
 export async function api(path, body, owner = era, retried = false) {
   // A write goes out, the first time and again, only while its person has the page: never under the next login.
@@ -126,7 +129,7 @@ function login() {
       <div class="actions"><button type="button" class="ds-button" data-variant="ghost" data-login="cancel">${esc(t('btn.cancel'))}</button><button type="submit" class="ds-button" data-variant="primary">${esc(t('login.go'))}</button></div></form>`;
     document.body.append(d);
     const form = d.querySelector('form'); const err = d.querySelector('.login-err');
-    const done = (ok) => { d.close(); d.remove(); if (ok) resolve(); else reject(Object.assign(new Error(t('login.cancelled')), { status: 401 })); };
+    const done = (ok) => { d.close(); d.remove(); if (ok) resolve(); else reject(Object.assign(new Error(t('login.cancelled')), { status: 401, cancelled: true })); };
     d.querySelector('[data-login=cancel]').addEventListener('click', () => done(false));
     d.addEventListener('cancel', (e) => { e.preventDefault(); done(false); });
     form.addEventListener('submit', async (e) => {

@@ -5,7 +5,7 @@ import { type Body } from '../lib/bodies.ts';
 import { runOf } from '../lib/run-fence.ts';
 import { addAsk, addMessage, addReviewRun, previewAsk, putSpec, stepSpec, updateLive, writeItem } from './card-record-writes.ts';
 import { claimCard, createCard, finishCard, patchCard, recordCardOutcome, releaseCard, resetCardAttempts } from './card-writes.ts';
-import { send } from './http.ts';
+import { REVIEW_RUNS_PATH, send, SPEC_PATH } from './http.ts';
 import {
   createGoal, createIdea, createLesson, createMilestone, editIdea, editLesson, editNode, ideaToCard, lessonToGuardrail, putView,
 } from './project-writes.ts';
@@ -13,9 +13,6 @@ import { addJobOutcome, beatFleet, checkCaptainLease, postChat, runBackup, write
 import { alarmCtx } from './services.ts';
 import { type WriteHandler } from './write-request.ts';
 
-/** The two routes with a larger body limit: writes.ts reads the body before it dispatches. */
-export const SPEC_PATH = /^\/api\/tasks\/([^/]+)\/spec$/;
-export const REVIEW_RUNS_PATH = /^\/api\/tasks\/([^/]+)\/review-runs$/;
 const VIEW_PATH = /^\/api\/views\/([^/]+?)(\/structure)?$/;
 
 /** The first row whose method and path match answers. */

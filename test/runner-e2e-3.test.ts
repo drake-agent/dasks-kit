@@ -188,6 +188,11 @@ test('e2e: files the build left uncommitted beside its commits are set aside whe
     assert.match(left[0], /\.kept-\d+$/);
     assert.equal(fs.readFileSync(path.join(trees, left[0], 'notes.txt'), 'utf8'), 'later\n');
     assert.match(r.out, /notes\.txt is in no commit/);
+    const { outcome, detail, pr } = w.state().history.at(-1);
+    assert.deepEqual([outcome, pr], ['review', 'https://github.com/example/proj/pull/7']);
+    assert.match(detail, /^built src\/a\/built\.txt and more .* The worktree was not removed: /);
+    assert.ok(detail.length > 300, 'longer than a detail alone may be, and whole');
+    assert.ok(detail.endsWith(` at ${fs.realpathSync(path.join(trees, left[0]))}.`), detail);
   } finally { await w.stop(); }
 });
 

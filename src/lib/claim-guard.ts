@@ -4,7 +4,7 @@
 import path from 'node:path';
 import { expandHome } from './config.ts';
 import { HttpError } from './write.ts';
-import { readSpecUnlocked } from './specs.ts';
+import { currentSpecVersion, specText } from './spec-read.ts';
 import { parseTouches, touchesOverlap, touchesValue } from './touches.ts';
 import { lockTouches } from './touches-actual.ts';
 import type { Project } from './config.ts';
@@ -78,7 +78,8 @@ export function boardCollisions(
 /** The `touches:` paths of a card: its current spec, else its board body. */
 export function touchesOf(root: string, t: Pick<Task, 'id' | 'body'>): string[] {
   let text = t.body || '';
-  try { text = readSpecUnlocked(root, t.id).text; } catch { /* no spec: the body */ }
+  // Only the text: a damaged record beside it must not free the paths the text names.
+  try { const v = currentSpecVersion(root, t.id); if (v) text = specText(root, t.id, v); } catch { /* no readable spec: the body */ }
   return parseTouches(touchesValue(text));
 }
 

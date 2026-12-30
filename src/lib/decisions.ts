@@ -9,7 +9,7 @@ import { sameBytes } from './same-bytes.ts';
 import type { Task } from './schema.ts';
 import { CONTEXT_FIELDS, CONTEXT_LABEL, parseContext } from './collab.ts';
 import { type Head, headProblem, readHead, writeHead } from './ledger-head.ts';
-import { git } from './write.ts';
+import { git, HttpError } from './write.ts';
 import * as boardFiles from './board-files.ts';
 import { codeOf, type Fields, fieldsOf, isFields, parseJson } from './unknown.ts';
 
@@ -84,8 +84,20 @@ function readText(file: string): string {
   try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw e; } // not-board: the gitignored ledger
 }
 
+/** Validate the stored shape before a reader filters by card. Only verifyLedger establishes authenticity. */
+function isDecision(row: unknown): row is Decision {
+  return isFields(row) && row.v === 1 && Number.isSafeInteger(row.seq) && Number.isSafeInteger(row.revision)
+    && [row.at, row.who, row.session, row.card, row.choice, row.comment, row.scope, row.scope_hash, row.prev, row.hmac]
+      .every((value) => typeof value === 'string');
+}
+
 function parseLedgerEntries(text: string): Decision[] {
-  return text.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  return text.split('\n').filter(Boolean).map((line, index) => {
+    let row: unknown;
+    try { row = parseJson(line); } catch { row = null; }
+    if (!isDecision(row)) throw new HttpError(503, `decision ledger row ${index + 1} is damaged`);
+    return row;
+  });
 }
 
 /** All entries as written (not verified: use verifyLedger for that). */
@@ -121,15 +133,15 @@ function appendEntries(file: string, key: Buffer, inputs: DecisionInput[], now: 
     const problem = headProblem(readHead(headFile), key, lines);
     if (problem) throw new Error(`${file}: ${problem}; run bin/verify-decisions.ts before writing more`);
   }
-  const out: Record<string, unknown>[] = [];
+  const out: Decision[] = [];
   let last = lines.length ? lines[lines.length - 1] : '';
   for (const input of inputs) {
-    const e: Record<string, unknown> = {
+    const unsigned = {
       v: 1, seq: lines.length + out.length + 1, at: now.toISOString(), who: input.who, session: input.session, card: input.card,
       revision: input.revision, choice: input.choice, comment: input.comment, scope: input.scope, scope_hash: sha256(input.scope),
       prev: last ? sha256(last) : GENESIS,
-    };
-    e.hmac = sign(key, e);
+    } satisfies Omit<Decision, 'hmac'>;
+    const e = { ...unsigned, hmac: sign(key, unsigned) };
     out.push(e);
     last = JSON.stringify(e);
   }
@@ -144,7 +156,7 @@ function appendEntries(file: string, key: Buffer, inputs: DecisionInput[], now: 
     fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
   if (headFile) writeHead(headFile, key, lines.length + out.length, last);
-  return out as unknown as Decision[];
+  return out;
 }
 
 /** Recompute the chain and every HMAC. Any edit, deletion, reorder, insertion or reformatting fails, naming the line.

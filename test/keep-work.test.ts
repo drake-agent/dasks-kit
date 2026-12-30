@@ -134,6 +134,29 @@ test('pickStart: split from origin, origin wins and the local tip is kept under 
   } finally { w.done(); }
 });
 
+// Real case: an interrupted ref write left a lock while the card's branch advanced independently on two machines.
+test('pickStart: a failed backup stops a reset of the only branch holding local work', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    const mine = w.commit(w.dir, 'mine.txt', 'mine');
+    w.g(w.repo, 'worktree', 'remove', w.dir);
+    w.g(w.other, 'checkout', '-q', '-b', BRANCH);
+    const theirs = w.commit(w.other, 'theirs.txt', 'theirs');
+    w.g(w.other, 'push', '-q', 'origin', BRANCH);
+    const lock = path.join(w.repo, '.git', 'refs', 'dasks', 'kept', CARD, mine.slice(0, 7) + '.lock');
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, '');
+    await assert.rejects(pickStart(w.repo, BRANCH, BASE, CARD), /cannot keep local tip/);
+    assert.equal(w.g(w.repo, 'rev-parse', BRANCH), mine);
+    fs.unlinkSync(lock);
+    const next = await pickStart(w.repo, BRANCH, BASE, CARD);
+    assert.equal(next.sha, theirs);
+    assert.equal(w.g(w.repo, 'rev-parse', next.aside!), mine);
+    assert.deepEqual(await pickStart(w.repo, BRANCH, BASE, CARD), next);
+  } finally { w.done(); }
+});
+
 test('pickStart: a squash-merged branch is not usable, here or on origin', async () => {
   const w = world();
   try {

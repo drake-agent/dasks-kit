@@ -2,10 +2,13 @@ import http from 'node:http';
 import { gzip, gzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { acceptsGzip } from '../lib/task-reads.ts';
-import { HttpError } from '../lib/write.ts';
+import { HttpError } from '../lib/write-commit.ts';
 import { cfg, TEAM_MODE } from './runtime.ts';
 
 export const MAX_BODY = 64 * 1024;
+/** Shared by the readers, writers and request body limits for the two larger payloads. */
+export const SPEC_PATH = /^\/api\/tasks\/([^/]+)\/spec$/;
+export const REVIEW_RUNS_PATH = /^\/api\/tasks\/([^/]+)\/review-runs$/;
 /** How long one built /api/board reply (JSON and gzip) is served again for the same key. */
 export const BOARD_REPLY_MS = 3000;
 const gzipAsync = promisify(gzip);

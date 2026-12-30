@@ -4,7 +4,9 @@ import { commitFiles, HttpError, isoLocal, withRepoLock } from './write.ts';
 import { isEvidence } from './transitions.ts';
 import { isTaskId } from './schema.ts';
 import { parseOutcome, type OutcomeKind } from './outcome.ts';
+import { OUTCOME_STATES } from './outcome-history.ts';
 import * as boardFiles from './board-files.ts';
+import { isFields, parseJson } from './unknown.ts';
 
 // Results of jobs that have no card of their own (a review-only job, for example).
 // POST /api/jobs/<job>/outcome stores one immutable record per (job, run_id) in data/job-outcomes/; it never moves a card.
@@ -17,6 +19,21 @@ const DIR = 'data/job-outcomes';
 const relOf = (job: string, runId: string) => `${DIR}/${createHash('sha256').update(JSON.stringify([job, runId])).digest('hex')}.json`;
 const payload = (o: Omit<JobOutcome, 'actor' | 'at'>) => JSON.stringify({ job: o.job, run_id: o.run_id, state: o.state, note: o.note, evidence: o.evidence,
   handoff: o.handoff ?? null, decisions: o.decisions ?? [], learned: o.learned ?? [], about: o.about ?? [] });
+
+const isText = (v: unknown): v is string => typeof v === 'string';
+const isTexts = (v: unknown): v is string[] => Array.isArray(v) && v.every(isText);
+/** Is this a stored outcome? By its fields only: a record written under older rules for evidence or secrets stays readable. */
+const isJobOutcome = (v: unknown): v is JobOutcome => isFields(v) && isText(v.job) && JOB_RE.test(v.job) && isText(v.run_id) && v.run_id !== ''
+  && OUTCOME_STATES.some((s) => s === v.state) && isText(v.note) && isTexts(v.evidence) && (v.handoff === undefined || isText(v.handoff))
+  && [v.decisions, v.learned, v.about].every((l) => l === undefined || isTexts(l)) && isText(v.actor) && v.actor !== '' && isText(v.at) && Number.isFinite(Date.parse(v.at));
+/** The record in `rel`. One that is damaged, or of another job or run than its file name says, is a 503: whose it was is not
+ *  known, so it is neither served, skipped nor written over. */
+function storedOutcome(root: string, rel: string): JobOutcome {
+  let v: unknown;
+  try { v = parseJson(boardFiles.readFileSync(path.join(root, rel), 'utf8')); } catch { v = null; }
+  if (isJobOutcome(v) && relOf(v.job, v.run_id) === rel) return v;
+  throw new HttpError(503, `job outcome ${rel} is damaged; restore it from git history`, { retry_after: 5 });
+}
 
 export function parseJobOutcome(job: string, body: Record<string, unknown>): Omit<JobOutcome, 'actor' | 'at'> {
   if (!JOB_RE.test(job)) throw new HttpError(400, 'job must be an id of letters, digits and ._:- (at most 240)');
@@ -38,9 +55,8 @@ export function recordJobOutcome(root: string, job: string, body: Record<string,
   const input = parseJobOutcome(job, body);
   return withRepoLock(root, () => {
     const rel = relOf(job, input.run_id);
-    const abs = path.join(root, rel);
-    if (boardFiles.existsSync(abs)) {
-      const previous = JSON.parse(boardFiles.readFileSync(abs, 'utf8')) as JobOutcome;
+    if (boardFiles.existsSync(path.join(root, rel))) {
+      const previous = storedOutcome(root, rel);
       if (payload(previous) === payload(input)) return previous;
       throw new HttpError(409, 'a different outcome for this run is already recorded', { rule: 'outcome-conflict' });
     }
@@ -53,10 +69,6 @@ export function recordJobOutcome(root: string, job: string, body: Record<string,
 export function jobOutcomes(root: string, job: string): JobOutcome[] {
   const dir = path.join(root, DIR);
   if (!JOB_RE.test(job) || !boardFiles.existsSync(dir)) return [];
-  return readJobOutcomes(dir)
+  return boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => storedOutcome(root, `${DIR}/${f}`))
     .filter((o) => o.job === job).sort((a, b) => a.at.localeCompare(b.at) || a.run_id.localeCompare(b.run_id));
-}
-
-function readJobOutcomes(dir: string): JobOutcome[] {
-  return boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(boardFiles.readFileSync(path.join(dir, f), 'utf8')) as JobOutcome);
 }

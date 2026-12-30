@@ -3,7 +3,8 @@
 // (POST /api/asks/<card>/answer {ask, revision, scope, choice, comment?}). Every value goes in through textContent /
 // setAttribute, never as HTML. ?sample=1 shows one made-up decision, marked as an example, and never sends anything.
 import { DICT } from './i18n.js';
-import { askLines, FIXED_CHOICE } from './user-ask.js';
+import { askLines, choiceOf, EFFECTS, FIXED_CHOICE } from './user-ask.js';
+import { showsAnswer } from './write-replies.js';
 
 // Same language rule as the board: ?lang=, else the saved choice, else English.
 const LANG = (() => {
@@ -88,7 +89,7 @@ function item(it) {
     // One layout per option: the mark, the text (its own column, so long options wrap inside it), then one right slot
     // with the recommended badge over what the choice does.
     const rec = !fixed && o.key === it.rec?.key ? h('span', { class: 'ds-badge ask-recbadge', 'data-tone': 'info', text: tr('asks.rec') }) : null;
-    const effect = ['proceed', 'respec', 'cancel'].includes(o.effect) ? tr(`asks.effect.${o.effect}`) : '';
+    const effect = EFFECTS.includes(o.effect) ? tr(`asks.effect.${o.effect}`) : '';
     const eff = !fixed && effect ? h('span', { class: 'ask-eff' }, h('span', { class: 'ico ico-arrow', 'aria-hidden': 'true' }), h('span', { text: effect })) : null;
     const b = h('button', { type: 'button', class: `ds-button ask-choice${fixed ? ' quiet' : ''}`, 'data-variant': fixed ? 'ghost' : 'secondary', // picked = filled mark + accent edge (asks.css); the send button is the one primary
       'aria-pressed': on ? 'true' : 'false', disabled: sending, 'data-choice': o.key },
@@ -207,11 +208,10 @@ async function answer(it, choice, comment) {
     if (res?.status === 403 && mine === left) { CSRF = ''; res = await post(it.card, body, mine); }
     if (res?.status === 401 && mine === left) { CSRF = ''; res = (await login()) ? await post(it.card, body, mine) : null; }
     const data = (res && await res.json().catch(() => null)) || {};
-    const eff = ['proceed', 'respec', 'cancel'].includes(data.effect) ? tr(`asks.eff.${data.effect}`) : tr('asks.eff.done');
     if (mine !== left) why = res?.ok ? '' : tr('write.left'); // the next person reads neither the choice nor its outcome
-    // An answer that does not name the effect is not the board's: the decision may be recorded, the pick and the memo stay.
-    else if (res?.ok && typeof data.effect !== 'string') why = tr('write.unknown');
-    else if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: eff })); S.pick.delete(keyOf(it)); }
+    // Anything else is not the board's word on it: the decision may be recorded, the pick and the memo stay.
+    else if (res?.ok && !showsAnswer(data, it.card, body, EFFECTS.find((e) => e === choiceOf(it, choice)?.effect))) why = tr('write.unknown');
+    else if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: tr(`asks.eff.${data.effect}`) })); S.pick.delete(keyOf(it)); }
     else why = tr('asks.err', { e: res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin') });
   } catch { why = tr('asks.err', { e: tr('asks.offline') }); }
   if (mine === left) S.sending.delete(keyOf(it));

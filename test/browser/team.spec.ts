@@ -282,7 +282,7 @@ test('a runner picked for a card stays picked through live changes; an untouched
   // made-up runners: nothing is delegated anywhere
   await page.route('**/api/delegates?*', (route) => route.fulfill({ json: { enabled: true, runs: [], providers: [{ id: 'first', label: 'First' }, { id: 'second', label: 'Second' }] } }));
   let sent: unknown = null;
-  await page.route('**/api/tasks/beta.t-login/delegate', (route) => { sent = route.request().postDataJSON(); return route.fulfill({ json: { run: { id: 'r1' } } }); });
+  await page.route('**/api/tasks/beta.t-login/delegate', (route) => { sent = route.request().postDataJSON(); const { provider, client_request_id } = route.request().postDataJSON(); return route.fulfill({ json: { run: { id: 'r1', card_id: 'beta.t-login', provider }, client_request_id } }); });
   await page.goto('/#/board');
   await logInFromMenu(page);
   await cardOpener(page, 'beta.t-login').click();
@@ -298,6 +298,6 @@ test('a runner picked for a card stays picked through live changes; an untouched
   await expect(runner).toHaveValue('second');
   await form(page, 'team-delegate').locator('[type="submit"]').click();
   await expect(page.locator('#toast')).toContainText('r1');
-  expect(sent).toEqual({ provider: 'second', prompt: '' });
+  expect(sent).toEqual({ provider: 'second', prompt: '', client_request_id: expect.stringMatching(/^[0-9a-f]{32}$/) });
   await expect(panel(page).locator('#panel-title')).toHaveText('Build the log-in page');
 });

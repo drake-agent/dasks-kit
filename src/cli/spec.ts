@@ -97,7 +97,7 @@ async function main(): Promise<void> {
   const view = openRepoView(src!, viewsDir, specCacheDir(dasksHome()), card, which('gh'), `cli-${process.pid}-`);
   // Once, for a stop and the end of the run alike: both can come at the same time.
   let closing: Promise<void> | null = null;
-  const close = () => closing ??= closeRepoView(view.repo, view.dir).then((note) => { if (note) console.error(`dask spec: ${note}`); });
+  const close = () => closing ??= closeRepoView(view.repo, view.dir, view.record).then((note) => { if (note) console.error(`dask spec: ${note}`); });
   // A stop (Ctrl-C, SIGTERM) ends the running agent's whole process group, waits for it, then removes the view.
   let agent: Supervised | null = null, stopping = false;
   const onSignal = (sig: NodeJS.Signals) => {

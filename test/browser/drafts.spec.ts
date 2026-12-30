@@ -240,7 +240,7 @@ test.describe('team board', () => {
     const state = { runs: [] as Record<string, unknown>[] };
     const run = { id: 'del_0123456789ab', card_id: 'beta.t-login', provider: 'second', provider_label: 'Second', status: 'running', display_actor: 'second via alex', pr_url: '', summary: '' };
     await page.route('**/api/delegates?*', (r) => r.fulfill({ json: { enabled: true, runs: state.runs, providers: [{ id: 'first', label: 'First' }, { id: 'second', label: 'Second' }] } }));
-    await page.route('**/api/tasks/beta.t-login/delegate', (r) => { state.runs = [run]; return r.fulfill({ status: 201, json: { run } }); });
+    await page.route('**/api/tasks/beta.t-login/delegate', (r) => { state.runs = [run]; return r.fulfill({ status: 201, json: { run, client_request_id: r.request().postDataJSON().client_request_id } }); });
     await page.goto('/#/board');
     await logInFromMenu(page);
     await select(page, 'beta.t-login');

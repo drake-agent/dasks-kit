@@ -2,12 +2,12 @@
 import { readLedger } from '../lib/decisions.ts';
 import { decisionsToday } from '../lib/outcome.ts';
 import { verifyApprovalsLedger } from '../lib/team-approvals.ts';
-import { readTask } from '../lib/write.ts';
+import { readTask } from '../lib/task-fields.ts';
 import { mergeOkRead } from './decisions.ts';
 import { send } from './http.ts';
 import { type ReadRequest } from './read-request.ts';
 import { APPROVALS_LEDGER, approvalsHead, asksDoc, asksMarkdown, boardDecision, humanSecrets, LEDGER, ROOT, TEAM_MODE } from './runtime.ts';
-import { cardIdOf } from './write-request.ts';
+import { cardIdOf } from './access.ts';
 
 export const getAsks = ({ res }: ReadRequest) => send(res, 200, asksDoc());
 export const getAsksText = ({ res }: ReadRequest) => send(res, 200, asksMarkdown(asksDoc()), 'text/markdown; charset=utf-8');

@@ -4,6 +4,7 @@ import { toast } from './app-html.js';
 import { stLabel, t } from './app-lang.js';
 import { write } from './app-session.js';
 import { load, render } from './app-shell.js';
+import { showsEdit } from './write-replies.js';
 
 /** `x`: the card as the user saw it (D.shown). Every write from this page names that version: if the card changed meanwhile
  *  (a new PR, a status move), the server answers 409 and nothing lands. Then say so and show the fresh card. */
@@ -14,7 +15,7 @@ export async function writeTask(x, body, okMsg) {
     // A card that asks the user (review, blocked-on-user) moves on only with a signed decision.
     // A card waiting on a user decision (user_ask) is answered in /asks; a hand move needs no approve/reject receipt.
     if (!x.user_ask && body.status && body.status !== x.status && ASKING.includes(x.status)) await decideFirst(x, body.status === 'done' ? 'approve' : 'reject');
-    await write(`/api/tasks/${encodeURIComponent(id)}`, guarded, (r) => r.id === id, owner);
+    await write(`/api/tasks/${encodeURIComponent(id)}`, guarded, (r) => showsEdit(r, id, x.version, body), owner);
   // A refused move (state rule) says why; only a version conflict means someone else changed the card.
   } catch (e) { toast(e.status === 409 && e.rule !== 'transition' ? t('toast.changed') : e.message, true); await load(); return false; }
   toast(okMsg);

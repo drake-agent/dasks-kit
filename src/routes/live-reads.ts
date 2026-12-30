@@ -3,7 +3,7 @@
 import http from 'node:http';
 import { parseFilter, parseTimeout, readMessages, waitMessages } from '../lib/messages.ts';
 import { isTaskId } from '../lib/schema.ts';
-import { HttpError } from '../lib/write.ts';
+import { HttpError } from '../lib/write-commit.ts';
 import { AUTH_ERROR, rawActor, tokenCardScope, tokenProjectScope } from './access.ts';
 import { SECURITY_HEADERS, send } from './http.ts';
 import { cardOf, type ReadRequest } from './read-request.ts';

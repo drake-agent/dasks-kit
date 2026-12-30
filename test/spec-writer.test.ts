@@ -10,7 +10,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { agentCommand } from '../src/lib/agent-command.ts';
 import { pickCards, pickSpecCards, SPEC_RETRIES, type SpecPickInput } from '../src/lib/runner-schedule.ts';
 import { RUNNER_DEFAULTS, runnerConfig } from '../src/lib/runner-settings.ts';
-import { cardHash, extractSpec, questionBlocks, readSpecReview, repoSource, SPEC_REVIEW_PASSES, specLoop, type RepoView } from '../src/lib/spec-flow.ts';
+import { cardHash, cleanStaleCliViews, closeRepoView, extractSpec, openRepoView, questionBlocks, readSpecReview, repoSource, SPEC_REVIEW_PASSES, specLoop, type RepoView } from '../src/lib/spec-flow.ts';
 import { toolIdentity } from '../src/lib/spec-state.ts';
 import { checkLine, doneLineCheck } from '../src/lib/done-line.ts';
 import { pairGuard } from '../src/lib/contract.ts';
@@ -192,7 +192,7 @@ test('answer-key rule by tool identity: a session\'s draft bars the same harness
   assert.match(x.skipped[0].why, /spec author cannot build it/);
 });
 
-const VIEW: RepoView = { dir: '/v', repo: '/r', base: 'origin/main', sha: 'a'.repeat(40), label: 'r', note: '', facts: 'Files at this commit (1):\n  README.md' };
+const VIEW: RepoView = { dir: '/v', repo: '/r', base: 'origin/main', sha: 'a'.repeat(40), label: 'r', note: '', facts: 'Files at this commit (1):\n  README.md', record: '' };
 function loopApi(calls: string[]) {
   let version = 1;
   return async (method: string, route: string, body?: any) => {
@@ -257,7 +257,7 @@ async function world(o: { env?: Record<string, string>; tools?: string[]; famili
   const g = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, stdio: 'pipe', encoding: 'utf8', env: { ...process.env, HOME: home } });
   const commit = (cwd: string, m: string) => g(cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', m);
   g(tmp, 'init', '-q', '--bare', '-b', 'main', bare);
-  g(proj, 'init', '-q', '-b', 'main');
+  g(proj, 'init', '-q', '-b', 'main'); g(proj, 'config', 'core.hooksPath', path.join(proj, '.git/hooks')); // not those of whoever runs the tests
   fs.writeFileSync(path.join(proj, 'README.md'), '# proj\n');
   g(proj, 'add', '-A'); commit(proj, 'init');
   g(proj, 'remote', 'add', 'origin', bare); g(proj, 'push', '-q', '-u', 'origin', 'main');
@@ -557,7 +557,7 @@ test('dask spec: a stop ends the agent group and removes the view; a view a kill
     const code = await new Promise((r) => p.once('exit', (c) => r(c)));
     assert.equal(code, 143, out);
     assert.throws(() => process.kill(pid, 0), 'the agent is gone');
-    assert.deepEqual(fs.readdirSync(views), [], 'the view is removed');
+    assert.deepEqual([fs.readdirSync(views), fs.readdirSync(path.join(w.home, '.dasks/spec-view-records'))], [[], []], 'the view and its note are removed');
     assert.equal(w.g(w.proj, 'worktree', 'list').trim().split('\n').length, 1);
     // A run killed hard leaves its view: the next dask spec removes it.
     fs.rmSync(path.join(w.fake, 'draft.pid'));
@@ -578,9 +578,9 @@ test('dask spec: a stop ends the agent group and removes the view; a view a kill
   } finally { await w.stop(); }
 });
 
-/** A hook of the project that clones a dependency into every spec view. */
-function cloningHook(w: Awaited<ReturnType<typeof world>>) {
-  fs.writeFileSync(path.join(w.proj, '.git/hooks/post-checkout'), `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncase "$PWD" in *spec-views*) git clone -q "${w.bare}" vendor/dep ;; esac\n`, { mode: 0o755 });
+/** A hook of the project that clones a dependency into every spec view (`clones`), then does `more` there. */
+function cloningHook(w: Awaited<ReturnType<typeof world>>, clones = true, more = ':') {
+  fs.writeFileSync(path.join(w.proj, '.git/hooks/post-checkout'), `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncase "$PWD" in *spec-views*) ${clones ? `git clone -q "${w.bare}" vendor/dep` : ':'}; ${more} ;; esac\n`, { mode: 0o755 });
 }
 /** Where the text says a view and git's part of it stay; both must be there, also after a prune. */
 function staysAt(w: Awaited<ReturnType<typeof world>>, text: string) {
@@ -607,6 +607,125 @@ test('dask spec: a view that must stay is told with its place, when the run is s
   } finally { await w.stop(); }
 });
 
+// Real case: a project's post-checkout hook sets up its submodule and stages a file there; while the agent works, somebody
+// clears the whole views folder and the run is killed. The only copy of that file is then in git's part of the view.
+test('dask spec: what a hook staged in a view outlives the views folder, a hard kill and a prune, and the next start says where it is', async () => {
+  const w = await world({ env: { FAKE_DRAFT: 'sleep' } });
+  try {
+    const views = path.join(w.home, '.dasks/spec-views'), records = path.join(w.home, '.dasks/spec-view-records'), other = path.join(w.home, '../other'), sub = path.join(w.home, '../sub.git');
+    w.g(w.home, 'clone', '-q', '--bare', w.bare, sub);
+    w.g(other, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', sub, 'sub');
+    w.g(other, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'sub'); w.g(other, 'push', '-q', 'origin', 'main');
+    const hook = path.join(w.proj, '.git/hooks/post-checkout');
+    fs.writeFileSync(hook, `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncase "$PWD" in *spec-views*) git -c protocol.file.allow=always submodule --quiet update --init && echo staged > sub/new.txt && git -C sub add new.txt ;; esac\n`, { mode: 0o755 });
+    const killed = spawn('python3', [path.join(ROOT, 'bin/dask'), 'spec', w.card, '--tool', 'claude'], { env: { ...w.env }, stdio: 'ignore' }), ended = new Promise((r) => killed.once('exit', r));
+    await until(() => fs.existsSync(path.join(w.fake, 'draft.pid')), 30000);
+    const [left] = fs.readdirSync(views), view = path.join(fs.realpathSync(views), left), side = w.g(view, 'rev-parse', '--absolute-git-dir').trim();
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(records, `${left}.json`), 'utf8')), { repo: fs.realpathSync(w.proj), side, dir: view });
+    execFileSync('chmod', ['-R', 'u+w', views]); fs.rmSync(views, { recursive: true });
+    for (const p of [Number(/^cli-(\d+)-/.exec(left)![1]), Number(fs.readFileSync(path.join(w.fake, 'draft.pid'), 'utf8'))]) try { process.kill(p, 'SIGKILL'); } catch { /* it ended with the other */ }
+    await ended;
+    const staged = () => { w.g(w.proj, 'worktree', 'prune', '--expire', 'now'); return w.g(w.home, '--git-dir', path.join(side, 'modules/sub'), '--work-tree', w.home, 'show', ':new.txt'); };
+    assert.equal(staged(), 'staged\n');
+    fs.rmSync(hook);
+    for (let i = 0; i < 2; i++) {
+      const next = await w.dask(['spec', w.card, '--tool', 'claude'], { FAKE_DRAFT: 'empty' });
+      assert.equal(next.out.split(view).length, 2, `told once: ${next.out}`);
+      assert.match(next.out, /was not removed: .*sub.*Git keeps its part of it, locked, at /); assert.ok(next.out.includes(side), next.out);
+      assert.equal(staged(), 'staged\n');
+      assert.deepEqual([fs.readdirSync(views), fs.readdirSync(records)], [[], [`${left}.json`]], 'its own view and note are gone');
+    }
+    // Recovered, so nothing is held any more.
+    w.g(w.home, '--git-dir', path.join(side, 'modules/sub'), '--work-tree', w.home, 'read-tree', 'HEAD');
+    const last = await w.dask(['spec', w.card, '--tool', 'claude'], { FAKE_DRAFT: 'empty' });
+    assert.ok(last.out.includes(`removed a view a stopped run left: ${view}`), last.out);
+    assert.deepEqual([fs.existsSync(side), fs.readdirSync(records)], [false, []]);
+  } finally { await w.stop(); }
+});
+
+/** A repo and views made from it as `dask spec` (or, without the name of a process, the runner) makes them. */
+function viewWorld() {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-views-'))), repo = path.join(tmp, 'repo'), views = path.join(tmp, 'home/spec-views'), records = path.join(tmp, 'home/spec-view-records');
+  const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd, stdio: 'pipe', encoding: 'utf8' }).trim();
+  const init = (at: string) => { g(tmp, 'init', '-q', '-b', 'main', at); g(at, 'config', 'core.hooksPath', path.join(at, '.git/hooks')); fs.writeFileSync(path.join(at, 'README.md'), 'one\n'); g(at, 'add', '-A'); g(at, 'commit', '-qm', 'init'); };
+  init(repo);
+  return {
+    tmp, repo, views, records, g, init,
+    open: (prefix = 'cli-123-') => openRepoView({ kind: 'local', path: repo }, views, path.join(tmp, 'cache'), 'card', null, prefix),
+    lose: () => { execFileSync('chmod', ['-R', 'u+w', views]); fs.rmSync(views, { recursive: true }); },
+    clean: () => cleanStaleCliViews(views, () => false),
+    side: (dir: string) => path.join(repo, '.git/worktrees', path.basename(dir)),
+    done: () => { execFileSync('chmod', ['-R', 'u+w', tmp]); fs.rmSync(tmp, { recursive: true, force: true }); },
+  };
+}
+
+test('spec views: git keeps its part of a view locked until cleanup, the runner\'s too; only `dask spec` notes its views, and the note goes with the view', async () => {
+  const w = viewWorld();
+  try {
+    const mine = w.open(), runners = w.open('');
+    assert.deepEqual([fs.readdirSync(w.records), runners.record], [[path.basename(mine.record)], '']);
+    w.lose(); w.g(w.repo, 'worktree', 'prune', '--expire', 'now');
+    assert.ok(fs.existsSync(path.join(w.side(mine.dir), 'index')) && fs.existsSync(path.join(w.side(runners.dir), 'index')), 'both outlive a prune');
+    assert.deepEqual(await cleanStaleCliViews(w.views, () => true), { gone: [], kept: [] }, 'its process is alive');
+    assert.deepEqual(await w.clean(), { gone: [mine.dir], kept: [] });
+    assert.deepEqual([fs.readdirSync(w.records), fs.existsSync(w.side(mine.dir)), fs.existsSync(w.side(runners.dir))], [[], false, true]);
+    assert.equal(await closeRepoView(runners.repo, runners.dir), '');
+    const last = w.open(); assert.equal(await closeRepoView(last.repo, last.dir, last.record), '');
+    assert.deepEqual([fs.readdirSync(w.records), w.g(w.repo, 'worktree', 'list').split('\n').length], [[], 1]);
+  } finally { w.done(); }
+});
+
+// Real case: the hook of the project takes long or fails, and the run ends before openRepoView could answer with the view.
+test('spec views: a view is locked and noted before the project\'s hook runs', async () => {
+  const w = viewWorld();
+  try {
+    const seen = path.join(w.tmp, 'seen');
+    fs.writeFileSync(path.join(w.repo, '.git/hooks/post-checkout'), `#!/bin/sh\ncat "$(git rev-parse --absolute-git-dir)/locked" "${w.records}"/*.json > "${seen}"\nexit 1\n`, { mode: 0o755 });
+    assert.throws(() => w.open(), /could not make the read-only view/);
+    const [name] = fs.readdirSync(w.views), text = fs.readFileSync(seen, 'utf8');
+    assert.match(text, /this view is still needed/); assert.ok(text.includes(path.join(w.views, name)), text);
+    w.lose(); w.g(w.repo, 'worktree', 'prune', '--expire', 'now'); assert.ok(fs.existsSync(w.side(name)));
+    assert.deepEqual(await w.clean(), { gone: [path.join(w.views, name)], kept: [] });
+  } finally { w.done(); }
+});
+
+test('spec views: a note is no proof by itself: what is not surely that view is told once and left alone', async () => {
+  // Real case: after the kill, somebody locks, moves or replaces what the note names before the next `dask spec`
+  type W = ReturnType<typeof viewWorld>;
+  const cases: [string, (w: W, dir: string, record: string) => void, RegExp, (w: W, dir: string) => boolean][] = [
+    ['locked by somebody else', (w, dir) => { fs.writeFileSync(path.join(w.side(dir), 'locked'), 'mine\n'); }, /it is locked \(mine\)/, (w, dir) => fs.readFileSync(path.join(w.side(dir), 'locked'), 'utf8') === 'mine\n'],
+    ['git forgot it', (w, dir) => { fs.rmSync(w.side(dir), { recursive: true }); }, /git has nothing of it at/, () => true],
+    ['the repo is gone', (w) => { fs.renameSync(w.repo, `${w.repo}-moved`); }, /so is the repo it was made from/, (w, dir) => fs.existsSync(path.join(`${w.repo}-moved/.git/worktrees`, path.basename(dir), 'index'))],
+    ['another repo is in its place', (w) => { fs.renameSync(w.repo, `${w.repo}-moved`); w.init(w.repo); }, /another repo is there now/, (w, dir) => fs.existsSync(path.join(`${w.repo}-moved/.git/worktrees`, path.basename(dir), 'index'))],
+    ['another worktree at both places', (w, dir) => { fs.rmSync(w.side(dir), { recursive: true }); w.g(w.repo, 'worktree', 'add', '-q', '--detach', dir, 'HEAD'); fs.rmSync(dir, { recursive: true }); }, /nothing shows that what git has at/, (w, dir) => fs.existsSync(path.join(w.side(dir), 'index'))],
+    ['git has it elsewhere now', (w, dir) => { fs.writeFileSync(path.join(w.side(dir), 'gitdir'), `${w.tmp}/elsewhere/.git\n`); }, /nothing shows that what git has at/, (w, dir) => fs.existsSync(path.join(w.side(dir), 'index'))],
+    ['the note names another git folder', (w, dir, record) => { w.g(w.repo, 'worktree', 'add', '-q', '--detach', path.join(w.tmp, 'theirs'), 'HEAD'); fs.writeFileSync(record, JSON.stringify({ repo: w.repo, side: path.join(w.repo, '.git/worktrees/theirs'), dir })); }, /nothing shows that what git has at/, (w) => fs.existsSync(path.join(w.tmp, 'theirs/README.md')) && fs.existsSync(path.join(w.repo, '.git/worktrees/theirs/index'))],
+    ['the note cannot be read', (_w, _dir, record) => { fs.writeFileSync(record, '{"dir":'); }, /its record cannot be read/, (w, dir) => fs.existsSync(path.join(w.side(dir), 'index'))],
+  ];
+  for (const [what, change, says, intact] of cases) {
+    const w = viewWorld();
+    try {
+      const { dir, record } = w.open(); w.lose(); change(w, dir, record);
+      for (let i = 0; i < 2; i++) {
+        const { gone, kept } = await w.clean();
+        assert.deepEqual([gone, kept.length], [[], 1], `${what}: ${kept.join()}`); assert.match(kept[0], says, what); assert.ok(kept[0].includes(path.basename(dir)), kept[0]);
+        assert.ok(intact(w, dir) && fs.existsSync(record), what);
+      }
+    } finally { w.done(); }
+  }
+  // the folder is there, but it is somebody's: the view's own part is told once, with its place
+  const w = viewWorld();
+  try {
+    const { dir } = w.open(); w.lose(); w.init(dir); fs.writeFileSync(path.join(dir, 'new.txt'), 'theirs');
+    const { gone, kept } = await w.clean();
+    assert.deepEqual([gone, kept.length, fs.readFileSync(path.join(dir, 'new.txt'), 'utf8')], [[], 1, 'theirs'], kept.join());
+    w.g(w.repo, 'worktree', 'prune', '--expire', 'now'); assert.ok(kept[0].includes(w.side(dir)) && fs.existsSync(path.join(w.side(dir), 'index')), kept[0]);
+    // a run stopped while it noted a view had not made one yet
+    fs.writeFileSync(path.join(w.records, 'cli-77-card-0.json'), '');
+    assert.equal((await w.clean()).kept.length, 1); assert.ok(!fs.existsSync(path.join(w.records, 'cli-77-card-0.json')));
+  } finally { w.done(); }
+});
+
 // Real case: the same hook, and the runner writes the spec: its history is what a person reads later.
 test('e2e spec pass: the runner history says where a view that must stay is', async () => {
   const w = await world();
@@ -618,6 +737,37 @@ test('e2e spec pass: the runner history says where a view that must stay is', as
     assert.equal(row.outcome, 'spec-ready');
     staysAt(w, row.detail);
   } finally { await w.stop(); }
+});
+
+// Real case: the project's post-checkout hook fails while the view gets its files, with or without a clone it made first.
+test('e2e spec pass: a view whose hook failed is removed, or kept locked and told in the runner history', async () => {
+  for (const clones of [false, true]) {
+    const w = await world();
+    try {
+      cloningHook(w, clones, 'exit 1');
+      const r = await w.runner('--once'), row = w.state().history.at(-1), views = path.join(w.home, '.dasks/spec-views');
+      assert.match(row.detail, /could not make the read-only view/, r.out);
+      if (clones) staysAt(w, row.detail);
+      assert.deepEqual([fs.readdirSync(views).length, w.g(w.proj, 'worktree', 'list').trim().split('\n').length, w.state().running], clones ? [1, 2, {}] : [0, 1, {}], r.out);
+    } finally { await w.stop(); }
+  }
+});
+
+// Real case: the hook takes long, and the Mac kills the runner before the view is ready.
+test('e2e spec pass: a runner killed while the hook of a view runs finds that view when it starts again', async () => {
+  const w = await world(), seen = path.join(w.fake, 'seen'), go = path.join(w.fake, 'go');
+  try {
+    cloningHook(w, true, `touch "${seen}"; for i in $(seq 1 300); do [ -e "${go}" ] && break; sleep 0.1; done; touch "${go}.done"`);
+    const killed = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(ROOT, 'src/cli/runner.ts'), '--once'], { env: w.env, stdio: 'ignore' }), ended = new Promise((r) => killed.once('exit', r));
+    await until(() => fs.existsSync(seen), 30000);
+    const at = w.state().running[w.card], view = path.join(fs.realpathSync(path.join(w.home, '.dasks/spec-views')), path.basename(at.dir));
+    killed.kill('SIGKILL'); await ended;
+    assert.deepEqual([at.repo, at.dir, fs.existsSync(path.join(view, '.git'))], [fs.realpathSync(w.proj), view, true]);
+    fs.writeFileSync(go, ''); await until(() => fs.existsSync(`${go}.done`), 15000);
+    fs.rmSync(path.join(w.proj, '.git/hooks/post-checkout'));
+    const r = await w.runner('--once'), row = w.state().history.find((h: { detail: string }) => /restarted mid-run/.test(h.detail));
+    assert.ok(row, r.out); assert.equal(staysAt(w, row.detail), view);
+  } finally { fs.writeFileSync(go, ''); await w.stop(); }
 });
 
 test('install.sh: the spec-writer skill is installed for Claude Code and Codex (dry run, temp HOME)', () => {

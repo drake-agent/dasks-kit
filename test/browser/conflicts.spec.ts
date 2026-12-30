@@ -1,5 +1,5 @@
 // Real case: a save refused with 409 cleared the whole panel: the edits, a half-written note, a prompt, even another card's.
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import { cardOpener, expect, logIn, moreButton, panel, test } from './fixture.ts';
 
 test.use({ expectedFailures: [/^409 \S+\/api\/(tasks|nodes)\/[\w.-]+$/] });
@@ -30,6 +30,24 @@ async function holdPosts(page: Page, url: string) {
   const held = new Promise<void>((done) => { release = done; });
   await page.route(url, async (route) => { if (route.request().method() === 'POST') await held; await route.fallback(); });
   return release;
+}
+
+/** The page's own state of what the form `name` is sending: `handled` waits until its answer, refusal or not, was dealt with to
+ *  the end (whileSending), and a notice about it was shown. Take it before the form is emptied. */
+async function sending(page: Page, name: string) {
+  const drafts = await page.evaluateHandle("import('/app-drafts.js')");
+  const draft = await drafts.evaluateHandle((m, f) => (m as { draftOf(f: unknown): { sending: boolean } }).draftOf(f), await form(page, name).elementHandle());
+  expect(await draft.evaluate((d) => d.sending)).toBe(true);
+  return { handled: () => expect.poll(() => draft.evaluate((d) => d.sending)).toBe(false) };
+}
+/** Every notice from here on, also one that fades by itself. */
+async function notices(page: Page) {
+  const said = await toast(page).evaluateHandle((el) => {
+    const texts: string[] = [];
+    new MutationObserver(() => texts.push(el.textContent ?? '')).observe(el, { childList: true, characterData: true, subtree: true });
+    return texts;
+  });
+  return () => said.jsonValue();
 }
 
 test('a card that changed meanwhile: every edit stays, the board\'s values show, and only a choice lets a save through', async ({ page, board }) => {
@@ -227,6 +245,7 @@ for (const [kind, id, name, key] of [['card', 'beta.t-login', 'task', 'title'], 
   const answer = await holdAnswers(page, `**/api/${name === 'task' ? 'tasks' : 'nodes'}/${id}`, 'POST');
   await form(page, name).evaluate((f) => { if (f instanceof HTMLFormElement) f.requestSubmit(); }); // as Enter does: the focus stays
   await answer.reached();
+  const first = await sending(page, name);
   const other = await context.newPage();
   await other.goto('/');
   await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
@@ -234,8 +253,10 @@ for (const [kind, id, name, key] of [['card', 'beta.t-login', 'task', 'title'], 
   await expect(field(page, name, key)).toHaveValue(before);
   const next = name === 'task' ? 'owner' : 'title';
   await field(page, name, next).fill('next-edit');
+  const said = await notices(page);
   answer.release();
-  await expect(toast(page)).toHaveText('Saved');
+  await first.handled();
+  expect(await said()).toEqual([]); // the first person's "Saved" would read as if this edit were
   await expect(field(page, name, next)).toBeFocused();
   await expect(form(page, name)).not.toHaveAttribute('data-base', /Of the first person/);
   const reply = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/' + id));
@@ -347,19 +368,359 @@ test('the late reason for a refused status of a discarded save is not shown over
   await field(page, 'task', 'status').selectOption('done');
   const release = await holdPosts(page, '**/api/tasks/beta.t-ship');
   await save(page, 'task').click();
+  const refusal = await sending(page, 'task');
   page.once('dialog', (d) => d.accept());
   await panel(page).locator('[data-action="qv-back"]').click();
   await openFull(page, 'beta.t-ship');
   await field(page, 'task', 'title').fill('New draft');
-  // Every notice from here on: one that fades by itself was still shown.
-  await toast(page).evaluate((el) => {
-    const said: string[] = []; Object.assign(window, { said });
-    new MutationObserver(() => said.push(el.textContent ?? '')).observe(el, { childList: true, characterData: true, subtree: true });
-  });
+  const said = await notices(page);
   const refused = page.waitForResponse((r) => r.status() === 409);
   release();
   expect(await (await refused).json()).toHaveProperty('decision_request');
-  await page.waitForTimeout(500); // nothing is to come: give a wrong notice the time to show
-  expect(await page.evaluate(() => (window as unknown as { said: string[] }).said)).toEqual([]);
+  await refusal.handled();
+  expect(await said()).toEqual([]);
   await expect(field(page, 'task', 'title')).toHaveValue('New draft');
+});
+
+// Real case: a save fails only after its text was discarded, or after its person logged out; the error then read as if it were
+// about the text, or the person, there now.
+test.describe('an error that comes late', () => {
+  test.use({ expectedFailures: [/^(400|409|500) \S+\/api\/(tasks\/beta\.t-login|board)$/] });
+  const FAILS = {
+    'a value the board does not take': { post: { status: 400, json: { error: 'Late: not a title' } }, then: '' },
+    'a refusal whose card cannot be read': { post: { status: 409, json: { error: 'stale' } }, then: '/api/tasks/beta.t-login' },
+    'a save after which the board cannot be read': { post: { status: 200, json: { id: 'beta.t-login', version: 1, title: 'Sent title' } }, then: '/api/board' },
+  };
+  for (const [what, { post, then }] of Object.entries(FAILS)) for (const end of ['still edited', 'discarded', 'left by a logout in another tab']) test(`${what}: the form is ${end}`, async ({ page, context }) => {
+    await page.goto('/#/board');
+    await logInFromMenu(page);
+    await openFull(page, 'beta.t-login');
+    await field(page, 'task', 'title').fill('Sent title');
+    let release = () => {}, answered = false;
+    const held = new Promise<void>((done) => { release = done; });
+    await page.route((url) => ['/api/tasks/beta.t-login', '/api/board'].includes(url.pathname), async (route) => {
+      if (route.request().method() === 'POST') { await held; answered = true; return route.fulfill(post); }
+      return answered && new URL(route.request().url()).pathname === then ? route.fulfill({ status: 500, json: { error: 'Late: cannot be read' } }) : route.fallback();
+    });
+    await save(page, 'task').click();
+    const answer = await sending(page, 'task');
+    if (end === 'discarded') {
+      page.once('dialog', (d) => d.accept());
+      await panel(page).locator('[data-action="qv-back"]').click();
+      await openFull(page, 'beta.t-login');
+    } else if (end !== 'still edited') {
+      const other = await context.newPage();
+      await other.goto('/');
+      await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+      await other.close();
+      await expect(field(page, 'task', 'title')).toHaveValue('Build the login page');
+    }
+    await field(page, 'task', 'title').fill('Typed since');
+    const said = await notices(page);
+    release();
+    await answer.handled();
+    expect((await said()).filter((s) => s.startsWith('Late: '))).toEqual(end === 'still edited' ? [then ? 'Late: cannot be read' : 'Late: not a title'] : []);
+    await expect(field(page, 'task', 'title')).toHaveValue('Typed since');
+  });
+
+  test('a save that may have landed is told to the one who discarded it', async ({ page }) => {
+    await page.goto('/#/board');
+    await logInFromMenu(page);
+    await openFull(page, 'beta.t-login');
+    await field(page, 'task', 'title').fill('Sent title');
+    let release = () => {};
+    const held = new Promise<void>((done) => { release = done; });
+    await page.route('**/api/tasks/beta.t-login', async (route) => { if (route.request().method() !== 'POST') return route.fallback(); await held; return route.fulfill({ status: 200, contentType: 'text/html', body: '<html>Sign in</html>' }); });
+    await save(page, 'task').click();
+    page.once('dialog', (d) => d.accept());
+    await panel(page).locator('[data-action="qv-back"]').click();
+    release();
+    await expect(toast(page)).toHaveText(/^The board did not confirm this/);
+  });
+
+  test('a login closed after a logout in another tab still says that it is needed', async ({ page, context }) => {
+    await page.goto('/#/board');
+    await openFull(page, 'beta.t-login');
+    await field(page, 'task', 'title').fill('My title');
+    await save(page, 'task').click(); // nobody is logged in
+    const login = page.locator('dialog.login');
+    await expect(login).toBeVisible();
+    const other = await context.newPage();
+    await other.goto('/');
+    await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+    await other.close();
+    await expect(field(page, 'task', 'title')).toHaveValue('Build the login page');
+    await login.locator('[data-login="cancel"]').click();
+    await expect(toast(page)).toHaveText('Login needed');
+  });
+});
+
+// Real case: a proxy sent an earlier {"ok":true} for an edit of a goal. The page said "Saved" and put the old text back.
+test.describe('an edit of a goal or milestone counts once the board has it', () => {
+  test.use({ expectedFailures: [/^(409 \S+\/api\/nodes\/beta(\.m1)?|(503|net::ERR_FAILED) \S+\/api\/board)$/] });
+  const UNKNOWN = /^The board did not confirm this/;
+  async function openNode(page: Page, id: string) {
+    await page.goto('/#/goals');
+    await logInFromMenu(page);
+    await page.locator('[data-action="toggle"][data-id="beta"]').click();
+    await select(page, id);
+  }
+  /** The goal or milestone as the server has it. */
+  async function stored(server: { url: string }, id: string) {
+    const { goals } = await (await fetch(`${server.url}/api/board`)).json();
+    return goals.flatMap((g: { milestones: object[] }) => [g, ...g.milestones]).find((x: { id: string }) => x.id === id);
+  }
+  /** Count the saves of `id`; `answer` deals with the first one. */
+  async function firstSave(page: Page, id: string, answer: (route: Route) => Promise<void>) {
+    const seen = { posts: 0 };
+    await page.route(`**/api/nodes/${id}`, (route) => (seen.posts++ ? route.fallback() : answer(route)));
+    return seen;
+  }
+
+  for (const [kind, id, key, typed, kept] of [['goal', 'beta', 'why', ' Two  lines:\n  why it is ', ' Two  lines:\n  why it is '], ['milestone', 'beta.m1', 'done_criteria', '  One  check \n\n Another ', ['One  check', 'Another']]] as const)
+    test(`an old answer to the edit of a ${kind}: it stays, with what was typed since; sent again by hand it is stored`, async ({ page, server }) => {
+      await openNode(page, id);
+      const before = await stored(server, id);
+      let release = () => {};
+      const held = new Promise<void>((done) => { release = done; });
+      const seen = await firstSave(page, id, async (r) => { await held; await r.fulfill({ json: { ok: true } }); });
+      await field(page, 'node', key).fill('Sent first');
+      await save(page, 'node').click();
+      await field(page, 'node', key).fill(typed);
+      release();
+      await expect(toast(page)).toHaveText(UNKNOWN);
+      await expect(save(page, 'node')).toBeEnabled();
+      await expect(field(page, 'node', key)).toHaveValue(typed);
+      expect(seen.posts).toBe(1);
+      expect(await stored(server, id)).toEqual(before);
+      await save(page, 'node').click();
+      await expect(toast(page)).toHaveText('Saved');
+      await expect(field(page, 'node', key)).toHaveValue(typeof kept === 'string' ? kept : kept.join('\n'));
+      expect((await stored(server, id))[key]).toEqual(kept);
+      expect(seen.posts).toBe(2);
+    });
+
+  const UNREAD: Record<string, (r: Route) => Promise<void>> = {
+    'an error': (r) => r.fulfill({ status: 503, json: { error: 'restarting' } }),
+    'no answer': (r) => r.abort('failed'),
+    'a login page': (r) => r.fulfill({ contentType: 'text/html', body: '<h1>Sign in</h1>' }),
+    'an empty object': (r) => r.fulfill({ json: {} }),
+  };
+  for (const [how, answer] of Object.entries(UNREAD)) test(`an edit that landed, with ${how} when it is read back, is not sent again and shows as the board has it at the next save`, async ({ page, server }) => {
+    await openNode(page, 'beta');
+    let landed = false;
+    await page.route('**/api/board', (r) => (landed ? answer(r) : r.fallback()));
+    const seen = await firstSave(page, 'beta', async (r) => { const response = await r.fetch(); landed = true; await r.fulfill({ response }); });
+    await field(page, 'node', 'why').fill('My reason');
+    const said = await notices(page);
+    await save(page, 'node').click();
+    await expect.poll(async () => (await said()).some((s) => UNKNOWN.test(s))).toBe(true);
+    expect(await said()).not.toContain('Saved');
+    await expect(field(page, 'node', 'why')).toHaveValue('My reason');
+    expect(seen.posts).toBe(1);
+    expect((await stored(server, 'beta')).why).toBe('My reason');
+    await page.unroute('**/api/board');
+    await save(page, 'node').click();
+    await expect(conflict(page)).toContainText('My reason');
+  });
+
+  test('one of two fields changed by someone else right after the save: not reported as saved', async ({ page, server }) => {
+    await openNode(page, 'beta');
+    await firstSave(page, 'beta', async (r) => {
+      const response = await r.fetch();
+      expect((await server.post('/api/nodes/beta', { title: 'Their title' }, 'codex@desktop')).status).toBe(200);
+      await r.fulfill({ response });
+    });
+    await field(page, 'node', 'title').fill('My title');
+    await field(page, 'node', 'why').fill('My reason');
+    await save(page, 'node').click();
+    await expect(toast(page)).toHaveText(UNKNOWN);
+    await expect(field(page, 'node', 'title')).toHaveValue('My title');
+    await expect(field(page, 'node', 'why')).toHaveValue('My reason');
+  });
+
+  for (const next of ['another goal opened', 'a logout in another tab']) test(`${next} while the edit is read back: nothing there is touched`, async ({ page, context }) => {
+    await openNode(page, 'beta');
+    let sent = false, reading = false, release = () => {};
+    const held = new Promise<void>((done) => { release = done; });
+    await page.route('**/api/board', async (r) => { if (sent) { reading = true; await held; } await r.fallback(); });
+    const seen = await firstSave(page, 'beta', async (r) => { sent = true; await r.fulfill({ json: { ok: true } }); });
+    const before = await field(page, 'node', 'why').inputValue();
+    await field(page, 'node', 'why').fill('My reason');
+    await save(page, 'node').click();
+    const answer = await sending(page, 'node');
+    await expect.poll(() => reading).toBe(true);
+    const left = next.startsWith('a logout');
+    if (left) {
+      const other = await context.newPage();
+      await other.goto('/asks');
+      await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+      await other.close();
+      await expect(field(page, 'node', 'why')).toHaveValue(before);
+    } else await select(page, 'alpha');
+    await field(page, 'node', 'why').fill('Typed since');
+    const said = await notices(page);
+    release();
+    await answer.handled();
+    expect((await said()).filter((s) => UNKNOWN.test(s) || s === 'Saved')).toEqual(left ? [] : [expect.stringMatching(UNKNOWN)]);
+    await expect(field(page, 'node', 'why')).toHaveValue('Typed since');
+    expect(seen.posts).toBe(1);
+    if (left) return;
+    await select(page, 'beta');
+    await expect(field(page, 'node', 'why')).toHaveValue('My reason');
+  });
+
+  const without = (b: { goals: { id: string; why?: string }[] }) => { delete b.goals.find((g) => g.id === 'beta')!.why; return b; };
+  for (const stale of ['without the field', 'from before the text was written']) test(`a cleared text is not saved by an old ok and a board ${stale}; sent again by hand it is`, async ({ page, server }) => {
+    const board = async () => (await fetch(`${server.url}/api/board`)).json();
+    expect((await server.post('/api/nodes/beta', { why: '' }, 'codex@desktop')).status).toBe(200);
+    const old = await board();
+    expect((await server.post('/api/nodes/beta', { why: 'Keep this' }, 'codex@desktop')).status).toBe(200);
+    await openNode(page, 'beta');
+    const why = field(page, 'node', 'why');
+    await expect(why).toHaveValue('Keep this');
+    const shown = stale === 'without the field' ? without(await board()) : old;
+    let reads = 0;
+    const seen = await firstSave(page, 'beta', async (r) => {
+      await page.route('**/api/board', (x) => { reads++; return x.fulfill({ json: shown }); }, { times: 1 });
+      await r.fulfill({ json: { ok: true } });
+    });
+    await why.fill('');
+    await save(page, 'node').click();
+    await expect(toast(page)).toHaveText(UNKNOWN);
+    await expect(why).toHaveValue('');
+    expect([seen.posts, reads]).toEqual([1, 1]);
+    expect((await stored(server, 'beta')).why).toBe('Keep this');
+    await save(page, 'node').click();
+    await expect(toast(page)).toHaveText('Saved');
+    await expect(why).toHaveValue('');
+    expect((await stored(server, 'beta')).why).toBe('');
+  });
+
+  /** Save the title "first" and, while it is read back, put the old one back; then the reading fails. */
+  async function undoneInDoubt(page: Page, landed: boolean) {
+    await openNode(page, 'beta');
+    const title = field(page, 'node', 'title'), before = await title.inputValue();
+    let release = () => {}, reading = false;
+    const held = new Promise<void>((done) => { release = done; });
+    const seen = await firstSave(page, 'beta', async (r) => {
+      const response = landed ? await r.fetch() : null;
+      await page.route('**/api/board', async (x) => { reading = true; await held; await x.fulfill({ status: 503, json: { error: 'restarting' } }); });
+      await (response ? r.fulfill({ response }) : r.fulfill({ json: { ok: true } }));
+    });
+    await title.fill('first');
+    await save(page, 'node').click();
+    const answer = await sending(page, 'node');
+    await expect.poll(() => reading).toBe(true);
+    await title.fill(before);
+    const said = await notices(page);
+    release();
+    await answer.handled();
+    expect((await said()).some((x) => UNKNOWN.test(x))).toBe(true);
+    await page.unroute('**/api/board');
+    expect(seen.posts).toBe(1);
+    return { title, before, seen };
+  }
+  for (const choice of ['mine', 'theirs']) test(`a title put back while its save is in doubt is unsaved, also after another panel; the save by hand asks, and takes ${choice}`, async ({ page, server }) => {
+    const { title, before, seen } = await undoneInDoubt(page, true);
+    await select(page, 'alpha');
+    await expect(title).not.toHaveValue(before);
+    await panel(page).locator('.close').focus(); // a field with the focus would hold the redraw back
+    expect((await server.post('/api/nodes/alpha', { why: 'A live redraw' }, 'codex@desktop')).status).toBe(200);
+    await expect(field(page, 'node', 'why')).toHaveValue('A live redraw');
+    await select(page, 'beta');
+    await expect(title).toHaveValue(before);
+    await save(page, 'node').click();
+    await expect(conflict(page)).toContainText('first');
+    await expect(title).toHaveValue(before);
+    expect(seen.posts).toBe(2);
+    await panel(page).locator(`[data-action="conflict-${choice}"]`).click();
+    await expect(title).toHaveValue(choice === 'mine' ? before : 'first');
+    await save(page, 'node').click();
+    await expect(toast(page)).toHaveText(choice === 'mine' ? 'Saved' : 'No changes');
+    expect((await stored(server, 'beta')).title).toBe(choice === 'mine' ? before : 'first');
+  });
+  test('a title put back after a save that never landed: the save by hand settles it, and nothing is unsaved then', async ({ page, server }) => {
+    const { title, before, seen } = await undoneInDoubt(page, false);
+    await save(page, 'node').click();
+    await expect(toast(page)).toHaveText('Saved');
+    expect(seen.posts).toBe(2);
+    expect((await stored(server, 'beta')).title).toBe(before);
+    await save(page, 'node').click();
+    await expect(toast(page)).toHaveText('No changes');
+    await expect(title).toHaveValue(before);
+  });
+  for (const end of ['a logout in another tab', 'nothing']) test(`${end} before the board confirms an edit it has: "Saved" is said ${end === 'nothing' ? 'to its writer' : 'to nobody'}`, async ({ page, server, context }) => {
+    await openNode(page, 'beta');
+    let release = () => {}, read = false;
+    const held = new Promise<void>((done) => { release = done; });
+    await firstSave(page, 'beta', async (r) => {
+      const response = await r.fetch();
+      await page.route('**/api/board', async (x) => { const good = await x.fetch(); read = true; await held; await x.fulfill({ response: good }); }, { times: 1 });
+      await r.fulfill({ response });
+    });
+    const title = field(page, 'node', 'title'), left = end !== 'nothing';
+    await title.fill('first');
+    await save(page, 'node').click();
+    const answer = await sending(page, 'node');
+    await expect.poll(() => read).toBe(true);
+    if (left) {
+      const other = await context.newPage();
+      await other.goto('/asks');
+      await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+      await other.close();
+      await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'out');
+      await expect(save(page, 'node')).toBeEnabled();
+    }
+    await title.fill('new owner text');
+    const said = await notices(page);
+    release();
+    await answer.handled();
+    expect(await said()).toEqual(left ? [] : ['Saved']);
+    await expect(title).toHaveValue('new owner text');
+    expect((await stored(server, 'beta')).title).toBe('first');
+  });
+  test('a save in doubt leaves nothing for the next person after a logout', async ({ page, context }) => {
+    const { seen } = await undoneInDoubt(page, true);
+    const other = await context.newPage();
+    await other.goto('/asks');
+    await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+    await other.close();
+    await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'out');
+    await save(page, 'node').click();
+    await expect(toast(page)).toHaveText('No changes');
+    expect(seen.posts).toBe(1);
+  });
+});
+test.describe('a card save in doubt', () => {
+  for (const landed of [true, false]) test(`a title put back while its save ${landed ? 'landed unconfirmed' : 'never landed'} is unsaved until the board answers, or until it is discarded`, async ({ page, board }) => {
+    await page.goto('/#/board');
+    await logInFromMenu(page);
+    await openFull(page, 'beta.t-login');
+    const title = field(page, 'task', 'title'), before = await title.inputValue();
+    let posts = 0;
+    await page.route('**/api/tasks/beta.t-login', async (r) => {
+      if (r.request().method() !== 'POST' || posts++) return r.fallback();
+      if (landed) await r.fetch();
+      await r.fulfill({ json: { id: 'beta.t-login' } });
+    });
+    await title.fill('first');
+    await save(page, 'task').click();
+    await expect(toast(page)).toHaveText(/^The board did not confirm this/);
+    await title.fill(before);
+    await openFull(page, 'beta.t-search');
+    await openFull(page, 'beta.t-login');
+    await expect(title).toHaveValue(before);
+    await save(page, 'task').click();
+    if (landed) {
+      await expect(conflict(page)).toContainText('first');
+      page.once('dialog', (d) => d.accept());
+      await panel(page).locator('[data-action="qv-back"]').click();
+      await openFull(page, 'beta.t-login');
+      await expect(title).toHaveValue('first');
+      await expect(conflict(page)).toHaveCount(0);
+    } else await expect(toast(page)).toHaveText('Saved');
+    expect(posts).toBe(2);
+    expect((await board.card('beta.t-login')).title).toBe(landed ? 'first' : before);
+  });
 });

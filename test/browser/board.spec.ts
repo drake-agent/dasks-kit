@@ -46,6 +46,20 @@ test('a card opens in the panel, in quick view and in full, and Escape gives the
   await expect(cardOpener(page, 'beta.t-login')).toBeFocused();
 });
 
+// Real case: the card loads while its alarm file is unreadable. The panel must distinguish that from no alarms.
+test('an unavailable alarm list leaves the card open with a visible warning', async ({ page }) => {
+  await page.route('**/api/tasks/beta.t-login', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), alarms: [], alarms_unavailable: true } });
+  });
+  await page.goto('/#/board');
+  await cardOpener(page, 'beta.t-login').click();
+  await panel(page).locator('[data-action="qv-full"]').click();
+  const row = panel(page).locator('[data-alarm="beta.t-login"]');
+  await expect(row).toBeVisible();
+  await expect(row).toHaveText('Could not load alarms');
+});
+
 test('a card opened by its link shows on Goals', async ({ page }) => {
   await page.goto('/#/card/beta.t-login');
   await expect(page).toHaveURL(/#\/goals$/);

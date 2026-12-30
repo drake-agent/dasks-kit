@@ -7,7 +7,7 @@ import { parseFrontmatter, taskFromParsed } from './load.ts';
 import { familyFor, TASK_ID_RE, type Family, type SpecFields, type SpecReview, type SpecState, type Task } from './schema.ts';
 import { readActivity } from './collab.ts';
 import { checkCard } from './contract.ts';
-import { currentSpecVersion, readSpecUnlocked, sectionOf, SECTIONS, specPaths, type SpecView } from './spec-read.ts';
+import { currentSpecVersion, parseSpecRecord, readSpecUnlocked, sectionOf, SECTIONS, specPaths, type SpecView } from './spec-read.ts';
 import { sameExceptAutoOk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
@@ -61,7 +61,7 @@ export function currentSpec(root: string, id: string): SpecView | null {
 interface SpecSource { version: number; meta: () => { sha256?: string; by?: string }; text: () => string; textKey?: string }
 function workingSpec(root: string, id: string): SpecSource {
   const v = currentSpecVersion(root, id); const p = specPaths(id);
-  return { version: v, meta: () => JSON.parse(boardFiles.readFileSync(path.join(root, p.meta(v)), 'utf8')), text: () => boardFiles.readFileSync(path.join(root, p.text(v)), 'utf8') };
+  return { version: v, meta: () => parseSpecRecord(boardFiles.readFileSync(path.join(root, p.meta(v)), 'utf8'), id, v), text: () => boardFiles.readFileSync(path.join(root, p.text(v)), 'utf8') };
 }
 const derived = new Map<string, { key: string; state: SpecState }>();
 /** The stored field, else blocked, else derived from the spec (cached by the version's hash, not its number: a
@@ -205,10 +205,11 @@ export function committedSpecIndex(root: string, head = headSha(root)): SpecInde
       const sp = specs.get(id);
       const metaBlob = sp?.meta ? blobs.get(sp.meta) : undefined;
       if (sp?.meta && !metaBlob) throw new MissingObjectError(`git object ${sp.meta} (${id} spec) is missing`);
-      const meta = metaBlob ? JSON.parse(metaBlob.toString('utf8')) : {};
-      const src: SpecSource = { version: sp?.meta ? sp.v : 0, meta: () => meta, textKey: sp?.text, text: () => (sp?.text ? (blobs.get(sp.text) ?? catBlobs(root, [sp.text]).get(sp.text)!).toString('utf8') : '') };
+      if (sp && (!metaBlob || !sp.text)) throw new Error(`incomplete spec version ${sp.v}`);
+      const meta = sp && metaBlob ? parseSpecRecord(metaBlob.toString('utf8'), id, sp.v) : undefined;
+      const src: SpecSource = { version: sp?.v ?? 0, meta: () => meta ?? {}, textKey: sp?.text, text: () => (sp?.text ? (blobs.get(sp.text) ?? catBlobs(root, [sp.text]).get(sp.text)!).toString('utf8') : '') };
       const fields = Object.fromEntries(SPEC_FIELD_NAMES.map((k) => [k, t[k]]).filter(([, v]) => v !== undefined));
-      f = { spec_state: stateFrom(t, src), spec_by: src.version ? meta.by ?? null : null, fields };
+      f = { spec_state: stateFrom(t, src), spec_by: meta?.by ?? null, fields };
     } catch (e) {
       if (e instanceof MissingObjectError) throw e;
       // A committed card that doesn't parse shows as none (never ready) and is tried again on the next build.

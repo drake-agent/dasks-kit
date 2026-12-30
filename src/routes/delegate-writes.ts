@@ -13,13 +13,13 @@ import { approvalEntryId, verifyApprovalsLedger } from '../lib/team-approvals.ts
 import { issueTeamToken } from '../lib/team-tokens.ts';
 import { type DelegateProviderConfig, displayActor, isOwner } from '../lib/team.ts';
 import { HttpError, readTask, updateTask } from '../lib/write.ts';
-import { requireBoardHuman } from './access.ts';
+import { cardIdOf, requireBoardHuman } from './access.ts';
 import { send } from './http.ts';
 import {
   APPROVALS_LEDGER, approvalsHead, cfg, disconnectTokenListeners, humanSecrets, reloadAfterWrite, revokeTokenAndDisconnect, ROOT, SCHEME, TEAM_MODE,
 } from './runtime.ts';
 import { cleanupDelegateRun } from './services.ts';
-import { cardIdOf, type WriteRequest } from './write-request.ts';
+import { type WriteRequest } from './write-request.ts';
 
 /** 409 unless a signed Owner approval in approvals.jsonl covers the project's live scope (its repo included). */
 function assertScopeApproved(project: ProjectSummary, ledgerKey: Buffer): void {
@@ -83,13 +83,22 @@ function failRun(run: DelegateRunRecord, e: unknown, claimed: boolean): void {
   updateDelegateRun(ROOT, run.id, { status: 'failed', error: (e instanceof Error && e.message) || 'dispatch failed' }, Date.now(), ['queued', 'running']);
 }
 
-/** POST /api/tasks/:id/delegate (human-only, official projects only). */
+/** A client's own name for one start: 32 lower-case hex digits. */
+const CLIENT_REQUEST_ID = /^[0-9a-f]{32}$/;
+
+/** POST /api/tasks/:id/delegate (human-only, official projects only). An optional `client_request_id` comes back with the started
+ *  run, so the client can tell the answer to this very request from any other; it is neither stored nor sent to the provider,
+ *  and does not make a second start a repeat of the first. */
 export async function startDelegate({ req, res, body }: WriteRequest, m: RegExpExecArray) {
   if (!TEAM_MODE || !cfg.team.delegates.enabled) {
     return send(res, 403, { error: 'cloud delegates are disabled on this board (enable team.delegates.enabled)', rule: 'delegates_disabled' });
   }
   const { member } = requireBoardHuman(req);
   const id = cardIdOf(m[1]);
+  const requestId = body.client_request_id;
+  if (requestId !== undefined && !(typeof requestId === 'string' && CLIENT_REQUEST_ID.test(requestId))) {
+    return send(res, 400, { error: 'client_request_id must be 32 lower-case hex digits' });
+  }
   const card = readTask(ROOT, id);
   if (isClosedStatus(card.status)) return send(res, 409, { error: `cannot delegate closed card ${id} (${card.status})` });
   const project = assertOfficialForSharedResource(ROOT, card.goal, 'cloud delegate', cfg.team);
@@ -126,7 +135,7 @@ export async function startDelegate({ req, res, body }: WriteRequest, m: RegExpE
     });
     // Conditional transition: never overwrite a terminal status if the runner completed/cancelled before dispatch returned.
     const updated = updateDelegateRun(ROOT, run.id, { status: 'running', external_ref: ack.external_ref }, Date.now(), ['queued']) ?? run;
-    return send(res, 201, { run: updated });
+    return send(res, 201, { run: updated, ...(requestId === undefined ? {} : { client_request_id: requestId }) });
   } catch (e) {
     failRun(run, e, true);
     throw e;

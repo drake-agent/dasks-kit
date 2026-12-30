@@ -28,6 +28,7 @@ export const STATIC: Record<string, string> = {
   '/app-storage.js': 'app-storage.js',
   '/app-team.js': 'app-team.js',
   '/app-text.js': 'app-text.js',
+  '/write-replies.js': 'write-replies.js', // /asks uses it too
   '/chrome.js': 'chrome.js', '/chrome.css': 'chrome.css', '/done-ticker.js': 'done-ticker.js',
   '/manifest.webmanifest': 'manifest.webmanifest', '/icon.svg': 'icon.svg',
   '/asks': 'asks.html', '/asks.js': 'asks.js', '/user-ask.js': 'user-ask.js', '/asks.css': 'asks.css',

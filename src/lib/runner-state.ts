@@ -42,7 +42,8 @@ export interface RunRecord {
   heavy?: boolean;
 }
 
-export interface HistoryRow { card: string; tool: Tool; started: string; ended: string; outcome: 'review' | 'released' | 'rate-limited' | 'error' | 'skipped' | 'spec-ready' | 'spec-draft' | 'parked'; detail: string; log: string; pr?: string }
+const HISTORY_OUTCOMES = ['review', 'released', 'rate-limited', 'error', 'skipped', 'spec-ready', 'spec-draft', 'parked'] as const;
+export interface HistoryRow { card: string; tool: Tool; started: string; ended: string; outcome: typeof HISTORY_OUTCOMES[number]; detail: string; log: string; pr?: string }
 export interface RunnerState {
   backoff: Partial<Record<Tool, string>>;
   running: Record<string, RunRecord>;
@@ -91,7 +92,8 @@ const isPark = (v: unknown): v is Park => isFields(v) && isText(v.key) && isText
 const isSpecFailure = (v: unknown): v is { hash: string; count: number; at: string } => isFields(v) && isText(v.hash) && isCount(v.count) && isText(v.at);
 const isUpdateNote = (v: unknown): v is { at: string; note: string } => isFields(v) && isText(v.at) && isText(v.note);
 const isDaily = (v: unknown): v is RunnerState['daily'] => isFields(v) && isText(v.day) && isCount(v.count);
-const isHistoryRow = (v: unknown): v is HistoryRow => isFields(v) && isTool(v.tool) && [v.card, v.started, v.ended, v.outcome, v.detail, v.log].every(isText) && (v.pr === undefined || isText(v.pr));
+const isHistoryRow = (v: unknown): v is HistoryRow => isFields(v) && isTool(v.tool) && (HISTORY_OUTCOMES as readonly unknown[]).includes(v.outcome)
+  && [v.card, v.started, v.ended, v.detail, v.log].every(isText) && (v.pr === undefined || isText(v.pr));
 
 /** The stored state with everything in it that can be used, and what cannot (`problems`, empty for a good file). A part an
  *  older runner did not store is no problem. */

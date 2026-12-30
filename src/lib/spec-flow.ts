@@ -34,7 +34,7 @@ export function repoSource(repo: string | undefined): RepoSource | null {
   return { kind: 'local', path: r };
 }
 
-export interface RepoView { dir: string; repo: string; base: string; sha: string; label: string; note: string; /** git facts read ahead (the agents get no shell) */ facts: string }
+export interface RepoView { dir: string; repo: string; base: string; sha: string; label: string; note: string; /** git facts read ahead (the agents get no shell) */ facts: string; /** where a `dask spec` view is noted for a later run (ViewRecord), '' for the runner's */ record: string }
 
 function git(cwd: string, ...args: string[]): { ok: boolean; out: string; err: string } {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 180_000 });
@@ -52,10 +52,19 @@ export function defaultBranch(repo: string): string {
 /** Every file and folder of the view without write permission (and back, before it is removed). */
 const setWritable = (dir: string, on: boolean) => { if (fs.existsSync(dir)) spawnSync('chmod', ['-R', on ? 'u+w' : 'a-w', dir], { timeout: 120_000 }); };
 
+const VIEW_LOCK = 'dasks spec: this view is still needed';
+/** The views of `dask spec`, by the process that made them; the runner has its own in its state file. */
+const CLI_VIEW_RE = /^cli-(\d+)-/;
+/** What `dask spec` notes of a view before it makes it, beside the views folder and not in it: that whole folder can go while
+ *  a run is killed. side: where git will keep its part of it. Gone with the view; else a later run goes by it. */
+interface ViewRecord { repo: string; side: string; dir: string }
+const recordPath = (viewsDir: string, name: string) => path.join(path.dirname(path.resolve(viewsDir)), 'spec-view-records', `${name}.json`);
+
 /** A read-only view of the project at its default branch: `git fetch`, then a detached worktree of origin/<default> under
  *  viewsDir with every file read-only. Never the user's working tree (which may be dirty or on another branch). A GitHub
- *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). */
-export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = ''): RepoView {
+ *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). `noted` is told where the view will be
+ *  before git knows of it, for a caller that keeps that itself: this can end or be stopped with the view half made. */
+export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = '', noted?: (at: { repo: string; dir: string }) => void): RepoView {
   let repo: string, note = '';
   if (src.kind === 'github') {
     repo = path.join(cacheDir, ...src.name.split('/'));
@@ -80,8 +89,15 @@ export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string
   // Without links in them: these paths are what is left to find git's part of the view by when a link on the way is gone or leads elsewhere.
   repo = fs.realpathSync(repo);
   const dir = path.join(fs.realpathSync(viewsDir), `${prefix}${card}-${randomUUID().slice(0, 8)}`);
+  // Noted before git knows of it, and locked from the moment git does: a hook can put work in git's part of a view while its
+  // files come, and once the folder is gone a prune would delete that and nobody would know where to look.
+  const side = path.join(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').out, 'worktrees', path.basename(dir));
+  const record = CLI_VIEW_RE.test(path.basename(dir)) ? recordPath(viewsDir, path.basename(dir)) : '';
+  if (record) { fs.mkdirSync(path.dirname(record), { recursive: true }); fs.writeFileSync(record, JSON.stringify({ repo, side, dir } satisfies ViewRecord) + '\n', { flag: 'wx' }); }
+  noted?.({ repo, dir });
   // Marked as ours before its files come, which can take a while: a run killed meanwhile leaves one that the next can remove.
-  let w = git(repo, 'worktree', 'add', '-q', '--no-checkout', '--detach', dir, sha);
+  let w = git(repo, 'worktree', 'add', '-q', '--no-checkout', '--lock', '--reason', VIEW_LOCK, '--detach', dir, sha);
+  if (!w.ok && record && !fs.existsSync(side) && !fs.existsSync(dir)) fs.rmSync(record);
   if (w.ok) {
     fs.writeFileSync(markOf(sideNamedBy(dir)), `${dir}\n`);
     w = git(dir, 'checkout', '-q', '-f', '--detach', 'HEAD');
@@ -89,7 +105,7 @@ export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string
   // Not removed here: a hook of the project may have failed after it put something there.
   if (!w.ok) throw new Error(`could not make the read-only view: ${oneLine(w.err, 200)}${fs.existsSync(dir) ? `; what there is of it is at ${dir}` : ''}`);
   setWritable(dir, false);
-  return { dir, repo, base, sha, label, note, facts: repoFacts(dir) };
+  return { dir, repo, base, sha, label, note, facts: repoFacts(dir), record };
 }
 
 const FACT_FILES = 400;
@@ -101,14 +117,17 @@ export function repoFacts(dir: string): string {
     'Recent commits:', ...log.split('\n').filter(Boolean).map((l) => '  ' + l)].join('\n');
 }
 
-const VIEW_LOCK = 'dasks spec: this view is still needed';
 /** Remove a view (also one a crashed run left behind, or whose folder is gone), and only it: never `git worktree prune`, which
  *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). It stays while a
  *  checkout or repo is tied to it (a hook sets up submodules and clones in it too), another folder is in its place, it has what no
  *  commit has, or nothing can say so. A folder that git has as a worktree is touched only when it is marked as ours there (openRepoView):
- *  somebody can have made another one at that path, of the same repo too. `repo` '' = the one its `.git` file names. Answers why it stays and where, '' = it is gone. Never throws. */
-export async function closeRepoView(repo: string, dir: string): Promise<string> {
-  try { return await close(repo, dir); } catch (e) { return `The view at ${dir} was not removed: ${oneLine(messageOf(e), 200)}.`; }
+ *  somebody can have made another one at that path, of the same repo too. `repo` '' = the one its `.git` file names. `record`: its note, which goes with it. Answers why it stays and where, '' = it is gone. Never throws. */
+export async function closeRepoView(repo: string, dir: string, record = ''): Promise<string> {
+  try {
+    const kept = await close(repo, dir);
+    if (!kept && record) fs.rmSync(record, { force: true });
+    return kept;
+  } catch (e) { return `The view at ${dir} was not removed: ${oneLine(messageOf(e), 200)}.`; }
 }
 /** The file in git's part of a view that says we made it, and where. Git leaves it alone, and takes it away with the rest. */
 const markOf = (side: string) => path.join(side, 'dasks-view');
@@ -158,19 +177,49 @@ async function close(repo: string, dir: string): Promise<string> {
 }
 
 /** Views a `dask spec` process left when it was killed hard (named cli-<pid>-…): removed when that pid is gone. The
- *  runner's own views are recovered from its state file, never here. `kept`: why others stay, and where. */
+ *  runner's own views are recovered from its state file, never here. One whose folder is gone too is found by its record.
+ *  `kept`: why others stay, and where. */
 export async function cleanStaleCliViews(viewsDir: string, alive: (pid: number) => boolean): Promise<{ gone: string[]; kept: string[] }> {
   const gone: string[] = [], kept: string[] = [];
-  let names: string[] = [];
-  try { names = fs.readdirSync(viewsDir); } catch { return { gone, kept }; }
-  for (const n of names) {
-    const m = /^cli-(\d+)-/.exec(n);
+  const list = (dir: string) => { try { return fs.readdirSync(dir); } catch { return []; } };
+  const noted = list(path.dirname(recordPath(viewsDir, ''))).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length));
+  for (const n of new Set([...list(viewsDir), ...noted])) {
+    const m = CLI_VIEW_RE.exec(n);
     if (!m || alive(Number(m[1]))) continue;
-    const dir = realFolder(path.join(viewsDir, n));
-    const note = await closeRepoView('', dir);
-    if (note) kept.push(note); else gone.push(dir);
+    const { dir, note } = await closeStale(viewsDir, n);
+    if (note) kept.push(note); else if (dir) gone.push(dir);
   }
   return { gone, kept };
+}
+/** Closes the view `name` of a run that is gone. Without its folder, git's part that the record names is closed, and only while
+ *  that still says it is that view's. dir '' = the run ended before it made one. */
+async function closeStale(viewsDir: string, name: string): Promise<{ dir: string; note: string }> {
+  const record = recordPath(viewsDir, name), here = path.join(viewsDir, name);
+  try {
+    const text = fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : '', noted = text ? readRecord(text, name) : null;
+    const isThere = !!fs.lstatSync(here, { throwIfNoEntry: false });
+    if (!isThere && !text) { fs.rmSync(record, { force: true }); return { dir: '', note: '' }; } // stopped while it was being noted
+    const unclear = (why: string) => `The view ${name} was not cleaned up: ${why}. It is noted in ${record}; delete that file once nothing of the view is needed.`;
+    if (!isThere && !noted) return { dir: here, note: unclear('its record cannot be read') };
+    if (isThere) { // what is there may be somebody else's by now, so only its own .git file tells, never the record
+      const dir = realFolder(here), note = await closeRepoView('', dir), side = noted && fs.existsSync(noted.side) ? noted.side : '';
+      if (!note && !side) fs.rmSync(record, { force: true });
+      return { dir, note: note && side && !note.includes(side) ? `${note} Git's part of the view that was there is at ${side}.` : note };
+    }
+    const { repo, side, dir } = noted!, common = path.resolve(side, '../..');
+    if (fs.existsSync(side) && registeredSide(common, dir) === side && isMarked(side, dir)) return { dir, note: await closeRepoView(common, dir, record) };
+    if (!fs.existsSync(common)) return { dir, note: unclear(`its folder ${dir} is gone, and so is the repo it was made from (${repo}); git's part of it was at ${side}`) };
+    if (!fs.existsSync(side)) return { dir, note: unclear(`its folder ${dir} is gone, and git has nothing of it at ${side}: it was removed, or another repo is there now`) };
+    return { dir, note: unclear(`its folder ${dir} is gone, and nothing shows that what git has at ${side} is still that view's`) };
+  } catch (e) { return { dir: here, note: `The view at ${here} was not removed: ${oneLine(messageOf(e), 200)}.` }; }
+}
+/** A record as openRepoView writes it for this view, or null for anything else. */
+function readRecord(text: string, name: string): ViewRecord | null {
+  try {
+    const { repo, side, dir } = JSON.parse(text) as Partial<Record<keyof ViewRecord, unknown>>;
+    const isPath = (p: unknown): p is string => typeof p === 'string' && path.isAbsolute(p);
+    return isPath(repo) && isPath(side) && isPath(dir) && path.basename(dir) === name && path.basename(path.dirname(side)) === 'worktrees' ? { repo, side, dir } : null;
+  } catch { return null; }
 }
 
 // ---------- prompts ----------

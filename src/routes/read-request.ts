@@ -4,10 +4,10 @@ import http from 'node:http';
 import { goalIdsOf, type Task } from '../lib/schema.ts';
 import { unknownGoals } from '../lib/task-reads.ts';
 import { assertProject } from '../lib/views.ts';
-import { HttpError } from '../lib/write.ts';
+import { HttpError } from '../lib/write-commit.ts';
 import { safeDecode } from './http.ts';
 import { board, specIndex } from './runtime.ts';
-import { boardCard, cardIdOf } from './write-request.ts';
+import { boardCard, cardIdOf } from './access.ts';
 
 /** One read. `member`: the human whose login session the request carries, null for none. */
 export interface ReadRequest { req: http.IncomingMessage; res: http.ServerResponse; url: URL; member: string | null }

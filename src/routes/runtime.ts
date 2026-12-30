@@ -5,8 +5,8 @@ import path from 'node:path';
 import { loadBoard, loadGoals, reloadTaskFiles } from '../lib/load.ts';
 import { boardRoot, expandHome, intakeConfigErrors, isLoopback, loadConfig } from '../lib/config.ts';
 import { openRethinkTargets, replacedByRethink } from '../lib/rethink.ts';
-import { createHash, randomBytes } from 'node:crypto';
-import { git, HttpError, isOwnEcho, lastCommitted, committedSinceReload, recoverRepo } from '../lib/write.ts';
+import { randomBytes } from 'node:crypto';
+import { git, HttpError, isOwnEcho, lastCommitted, committedSinceReload, recoverRepo } from '../lib/write-commit.ts';
 import { readActivity } from '../lib/collab.ts';
 import { holderSeenAt } from '../lib/lease.ts';
 import { stageStall } from '../lib/stage.ts'; // card stage (docs/cards.md "Stage")
@@ -31,6 +31,7 @@ import * as boardFiles from '../lib/board-files.ts';
 import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
 import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
+import { servedCardCache } from './served-cards.ts';
 
 export const ROOT = boardRoot();
 export const NODE_PROBLEM = nodeProblem(process.versions.node);
@@ -497,50 +498,17 @@ export function publicTask(t: Task) {
   return out;
 }
 
-/** What a served card depends on beyond the board, its spec index and its asks (all of which move `version`): the
- *  hands-off switch (a quiet review card asks nothing) and a failed spec index (a replaced card asks again). */
-const readInputs = () => `${handsOffOn(ROOT) ? 'h' : '-'}${specIndexFailed ? 'f' : '-'}`;
-let seenInputs = '';
+// ---------- the served cards, kept per read key (src/routes/served-cards.ts) ----------
+const served = servedCardCache<PublicTask>({
+  boot: BOOT, store: STORE_MODE, version: () => version, tasks: () => board.tasks, handsOff: () => handsOffOn(ROOT), specFailed: () => !!specIndexFailed,
+  stall: (t, now) => stageStall(t, now, cfg.stage.stall_min), serve: publicTask, lastDone,
+});
+export const { readKey, stallKey, all: servedCards, warm: warmCards, lastDone: lastDoneCached } = served;
 /** Top of every request: a read input that changed without a board write moves `version` too (and tells the pages), so
  *  the list ETag and every cache keyed on the version see it. */
-export function noteReadInputs() {
-  const k = readInputs();
-  if (k === seenInputs) return;
-  if (seenInputs) { publishChange(); }
-  seenInputs = k;
-}
-/** The key of everything built from served cards: the version, the read inputs (checked again, not only through the
- *  version), the store mode and which cards show stage_stall_min now (that moves with the clock, not the version). */
-export const readKey = () => `${BOOT}-${version}|${readInputs()}|${STORE_MODE}|${stallKey()}`;
-export let servedCache: { key: string; cards: Map<Task, ReturnType<typeof publicTask>> } | null = null;
-/** publicTask of every card, built once per readKey: /api/board and the whole-list /api/tasks share it. Callers only read
- *  the cards; one that adds a field copies first. */
-export function servedCards(): Map<Task, ReturnType<typeof publicTask>> {
-  const key = readKey();
-  if (servedCache?.key === key) return servedCache.cards;
-  const cards = new Map(board.tasks.map((t) => [t, publicTask(t)]));
-  if (readKey() === key) servedCache = { key, cards }; // kept only when no input moved while it was built
-  return cards;
-}
+export const noteReadInputs = () => served.noteInputs(publishChange);
 /** publicTask(t) from the shared build when t is a card of the current board. */
 export const servedCard = (t: Task, cards = servedCards()) => cards.get(t) ?? publicTask(t);
-let doneAtCache: { version: number; at: Map<string, number | null> } | null = null;
-/** lastDone, read once per board version (an activity row is only ever written with a board write). */
-export function lastDoneCached(id: string): number | null {
-  if (doneAtCache?.version !== version) doneAtCache = { version, at: new Map() };
-  if (!doneAtCache.at.has(id)) doneAtCache.at.set(id, lastDone(id));
-  return doneAtCache.at.get(id)!;
-}
-/** Which cards show stage_stall_min now, and their minutes: part of the list and board cache keys, so a stall shows
- *  without a write. '' while no card is stalled. */
-const stallTag = () => board.tasks.map((t) => { const m = stageStall(t, new Date(), cfg.stage.stall_min); return m === null ? '' : `${t.id}:${m}`; }).filter(Boolean).join(',');
-/** stallTag as a short hash ('' while no card is stalled), worked out at most once per board version and second. */
-let stallMemo = { at: '', key: '' };
-export function stallKey(): string {
-  const at = `${version}|${Math.floor(Date.now() / 1000)}|${board.tasks.length}`;
-  if (stallMemo.at !== at) { const tag = stallTag(); stallMemo = { at, key: tag ? createHash('sha1').update(tag).digest('hex').slice(0, 12) : '' }; }
-  return stallMemo.key;
-}
 // ---------- user decisions ----------
 let askCache: { key: number; map: Map<string, Ask> } | null = null;
 /** The open asks as committed now (cached per board version; every ask write is a board write). */

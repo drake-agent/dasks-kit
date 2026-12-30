@@ -10,7 +10,7 @@ import {
 } from './board-reads.ts';
 import { getCard, getEvidence, getItems, getLive, getMessages, getParticipants, getReviewRuns, getSpec } from './card-reads.ts';
 import { getApprovals, getAsks, getAsksText, getDecisionRequest, getDecisions, getDecisionsToday, getMergeOk } from './decision-reads.ts';
-import { SECURITY_HEADERS, send } from './http.ts';
+import { REVIEW_RUNS_PATH, SECURITY_HEADERS, send, SPEC_PATH } from './http.ts';
 import { openEvents, waitForBoard, waitForMessages } from './live-reads.ts';
 import { getIdeas, getIdeaSummaries, getLessons, getLessonSummaries, getMilestones, getProjects, getView, getViews } from './project-reads.ts';
 import { type ReadHandler, type ReadRequest } from './read-request.ts';
@@ -20,7 +20,6 @@ import {
   getReviewTriage, getRunnerConfig, getSlackLink, getSlackSyncs, getSummary,
 } from './service-reads.ts';
 import { alarmCtx } from './services.ts';
-import { REVIEW_RUNS_PATH, SPEC_PATH } from './task-writes.ts';
 
 /** The first row whose path matches answers. */
 const ROUTES: ReadonlyArray<readonly [RegExp, ReadHandler]> = [

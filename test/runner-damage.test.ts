@@ -471,6 +471,15 @@ test('runner state: every shape a runner has stored is read whole', () => {
   assert.deepEqual([old.problems, old.state.running[CARD].pid, old.state.running[CARD].touches], [[], 0, []], 'fields a record does not have yet');
 });
 
+// Real case: a damaged history row has the right fields but a result the runner cannot interpret.
+test('runner state: report an unknown outcome without dropping valid history', () => {
+  const row = { card: CARD, tool: 'codex', started: 'a', ended: 'b', detail: 'd', log: 'l' };
+  const valid = ['review', 'released', 'rate-limited', 'error', 'skipped', 'spec-ready', 'spec-draft', 'parked'].map(outcome => ({ ...row, outcome }));
+  const { state, problems } = parseRunnerState({ history: [...valid, { ...row, outcome: 'unknown' }] });
+  assert.deepEqual(problems, ['history cannot be read']);
+  assert.deepEqual(state.history, valid);
+});
+
 test('runner state: a part that cannot be read is named and left out; the rest stays', () => {
   for (const bad of [null, 'x', [], {}, { ...RECORD, tool: 'other' }, { ...RECORD, pid: '42' }, { ...RECORD, run_id: null }, { ...RECORD, dir: 7 }, { ...RECORD, pending: true }, { ...RECORD, handback: { pr: 'u' } }, { ...RECORD, handback: { ...LEGACY, before: { pr: 7 } } }, { ...RECORD, handback: { ...LEGACY, edited: 'pr' } }]) {
     const { state, problems } = parseRunnerState({ running: { 'web.t-bad': bad, [CARD]: RECORD }, daily: { day: 'd', count: 3 } });

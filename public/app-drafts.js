@@ -3,6 +3,8 @@
 // draft: the board took it (settle), the person cancelled it (resetForms), or the person left (forgetForms). Each opened form
 // is a draft of its own, so a late answer to an ended one reaches nothing.
 
+import { norm } from './write-replies.js';
+
 const nameOf = (f) => `${f.dataset.form}|${f.dataset.id ?? ''}`;
 const formsIn = (root, sel = 'form[data-form]') => [...root.querySelectorAll(sel)];
 const fieldsOf = (f) => [...f.elements].filter((el) => el.name);
@@ -16,14 +18,16 @@ export function draftOf(f) {
 }
 /** The form that holds `draft`, on the screen or kept; undefined once the draft ended. */
 export const formOf = (draft) => [...formsIn(document), ...kept.values()].find((f) => drafts.get(f) === draft);
-export const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
-/** What the person changed in a form that remembers what it showed (data-base). */
+/** What the person changed in a form that remembers what it showed (data-base). A field of a save nobody confirmed (inDoubt)
+ *  counts as changed whatever it says now: the board may have the value that was sent. */
 export function formChanges(f) {
   let base = {}; try { base = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
-  const changed = {};
-  for (const [k, v] of new FormData(f)) if (Object.hasOwn(base, k) && norm(k, v) !== norm(k, base[k])) changed[k] = String(v);
+  const changed = {}, doubt = (f.dataset.doubt ?? '').split(' ');
+  for (const [k, v] of new FormData(f)) if (Object.hasOwn(base, k) && (doubt.includes(k) || norm(k, v) !== norm(k, base[k]))) changed[k] = String(v);
   return { base, changed };
 }
+/** The save of the fields `sent` in `f` may have landed or not: until the board answers for them, they are unsaved. */
+export function inDoubt(f, sent) { f.dataset.doubt = Object.keys(sent).join(' '); }
 const touched = (el) => (el.matches('select') ? el.selectedIndex !== Math.max(0, [...el.options].findIndex((o) => o.defaultSelected)) : el.value.trim() !== el.defaultValue.trim());
 export const formDirty = (f) => (f.dataset.base ? Object.keys(formChanges(f).changed).length > 0 : fieldsOf(f).some(touched));
 function showSending(f) { const b = f.querySelector('[type=submit]'); if (b) b.disabled = draftOf(f).sending; }
@@ -87,14 +91,20 @@ export function putBack(parent, form, id) {
 }
 /** Whether `f` still holds `draft`: a late answer to one that was discarded, or whose person left, changes no form. */
 export const holds = (f, draft) => formOf(draft) === f;
+function endDraft(f) { draftOf(f).ended = true; drafts.delete(f); }
 /** End the drafts of the forms `sel` names: emptied, and answers still on their way reach nothing. In one region (`root`) only
  *  what it shows; on the whole page, what is kept off the screen too. */
 export function resetForms(sel, root = document) {
-  for (const f of formsIn(root, sel)) { f.reset(); drafts.delete(f); showSending(f); }
-  if (root === document) for (const [name, f] of kept) if (f.matches(sel)) kept.delete(name);
+  for (const f of formsIn(root, sel)) { f.reset(); delete f.dataset.doubt; endDraft(f); showSending(f); }
+  if (root === document) for (const [name, f] of kept) if (f.matches(sel)) { endDraft(f); kept.delete(name); }
 }
 /** The person left: nothing they typed stays, in any region, waiting or on its way. */
 export function forgetForms() { era++; kept.clear(); resetForms('form[data-form]'); }
+
+/** Whether an error of sending `draft`, sent in the stretch `owner` (era), still concerns the reader: not once they discarded it, or their session ended, as it
+ *  would read as if it were about what is there now. Said all the same: that a login or logout kept a change from being sent,
+ *  and, to the one who sent it, that the board may have taken what they discarded since. */
+export const concerns = (err, draft, owner) => !!err.left || !!err.cancelled || (owner === era && (!draft.ended || !!err.unconfirmed));
 
 /** Run `send` with the draft's button off, on every form a redraw hands it to. */
 export async function whileSending(draft, send) {

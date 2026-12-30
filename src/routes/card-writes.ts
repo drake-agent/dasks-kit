@@ -13,14 +13,14 @@ import { isHumanActor } from '../lib/team.ts';
 import { taskEvidence } from '../lib/transitions.ts';
 import { type CreateOpts, createTaskOrIdea, readTask, updateTask, withRepoLock } from '../lib/write.ts';
 import {
-  askRuleWrite, assertCardLeaseAllowsWrite, bool, needsReceipt, receiptFirst, requireBoardHuman, setWarningHeader,
+  askRuleWrite, assertCardLeaseAllowsWrite, bool, cardIdOf, needsReceipt, receiptFirst, requireBoardHuman, setWarningHeader,
   unparkWrite, whoOf, type WriteOpts, writeOpts,
 } from './access.ts';
 import { safeDecode, send } from './http.ts';
 import { humanDecisions } from './human-decisions.ts';
 import { board, cfg, publicTask, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
 import { releasePr, slackBridge } from './services.ts';
-import { cardIdOf, sendCard, type WriteRequest } from './write-request.ts';
+import { sendCard, type WriteRequest } from './write-request.ts';
 
 /** A personal board's human moves an asking card only with the signed receipt; a team board has its own approvals. */
 const receiptGated = (actor: string): boolean => isHumanActor(actor) && !TEAM_MODE;

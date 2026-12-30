@@ -485,7 +485,7 @@ function writeSpecFiles(root: string, id: string, text: string, by = A) {
   const dir = path.join(root, 'data/specs', g, slug, 'versions');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, '1.md'), text);
-  fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify({ version: 1, by, at: '2026-10-24T10:00:00+09:00', note: '', sha256: sha(text), section_authors: { acceptance_tests: { by, sha256: 'x' }, oracle: null }, warnings: [] }, null, 1) + '\n');
+  fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify({ version: 1, by, at: '2026-10-24T10:00:00+09:00', note: '', sha256: sha(text), section_authors: { acceptance_tests: { by, sha256: sha(text) }, oracle: null }, warnings: [] }, null, 1) + '\n');
   fs.writeFileSync(path.join(root, 'data/specs', g, `${slug}.md`), text);
 }
 test('9 fields: tasks without stored fields derive their state on read without writing; values round-trip; malformed values are errors; clients cannot write them', async () => {
@@ -606,6 +606,7 @@ test('11 versions: spec field changes bump the task version once, in one commit 
   assert.equal((await c.g.task(id)).spec_state, 'ready');
   assert.ok((await c.g.ready('?require_spec_ready=1')).body.ready.some((i: any) => i.id === id));
   // A failed commit leaves nothing: the reference-transaction hook refuses the commit after the files were written.
+  execFileSync('git', ['-C', c.root, 'config', 'core.hooksPath', path.join(c.root, '.git/hooks')]); // not those of whoever runs the tests
   const hook = path.join(c.root, '.git/hooks/reference-transaction');
   fs.writeFileSync(hook, '#!/bin/sh\n[ "$1" = prepared ] && exit 1\nexit 0\n', { mode: 0o755 });
   const before = snapshot(c.root, id); const tb = await c.g.task(id);

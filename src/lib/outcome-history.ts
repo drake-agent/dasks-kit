@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { HttpError } from './write-commit.ts';
 import { loadConfig } from './config.ts';
 import { isEvidence } from './transitions.ts';
-import { type Task } from './schema.ts';
+import { isTaskId, type Task } from './schema.ts';
+import { isFields, parseJson } from './unknown.ts';
 import { hasKeyShape } from './secret-shapes.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
@@ -11,7 +12,7 @@ import * as boardFiles from './board-files.ts';
 function isLogPath(value: string): boolean { return !!value.trim() && value.length <= 2000 && !/[\r\n\0]/.test(value); }
 
 // needs-spec: the card itself must change (spec, scope, a review cap): todo in the spec-rework lane, for the card's owner.
-const OUTCOME_STATES = ['done', 'failed', 'needs-review', 'needs-user', 'needs-spec'] as const;
+export const OUTCOME_STATES = ['done', 'failed', 'needs-review', 'needs-user', 'needs-spec'] as const;
 export type OutcomeKind = typeof OUTCOME_STATES[number];
 /** Why a run failed, when it was not the work's fault: model quota or rate limits. Such failures are recorded but do not
  *  count toward retry_cap (a quota outage must not lock healthy cards); quota_retry_cap bounds them instead. */
@@ -72,10 +73,42 @@ export function parseOutcome(body: Record<string, unknown>): OutcomeInput {
   return { ...(body.ask !== undefined ? { ask: body.ask as Record<string, unknown> } : {}), ...(decisions ? { decisions } : {}), ...(learned ? { learned } : {}), ...(typeof body.run_id === 'string' ? { run_id: body.run_id.trim() } : {}), ...(typeof body.attempt === 'number' ? { attempt: body.attempt } : {}), state, note: body.note.trim(), evidence: evidence.map(String), ...(typeof body.job === 'string' ? { job: body.job.trim() } : {}), ...(typeof body.handoff === 'string' ? { handoff: body.handoff.trimEnd() } : {}), ...(cause ? { cause } : {}) };
 }
 export const ledgerRel = (job: string) => `data/outcomes/${createHash('sha256').update(job).digest('hex')}.json`;
+/** The run an outcome is of. A card that never had a run, or was imported with an empty run_id, has an implicit one per job; older
+ *  writers kept the empty id in the record. */
+export const runIdOf = (o: { job: string; run_id?: string }) => o.run_id || `implicit:${o.job}`;
+/** Where an outcome is stored: by its job when the run is implicit, else by the card, the run and the attempt. */
+export function outcomeRel(o: { id: string; job: string; run_id?: string; attempt?: unknown }): string {
+  const run = runIdOf(o);
+  return ledgerRel(run === runIdOf({ job: o.job }) ? o.job : JSON.stringify([o.id, run, o.attempt]));
+}
+const isText = (value: unknown): value is string => typeof value === 'string';
+const isLines = (value: unknown) => Array.isArray(value) && value.every(isText);
+const isCount = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0;
+
+/** Validate stored fields before counting retries or treating an outcome as a replay. Keep historical input rules. */
+function isRecord(o: unknown, file: string): o is OutcomeRecord {
+  if (!isFields(o) || !isTaskId(o.id) || !isText(o.job) || !o.job || !isText(o.actor) || !isText(o.at)
+    || !Number.isFinite(Date.parse(o.at)) || !isCount(o.version) || !isText(o.note) || !isLines(o.evidence)
+    || !OUTCOME_STATES.some((state) => o.state === state)) return false;
+  if (o.as_state !== undefined && !OUTCOME_STATES.some((state) => o.as_state === state)) return false;
+  if (![o.cause, o.as_cause].every((c) => c === undefined || OUTCOME_CAUSES.some((cause) => cause === c))) return false;
+  if (![o.attempt, o.reset_epoch].every((v) => v === undefined || isCount(v))) return false;
+  if (![o.decisions, o.learned].every((v) => v === undefined || isLines(v))) return false;
+  if (o.response !== undefined && (!isFields(o.response) || o.response.id !== o.id || Number(o.response.version) !== o.version
+    || !isText(o.response.status) || !isText(o.response.body))) return false;
+  if (o.run_id !== undefined && !isText(o.run_id)) return false;
+  return path.basename(outcomeRel({ id: o.id, job: o.job, run_id: o.run_id, attempt: o.attempt })) === file;
+}
+
 export function allOutcomes(root: string): OutcomeRecord[] {
   const dir = path.join(root, 'data/outcomes');
   if (!boardFiles.existsSync(dir)) return [];
-  return boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(boardFiles.readFileSync(path.join(dir, f), 'utf8'))).sort((a: OutcomeRecord, b: OutcomeRecord) => a.at.localeCompare(b.at) || a.version - b.version);
+  return boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')).map((file) => {
+    let row: unknown;
+    try { row = parseJson(boardFiles.readFileSync(path.join(dir, file), 'utf8')); } catch { row = null; }
+    if (!isRecord(row, file)) throw new HttpError(503, `card outcome ${file} is damaged; restore it from git history`, { retry_after: 5 });
+    return row;
+  }).sort((a, b) => a.at.localeCompare(b.at) || a.version - b.version);
 }
 export function taskOutcomes(root: string, id: string) { return allOutcomes(root).filter((o) => o.id === id); }
 const HANDOFF_BLOCK = /(?:^|\n)## Handoff[ \t]*\n<!-- dasks-handoff -->\n([\s\S]*?)\n<!-- \/dasks-handoff -->/;
@@ -86,29 +119,36 @@ export function withHandoff(body: string, handoff: string): string {
   const rest = body.replace(HANDOFF_BLOCK, '').replace(/(?:^|\n)## Handoff[ \t]*\n[\s\S]*?(?=\n## (?!#)|$)/g, '');
   return `${rest.trimEnd()}\n\n## Handoff\n<!-- dasks-handoff -->\n${handoff}\n<!-- /dasks-handoff -->\n`;
 }
-/** Failed runs that count toward retry_cap in the current reset epoch: quota / rate-limit / infra failures do not. */
-export function failedRuns(root: string, t: Task): number {
-  return countFailedRuns(root, t, (c) => !c);
-}
-/** Quota / rate-limit failed runs in the current reset epoch (bounded by quota_retry_cap). */
-export function causedRuns(root: string, t: Task): number {
-  return countFailedRuns(root, t, (c) => !!c && c !== 'infra');
-}
-/** Infra failed runs in the current reset epoch (bounded by infra_retry_cap), rerouted needs-user outcomes included. */
-export function infraRuns(root: string, t: Task): number {
-  return countFailedRuns(root, t, (c) => c === 'infra');
-}
-function countFailedRuns(root: string, t: Task, which: (cause: OutcomeCause | undefined) => boolean): number {
+/** The failed runs of a card in one reset epoch, by the cap that bounds them: retry_cap, quota_retry_cap (quota and rate limits)
+ *  and infra_retry_cap (rerouted needs-user outcomes included). */
+export interface RunCounts { failed: number; caused: number; infra: number }
+/** Counts one card's outcomes (taskOutcomes) for the reset epoch `t` is in. A run counts once in each kind, however many outcomes
+ *  it has. Pure: whoever has the rows of a decision counts those. */
+export function countRuns(rows: readonly OutcomeRecord[], t: Pick<Task, 'reset_epoch'>): RunCounts {
   const epoch = Number(t.reset_epoch || 0);
-  // An infra run that hit infra_retry_cap is stored as needs-spec (as_cause infra): it still counts, so the cap holds.
-  const failed = (o: OutcomeRecord) => (o.as_state ?? o.state) === 'failed' || (o.as_state === 'needs-spec' && o.as_cause === 'infra');
-  return new Set(taskOutcomes(root, t.id).filter((o) => failed(o) && which(o.as_cause ?? o.cause) && (o.reset_epoch ?? 0) === epoch).map((o) => o.run_id ?? o.job)).size;
+  const runs = { failed: new Set<string>(), caused: new Set<string>(), infra: new Set<string>() };
+  for (const o of rows) {
+    // An infra run that hit infra_retry_cap is stored as needs-spec (as_cause infra): it still counts, so the cap holds.
+    const failed = (o.as_state ?? o.state) === 'failed' || (o.as_state === 'needs-spec' && o.as_cause === 'infra');
+    if (!failed || (o.reset_epoch ?? 0) !== epoch) continue;
+    const cause = o.as_cause ?? o.cause;
+    runs[!cause ? 'failed' : cause === 'infra' ? 'infra' : 'caused'].add(runIdOf(o));
+  }
+  return { failed: runs.failed.size, caused: runs.caused.size, infra: runs.infra.size };
 }
+/** Failed runs that count toward retry_cap in the current reset epoch: quota / rate-limit / infra failures do not. */
+export const failedRuns = (root: string, t: Task): number => countRuns(taskOutcomes(root, t.id), t).failed;
+/** Quota / rate-limit failed runs in the current reset epoch (bounded by quota_retry_cap). */
+export const causedRuns = (root: string, t: Task): number => countRuns(taskOutcomes(root, t.id), t).caused;
+/** Infra failed runs in the current reset epoch (bounded by infra_retry_cap), rerouted needs-user outcomes included. */
+export const infraRuns = (root: string, t: Task): number => countRuns(taskOutcomes(root, t.id), t).infra;
 /** False when the card is capped in its reset epoch: the terminal lane, or retry_cap, quota_retry_cap or infra_retry_cap
  *  reached. */
 export function retryAllowed(root: string, t: Task): boolean {
   const cfg = loadConfig(root);
-  return !(t.lane === 'failed-terminal' || failedRuns(root, t) >= cfg.retry_cap || causedRuns(root, t) >= cfg.quota_retry_cap || infraRuns(root, t) >= cfg.infra_retry_cap);
+  if (t.lane === 'failed-terminal') return false;
+  const { failed, caused, infra } = countRuns(taskOutcomes(root, t.id), t);
+  return !(failed >= cfg.retry_cap || caused >= cfg.quota_retry_cap || infra >= cfg.infra_retry_cap);
 }
 export function assertRetryAllowed(root: string, t: Task): void {
   if (!retryAllowed(root, t))

@@ -1,6 +1,6 @@
 // The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
 import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
-import { era, formChanges, formDirty, giveBack, holds, keepForms, norm, putBack, redraw, waitsInFull } from './app-drafts.js';
+import { era, formChanges, formDirty, giveBack, holds, keepForms, putBack, redraw, waitsInFull } from './app-drafts.js';
 import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
@@ -8,6 +8,7 @@ import { seenCard } from './app-seen.js';
 import { AUTH, api, onAuthChange, write } from './app-session.js';
 import { D, MS_STATUSES, S, STATUSES, appName, appOf, laneOptions } from './app-state.js';
 import { cardLead, foldLog } from './app-text.js';
+import { norm, showsNode, showsUnblocked } from './write-replies.js';
 
 // ---------- side panel ----------
 // One panel for every node. ≥1024px it slides in over the right edge (no scrim; the board keeps its layout and stays
@@ -210,7 +211,7 @@ export async function specUnblock(el) {
     try { sv = Number((await api(`/api/tasks/${encodeURIComponent(id)}/spec`)).metadata.version) || 0; }
     catch (e) { if (e.status !== 404) throw e; }
     if (!window.confirm(t('sb.confirm', { note: d.note, by: d.by, at: String(d.at || '').slice(0, 16).replace('T', ' '), bv: d.bv, cv: sv }))) return;
-    await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => r.id === id, owner);
+    await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => showsUnblocked(r, id, expected), owner);
     lifted = true;
   } catch (e) {
     toast(e.unconfirmed || e.left ? e.message : e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
@@ -429,7 +430,7 @@ export function rebase(f, sent, version) {
 }
 /** Measure the form against `base` from now on; the values in it stay. */
 function setBase(f, base, version) {
-  f.dataset.base = JSON.stringify(base);
+  f.dataset.base = JSON.stringify(base); delete f.dataset.doubt;
   if (version !== undefined) f.dataset.version = String(version);
   for (const el of f.elements) if (Object.hasOwn(base, el.name)) { // what a reset goes back to, too
     const v = el.value;
@@ -439,11 +440,15 @@ function setBase(f, base, version) {
 }
 
 // ---------- a save refused because the board had moved on ----------
+const nodeIn = (b, id) => (id === 'north' ? b.northstar : b.goals.flatMap((g) => [g, ...g.milestones]).find((x) => x.id === id));
 /** The card, goal or milestone as the board has it now. */
 async function currentOf(form, id) {
   if (form === 'task') return api(`/api/tasks/${encodeURIComponent(id)}`);
-  const b = await api('/api/board');
-  return id === 'north' ? b.northstar : b.goals.flatMap((g) => [g, ...g.milestones]).find((x) => x.id === id);
+  return nodeIn(await api('/api/board'), id);
+}
+/** Whether the board, read again now, has the fields `sent` on this goal, milestone or north star (showsNode); no when it cannot be read. */
+export async function nodeHas(id, sent, since) {
+  try { const b = await api('/api/board'); return showsNode(b, nodeIn(b, id), sent, since); } catch { return false; }
 }
 /** A save of `f` got a 409: nothing was written. The form keeps every edit, later ones too, and shows what the board says
  *  now; nothing else on the page is touched. A form that left the screen waits (keepForms) until its panel is drawn again;
@@ -574,6 +579,12 @@ export function taskPanel(x) {
 function fillAlarm(id, alarms) {
   const dd = document.querySelector(`[data-alarm="${CSS.escape(id)}"]`), dtEl = document.querySelector(`[data-alarm-dt="${CSS.escape(id)}"]`);
   if (!dd || !dtEl) return;
+  dd.removeAttribute('title');
+  if (alarms === null) {
+    dd.hidden = dtEl.hidden = false;
+    dd.textContent = t('alarm.unavailable');
+    return;
+  }
   const pending = alarms.filter((a) => a.state === 'pending');
   const next = pending[0];
   dd.hidden = dtEl.hidden = !next;
@@ -598,7 +609,7 @@ export async function fillActivity(id, n = 0) {
     const next = { work_summary: x.work_summary, handoff_delta: x.handoff_delta };
     const news = JSON.stringify(next) !== JSON.stringify(HANDOFFS.get(id));
     HANDOFFS.set(id, next);
-    fillAlarm(id, x.alarms || []);
+    fillAlarm(id, x.alarms_unavailable ? null : x.alarms || []);
     const ho = document.querySelector(`#panel [data-handoff="${CSS.escape(id)}"]`);
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
     if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x);

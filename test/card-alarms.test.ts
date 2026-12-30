@@ -163,6 +163,16 @@ test('server: routes, the due tick, the dead-claims report and the user decision
     assert.deepEqual(list.body.alarms.map((a: any) => a.id), [id]);
     const detail = await req('GET', `/api/tasks/${CARD}`);
     assert.equal(detail.body.alarms[0].id, id, 'the card detail carries its alarms (the panel row)');
+    // An unreadable alarm file must not look like an empty schedule in the card panel.
+    const original = fs.readFileSync(alarmsFile(repo.root));
+    fs.writeFileSync(alarmsFile(repo.root), '{');
+    const unavailable = await req('GET', `/api/tasks/${CARD}`);
+    assert.equal(unavailable.status, 200);
+    assert.equal(unavailable.body.alarms_unavailable, true);
+    fs.writeFileSync(alarmsFile(repo.root), original);
+    const restored = await req('GET', `/api/tasks/${CARD}`);
+    assert.equal(restored.body.alarms_unavailable, undefined);
+    assert.equal(restored.body.alarms[0].id, id);
     // the claim is quiet for days, but its alarm keeps it off the dead-claims report
     const dead = await req('GET', '/api/claims/dead?hours=0.01');
     assert.ok(!dead.body.some((x: any) => x.id === CARD), JSON.stringify(dead.body));

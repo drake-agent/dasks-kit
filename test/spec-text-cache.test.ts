@@ -15,7 +15,7 @@ test('a committed edit to version 1 text that drops Acceptance tests is no longe
   t.after(cleanup);
   const dir = path.join(root, 'data/specs/shared/t-stc/versions');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify({ version: 1, by: 'spec', sha256: 'fixed' }) + '\n');
+  fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify({ version: 1, by: 'spec', at: review.at, note: '', sha256: 'a'.repeat(64), section_authors: { acceptance_tests: null, oracle: null } }) + '\n');
   fs.writeFileSync(path.join(dir, '1.md'), TEXT);
   const g = (...a: string[]) => execFileSync('git', ['-C', root, ...a], { stdio: 'pipe' });
   g('add', '-A'); g('commit', '-qm', 'spec v1');

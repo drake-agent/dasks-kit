@@ -2,17 +2,17 @@
 import { setStatus, writeTask } from './app-actions.js';
 import { noteAnswered } from './app-board.js';
 import { isTurn } from './app-cards.js';
-import { draftOf, formChanges, formDirty, holds, resetForms, settle, whileSending } from './app-drafts.js';
+import { concerns, draftOf, era, formChanges, formDirty, holds, inDoubt, resetForms, settle, whileSending } from './app-drafts.js';
 import { $, safeUrl, toast } from './app-html.js';
 import { enumLabel, t } from './app-lang.js';
 import { dismissSummary, tickSeen, toggleDoneTicker, toggleSummary } from './app-notices.js';
-import { SHEET_MQ, closePanel, fillDelegate, openPanel, rebase, renderPanel, resolveConflict, saveRefused, specUnblock } from './app-panel.js';
-import { authClick, write } from './app-session.js';
+import { SHEET_MQ, closePanel, fillDelegate, nodeHas, openPanel, rebase, renderPanel, resolveConflict, saveRefused, specUnblock } from './app-panel.js';
+import { authClick, requestId, write } from './app-session.js';
 import { closeDrawer, load, refocus, render, setLang, toggleArchive } from './app-shell.js';
 import { D, S, appOf } from './app-state.js';
 import { store } from './app-storage.js';
 import { loadTeamToolData, sendTeamForm, toggleTeamTool } from './app-team.js';
-import { showsNote } from './app-text.js';
+import { showsEdit, showsNote, showsRun } from './write-replies.js';
 
 async function onClick(e) {
   const el = e.target.closest('[data-action],[data-lang]');
@@ -76,7 +76,7 @@ async function onClick(e) {
     const reason = window.prompt(t('prompt.reset'));
     if (!reason || !reason.trim()) return;
     el.disabled = true;
-    try { await write(`/api/tasks/${encodeURIComponent(id)}/reset-attempts`, { reason: reason.trim(), expected_version: x.version ?? 0 }, (r) => r.id === id); toast(t('toast.reset')); }
+    try { await write(`/api/tasks/${encodeURIComponent(id)}/reset-attempts`, { reason: reason.trim(), expected_version: x.version ?? 0 }, (r) => showsEdit(r, id, x.version, { status: 'todo', note: reason })); toast(t('toast.reset')); }
     catch (e) { toast(e.message, true); }
     await load();
   } else if (a === 'comment') { S.commenting = id; render(); document.querySelector(`form[data-form="comment"][data-id="${CSS.escape(id)}"] textarea`)?.focus(); }
@@ -167,14 +167,21 @@ async function onChange(e) {
 }
 function onSubmit(e) {
   e.preventDefault();
-  const draft = draftOf(e.target);
-  return whileSending(draft, () => sendForm(e.target, draft)).catch((err) => toast(err.message, true));
+  const draft = draftOf(e.target), owner = era;
+  return whileSending(draft, () => sendForm(e.target, draft)).catch((err) => { if (concerns(err, draft, owner)) toast(err.message, true); });
 }
-/** The board took a save of `f`: measure later edits against it, and let the panel refresh. */
+/** The board took a save of `f`: measure later edits against it, let the panel refresh, and say so. Nothing is said once the
+ *  edits were discarded or their person left: it would read as if it were about what is there now. */
 function taken(f, draft, sent, version) {
   if (!holds(f, draft)) return;
   rebase(f, sent, version); draft.sending = false;
   if (f.contains(document.activeElement)) document.activeElement.blur();
+  toast(t('saved'));
+}
+/** A save of `sent` that failed other than by a clear refusal may have landed: the form keeps its fields as unsaved. */
+function failed(f, draft, sent, err) {
+  if (holds(f, draft) && !err.left && !err.cancelled && !(err.status < 500)) inDoubt(f, sent);
+  return err;
 }
 async function sendForm(f, draft) {
   const fd = new FormData(f); const id = f.dataset.id;
@@ -187,25 +194,24 @@ async function sendForm(f, draft) {
     const cur = D.task(id);
     if (cur && body.status && body.status !== cur.status && (cur.status === 'cancelled' || (cur.status === 'done' && ['todo', 'doing'].includes(body.status)))) body.reopen = true;
     let saved;
-    try { saved = await write(`/api/tasks/${encodeURIComponent(id)}`, body, (r) => r.id === id); }
+    try { saved = await write(`/api/tasks/${encodeURIComponent(id)}`, body, (r) => showsEdit(r, id, body.expected_version, body)); }
     catch (err) {
-      if (err.status === 409 && err.rule === 'transition') { if (holds(f, draft)) toast(err.message, true); return; } // refused move: keep the form, say why
-      if (err.status === 409 && err.data?.decision_request) { if (holds(f, draft)) toast(err.message, true); return; } // a decision this form must not sign: keep the form, say why
-      if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; }
-      throw err;
+      // A refused move, or a decision this form must not sign, is no conflict: the form stays and the reason is said (onSubmit).
+      if (err.status !== 409 || err.rule === 'transition' || err.data?.decision_request) throw failed(f, draft, sent, err);
+      await saveRefused(f, draft, err); await load(); return;
     }
     taken(f, draft, sent, saved.version);
-    toast(t('saved')); await load();
+    await load();
   } else if (f.dataset.form === 'node') {
     // Only what changed, with what it was: the server refuses (409) if an agent changed one of these fields meanwhile.
     const { base, changed } = formChanges(f);
     if (!Object.keys(changed).length) { toast(t('nochange')); return; }
-    const body = { expected: {} };
+    const body = { expected: {} }, since = S.data.now;
     for (const [k, v] of Object.entries(changed)) { body[k] = k === 'done_criteria' ? v.split('\n').map((x) => x.trim()).filter(Boolean) : v; body.expected[k] = base[k]; }
-    try { await write(`/api/nodes/${encodeURIComponent(id)}`, body, (r) => r.ok === true); }
-    catch (err) { if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; } throw err; }
+    try { await write(`/api/nodes/${encodeURIComponent(id)}`, body, (r) => r.ok === true && nodeHas(id, changed, since)); }
+    catch (err) { if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; } throw failed(f, draft, changed, err); }
     taken(f, draft, changed);
-    toast(t('saved')); await load();
+    await load();
   } else if (f.dataset.form === 'note' || f.dataset.form === 'comment') {
     const note = String(fd.get('note') || '').trim(); if (!note) return;
     const was = D.task(id)?.version;
@@ -220,8 +226,8 @@ async function sendForm(f, draft) {
   } else if (f.dataset.form === 'team-token' || f.dataset.form === 'team-slack-sync') {
     await sendTeamForm(f.dataset.form, draft, fd); render();
   } else if (f.dataset.form === 'team-delegate') {
-    const payload = { provider: String(fd.get('provider') || '').trim(), prompt: String(fd.get('prompt') || '').trim() };
-    const r = await write(`/api/tasks/${encodeURIComponent(id)}/delegate`, payload, (r) => typeof r.run?.id === 'string');
+    const payload = { provider: String(fd.get('provider') || '').trim(), prompt: String(fd.get('prompt') || '').trim(), client_request_id: requestId() };
+    const r = await write(`/api/tasks/${encodeURIComponent(id)}/delegate`, payload, (r) => showsRun(r, id, payload));
     settle(draft, fd); // nothing unsaved is left in the panel, so it can refresh
     toast(t('team.del.started', { id: r.run.id })); fillDelegate(id); await load();
   }
