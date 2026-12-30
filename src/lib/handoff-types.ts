@@ -5,7 +5,7 @@ import { type TeamConfig } from './team.ts';
 
 export interface CommitRef { sha: string; source: 'touches_sha' | 'evidence' | 'review_run' }
 /** The latest commit the board logged a PR at (pr-links.ts): what named it, the card's version then, and for checks the time. */
-export interface LatestHead extends CommitRef { source: 'touches_sha' | 'evidence'; version: number; at?: string; pr: string }
+export interface LatestHead extends CommitRef { version: number; at?: string; pr: string }
 export interface ReviewRef { pass: number; verdict: string; head: string; reviewer: string; actor: string; open: number; noted: number; at: string }
 /** One human decision. verified: its signature was checked against a ledger that verifies as a whole. scope: the text that
  *  was signed, to compare the card with; it stays in here, never in an anchor or a reply (bareDecision). */
@@ -18,7 +18,8 @@ export interface HumanDecisions { state: 'verified' | 'unverified'; entries: Dec
  *  the PR it belongs to, worked out on read (pr-links.ts). */
 export interface EvidenceFacts { card?: string; card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string; card_pr?: unknown; made_for?: string | null }
 /** The parts of a stored review row (review-runs.ts) read here; its PR as in EvidenceFacts. made_before: for a row that
- *  names no card version, a later one it surely came before. left_head: it read a commit its PR has left since. */
+ *  names no card version, a later one it surely came before. left_head: it read a commit its PR has left since,
+ *  or one of several whose order is unknown. */
 export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number; left_head?: true }
 /** The parts of an ask (asks.ts) read here. */
 export interface AskFacts { id: string; kind?: string; wants?: string; asked_by?: string; asked_at?: string; options?: { key: string; text: string }[]; answer?: { choice: string; effect: string; at: string; entry: string } }

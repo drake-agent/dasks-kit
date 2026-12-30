@@ -8,7 +8,7 @@ import * as boardFiles from './board-files.ts';
 import { cardFile, parseOptionalVersion, sameSha, versionOf } from './handoff-values.ts';
 import { distinctLinks, prHistory, type PrLink } from './pr-history.ts';
 import { cardPr, samePr } from './pr-status.ts';
-import { type LatestHead } from './handoff-types.ts';
+import { type CommitRef, type LatestHead } from './handoff-types.ts';
 import { type Task } from './schema.ts';
 
 /** The PR a record was made on, stamped by the board: the card's link then, '' when it had none. */
@@ -37,18 +37,15 @@ function readLog(root: string, id: string, pending?: string): PrLog {
 const prName = (t: Task) => cardPr(t.pr) ?? t.pr?.trim() ?? '';
 const isHead = (h: PrHead, pr: string, sha: string) => samePr(h.pr, pr) && sameSha(h.sha, sha);
 
-/** The commits the card's PR was at before a write names another, as far as its file list and last checks tell. */
+/** The commits the card's PR was at, in no known order, as its file list and last checks name them: those not in the log yet. */
 function headsBefore(root: string, card: Task, heads: PrHead[]): PrHead[] {
   const pr = prName(card), out: PrHead[] = [];
   const add = (sha: unknown, ofPr: () => boolean) => { if (typeof sha === 'string' && sha && ![...heads, ...out].some((h) => isHead(h, pr, sha)) && ofPr()) out.push({ pr, sha }); };
-  let checks: { ci_sha?: unknown; card_pr?: unknown; card_version?: unknown; recorded_at?: string } | null = null;
+  let checks: { ci_sha?: unknown; card_pr?: unknown; card_version?: unknown } | null = null;
   try { checks = JSON.parse(boardFiles.readFileSync(path.join(root, cardFile('evidence', card.id, 'json')), 'utf8')); } catch { /* none yet */ }
   add(checks?.ci_sha, () => { const of = prResolver(root, card.id)(checks!).made_for; return of !== null && samePr(of, pr); });
   add(card.touches_sha, () => true);
-  // One alone is where the PR stands now; two have no known order.
-  if (out.length !== 1) return out;
-  const version = versionOf(card);
-  return [out[0].sha === card.touches_sha ? { ...out[0], source: 'touches_sha', version } : { ...out[0], source: 'evidence', version, at: checks?.recorded_at }];
+  return out;
 }
 
 /** The latest commit of the card's last logged PR, or null: none was named, or an older record does not tell when. */
@@ -59,14 +56,17 @@ export function latestHead(root: string, id: string, pending?: string): LatestHe
 }
 
 /** The PR log to commit with a write: `next`, the card after it when the write changes the card; `head`, the commit it names
- *  for the PR, and `at`, when its checks ran. None when the log already says so. The card before counts too: it starts the
- *  log, and catches a link that was edited by hand. */
-export function prLogFile(root: string, card: Task, { next = card, head = '', at }: { next?: Task; head?: string; at?: string } = {}): { rel: string; content: string }[] {
-  const old = readLog(root, card.id), pr = prName(next);
+ *  for the PR, and `at`, when its checks ran; `standing`, the commit the card before is proven to be at, asked when it leaves
+ *  a PR this log never placed. None when the log already says so. The card before counts too: it starts the log, and
+ *  catches a link that was edited by hand. */
+export function prLogFile(root: string, card: Task, { next = card, head = '', at, standing = () => null }: { next?: Task; head?: string; at?: string; standing?: () => CommitRef | null } = {}): { rel: string; content: string }[] {
+  const old = readLog(root, card.id), pr = prName(next), was = prName(card), leaves = !samePr(was, pr);
   // Entries past the card's own version are from a file that was put back since.
   const links = distinctLinks([...old.links.filter((l) => l.version <= versionOf(card)), ...[card, next].map((t) => ({ version: versionOf(t), pr: prName(t) }))]);
-  let heads = head || !samePr(card.pr, next.pr) ? [...old.heads, ...headsBefore(root, card, old.heads)] : old.heads;
-  if (!prName(card) && pr) heads = heads.map((h) => (h.pr ? h : { ...h, pr })); // work without a PR goes with the next one
+  let heads = head || leaves ? [...headsBefore(root, card, old.heads), ...old.heads] : old.heads;
+  const own = heads.filter((h) => samePr(h.pr, was)), stood = leaves && own.length && !own.some(isPlaced) ? standing() : null;
+  if (stood) heads = [...heads.filter((h) => !isHead(h, was, stood.sha)), { pr: was, ...stood, version: versionOf(card) }];
+  if (!was && pr) heads = heads.map((h) => (h.pr ? h : { ...h, pr })); // work without a PR goes with the next one
   if (head) heads = [...heads.filter((h) => !isHead(h, pr, head)), { pr, sha: head, source: next === card ? 'evidence' : 'touches_sha', version: versionOf(next), ...(at ? { at } : {}) }];
   heads = heads.slice(-MAX_HEADS);
   if (JSON.stringify({ links, heads }) === JSON.stringify(old)) return [];
@@ -80,7 +80,8 @@ function prAt(links: PrLink[], version: number): string | null {
 }
 
 /** made_for: the PR a record was made for, '' for the next one to be linked, null when unknown. made_before: for a review that
- *  names no card version, the version of the PR change known to come after it. left_head: it read a commit that PR has left. */
+ *  names no card version, the version of the PR change known to come after it. left_head: it read a commit that PR has left,
+ *  or one of several whose order is unknown. */
 export interface RecordOrigin { made_for: string | null; made_before?: number; left_head?: true }
 
 /** Tells the origin of each of the card's records. pending: the PR log a write is about to store (prLogFile). */
@@ -103,6 +104,6 @@ export function prResolver(root: string, id: string, pending?: string): (record:
   return (record) => {
     const origin = originOf(record), { head } = record;
     const own = origin.made_for === null ? [] : heads.filter((h) => samePr(h.pr, origin.made_for));
-    return head && own.slice(0, -1).some((h) => sameSha(h.sha, head)) ? { ...origin, left_head: true } : origin;
+    return head && (isPlaced(own.at(-1)) ? own.slice(0, -1) : own).some((h) => sameSha(h.sha, head)) ? { ...origin, left_head: true } : origin;
   };
 }

@@ -28,8 +28,8 @@ function reviewAfterEvidence(r: ReviewFacts | undefined, e: EvidenceFacts | null
 }
 
 /** What is known of the card's PR when no pass moved it on: the commit it is at, whether the last review came after that was
- *  named, and a commit it left. */
-interface Standing { at: CommitRef | null; reviewLater: boolean; left: CommitRef | null }
+ *  named, and a commit it left. proven: false when the file list and the checks name two commits in no known order. */
+interface Standing { at: CommitRef | null; reviewLater: boolean; left: CommitRef | null; proven: boolean }
 /** The records one reading works on: those of the card's PR only. */
 interface Records { t: Task; reviews: ReviewFacts[]; checks: EvidenceFacts | null; named: CommitRef | null; checked: CommitRef | null }
 
@@ -40,7 +40,7 @@ function standingByLog({ reviews, named, checked }: Records, head: LatestHead): 
   // A file list makes the version it names; checks leave the card at theirs, where only the time can tell a review from them.
   const checkedAt = secOf(head.at), readAt = secOf(row?.ts ?? row?.at);
   const reviewLater = v !== null && (v !== head.version ? v > head.version : head.source === 'touches_sha' || (checkedAt !== null && readAt !== null && readAt > checkedAt));
-  return { at, reviewLater, left: null };
+  return { at, reviewLater, left: null, proven: true };
 }
 
 /** For a card whose commits were named before the board logged them: the later of its touches_sha and the evidence's commit,
@@ -51,23 +51,27 @@ function standingByTime({ t, reviews, checks, named, checked }: Records, log: Ac
   const reviewIsLater = news.review !== news.evidence ? news.review : reviewAfterEvidence(row, checks);
   const namedRow = log.findLastIndex(movedHead);
   const checkedLater = checks && evidenceAfterRow(t, log, namedRow, checks, a);
-  let at = named ?? checked;
+  let at = named ?? checked, proven = true;
   if (named && checked && !sameSha(named.sha, checked.sha)) {
     const known = (!!r?.head && sameSha(r.head, named.sha) && !reviewIsLater) || readBefore(reviews, named.sha)
       || (news.evidence && !!a?.covered.commit && sameSha(a.covered.commit.sha, named.sha));
     if (checkedLater ?? known) at = checked;
+    proven = checkedLater !== null || known;
   }
   // The file list and the checks may both name this commit: the review must have come after each that does.
   const names = (c: CommitRef | null) => !!c && !!at && sameSha(c.sha, at.sha);
   const reviewLater = (!names(checked) || reviewIsLater) && (!names(named) || namedRow < 0 || !row || !rowAfterReview(log, namedRow, row));
-  return { at, reviewLater, left: at === checked ? named : checkedLater === false ? checked : null };
+  return { at, reviewLater, left: at === checked ? named : checkedLater === false ? checked : null, proven };
 }
 
 /** The commit the card is at: the latest its PR's file list or checks named. A review of another commit moves it only when an
  *  earlier pass read the one named so far, nothing named that one again since, and the PR was not at the other before: a
  *  late review of an old commit moves nothing.
  *  Evidence and reviews not known to be of the card's PR say nothing here; as blockers they still count. */
-export function latestCommit({ task: t, activity: log, evidence, reviewRuns, pr_head, anchor }: Omit<WorkSummaryInput, 'decisions'>): CommitRef | null {
+export const latestCommit = (i: CommitInput): CommitRef | null => commitOf(i).commit;
+type CommitInput = Omit<WorkSummaryInput, 'decisions'>;
+
+function commitOf({ task: t, activity: log, evidence, reviewRuns, pr_head, anchor }: CommitInput): { commit: CommitRef | null; proven: boolean } {
   const reviews = reviewRuns.filter((x) => ofCardPr(t, x)), checks = evidence && ofCardPr(t, evidence) ? evidence : null;
   const records: Records = {
     t, reviews, checks, named: t.touches_sha ? { sha: t.touches_sha, source: 'touches_sha' } : null, checked: checks?.ci_sha ? { sha: checks.ci_sha, source: 'evidence' } : null,
@@ -76,14 +80,14 @@ export function latestCommit({ task: t, activity: log, evidence, reviewRuns, pr_
   // The log speaks for the PR the card links (one linked by hand is not in it). Without a PR it only orders what the card still names.
   const stands = (h: LatestHead) => samePr(h.pr, t.pr) && (!!t.pr?.trim() || [records.named, records.checked].some((c) => !!c && sameSha(c.sha, h.sha)));
   const head = pr_head && stands(pr_head) ? pr_head : null;
-  const { at, reviewLater, left } = head ? standingByLog(records, head) : standingByTime(records, log, anchor?.cleared ? null : anchor);
-  if (!row?.head) return at;
+  const { at, reviewLater, left, proven } = head ? standingByLog(records, head) : standingByTime(records, log, anchor?.cleared ? null : anchor);
+  if (!row?.head || row.left_head || (left && sameSha(left.sha, row.head))) return { commit: at, proven };
   const read: CommitRef = { sha: row.head, source: 'review_run' };
-  if (!at) return read;
-  if (row.left_head || (left && sameSha(left.sha, read.sha))) return at;
-  return !sameSha(at.sha, read.sha) && reviewLater && readBefore(reviews, at.sha) ? read : at;
+  return { commit: !at || (!sameSha(at.sha, read.sha) && reviewLater && readBefore(reviews, at.sha)) ? read : at, proven };
 }
 
 /** The same for the card as it is stored now, with all a read of it goes by. */
-export const commitNow = (root: string, t: Task): CommitRef | null =>
-  latestCommit({ ...readCardFacts(root, t.id), task: t, activity: readActivity(root, t.id), anchor: readAnchor(root, t) });
+const stored = (root: string, t: Task) => commitOf({ ...readCardFacts(root, t.id), task: t, activity: readActivity(root, t.id), anchor: readAnchor(root, t) });
+export const commitNow = (root: string, t: Task): CommitRef | null => stored(root, t).commit;
+/** Only when something proves it: null for a card whose file list and checks name two commits in no known order. */
+export function provenCommit(root: string, t: Task): CommitRef | null { const { commit, proven } = stored(root, t); return proven ? commit : null; }

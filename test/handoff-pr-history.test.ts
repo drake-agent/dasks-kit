@@ -309,6 +309,33 @@ for (const [name, on] of STORES) {
     for (const summary of ['Once.', 'Twice.']) { b.link(PR(1), { summary }); assert.deepEqual(told(), ['b', 'stale'], summary); }
   }));
 
+  test(`${name}: a card from before the log comes back to a PR at the commit it showed when it left`, () => {
+    const C = 'c'.repeat(40), listed = { touches_actual: 'b.ts', touches_sha: B };
+    const seen = (n: number, head: string) => (b: Board) => b.old.review(n, { head, verdict: 'clean', open: 0, card_version: Number(readTask(b.root, ID).version), activity_count: readActivity(b.root, ID).length });
+    const checked = (b: Board) => b.old.evidence(), list = (b: Board) => b.old.edit(listed);
+    // [what the old board stored, what a read shows, whether anything proves it, milliseconds between writes]
+    const cases: [string, ((b: Board) => void)[], string, string, boolean, number][] = [
+      ['A checked, B listed, A read', [checked, list, seen(1, A)], 'b', 'stale', true, 60_000],
+      ['B listed, A checked, B read', [list, checked, seen(1, B)], 'a', 'stale', true, 60_000],
+      ['A checked, B listed, B and then C read', [checked, list, seen(1, B), seen(2, C)], 'c', 'current', true, 60_000],
+      ['only B listed, B and then C read', [list, seen(1, B), seen(2, C)], 'c', 'current', true, 60_000],
+      ['A checked and B listed in one second, A read', [checked, list, seen(1, A)], '', 'unlinked', false, 0],
+    ];
+    for (const [what, past, want, review, proven, step] of cases) for (const replaced of [false, true]) {
+      if (!proven && !replaced) continue; // its own checks are still there to go by
+      on((b) => {
+        b.old.finish(PR(1)); for (const write of past) write(b);
+        const told = () => { const { commit, review: r } = b.read().summary.coverage; return [commit.current?.sha[0] ?? '', r.status]; };
+        if (proven) { b.old.edit({ summary: 'Before the upgrade.' }); assert.equal(told()[0], want, `${what}: before`); }
+        b.link(PR(2)); if (replaced) b.evidence(A);
+        b.link(PR(1), { summary: 'Back.' });
+        assert.deepEqual(told(), [want, review], `${what}, checks replaced ${replaced}`);
+        b.link(PR(1), { summary: 'Still back.' }); assert.deepEqual(told(), [want, review], `${what}: again`);
+        if (proven) { b.evidence(B); assert.equal(told()[0], 'b', `${what}: new checks still count`); }
+      }, step);
+    }
+  });
+
   test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
     b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(1)); exportNow();
     b.old.finish('https://github.com/Acme/App/pull/1/files');

@@ -51,7 +51,9 @@ function reviewCoverage({ t, a, reviewRuns, review: current, reviewWhen, when, f
   if (head && current.head && !sameSha(current.head, head.sha)) return { status: 'stale', covered, current, reason: flag('review', 'review_head', `review pass ${current.pass} read ${short(current.head)}; the card is at ${short(head.sha)}`) };
   if (reviewWhen === 'unknown') return { status: 'unlinked', covered: null, current, reason: 'no record of whether the summary was written after this review' };
   // Having read the very commit the card is at, it holds whichever PR it was for.
-  if (!(head && current.head) && !ofCardPr(t, liveReview(t, reviewRuns)!)) return { status: 'unlinked', covered: null, current, reason: 'no record of which PR this review was for' };
+  const live = liveReview(t, reviewRuns)!;
+  if (!(head && current.head) && !ofCardPr(t, live)) return { status: 'unlinked', covered: null, current, reason: 'no record of which PR this review was for' };
+  if (!head && live.left_head) return { status: 'unlinked', covered: null, current, reason: 'no record of whether the PR is still at the commit this review read' };
   return { status: 'current', covered, current };
 }
 

@@ -28,7 +28,7 @@ import { cardPr, samePr } from './pr-status.ts';
 import { cleanProfileInput } from './profile.ts';
 import { summaryAnchorFile } from './card-handoff.ts';
 import { sameSha } from './handoff-values.ts';
-import { commitNow } from './handoff-commit.ts';
+import { commitNow, provenCommit } from './handoff-commit.ts';
 import { prLogFile } from './pr-links.ts';
 import { gateCard, versionRows, versionStatus, versionTarget, type VersionStatus } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
@@ -266,7 +266,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     const extraFiles = typeof opts.extraFiles === 'function' ? opts.extraFiles(prepared) : opts.extraFiles ?? [];
     const activity = beatOnly ? '' : activityContent(root, id, entry);
     // Whose the reviews and evidence so far are, and the commit the PR is at (src/lib/pr-links.ts).
-    const prLog = otherPr || head ? prLogFile(root, cur, { next, head }) : [];
+    const prLog = otherPr || head ? prLogFile(root, cur, { next, head, standing: () => provenCommit(root, cur) }) : [];
     // A write that carries the handoff summary also records what the card stood on then (src/lib/card-handoff.ts).
     const anchor = fields.summary !== undefined && (next.summary || cur.summary) ? summaryAnchorFile(root, next, activity, actor, entry.at, opts.decisionSnapshot, prLog[0]?.content) : null;
     commitFiles(root, [
