@@ -421,11 +421,14 @@ const field = (label, html) => `<label>${esc(label)}${html}</label>`;
 const valueOf = (o, k) => (k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? ''));
 const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, valueOf(o, k)]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
 /** After a successful save the baseline becomes what was sent (normalized like the server stores it): anything typed
- *  while the request was on its way still differs from it, so it stays an unsaved edit. */
-export function rebase(f, sent, version) {
+ *  while the request was on its way still differs from it, so it stays an unsaved edit. A form that no longer holds `draft`
+ *  (discarded, or its person left) keeps its own baseline: its old values must not look like edits of the new one. */
+export function rebase(draft, sent, version) {
+  const f = formOf(draft); if (!f) return;
   const { base } = formChanges(f);
   for (const [k, v] of Object.entries(sent)) if (Object.hasOwn(base, k)) base[k] = norm(k, v);
-  setBase(f, base, version);
+  setBase(f, base, version); draft.sending = false;
+  if (f.contains(document.activeElement)) document.activeElement.blur();
 }
 /** Measure the form against `base` from now on; the values in it stay. */
 function setBase(f, base, version) {
