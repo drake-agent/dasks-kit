@@ -54,6 +54,10 @@ flowchart LR
 - **Files the WIP commit cannot take** (unresolved conflicts, an oversized change, secret-shaped names) are not deleted:
   the worktree moves to `<worktree>.kept-<time>` on that Mac, off the branch, and the card's note says where. Delete it
   when you are done with it.
+- **A worktree is removed only when nothing is lost with it.** Right before, whatever an earlier save reported, git must
+  show every file in a commit of the branch or in the card's kept WIP commit. Else the worktree is set aside as above; if
+  that fails too, it stays where it is, and the card's next build here starts only once it could be moved. This holds
+  after a release, after the PR is open and before a new build. Ignored files are not kept.
 - **Limits** count from the card's start, across build, review and fix: never stopped before `timeout_min`. Past it, a
   run that is still writing is kept: new log output or a change in its worktree (an edit, a new file, a commit; checked
   every 30 s, without blocking the runner; a worktree that cannot be read in time counts as activity) counts. A run

@@ -16,7 +16,7 @@ import { REVIEW_PASSES } from './review-runs.ts';
 import { supervise, worktreeStamp } from './supervise.ts';
 import { humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { closeRepoView, openRepoView, repoSource, specLoop, type AgentRun } from './spec-flow.ts';
-import { keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
+import { clearWorktree, keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
 import { SPEC_RETRIES, type SpecPicked } from './runner-schedule.ts';
 import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
@@ -74,9 +74,6 @@ async function runOwner(env: FlowEnv, card: string, r: RunRecord, holder = false
 /** Runs whose work must stay on this Mac whatever settle's own board read says: the pre-push check found the card lost,
  *  or could not ask. */
 const keepLocalOnly = new WeakSet<RunRecord>();
-
-/** Runs whose changed worktree could not be set aside: settle leaves it in place rather than delete the files. */
-const keepWorktree = new WeakSet<RunRecord>();
 
 /** The board's own 404 for a card: there is none. No reply can be mistaken for it. */
 const NO_CARD = Symbol('no such card');
@@ -139,10 +136,12 @@ export function defaultBase(repo: string): string {
   throw new Error('no default branch (origin/HEAD, main or master) in ' + repo);
 }
 
-export function removeWorktree(repo: string, dir: string): void {
-  if (fs.existsSync(dir)) gitOk(repo, 'worktree', 'remove', '--force', dir);
-  fs.rmSync(dir, { recursive: true, force: true });
-  gitOk(repo, 'worktree', 'prune');
+/** Remove the run's worktree, or keep what it alone holds and log where (clearWorktree). */
+async function dropWorktree(env: FlowEnv, card: string, r: RunRecord): Promise<string> {
+  if (!r.repo || !r.dir) return '';
+  const kept = await clearWorktree({ repo: r.repo, dir: r.dir, card, machine: r.machine });
+  if (kept) env.log(`${card}: ${kept}`);
+  return kept;
 }
 
 function commitsAfter(repo: string, from: string, branch: string): number {
@@ -168,12 +167,8 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   if (r.saved === undefined && r.kind !== 'spec' && r.repo && r.base) {
     // A run that lost the card (a runner back from the dead, say) leaves the branch to the run that holds it now.
     const lost = keepLocalOnly.has(r) || await runOwner(env, card, r) === 'lost';
-    // Its uncommitted files still stay on this Mac, set aside, so removing the worktree below cannot delete them; a
-    // worktree that could not be set aside is left where it is.
-    let kept = { note: '', safe: true };
-    if (lost) kept = await keepLocal(r.repo, r.dir, r.machine);
-    if (!kept.safe) keepWorktree.add(r);
-    r.saved = lost ? kept.note : await saveWork({ repo: r.repo, dir: r.dir, branch: r.branch, base: r.base, card, machine: r.machine, reason, gitleaks: env.which('gitleaks') });
+    // Its uncommitted files still stay on this Mac, set aside.
+    r.saved = lost ? await keepLocal(r.repo, r.dir, r.machine) : await saveWork({ repo: r.repo, dir: r.dir, branch: r.branch, base: r.base, card, machine: r.machine, reason, gitleaks: env.which('gitleaks') });
     const saved = r.saved;
     env.update((s) => { if (s.running[card]) s.running[card].saved = saved; });
     if (saved) env.log(`${card}: ${saved}`);
@@ -190,18 +185,20 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
     }
   }
   if (!await releaseRun(env, card, r, `claim: #${r.job} closed (runner: ${oneLine(reason, 200)}). The runner gave the card back: ${oneLine(reason, 400)}.${where} Log: ${r.log}`, again)) return false;
-  // Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
+  // Whatever `saved` says (it may be from before a restart, or tell of a save that failed), the worktree goes only when
+  // nothing is lost with it. Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
+  let kept = '';
   if (r.kind === 'spec') { if (r.dir) closeRepoView(r.repo, r.dir); }
-  else if (r.repo && r.dir && !keepWorktree.has(r)) {
-    removeWorktree(r.repo, r.dir);
-    if (r.base && commitsAfter(r.repo, r.base, r.branch) === 0) gitOk(r.repo, 'branch', '-D', r.branch);
+  else if (r.repo && r.dir) {
+    kept = await dropWorktree(env, card, r);
+    if (r.base && gitOk(r.repo, 'merge-base', '--is-ancestor', `refs/heads/${r.branch}`, r.base)) gitOk(r.repo, 'branch', '-D', r.branch);
   }
   env.log(`${card}: released (${reason})${count ? '; attempt counted' : ''}`);
   if (count && r.kind !== 'spec') {
     const elapsedMs = Math.max(0, Date.now() - (Date.parse(r.since) || Date.now()));
     await env.onFailure?.(card, reason, elapsedMs).catch((e: unknown) => env.log(`${card}: breaker update skipped (${oneLine(messageOf(e), 160)})`));
   }
-  history(env, card, r, outcome, `${oneLine(reason, 150)}${where}`);
+  history(env, card, r, outcome, `${oneLine(reason, 150)}${kept ? ` ${kept}` : where}`);
   return true;
 }
 
@@ -266,7 +263,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
     if (now.status !== 'doing' || !held) {
       if (held && !await releaseRun(env, card, r, `claim: #${r.job} closed (runner: ${pr}). The card was changed since the hand-back began and stays as it is. Log: ${r.log}`, true)) return false;
       const inReview = now.status === 'review' && now.run_id === r.run_id;
-      if (inReview && r.repo && r.dir) removeWorktree(r.repo, r.dir);
+      if (inReview) await dropWorktree(env, card, r);
       env.log(`${card}: draft PR ${pr}; the card was changed since (${now.status}${now.pr ? `, ${oneLine(String(now.pr), 200)}` : ''}) and stays as it is`);
       history(env, card, r, inReview ? 'review' : 'error', `the card was changed since the hand-back began; ${summary}`, pr);
       return true;
@@ -320,7 +317,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
     }
   }
   if (!await releaseRun(env, card, r, `claim: #${r.job} closed (runner: review, ${pr}). The runner opened a draft PR and handed the card back for your review. Log: ${r.log}`, again)) return false;
-  if (r.repo && r.dir) removeWorktree(r.repo, r.dir);
+  await dropWorktree(env, card, r);
   env.log(`${card}: draft PR ${pr}; card moved to review`);
   await env.onSuccess?.(card).catch(() => {});
   history(env, card, r, 'review', summary, pr);
@@ -566,7 +563,9 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
     gitOk(repo, 'fetch', '-q', 'origin');
     const base = defaultBase(repo);
     fs.mkdirSync(env.worktreesDir, { recursive: true });
-    removeWorktree(repo, dir);
+    // An earlier attempt may have left its worktree here because it could not be set aside: still so, no build starts.
+    const left = await dropWorktree(env, card, r);
+    if (fs.existsSync(dir)) throw new Error(left);
     // An earlier attempt's saved branch, here or on origin, is the start; docs/runner.md "Stopped builds keep their work".
     const start = await pickStart(repo, branch, base, card);
     if (start.aside) env.log(`${card}: an earlier local tip of ${branch} is not part of this run's start; kept at ${start.aside}`);

@@ -38,6 +38,7 @@ esac
 [ -f "$FAKE_DIR/mode" ] && FAKE_AGENT=$(cat "$FAKE_DIR/mode")
 case "\${FAKE_AGENT:-success}" in
   success) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt" && echo "RESULT: built src/a/built.txt" ;;
+  leftover) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt" && echo later > notes.txt && echo "RESULT: built src/a/built.txt" ;;
   nocommit) echo "thinking"; echo "RESULT: stopped the spec does not say which file" ;;
   skip) echo "RESULT: skipped the change is already on main" ;;
   humanstep) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt"

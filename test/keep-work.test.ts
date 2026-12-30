@@ -5,17 +5,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
+import { clearWorktree, pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
 import { BoardError, settle, storedPasses, type FlowEnv } from '../src/lib/run-flow.ts';
 import { emptyState, type RunRecord } from '../src/lib/runner-state.ts';
 
 const BRANCH = 'dasks/web.t-one', CARD = 'web.t-one', BASE = 'origin/main';
 const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
 
-function world() {
+function world(wt = 'wt') {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-keep-'));
   const g = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, stdio: 'pipe', encoding: 'utf8' }).trim();
-  const bare = path.join(tmp, 'remote.git'), repo = path.join(tmp, 'repo'), other = path.join(tmp, 'other'), dir = path.join(tmp, 'wt');
+  const bare = path.join(tmp, 'remote.git'), repo = path.join(tmp, 'repo'), other = path.join(tmp, 'other'), dir = path.join(tmp, wt);
   g(tmp, 'init', '-q', '--bare', '-b', 'main', bare);
   g(tmp, 'clone', '-q', bare, repo);
   g(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main');
@@ -329,5 +329,143 @@ test('settle: a run that lost the card keeps its uncommitted files on this Mac (
     assert.equal(aside.length, 1, `set aside: ${fs.readdirSync(w.tmp).join(', ')}`);
     assert.equal(fs.readFileSync(path.join(w.tmp, aside[0], 'half.txt'), 'utf8'), 'half done', 'the uncommitted file survives');
     assert.match(r.saved ?? '', /stay on box at /);
+  } finally { w.done(); }
+});
+
+/** A runner of run-1 whose board answers only once `up` is set, and then shows the card on run `holder`; `restarted` is the record as a new process reads it. */
+function runnerFor(w: ReturnType<typeof world>, holder = 'run-1', gitleaks: string | null = path.join(w.tmp, 'gitleaks')) {
+  const state = emptyState(), board = { up: false }, lines: string[] = [];
+  const env = {
+    update: (fn: (x: typeof state) => void) => { fn(state); return state; }, log: (l: string) => { lines.push(l); }, which: () => gitleaks, machine: 'box', actor: 'x', fenced: () => holder !== 'run-1',
+    api: async (method: string) => { if (!board.up) throw new Error('board down'); return method === 'GET' ? { id: CARD, status: 'doing', run_id: holder, claimed_by: 'x' } : { id: CARD, status: 'todo', claimed_by: '' }; },
+  } as unknown as FlowEnv;
+  const record = (over: Partial<RunRecord> = {}): RunRecord => ({ tool: 'claude', run_id: 'run-1', attempt: 1, job: 'j', machine: 'box', since: '', deadline: '', log: 'l', touches: [], repo: w.repo, dir: w.dir, branch: BRANCH, base: BASE, start_sha: '', pid: 0, phase: 'building', ...over });
+  const restarted = (): RunRecord => JSON.parse(JSON.stringify(state.running[CARD]));
+  return { state, board, lines, env, record, restarted, start: (r: RunRecord) => { state.running[CARD] = r; return r; } };
+}
+/** A world whose worktree can be moved nowhere: any longer name is past the file system's limit, for git and for a rename. */
+const stuckWorld = () => world('w'.repeat(250));
+const asides = (w: ReturnType<typeof world>) => fs.readdirSync(w.tmp).filter((n) => n.includes('.kept-'));
+
+for (const [who, holder, said] of [['a run that lost its card', 'run-2', /could not be set aside/], ['a run that still holds it, its save refused', 'run-1', /Uncommitted changes not saved: .*could not be set aside/]] as const)
+  test(`settle: ${who} keeps files it could not set aside through an unconfirmed release and a restart`, async () => {
+    const w = stuckWorld();
+    try {
+      w.worktree();
+      if (holder === 'run-1') w.g(w.dir, 'checkout', '-q', '--detach'); // no WIP commit off the card branch
+      fs.writeFileSync(path.join(w.dir, 'half.txt'), 'half done');
+      const run = runnerFor(w, holder);
+      assert.equal(await settle(run.env, CARD, run.start(run.record()), 'timeout', false), false, 'the board is down');
+      assert.match(run.state.running[CARD].saved ?? '', said);
+      run.board.up = true;
+      assert.equal(await settle(run.env, CARD, run.restarted(), 'timeout', false), true);
+      assert.equal(fs.readFileSync(path.join(w.dir, 'half.txt'), 'utf8'), 'half done');
+      assert.equal(run.state.running[CARD], undefined, 'the card is given back all the same');
+      assert.match(run.lines.join('\n'), /The worktree was not removed: half\.txt is in no commit/);
+    } finally { w.done(); }
+  });
+
+test('settle: a record of an earlier version, whatever it says was saved, never costs files: they are set aside now', async () => {
+  for (const saved of ['', 'Work saved: branch dasks/web.t-one on origin @ 1234567.', 'Work not saved: disk full.']) {
+    const w = world();
+    try {
+      w.worktree();
+      fs.writeFileSync(path.join(w.dir, 'half.txt'), 'half done');
+      const run = runnerFor(w);
+      run.board.up = true;
+      run.start(run.record({ saved, pending: { reason: 'timeout', count: false } }));
+      assert.equal(await settle(run.env, CARD, run.restarted(), 'timeout', false), true);
+      assert.equal(asides(w).length, 1, saved);
+      assert.equal(fs.readFileSync(path.join(w.tmp, asides(w)[0], 'half.txt'), 'utf8'), 'half done');
+      assert.match(run.state.history.at(-1)!.detail, /half\.txt is in no commit/);
+    } finally { w.done(); }
+  }
+});
+
+test('settle: work that is in a commit frees the worktree after a restart: pushed, kept off a flagged branch, or without a scanner', async () => {
+  const flagged = '#!/bin/bash\nexit 1\n';
+  for (const how of ['pushed', 'flagged', 'no scanner'] as const) {
+    const w = world();
+    try {
+      w.worktree();
+      w.commit(w.dir, 'old.txt', 'old');
+      fs.rmSync(path.join(w.dir, 'old.txt')); // a deletion nobody staged is part of the WIP commit too
+      fs.writeFileSync(path.join(w.dir, 'README.md'), 'two\n');
+      fs.writeFileSync(path.join(w.dir, 'half.txt'), 'half done');
+      if (how === 'flagged') fs.writeFileSync(path.join(w.tmp, 'gitleaks'), flagged);
+      const run = runnerFor(w, 'run-1', how === 'no scanner' ? null : undefined);
+      assert.equal(await settle(run.env, CARD, run.start(run.record()), 'timeout', false), false);
+      run.board.up = true;
+      assert.equal(await settle(run.env, CARD, run.restarted(), 'timeout', false), true);
+      assert.equal(fs.existsSync(w.dir), false, `${how}: ${run.lines.join(' | ')}`);
+      assert.deepEqual(asides(w), [], how);
+      const at = how === 'flagged' ? w.g(w.repo, 'for-each-ref', '--format=%(refname)', 'refs/dasks/kept/') : BRANCH;
+      assert.equal(w.g(w.repo, 'show', `${at}:half.txt`), 'half done', how);
+    } finally { w.done(); }
+  }
+});
+
+test('settle: a branch is deleted only when git says it has nothing beyond its base', async () => {
+  for (const [base, stays] of [[BASE, false], ['origin/gone', true]] as const) {
+    const w = world();
+    try {
+      w.worktree();
+      if (stays) w.commit(w.dir, 'a.txt', 'a');
+      const run = runnerFor(w);
+      run.board.up = true;
+      await settle(run.env, CARD, run.start(run.record({ base, saved: '' })), 'timeout', false);
+      assert.equal(fs.existsSync(w.dir), false);
+      assert.equal(spawnSync('git', ['rev-parse', '-q', '--verify', `refs/heads/${BRANCH}`], { cwd: w.repo }).status === 0, stays, base);
+    } finally { w.done(); }
+  }
+});
+
+test('clearWorktree: what no commit has is set aside; what is saved or ignored goes with the worktree', async () => {
+  const repoIn = (w: ReturnType<typeof world>, p: string) => { w.g(w.dir, 'init', '-q', p); w.commit(path.join(w.dir, p), 'n.txt', 'nested'); };
+  const cases: [string, boolean, (w: ReturnType<typeof world>) => void][] = [
+    ['nothing changed', false, () => {}],
+    ['a file only touched', false, (w) => { fs.utimesSync(path.join(w.dir, 'README.md'), 1, 1); }],
+    ['an ignored file', false, (w) => { w.commit(w.dir, '.gitignore', 'out/\n'); fs.mkdirSync(path.join(w.dir, 'out')); fs.writeFileSync(path.join(w.dir, 'out/x'), 'x'); }],
+    ['a clone whose commits its remote has', false, (w) => { w.g(w.dir, 'clone', '-q', w.bare, 'dep'); w.g(w.dir, 'add', 'dep'); w.g(w.dir, ...id, 'commit', '-qm', 'dep'); }],
+    ['an ignored file added on purpose', true, (w) => { w.commit(w.dir, '.gitignore', 'out/\n'); fs.mkdirSync(path.join(w.dir, 'out')); fs.writeFileSync(path.join(w.dir, 'out/x'), 'x'); w.g(w.dir, 'add', '-f', 'out/x'); }],
+    ['a change hidden from git status', true, (w) => { w.g(w.dir, 'update-index', '--assume-unchanged', 'README.md'); fs.writeFileSync(path.join(w.dir, 'README.md'), 'two\n'); }],
+    ['a commit no branch holds', true, (w) => { w.g(w.dir, 'checkout', '-q', '--detach'); w.commit(w.dir, 'a.txt', 'a'); }],
+    ['a repo inside, committed as a pointer only', true, (w) => { repoIn(w, 'dep'); w.g(w.dir, 'add', 'dep'); w.g(w.dir, ...id, 'commit', '-qm', 'dep'); }],
+    ['a worktree git no longer knows', true, (w) => { fs.rmSync(path.join(w.repo, '.git/worktrees'), { recursive: true }); }],
+  ];
+  for (const [name, keeps, change] of cases) {
+    const w = world();
+    try {
+      w.worktree();
+      change(w);
+      const note = await clearWorktree({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' });
+      assert.equal(fs.existsSync(w.dir), false, `${name}: ${note}`);
+      assert.equal(asides(w).length, keeps ? 1 : 0, `${name}: ${note}`);
+      assert.equal(note !== '', keeps, `${name}: ${note}`);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: while a release waits, a different checkout occupies the old worktree path.
+test('clearWorktree: a Git refusal to remove another checkout preserves its local commits', async () => {
+  const w = world();
+  try {
+    const tip = w.commit(w.other, 'local.txt', 'only in the replacement checkout');
+    const note = await clearWorktree({ repo: w.repo, dir: w.other, card: CARD, machine: 'box' });
+    assert.equal(w.g(w.other, 'rev-parse', 'HEAD'), tip);
+    assert.match(note, /could not be removed/);
+  } finally { w.done(); }
+});
+
+test('clearWorktree: a folder inside another repo is not judged by that repo', async () => {
+  const w = world();
+  try {
+    fs.writeFileSync(path.join(w.repo, '.git/info/exclude'), 'wt/\n');
+    w.dir = path.join(w.repo, 'wt');
+    fs.mkdirSync(w.dir);
+    fs.writeFileSync(path.join(w.dir, 'half.txt'), 'half done');
+    assert.match(await clearWorktree({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' }), /no git worktree/);
+    const aside = fs.readdirSync(w.repo).find((n) => n.startsWith('wt.kept-'));
+    assert.equal(fs.readFileSync(path.join(w.repo, aside!, 'half.txt'), 'utf8'), 'half done');
   } finally { w.done(); }
 });

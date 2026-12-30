@@ -76,16 +76,70 @@ export async function saveWork(o: SaveInput): Promise<string> {
 
 /** A run that lost its card keeps its uncommitted files on this Mac and pushes nothing: the branch belongs to the run
  *  that holds the card now. The worktree is set aside (setAside) when it has any change, or when git cannot say.
- *  Committed work stays on the local branch as always. safe: the card worktree may now be removed (nothing to keep, or
- *  it moved aside); otherwise it must stay where it is. Never throws. */
-export async function keepLocal(repo: string, dir: string, machine: string): Promise<{ note: string; safe: boolean }> {
+ *  Committed work stays on the local branch as always. Answers the sentence for the note. Never throws. */
+export async function keepLocal(repo: string, dir: string, machine: string): Promise<string> {
   try {
-    if (!fs.existsSync(dir)) return { note: '', safe: true };
+    if (!fs.existsSync(dir)) return '';
     const st = await git(dir, ['status', '--porcelain=v1', '--untracked-files=all']);
-    if (st.code === 0 && !st.out.trim()) return { note: '', safe: true };
-    const note = await setAside(repo, dir, machine);
-    return { note, safe: !fs.existsSync(dir) };
-  } catch (e) { return { note: `Work not kept: ${said(messageOf(e))}.`, safe: !fs.existsSync(dir) }; }
+    if (st.code === 0 && !st.out.trim()) return '';
+    return await setAside(repo, dir, machine);
+  } catch (e) { return `Work not kept: ${said(messageOf(e))}.`; }
+}
+
+/** What removing the worktree would lose, '' = nothing: its files are those of its HEAD, or of a WIP commit kept aside for
+ *  the card, and a ref holds its commits. Read from git and the disk now, never from what an earlier step said it saved.
+ *  Any doubt (a git step that fails) is a reason too. Ignored files do not count, as in the WIP commit. */
+async function unsavedIn(dir: string, card: string): Promise<string> {
+  const ask = async (args: string[], cwd = dir, env?: NodeJS.ProcessEnv) => { const r = await git(cwd, args, env); if (r.code !== 0 || r.truncated) throw new Error(why(r) || `git ${args[0]} failed`); return r.out; };
+  const names = (s: string) => s.split('\0').filter(Boolean);
+  // A folder git does not know as a worktree would be answered for by a repo around it.
+  if (fs.realpathSync((await ask(['rev-parse', '--show-toplevel'])).trim()) !== fs.realpathSync(dir)) return 'it is no git worktree';
+  const head = (await ask(['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+  if (!(await ask(['for-each-ref', '--count=1', '--contains', head])).trim()) return 'no branch holds its last commit';
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-clean-'));
+  try {
+    const own = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index') };
+    /** The first path that is not in commit `sha` as it is on disk. The worktree's own index is not asked: it stays behind
+     *  when the WIP commit moves the branch, and may hide changes. */
+    const missingFrom = async (sha: string): Promise<string> => {
+      await ask(['read-tree', sha], dir, own);
+      await git(dir, ['update-index', '-q', '--really-refresh'], own); // exits 1 when a file differs
+      const changed = names(await ask(['diff-files', '--name-only', '--ignore-submodules=none', '-z'], dir, own))[0]
+        ?? names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], dir, own))[0]
+        // An ignored file someone added on purpose is work: it is in the worktree's index, and not in the commit.
+        ?? names(await ask(['diff-index', '--cached', '--name-only', '--no-renames', '--diff-filter=A', '-z', sha])).find((p) => fs.lstatSync(path.join(dir, p), { throwIfNoEntry: false }));
+      if (changed) return changed;
+      // A repo inside (a submodule, a clone) is only a pointer in the commit: its own commits must be on a remote of it.
+      for (const p of names(await ask(['ls-files', '-s', '-z'], dir, own)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)))
+        if (fs.existsSync(path.join(dir, p, '.git')) && (await ask(['rev-list', '--max-count=1', 'HEAD', '--all', '--not', '--remotes'], path.join(dir, p))).trim()) return p;
+      return '';
+    };
+    const first = await missingFrom(head);
+    if (!first) return '';
+    for (const sha of (await ask(['for-each-ref', '--format=%(objectname)', `refs/dasks/kept/${card}/`])).split('\n').filter(Boolean)) if (!await missingFrom(sha)) return '';
+    return `${first} is in no commit`;
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
+/** The one way a card's worktree is removed: only when nothing in it would be lost (unsavedIn). Else it is set aside, and
+ *  when that fails too it stays where it is. Answers what was kept and where, '' = the worktree is gone and nothing had
+ *  to be kept. Never throws. */
+export async function clearWorktree(o: { repo: string; dir: string; card: string; machine: string }): Promise<string> {
+  const { repo, dir, card, machine } = o;
+  try {
+    if (fs.existsSync(dir)) {
+      const unsaved = await unsavedIn(dir, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
+      if (unsaved) {
+        const kept = await setAside(repo, dir, machine);
+        return `The worktree was not removed: ${said(unsaved)}. ${kept}${fs.existsSync(dir) ? ` It stays at ${dir}.` : ''}`;
+      }
+      // Git can refuse a locked worktree or a path now occupied by another checkout.
+      const removed = await git(repo, ['worktree', 'remove', '--force', dir], undefined, PUSH_MS);
+      if (removed.code !== 0) return `The worktree at ${dir} could not be removed: ${said(why(removed))}.`;
+    }
+    await git(repo, ['worktree', 'prune']);
+    return '';
+  } catch (e) { return `The worktree at ${dir} could not be removed: ${said(messageOf(e))}.`; }
 }
 
 /** Files the WIP commit did not take stay on this Mac: the worktree moves aside, off the branch, so removing the card's
