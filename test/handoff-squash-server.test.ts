@@ -1,5 +1,5 @@
 // The commit a card's handoff shows, asked over HTTP from a running board whose git history is squashed while it stays up,
-// and asked again after a restart. The rules themselves are tested in handoff-naming-order.test.ts.
+// and asked again after a restart. The rules themselves are tested in handoff-naming-order*.test.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

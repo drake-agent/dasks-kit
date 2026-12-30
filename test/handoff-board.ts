@@ -30,6 +30,8 @@ export const git = (root: string, ...a: string[]) => execFileSync('git', ['-C', 
  *  step: the milliseconds between two writes. */
 export function board(first: Partial<Task> = {}, step = 60_000) {
   const { root, cleanup } = tempRepo([task({ id: ID, status: 'doing', version: '1', ...first })]);
+  // A person's own git hooks (core.hooksPath) are no part of the board, and would run on each of a test's many commits.
+  fs.appendFileSync(path.join(root, '.git/config'), '[core]\n\thooksPath = /dev/null\n');
   let clock = Date.parse('2026-12-01T01:00:00Z');
   const now = () => new Date(clock += step);
   const oldWrite = (action: string, patch: Partial<Task>, said?: string) => {
