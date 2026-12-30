@@ -36,9 +36,14 @@ function assertScopeApproved(project: ProjectSummary, ledgerKey: Buffer): void {
 function dropToken(tokenId: string, member: string): void {
   try { revokeTokenAndDisconnect(tokenId, member, true); } catch { disconnectTokenListeners(tokenId); }
 }
+/** Only the run's own lease: another holder's, or a later one, is refused by the store and stays. Never throws. */
+function dropLease(cardId: string, holder: string, leaseId: string): void {
+  try { releaseLease(ROOT, { kind: 'card', key: cardId, holder, lease_id: leaseId, force: false }); } catch { /* it expires by itself */ }
+}
 
 interface NewRun { card: Task; member: string; providerId: string; provider: DelegateProviderConfig; prompt: string }
-/** The queued run with its token and the card's lease; a lease held by someone else refuses it and takes the token back. */
+/** The queued run with its token and the card's lease. What fails on the way (a lease someone else holds, the run's own
+ *  row) takes back what was already given out: no run is left to do it later. */
 function openRun({ card, member, providerId, provider, prompt }: NewRun) {
   const ttlS = provider.ttl_s ?? 1800;
   const runHex = randomBytes(6).toString('hex');
@@ -55,16 +60,23 @@ function openRun({ card, member, providerId, provider, prompt }: NewRun) {
     dropToken(issued.record.id, member);
     throw e;
   }
-  const run = createDelegateRun(ROOT, {
-    id: runId, cardId: card.id, goal: card.goal, provider: providerId, providerLabel: provider.label || providerId,
-    requestedBy: member, actor, leaseId, tokenId: issued.record.id, prompt, expiresMs: Date.now() + ttlS * 1000,
-  });
+  let run: DelegateRunRecord;
+  try {
+    run = createDelegateRun(ROOT, {
+      id: runId, cardId: card.id, goal: card.goal, provider: providerId, providerLabel: provider.label || providerId,
+      requestedBy: member, actor, leaseId, tokenId: issued.record.id, prompt, expiresMs: Date.now() + ttlS * 1000,
+    });
+  } catch (e) {
+    dropLease(card.id, actor, leaseId);
+    dropToken(issued.record.id, member);
+    throw e;
+  }
   return { run, token: issued.token, expiresAt: issued.record.expires_at || new Date(Date.now() + ttlS * 1000).toISOString() };
 }
 /** A start that failed: token, lease and (once it was taken) the card's claim go back, and the run says why. */
 function failRun(run: DelegateRunRecord, e: unknown, claimed: boolean): void {
   dropToken(run.token_id, run.requested_by);
-  try { releaseLease(ROOT, { kind: 'card', key: run.card_id, holder: run.actor, lease_id: run.lease_id, force: false }); } catch { /* ignore */ }
+  dropLease(run.card_id, run.actor, run.lease_id);
   if (claimed) {
     try { updateTask(ROOT, run.card_id, {}, run.actor, { claim: { op: 'release', who: run.actor }, appendNote: `cloud delegate ${run.id} dispatch failed` }); reloadAfterWrite(); } catch { /* ignore */ }
   }
