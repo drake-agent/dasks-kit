@@ -92,12 +92,13 @@ export function repoFacts(dir: string): string {
     'Recent commits:', ...log.split('\n').filter(Boolean).map((l) => '  ' + l)].join('\n');
 }
 
-/** Remove a view (also one a crashed run left behind). */
+/** Remove a view (also one a crashed run left behind, or whose folder is gone), and only it: never `git worktree prune`, which
+ *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). */
 export function closeRepoView(repo: string, dir: string): void {
   setWritable(dir, true);
-  if (repo && fs.existsSync(dir)) git(repo, 'worktree', 'remove', '--force', dir);
+  const forgotten = !!repo && git(repo, 'worktree', 'remove', '--force', dir).ok;
   fs.rmSync(dir, { recursive: true, force: true });
-  if (repo) git(repo, 'worktree', 'prune');
+  if (repo && !forgotten) git(repo, 'worktree', 'remove', '--force', dir); // git removes one without a folder too
 }
 
 /** Views a `dask spec` process left when it was killed hard (named cli-<pid>-…): removed when that pid is gone. The
