@@ -11,7 +11,7 @@ import { check } from '../src/lib/check.ts';
 import { readyQueue } from '../src/lib/ready.ts';
 import { rollup } from '../src/lib/rollup.ts';
 import { checkAsk } from '../src/lib/ask-rule.ts';
-import { pickCards, pickSpecCards, type Candidate, type PickInput, type SpecPickInput } from '../src/lib/runner.ts';
+import { pickCards, pickSpecCards, type Candidate, type PickInput, type SpecPickInput } from '../src/lib/runner-schedule.ts';
 import { createTask, createTaskOrIdea, HttpError, updateNode, updateTask } from '../src/lib/write.ts';
 import { gateCard, gateCardId, gateOf, versionHolds, versionRows, versionStatus, versionTargets, type VersionStatus } from '../src/lib/version-mode.ts';
 import { gatesDue, makeGate } from '../src/lib/write.ts';

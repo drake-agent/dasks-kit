@@ -13,7 +13,7 @@ import { task, tempRepo } from './helpers.ts';
 import { serve, until } from './state-support.ts';
 import { benchTasks } from '../scripts/bench-board.ts';
 import { localeOrder } from '../src/lib/schema.ts';
-import { followUpsEdit, withFollowUps } from '../src/lib/runner.ts';
+import { followUpsEdit, withFollowUps } from '../src/lib/runner-pr-body.ts';
 import { parseFlatYaml } from '../src/lib/load.ts';
 import { serializeTask } from '../src/lib/write.ts';
 

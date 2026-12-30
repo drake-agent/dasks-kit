@@ -1,4 +1,4 @@
-import { type RunnerState, type RunRecord } from './runner.ts';
+import { type RunnerState, type RunRecord } from './runner-state.ts';
 import { type Supervised } from './supervise.ts';
 import type { MapView } from './codemap/map.ts';
 

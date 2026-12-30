@@ -9,9 +9,11 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { boardRoot, configFile } from '../lib/config.ts';
 import { authHeader, boardToken, boardUrl, dasksHome, machineName, storedClientFor } from '../lib/connection.mjs';
-import { agentCommand, agentText, runnerConfig, type Tool } from '../lib/runner.ts';
+import { agentCommand, otherTool, TOOL_NAME, type Tool } from '../lib/agent-command.ts';
+import { agentText } from '../lib/agent-output.ts';
+import { runnerConfig } from '../lib/runner-settings.ts';
 import { supervise, type Supervised } from '../lib/supervise.ts';
-import { cleanStaleCliViews, closeRepoView, openRepoView, otherTool, repoSource, specCacheDir, specLoop, specViewsDir, TOOL_NAME } from '../lib/spec-flow.ts';
+import { cleanStaleCliViews, closeRepoView, openRepoView, repoSource, specCacheDir, specLoop, specViewsDir } from '../lib/spec-flow.ts';
 import { familyOf } from '../lib/spec-state.ts';
 
 class BoardError extends Error { status: number; body: any; constructor(s: number, m: string, b: any) { super(m); this.status = s; this.body = b; } }

@@ -8,7 +8,8 @@ import { hasKeyShape } from './secret-shapes.ts';
 import { redact } from './redact.ts';
 import { activeLeaseFor, assertLeaseHeld } from './leases-store.ts';
 import { isHumanActor } from './team.ts';
-import { prLogFile, type PrStamp, prStamp } from './pr-links.ts';
+import { prLogFile } from './pr-links.ts';
+import { type PrStamp, prStamp } from './pr-records.ts';
 import * as boardFiles from './board-files.ts';
 
 function looksLikeSecret(text: string): boolean {

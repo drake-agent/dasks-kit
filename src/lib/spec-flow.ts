@@ -8,11 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { blocking, helperRule, HEADLESS_WAIT_RULE, reviewFindings, type Tool } from './runner.ts';
+import { TOOL_NAME, type Tool } from './agent-command.ts';
+import { blocking, reviewFindings } from './review-findings.ts';
+import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
 
-export const TOOL_NAME: Record<Tool, string> = { claude: 'Claude', codex: 'Codex' };
-export const otherTool = (t: Tool): Tool => (t === 'claude' ? 'codex' : 'claude');
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
 // ---------- the read-only view of the project ----------

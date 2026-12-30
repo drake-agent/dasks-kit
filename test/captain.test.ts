@@ -147,7 +147,8 @@ test('dasks-captain: first harness of the chain on PATH, lease held while it run
   const { root, cleanup } = tempRepo();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-cap-'));
   const fake = path.join(home, 'my-harness');
-  fs.writeFileSync(fake, `#!/bin/bash\nprintf '%s %s %s\\n' "$DASKS_ACTOR" "$DASKS_CAPTAIN_LEASE" "$1" > "${home}/harness.log"\nfor i in $(seq 1 1200); do [ -e "${home}/stop" ] && exit 0; sleep 0.1; done\nexit 1\n`, { mode: 0o755 });
+  // The log appears whole: the test reads it as soon as it is there.
+  fs.writeFileSync(fake, `#!/bin/bash\nprintf '%s %s %s\\n' "$DASKS_ACTOR" "$DASKS_CAPTAIN_LEASE" "$1" > "${home}/harness.tmp"\nmv "${home}/harness.tmp" "${home}/harness.log"\nfor i in $(seq 1 1200); do [ -e "${home}/stop" ] && exit 0; sleep 0.1; done\nexit 1\n`, { mode: 0o755 });
   const port = await unusedPort();
   fs.writeFileSync(path.join(root, 'cap-config.json'), JSON.stringify({ server: { hosts: ['127.0.0.1'], port }, captain: { harness: ['no-such-harness {prompt}', `${fake} {prompt_file}`], lease_sec: 30 } }));
   const srv = spawn(NODE[0], [...NODE.slice(1), path.join(ROOT, 'src/server.ts')], { env: { ...clean(), HOME: home, DASKS_ROOT: root, DASKS_CONFIG: path.join(root, 'cap-config.json'), DASKS_AUTH_MODE: 'off' }, stdio: 'ignore' });
