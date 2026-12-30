@@ -207,6 +207,21 @@ export interface Task {
   body: string;
   file: string; // repo-relative path
   bytes: number;
+  /** In memory only. The frontmatter keys the card was read with and those a write sets since (withFields); check() tells a
+   *  missing required field and a stored spec field by them. */
+  __present?: string[];
+  /** In memory only: frontmatter keys that are no card field, for check() to report. */
+  __unknown?: string[];
+}
+
+/** The server-only spec fields of a card; undefined removes one. */
+export type SpecFields = Partial<Pick<Task, typeof SPEC_TASK_FIELDS[number]>>;
+
+/** The card with these fields set, undefined removing one: the one place a write changes which keys a card holds. */
+export function withFields(t: Task, fields: Partial<Task>): Task {
+  const present = new Set(t.__present);
+  for (const [k, v] of Object.entries(fields)) if (v === undefined) present.delete(k); else present.add(k);
+  return { ...t, ...fields, __present: [...present] };
 }
 
 export interface Milestone {

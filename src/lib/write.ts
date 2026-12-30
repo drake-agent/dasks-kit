@@ -10,8 +10,8 @@ import { formatPush, parsePush } from './push.ts';
 import { loadBoard, loadGoals, parseFrontmatter, taskFromParsed } from './load.ts';
 import { isValidDate } from './check.ts';
 import {
-  ALL_STATUSES, goalIdsOf, isClosedStatus, normProject, isMilestoneId, isTaskId, MILESTONE_STATUSES, NORTHSTAR_ID,
-  type Task, TASK_ALL_FIELDS, goalOf, SPEC_TASK_FIELDS,
+  ALL_STATUSES, goalIdsOf, isClosedStatus, isMilestoneId, isTaskId, MILESTONE_STATUSES, NORTHSTAR_ID,
+  type SpecFields, type Task, TASK_ALL_FIELDS, goalOf, SPEC_TASK_FIELDS, withFields,
 } from './schema.ts';
 import { assertClaimAllowed, currentSpec, historyAfterClaim, newClaimHistory } from './spec-facts.ts';
 import { checkLine, doneLine, LIVE_CHECK_LANE } from './done-line.ts';
@@ -33,7 +33,7 @@ import * as boardFiles from './board-files.ts';
 import { isHumanActor, isTeamMode } from './team.ts';
 import { HttpError, isoLocal, oneLine, gate, withRepoLock, commitFiles, safeAbs } from './write-commit.ts';
 import {
-  taskRelPath, serializeTask, type TaskPatch, type UpdateOpts, isGoal, cleanTitle, titleWarnings, FIELD_CAPS, capField,
+  projectField, taskRelPath, serializeTask, type TaskFields, type TaskPatch, type UpdateOpts, isGoal, cleanTitle, titleWarnings, FIELD_CAPS, capField,
   I18N_ONLY, readTask, readTaskRaw, TOUCHES_FIELDS, sizeOf, validateOrThrow, compactNotes, strPatch, normDeps,
   TITLE_FIELDS, blockOf, blockText, withBlock, fitBlock, assertNoForgedUserNote, appendNote, titleSlug, slugify, str,
 } from './task-fields.ts';
@@ -97,11 +97,11 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       } else if (cur.lane === LIVE_CHECK_LANE && fields.lane === undefined) fields.lane = 'none';
     }
     // Clearing a list the card does not have changes nothing (no version bump).
-    for (const k of TOUCHES_FIELDS) if (fields[k] === '' && !(cur as any)[k]) delete fields[k];
-    // A new PR link drops the old PR's file list: it described another head.
+    for (const k of TOUCHES_FIELDS) if (fields[k] === '' && !cur[k]) delete fields[k];
+    // A new PR link drops the old PR's file list and head, each unless this write sends its own: they described another head.
     const otherPr = fields.pr !== undefined && !samePr(fields.pr, cur.pr);
-    if (otherPr && fields.touches_actual === undefined && (cur.touches_actual || cur.touches_sha)) { fields.touches_actual = ''; fields.touches_sha = ''; }
-    const next: Task = { ...cur, ...fields } as Task;
+    if (otherPr) for (const k of TOUCHES_FIELDS) if (fields[k] === undefined && cur[k]) fields[k] = '';
+    const next = withFields(cur, { ...fields, ...opts.specFields });
     const holder = holderOf(cur);
     // A claim lease: a claimed task with no update for staleHours (default 6) is up for grabs without force — its
     // session most likely died. The take-over is recorded as a warning and in the activity log.
@@ -163,16 +163,10 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     if ((next.status === 'todo' || isClosedStatus(next.status)) && next.status !== cur.status) { next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = ''; }
     // A run that parks the card on the user is over: it holds nothing.
     if (opts.action === 'finish' && next.status === 'blocked-on-user') { next.claimed_by = ''; next.claimed_at = ''; next.claim_seen = ''; }
-    (next as any).__present = [...new Set([...((cur as any).__present ?? []), ...Object.keys(fields)])];
-    for (const [k, v] of Object.entries(opts.specFields ?? {})) {
-      (next as any)[k] = v;
-      (next as any).__present = v === undefined ? (next as any).__present.filter((x: string) => x !== k) : [...new Set([...(next as any).__present, k])];
-    }
     // The handoff summary carries who wrote it and when; only the server sets these. Same text again keeps the stamp.
     if (fields.summary !== undefined && fields.summary !== (cur.summary || '')) {
       next.summary_by = fields.summary ? actor : '';
       next.summary_at = fields.summary ? isoLocal(opts.now) : '';
-      (next as any).__present = [...new Set([...(next as any).__present, 'summary_by', 'summary_at'])];
     }
     // The now line: stamped like the summary, plus the log mark; same line again keeps them.
     // A finished card has none: the move into done/cancelled clears it in the same write, and a new line is refused after.
@@ -184,10 +178,9 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       next.now_by = next.now ? actor : '';
       next.now_at = next.now ? isoLocal(opts.now) : '';
       next.now_lint = next.now ? lintNow(next.now) : '';
-      (next as any).__present = [...new Set([...(next as any).__present, 'now', 'now_by', 'now_at', 'now_lint'])];
     }
     applyStage(cur, next, fields, actor, opts.now, opts.prMerged); // the card stage (src/lib/stage.ts), after claim and status settle
-    applyPush(cur, next, actor, opts);
+    applyPush(next, actor, opts);
     // A claim (or move to doing) naming the card's current run continues that run: the runner taking its card back.
     const continuesRun = !!opts.run && opts.run === cur.run_id;
     const startsRun = !continuesRun && (next.status === 'doing' && cur.status !== 'doing'
@@ -212,14 +205,14 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       next.started_at = isoLocal(at);
     }
     // A translation-only edit is not progress: it keeps `updated`, so "done in 24h" lists and the digest stay true.
-    const i18nOnly = Object.keys(fields).length > 0 && Object.keys(fields).every((k) => I18N_ONLY.includes(k)) && !opts.claim
-      && opts.body === undefined && !opts.context && !opts.appendNote?.trim() && !opts.appendBlock;
+    const sent = Object.keys(fields);
+    const fieldsAlone = !opts.claim && opts.body === undefined && !opts.context && !opts.appendNote?.trim() && !opts.appendBlock;
+    const only = (names: readonly string[]) => fieldsAlone && sent.length > 0 && sent.every((k) => names.includes(k));
+    const i18nOnly = only(I18N_ONLY);
     // So is a write of only the PR file list: it says nothing about progress.
-    const filesOnly = Object.keys(fields).length > 0 && Object.keys(fields).every((k) => TOUCHES_FIELDS.includes(k)) && !opts.claim
-      && opts.body === undefined && !opts.context && !opts.appendNote?.trim() && !opts.appendBlock;
+    const filesOnly = only(TOUCHES_FIELDS);
     // The holder's alive beat alone: not progress either, and no activity row (src/lib/stage.ts).
-    const beatOnly = !!opts.beat && !Object.keys(fields).length && !opts.claim && opts.body === undefined && !opts.context && !opts.appendNote?.trim()
-      && !opts.appendBlock && !opts.specFields && !opts.extraFiles && !opts.resetAttempts && !opts.push;
+    const beatOnly = !!opts.beat && !sent.length && fieldsAlone && !opts.specFields && !opts.extraFiles && !opts.resetAttempts && !opts.push;
     if (!i18nOnly && !filesOnly && !beatOnly && !opts.housekeeping) next.updated = isoLocal(opts.now);
     if (typeof opts.body === 'string') next.body = opts.body;
     if (opts.context) next.body = applyContext(next.body, opts.context, fields.pr_summary);
@@ -232,7 +225,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     if (block) next.body = withBlock(next.body, block, block.lines);
     // A client renaming the task without new translations: drop the stale ones, so the new title shows everywhere.
     if (fields.title !== undefined && fields.title !== cur.title)
-      for (const k of I18N_ONLY) if (fields[k] === undefined && (next as any)[k]) { (next as any)[k] = ''; (next as any).__present = [...(next as any).__present, k]; }
+      for (const k of I18N_ONLY) if (fields[k] === undefined && next[k]) next[k] = '';
     if (next.status !== cur.status || fields.pr !== undefined || fields.result !== undefined)
       // The user's own Done/Approve/checkbox on the board is the evidence; every other actor needs a PR, log or RESULT.md.
       gate(root, id, actor, opts.warnings, () => assertTransition(cur.status, next, { reopen: opts.reopen, forcedClaim: opts.claim?.op === 'claim' && opts.claim.force, humanDone: isHumanActor(actor) }));
@@ -282,18 +275,16 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
 }
 
 /** Set the user's push (opts.push), or drop one that no longer holds: the card left todo, was claimed, or moved lane. */
-function applyPush(cur: Task, next: Task, actor: string, opts: UpdateOpts): void {
+function applyPush(next: Task, actor: string, opts: UpdateOpts): void {
   if (opts.push) {
     if (!isHumanActor(actor)) throw new HttpError(403, 'only the user can push a card to the front of its lane');
     if (next.status !== 'todo' || next.claimed_by || !next.lane || next.lane === 'none')
       throw new HttpError(409, 'push needs a todo, unclaimed card on a lane', { rule: 'push', status: next.status, lane: next.lane });
     next.pushed = formatPush({ at: isoLocal(opts.now), by: actor, lane: next.lane });
-    (next as any).__present = [...new Set([...(next as any).__present, 'pushed'])];
     return;
   }
   const p = parsePush(next.pushed);
   if (next.pushed && (!p || next.status !== 'todo' || next.claimed_by || next.lane !== p.lane)) next.pushed = '';
-  void cur;
 }
 
 function unblockedFiles(root: string, cur: Task | null, next: Task, actor: string, now?: Date): { rel: string; content: string }[] {
@@ -305,17 +296,17 @@ function unblockedFiles(root: string, cur: Task | null, next: Task, actor: strin
     .map((t) => ({ rel: activityRelPath(t.id), content: activityContent(root, t.id, { at: isoLocal(now), actor, action: 'unblocked', note: `dependencies complete: ${next.id}` }) }));
 }
 
-function describeChanges(cur: Task, next: Task, fields: Record<string, string>, opts: UpdateOpts): string {
+function describeChanges(cur: Task, next: Task, fields: TaskFields, opts: UpdateOpts): string {
   const parts: string[] = [];
   if (cur.status !== next.status) parts.push(`status ${cur.status} -> ${next.status}`);
   if (opts.claim?.op === 'claim') parts.push(`claimed by ${next.claimed_by}`);
   else if (opts.claim?.op === 'release' && cur.claimed_by) parts.push('released');
-  for (const k of Object.keys(fields)) {
+  for (const k of Object.keys(fields) as (keyof TaskFields)[]) {
     if (k === 'status' || k === 'started_at') continue;
-    if ((cur as any)[k] !== (next as any)[k]) parts.push(k);
+    if (cur[k] !== next[k]) parts.push(k);
   }
   if (opts.context && next.body !== cur.body) parts.push('context');
-  const specChanged = Object.keys(opts.specFields ?? {}).filter((k) => JSON.stringify((cur as any)[k] ?? null) !== JSON.stringify((next as any)[k] ?? null));
+  const specChanged = (Object.keys(opts.specFields ?? {}) as (keyof SpecFields)[]).filter((k) => JSON.stringify(cur[k] ?? null) !== JSON.stringify(next[k] ?? null));
   if (specChanged.length) parts.push(specChanged.includes('spec_state') ? `spec_state ${next.spec_state}` : specChanged.join(', '));
   if ((cur.pushed || '') !== (next.pushed || '')) parts.push(next.pushed ? 'pushed' : 'push cleared');
   if ((typeof opts.body === 'string' && opts.body !== cur.body) || opts.appendNote?.trim() || opts.appendBlock) parts.push(opts.appendNote ? 'note' : 'body');
@@ -453,8 +444,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
   if (!title) throw new HttpError(400, 'title is required');
   for (const k of Object.keys(FIELD_CAPS)) if (typeof input[k] === 'string') capField(k, k === 'title' ? title : input[k] as string);
   copts.warnings?.push(...titleWarnings(input));
-  let project: string;
-  try { project = normProject(input.project); } catch (e: any) { throw new HttpError(400, e.message, { rule: 'project' }); }
+  const project = projectField(input.project);
   const serverOnly = (SPEC_TASK_FIELDS as readonly string[]).filter((k) => Object.hasOwn(input, k));
   if (serverOnly.length) throw new HttpError(400, `field(s) ${serverOnly.join(', ')} are set by the board (spec routes), not on create`);
   return withRepoLock(root, () => {
@@ -473,22 +463,21 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
     if (!explicit) { let n = 2; const base = id; while (boardFiles.existsSync(path.join(root, taskRelPath(id)))) id = `${base}-${n++}`; }
     else if (boardFiles.existsSync(path.join(root, taskRelPath(id)))) throw new HttpError(409, `task "${id}" already exists`);
     const ts = isoLocal(now);
-    const t: any = {
+    const t: Task = {
       id, title, goal,
-      milestone: str(input.milestone) || defaultMilestone(root, goal), owner: str(input.owner) || actor, lane: str(input.lane) || 'none',
-      kind: str(input.kind) || 'impl', status: str(input.status) || 'todo', priority: str(input.priority) || 'p2',
+      milestone: str(input.milestone) || defaultMilestone(root, goal), owner: str(input.owner) || actor, lane: (str(input.lane) || 'none') as Task['lane'],
+      kind: (str(input.kind) || 'impl') as Task['kind'], status: (str(input.status) || 'todo') as Task['status'], priority: str(input.priority) || 'p2',
       pr: str(input.pr), pr_summary: str(input.pr_summary), result: str(input.result), needs_user: str(input.needs_user),
       approvals: str(input.approvals) || 'none', created: ts, updated: ts,
       title_ko: cleanTitle(str(input.title_ko), 'title_ko'), title_en: cleanTitle(str(input.title_en), 'title_en'), idea: copts.idea ?? '', depends_on: normDeps(input.depends_on), secrets: normDeps(input.secrets), project,
       started_by: str(input.started_by) || (isHumanActor(actor) ? 'user' : 'bot'),
       body: typeof input.body === 'string' ? input.body : '',
-      file: taskRelPath(id),
+      file: taskRelPath(id), bytes: 0, __present: [...TASK_ALL_FIELDS],
     };
     if (t.status === 'doing') t.started_at = ts;
     if (copts.context) t.body = applyContext(t.body, copts.context, t.pr_summary);
     if (t.status === 'blocked-on-user' && !t.needs_user.trim() && copts.context?.do) t.needs_user = copts.context.do;
     t.version = '1';
-    t.__present = [...TASK_ALL_FIELDS];
     gate(root, id, actor, copts.warnings, () => assertTransition(null, t, { humanDone: isHumanActor(actor) }));
     assertNoForgedUserNote(actor, '', t.body);
     validateOrThrow(t, root);
@@ -518,7 +507,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
     commitFiles(root, [
       { rel: t.file, content: serializeTask(t) },
       { rel: activityRelPath(id), content: activityContent(root, id, entry) },
-      ...(copts.extraFiles ? copts.extraFiles(t as Task) : []),
+      ...(copts.extraFiles ? copts.extraFiles(t) : []),
       newClaimHistory(id), // a complete, empty claim history (lib/spec-state.ts)
       ...unblockedFiles(root, null, t, actor, now),
     ], `${actor}: create ${id} (${t.status})${copts.note ? ` ${copts.note}` : ''}`);

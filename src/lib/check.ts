@@ -37,12 +37,12 @@ export function isHttpUrl(s: string): boolean {
 /** Validate one task in isolation (shape only). `idx` enables reference checks (milestone -> goal, known goal ids). */
 export function checkTask(t: Task, idx?: { milestones: Map<string, string>; goals?: Set<string> }): string[] {
   const e: string[] = [];
-  const present = new Set<string>((t as any).__present ?? Object.keys(t));
+  const present = new Set<string>(t.__present ?? Object.keys(t));
   for (const k of TASK_FIELDS) {
     if (k === 'pr') continue;
     if (!present.has(k)) e.push(`missing field "${k}"`);
   }
-  for (const k of ((t as any).__unknown ?? []) as string[]) e.push(`unknown field "${k}"`);
+  for (const k of t.__unknown ?? []) e.push(`unknown field "${k}"`);
   if (!t.id || t.id.length > MAX_ID_LEN || !TASK_ID_RE.test(t.id)) e.push(`bad id "${t.id}" (want <goal>.t-<slug>)`);
   if (!t.title?.trim()) e.push('title is empty');
   const knownGoal = idx?.goals ? idx.goals.has(t.goal) : GOAL_ID_RE.test(t.goal ?? '');

@@ -22,8 +22,8 @@ export function normStage(v: string): Stage | '' {
 
 /** The stage part of a card write, after the claim and the status are settled on `next`. Refuses a stage write the card
  *  cannot take; otherwise moves the stage by the rules above and stamps stage_at/stage_by on a change. */
-export function applyStage(cur: Task, next: Task, fields: Record<string, unknown>, actor: string, now?: Date, prMerged: (pr: string) => boolean = () => false): void {
-  const sent = fields.stage as Stage | '' | undefined;
+export function applyStage(cur: Task, next: Task, fields: Pick<Task, 'stage'>, actor: string, now?: Date, prMerged: (pr: string) => boolean = () => false): void {
+  const sent = fields.stage;
   const moved = next.status !== cur.status;
   if (sent === '') {
     if (!isClosedStatus(next.status) || !cur.stage || cur.stage === 'merged')
@@ -42,7 +42,6 @@ export function applyStage(cur: Task, next: Task, fields: Record<string, unknown
   if ((next.stage || '') === (cur.stage || '')) return;
   next.stage_at = next.stage ? isoLocal(now) : '';
   next.stage_by = next.stage ? actor : '';
-  (next as any).__present = [...new Set([...((next as any).__present ?? []), 'stage', 'stage_at', 'stage_by'])];
 }
 
 /** Minutes a claimed doing or review card has stayed in its stage, when over `stallMin`; else null. Read only. */
