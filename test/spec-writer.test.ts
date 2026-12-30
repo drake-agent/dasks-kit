@@ -569,6 +569,48 @@ test('dask spec: a stop ends the agent group and removes the view; a view a kill
   } finally { await w.stop(); }
 });
 
+/** A hook of the project that clones a dependency into every spec view. */
+function cloningHook(w: Awaited<ReturnType<typeof world>>) {
+  fs.writeFileSync(path.join(w.proj, '.git/hooks/post-checkout'), `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncase "$PWD" in *spec-views*) git clone -q "${w.bare}" vendor/dep ;; esac\n`, { mode: 0o755 });
+}
+/** Where the text says a view and git's part of it stay; both must be there, also after a prune. */
+function staysAt(w: Awaited<ReturnType<typeof world>>, text: string) {
+  const m = /The view at (\S+) was not removed: the repo at vendor\/dep\/\.git can hold .*? Git keeps its part of it, locked, at (\S+)\./.exec(text);
+  assert.ok(m, text);
+  w.g(w.proj, 'worktree', 'prune', '--expire', 'now');
+  assert.ok(fs.existsSync(path.join(m[1], 'vendor/dep/.git/HEAD')) && fs.existsSync(path.join(m[2], 'index')), text);
+  return m[1];
+}
+// Real case: a project's post-checkout hook clones its dependencies, so a repo is in the view that nobody can call disposable.
+test('dask spec: a view that must stay is told with its place, when the run is stopped, when it ends, and at the next start', async () => {
+  const w = await world({ env: { FAKE_DRAFT: 'sleep' } });
+  try {
+    cloningHook(w);
+    const p = spawn('python3', [path.join(ROOT, 'bin/dask'), 'spec', w.card, '--tool', 'claude'], { env: { ...w.env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = ''; p.stdout!.on('data', (d) => { out += d; }); p.stderr!.on('data', (d) => { out += d; });
+    await until(() => fs.existsSync(path.join(w.fake, 'draft.pid')), 30000);
+    p.kill('SIGTERM');
+    assert.equal(await new Promise((r) => p.once('close', (c) => r(c))), 143, out);
+    const first = staysAt(w, out);
+    const again = await w.dask(['spec', w.card, '--tool', 'claude'], { FAKE_DRAFT: 'empty' });
+    assert.equal(again.out.split(`The view at ${first} was not removed`).length, 2, `the view of the stopped run, once: ${again.out}`);
+    assert.notEqual(staysAt(w, again.out.replace(`The view at ${first} `, '')), first, 'and its own');
+  } finally { await w.stop(); }
+});
+
+// Real case: the same hook, and the runner writes the spec: its history is what a person reads later.
+test('e2e spec pass: the runner history says where a view that must stay is', async () => {
+  const w = await world();
+  try {
+    cloningHook(w);
+    const r = await w.runner('--once');
+    assert.equal((await w.get()).spec_state, 'ready', r.out);
+    const row = w.state().history.at(-1);
+    assert.equal(row.outcome, 'spec-ready');
+    staysAt(w, row.detail);
+  } finally { await w.stop(); }
+});
+
 test('install.sh: the spec-writer skill is installed for Claude Code and Codex (dry run, temp HOME)', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-inst-'));
   try {

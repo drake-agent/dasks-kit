@@ -23,7 +23,9 @@ flowchart LR
 
 1. **Read the real code.** The run fetches the project (`projects[].repo` in `config.json`) and opens a read-only view of
    the remote default branch (`origin/<default>`): a detached worktree under `~/.dasks/spec-views/` with every file
-   write-protected, removed afterwards. Never your working tree, which may be dirty or on another branch. A project
+   write-protected, removed afterwards. A view stays, writable again, when a hook put a Git repo in it or a submodule of it
+   has work that is in no commit; the output and the runner's history then say where it is and why.
+   Never your working tree, which may be dirty or on another branch. A project
    whose `repo` is a GitHub `owner/name` instead of a folder is cloned shallow with `gh` into `~/.dasks/cache/` (and
    fetched again next time).
 2. **Draft.** One harness reads the card and the code and prints the whole spec (the method is the `spec-writer` skill):

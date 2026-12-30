@@ -91,8 +91,13 @@ async function main(): Promise<void> {
     console.error(`dask spec: note: ${noReviewer}; draft will be stored without automated review`);
   }
   const viewsDir = specViewsDir(dasksHome());
-  for (const d of cleanStaleCliViews(viewsDir, alive)) console.log(`dask spec: removed a view a stopped run left: ${d}`);
+  const stale = await cleanStaleCliViews(viewsDir, alive);
+  for (const d of stale.gone) console.log(`dask spec: removed a view a stopped run left: ${d}`);
+  for (const note of stale.kept) console.error(`dask spec: ${note}`);
   const view = openRepoView(src!, viewsDir, specCacheDir(dasksHome()), card, which('gh'), `cli-${process.pid}-`);
+  // Once, for a stop and the end of the run alike: both can come at the same time.
+  let closing: Promise<void> | null = null;
+  const close = () => closing ??= closeRepoView(view.repo, view.dir).then((note) => { if (note) console.error(`dask spec: ${note}`); });
   // A stop (Ctrl-C, SIGTERM) ends the running agent's whole process group, waits for it, then removes the view.
   let agent: Supervised | null = null, stopping = false;
   const onSignal = (sig: NodeJS.Signals) => {
@@ -100,7 +105,7 @@ async function main(): Promise<void> {
     console.error(`dask spec: ${sig}: stopping the agent and removing the view`);
     void (async () => {
       if (agent) { agent.stop(`dask spec ${sig}`); await agent.done.catch(() => {}); }
-      closeRepoView(view.repo, view.dir);
+      await close();
       process.exit(sig === 'SIGINT' ? 130 : 143);
     })();
   };
@@ -127,7 +132,7 @@ async function main(): Promise<void> {
     await api('POST', `/api/tasks/${card}`, { note: out.note }).catch((e) => console.error(`dask spec: note not written (${e.message})`));
     console.log(out.note);
     process.exitCode = out.state === 'ready' ? 0 : 3;
-  } finally { closeRepoView(view.repo, view.dir); }
+  } finally { await close(); }
 }
 
 main().catch((e) => die(e?.message || String(e)));

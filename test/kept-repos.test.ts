@@ -1,0 +1,175 @@
+// A cleanup takes nothing from a repo it cannot prove disposable: it stays in its place, with a note that says where and why. Real
+// git, and only the public functions of src/lib/keep-work.ts and src/lib/spec-flow.ts. Each test first looks at the work itself.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { clearWorktree, saveWork } from '../src/lib/keep-work.ts';
+import { closeRepoView } from '../src/lib/spec-flow.ts';
+
+const CARD = 'web.t-one', BRANCH = `dasks/${CARD}`, KINDS = ['card', 'spec'] as const;
+const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'protocol.file.allow=always', ...a], { cwd, stdio: 'pipe', encoding: 'utf8' }).trim();
+const read = (p: string) => fs.readFileSync(p, 'utf8');
+const stage = (at: string) => { fs.writeFileSync(path.join(at, 'README.md'), 'staged'); git(at, 'add', 'README.md'); fs.writeFileSync(path.join(at, 'README.md'), 'on disk'); };
+
+/** A project that ignores `vendor/` and `out/`, with a card's worktree or a spec's view of it at `dir`; `clean` ends that one. */
+function world(kind: typeof KINDS[number] = 'card') {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-kept-'))), at = (p: string) => path.join(tmp, p);
+  const bare = at('remote.git'), repo = at('repo'), dir = kind === 'card' ? at(`trees/${CARD}`) : at('views/view-1');
+  git(tmp, 'init', '-q', '--bare', '-b', 'main', bare); git(tmp, 'clone', '-q', bare, repo); git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'one\n'); fs.writeFileSync(path.join(repo, '.gitignore'), 'vendor/\nout/\n');
+  git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'init'); git(repo, 'push', '-q', 'origin', 'main');
+  fs.mkdirSync(path.dirname(dir));
+  const add = () => git(repo, 'worktree', 'add', '-q', ...(kind === 'card' ? ['-b', BRANCH] : ['--detach']), dir, 'origin/main');
+  /** Ends it as the runner does; then somebody prunes the project's worktrees. */
+  const clean = async () => {
+    if (kind === 'spec' && fs.existsSync(dir)) execFileSync('chmod', ['-R', 'a-w', dir]); // as every view is
+    const note = kind === 'card' ? await clearWorktree({ repo, dir, card: CARD, machine: 'box' }) : await closeRepoView(repo, dir);
+    git(repo, 'worktree', 'prune', '--expire', 'now');
+    return note;
+  };
+  return { tmp, bare, repo, dir, at, add, clean, vendor: path.join(dir, 'vendor'), side: () => git(dir, 'rev-parse', '--absolute-git-dir'), done: () => { execFileSync('chmod', ['-R', 'u+rwX', tmp]); fs.rmSync(tmp, { recursive: true, force: true }); } };
+}
+type World = ReturnType<typeof world>;
+/** The repo is gone by the user's hand: the rest is build output, and goes. */
+async function goes(w: World, told: string) {
+  fs.mkdirSync(path.join(w.dir, 'out'), { recursive: true }); fs.writeFileSync(path.join(w.dir, 'out/built.js'), 'output');
+  assert.equal(await w.clean(), '', `${told}: without it`);
+  assert.equal(fs.existsSync(w.dir), false, told);
+}
+
+for (const kind of KINDS) {
+  // Real case: `git clone --separate-git-dir=vendor/meta/.git <url> ~/dep`; a tool then ran `git -C vendor/meta reset --hard HEAD`,
+  // which writes every file next to the git folder too: it looks like a clean clone of its own.
+  test(`${kind}: a git folder kept apart from its checkout stays, though a reset wrote its files beside it`, async () => {
+    const w = world(kind), meta = path.join(w.vendor, 'meta'), outside = w.at('outside');
+    try {
+      w.add(); fs.mkdirSync(meta, { recursive: true });
+      git(w.tmp, 'clone', '-q', `--separate-git-dir=${path.join(meta, '.git')}`, w.bare, outside);
+      git(meta, 'reset', '-q', '--hard', 'HEAD');
+      assert.equal(git(meta, 'status', '--porcelain'), '', 'it looks like a clone of its own');
+      const note = await w.clean();
+      assert.deepEqual([git(outside, 'rev-parse', '--absolute-git-dir'), git(outside, 'status', '--porcelain'), read(path.join(outside, 'README.md'))], [path.join(meta, '.git'), '', 'one\n'], note);
+      assert.ok(note.includes('the repo at vendor/meta/.git can hold') && note.includes(w.dir), note);
+      stage(outside);
+      assert.equal(git(outside, 'show', ':README.md'), 'staged', 'and one can go on working in it');
+      fs.rmSync(outside, { recursive: true }); fs.rmSync(meta, { recursive: true });
+      await goes(w, kind);
+    } finally { w.done(); }
+  });
+
+  // Real case: a sync tool keeps the `.git` files of its checkouts in one folder, and puts a link to it in each.
+  test(`${kind}: a checkout of another repo whose .git is a link to its pointer stays, staged and on disk`, async () => {
+    const w = world(kind), other = w.at('other'), at = path.join(w.vendor, 'theirs'), far = w.at('far');
+    try {
+      w.add(); git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at);
+      fs.renameSync(path.join(at, '.git'), w.at('pointer')); fs.symlinkSync(w.at('pointer'), path.join(at, '.git'));
+      stage(at);
+      const note = await w.clean();
+      git(other, 'worktree', 'prune', '--expire', 'now');
+      assert.deepEqual([git(at, 'show', ':README.md'), read(path.join(at, 'README.md'))], ['staged', 'on disk'], note);
+      assert.ok(note.includes('another checkout is at vendor/theirs') && note.includes(w.dir), note);
+      fs.rmSync(at, { recursive: true });
+      // A link to any other folder is only a link: what it leads to has a repo, and says nothing of this one.
+      git(w.tmp, 'clone', '-q', w.bare, far); fs.symlinkSync(far, path.join(w.vendor, 'far'));
+      await goes(w, kind);
+      assert.equal(git(far, 'status', '--porcelain'), '');
+    } finally { w.done(); }
+  });
+
+  // Real case: `git add -f vendor/cache.git/HEAD`: one file of a bare repo is in the project, its commits are in no other place.
+  test(`${kind}: a bare repo of which the project tracks only HEAD stays, with its local commits`, async () => {
+    const w = world(kind), rel = 'vendor/cache.git', cache = path.join(w.dir, rel), x = w.at('x');
+    try {
+      const track = (top: string) => { git(w.tmp, 'clone', '-q', '--bare', w.bare, path.join(top, rel)); git(top, 'add', '-f', `${rel}/HEAD`); git(top, 'commit', '-qm', 'cache'); };
+      if (kind === 'card') { w.add(); track(w.dir); } else { track(w.repo); git(w.repo, 'push', '-q', 'origin', 'main'); w.add(); git(w.tmp, 'clone', '-q', '--bare', w.bare, w.at('b.git')); fs.cpSync(w.at('b.git'), cache, { recursive: true }); }
+      git(cache, 'worktree', 'add', '-q', '-b', 'fix', x); fs.writeFileSync(path.join(x, 'fix'), 'mine'); git(x, 'add', 'fix'); git(x, 'commit', '-qm', 'fix'); git(cache, 'worktree', 'remove', x);
+      assert.equal(git(w.dir, 'status', '--porcelain'), '');
+      const note = await w.clean();
+      assert.equal(git(cache, 'show', 'fix:fix'), 'mine', note);
+      assert.ok(note.includes(`the repo at ${rel} can hold`) && note.includes(w.dir), note);
+    } finally { w.done(); }
+  });
+
+  // Real case: a disk that was full, or a cleaner of its own, took a file of a clone's git folder; its staged work is still there.
+  test(`${kind}: an ignored clone that lost a part of its git folder stays, with its index and objects`, async () => {
+    for (const lost of [['HEAD'], ['refs', 'packed-refs'], ['config'], ['HEAD', 'refs', 'packed-refs', 'config'], ['objects'], ['index', 'HEAD', 'config']]) {
+      const w = world(kind), at = path.join(w.vendor, 'dep'), dot = path.join(at, '.git'), told = `${kind}, without ${lost.join(', ')}`;
+      try {
+        w.add(); git(w.tmp, 'clone', '-q', w.bare, at); stage(at);
+        const blob = git(at, 'rev-parse', ':README.md'), object = path.join(dot, 'objects', blob.slice(0, 2), blob.slice(2));
+        for (const n of lost) fs.rmSync(path.join(dot, n), { recursive: true, force: true });
+        const left = [path.join(dot, 'index'), object].filter((p) => fs.existsSync(p)), before = left.map((p) => fs.readFileSync(p));
+        const note = await w.clean();
+        assert.deepEqual(left.map((p) => fs.existsSync(p) && fs.readFileSync(p)), before, `${told}: ${note}`);
+        assert.equal(read(path.join(at, 'README.md')), 'on disk', told);
+        assert.ok(note.includes('the repo at vendor/dep/.git can hold') && note.includes(w.dir), `${told}: ${note}`);
+        fs.rmSync(at, { recursive: true });
+        await goes(w, told);
+      } finally { w.done(); }
+    }
+  });
+
+  // Real case: a hook set up the submodule, somebody staged a file there, and the folder was then deleted by hand. What git still
+  // has of it is the only copy, also when the submodule's repo lost its settings.
+  test(`${kind}: what only git's side of a submodule has survives, with or without the folder and the submodule's config`, async () => {
+    for (const gone of [true, false]) for (const config of [true, false]) {
+      const w = world(kind), told = `${kind}, ${gone ? 'folder gone' : 'folder there'}, ${config ? 'whole' : 'config lost'}`;
+      try {
+        git(w.repo, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+        w.add(); git(w.dir, 'submodule', '--quiet', 'update', '--init'); stage(path.join(w.dir, 'sub'));
+        const side = w.side(), module = path.join(side, 'modules/sub'), index = fs.readFileSync(path.join(module, 'index'));
+        if (!config) fs.rmSync(path.join(module, 'config'));
+        if (gone) fs.rmSync(w.dir, { recursive: true });
+        const note = await w.clean();
+        // A card's git side can have a new name: the note, or the folder it was set aside with, says where.
+        const all = path.join(w.repo, '.git/worktrees'), now = fs.readdirSync(all).map((id) => path.join(all, id)).find((s) => fs.existsSync(path.join(s, 'modules/sub/index')));
+        assert.ok(now && index.equals(fs.readFileSync(path.join(now, 'modules/sub/index'))), `${told}: ${note}`);
+        if (kind === 'spec') assert.ok(note.includes(`Git keeps its part of it, locked, at ${side}.`), `${told}: ${note}`);
+        else if (gone) assert.ok(note.includes(now), `${told}: ${note}`); else assert.ok(/It stays at |stay on box at /.test(note), `${told}: ${note}`);
+      } finally { w.done(); }
+    }
+  });
+
+  // Real case: the project's .git folder is on a disk that became read-only, or belongs to another user: git can lock nothing.
+  test(`${kind}: a lock that fails is told, with the place that is at risk, and the next cleanup tries again`, async () => {
+    const w = world(kind);
+    let side = '';
+    try {
+      git(w.repo, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+      w.add(); git(w.dir, 'submodule', '--quiet', 'update', '--init'); stage(path.join(w.dir, 'sub'));
+      side = w.side(); fs.rmSync(w.dir, { recursive: true }); fs.chmodSync(side, 0o555);
+      const end = () => (kind === 'card' ? clearWorktree({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' }) : closeRepoView(w.repo, w.dir)), note = await end();
+      assert.ok(/could not be locked/.test(note) && /worktree prune can delete/.test(note) && note.includes(side), note);
+      fs.chmodSync(side, 0o755);
+      const again = await end();
+      assert.doesNotMatch(again, /could not be locked/);
+      git(w.repo, 'worktree', 'prune', '--expire', 'now');
+      const all = path.join(w.repo, '.git/worktrees');
+      assert.ok(fs.readdirSync(all).some((id) => fs.existsSync(path.join(all, id, 'modules/sub/index'))), again);
+    } finally { if (fs.existsSync(side)) fs.chmodSync(side, 0o755); w.done(); }
+  });
+}
+
+// Real case: a stopped run left an edit, a file it had only announced (`git add -f -N`), and one it had added, both of which the
+// project ignores.
+test('a save publishes the edit alone; the ignored files somebody added stay on this Mac, and the note says where', async () => {
+  const w = world();
+  try {
+    w.add();
+    fs.writeFileSync(w.at('gitleaks'), '#!/bin/bash\necho "INF 1 commits scanned." >&2\nexit 0\n', { mode: 0o755 });
+    fs.mkdirSync(path.join(w.dir, 'out')); fs.writeFileSync(path.join(w.dir, 'README.md'), 'edited');
+    fs.writeFileSync(path.join(w.dir, 'out/announced.ts'), 'announced'); git(w.dir, 'add', '-f', '-N', 'out/announced.ts');
+    fs.writeFileSync(path.join(w.dir, 'out/added.ts'), 'added'); git(w.dir, 'add', '-f', 'out/added.ts');
+    const saved = await saveWork({ repo: w.repo, dir: w.dir, branch: BRANCH, base: 'origin/main', card: CARD, machine: 'box', reason: 'timeout', gitleaks: w.at('gitleaks') });
+    const note = `${saved} ${await w.clean()}`;
+    assert.match(saved, /^Work saved: branch /);
+    assert.deepEqual([git(w.bare, 'diff', '--name-only', 'main', BRANCH), git(w.bare, 'show', `${BRANCH}:README.md`)], ['README.md', 'edited'], note);
+    const kept = fs.readdirSync(w.at('trees')).map((n) => w.at(`trees/${n}`));
+    assert.equal(kept.length, 1, note);
+    assert.deepEqual(['announced', 'added'].map((n) => read(path.join(kept[0], `out/${n}.ts`))), ['announced', 'added']);
+    assert.ok(note.includes(kept[0]), note);
+  } finally { w.done(); }
+});

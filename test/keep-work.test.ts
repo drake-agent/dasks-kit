@@ -468,17 +468,17 @@ test('settle: a branch is deleted only when git says it has nothing beyond its b
   }
 });
 
-test('clearWorktree: what no commit has is set aside; what is saved or ignored goes with the worktree', async () => {
+test('clearWorktree: what no commit has is set aside; what is saved or ignored goes with the worktree; a repo inside keeps it in place', async () => {
   const repoIn = (w: ReturnType<typeof world>, p: string) => { w.g(w.dir, 'init', '-q', p); w.commit(path.join(w.dir, p), 'n.txt', 'nested'); };
-  const cases: [string, boolean, (w: ReturnType<typeof world>) => void][] = [
+  const cases: [string, boolean | 'in place', (w: ReturnType<typeof world>) => void][] = [
     ['nothing changed', false, () => {}],
     ['a file only touched', false, (w) => { fs.utimesSync(path.join(w.dir, 'README.md'), 1, 1); }],
     ['an ignored file', false, (w) => { w.commit(w.dir, '.gitignore', 'out/\n'); fs.mkdirSync(path.join(w.dir, 'out')); fs.writeFileSync(path.join(w.dir, 'out/x'), 'x'); }],
-    ['a clone whose commits its remote has', false, (w) => { w.g(w.dir, 'clone', '-q', w.bare, 'dep'); w.g(w.dir, 'add', 'dep'); w.g(w.dir, ...id, 'commit', '-qm', 'dep'); }],
+    ['a clone whose commits its remote has', 'in place', (w) => { w.g(w.dir, 'clone', '-q', w.bare, 'dep'); w.g(w.dir, 'add', 'dep'); w.g(w.dir, ...id, 'commit', '-qm', 'dep'); }],
     ['an ignored file added on purpose', true, (w) => { w.commit(w.dir, '.gitignore', 'out/\n'); fs.mkdirSync(path.join(w.dir, 'out')); fs.writeFileSync(path.join(w.dir, 'out/x'), 'x'); w.g(w.dir, 'add', '-f', 'out/x'); }],
     ['a change hidden from git status', true, (w) => { w.g(w.dir, 'update-index', '--assume-unchanged', 'README.md'); fs.writeFileSync(path.join(w.dir, 'README.md'), 'two\n'); }],
     ['a commit no branch holds', true, (w) => { w.g(w.dir, 'checkout', '-q', '--detach'); w.commit(w.dir, 'a.txt', 'a'); }],
-    ['a repo inside, committed as a pointer only', true, (w) => { repoIn(w, 'dep'); w.g(w.dir, 'add', 'dep'); w.g(w.dir, ...id, 'commit', '-qm', 'dep'); }],
+    ['a repo inside, committed as a pointer only', 'in place', (w) => { repoIn(w, 'dep'); w.g(w.dir, 'add', 'dep'); w.g(w.dir, ...id, 'commit', '-qm', 'dep'); }],
     ['a worktree git no longer knows', true, (w) => { fs.rmSync(path.join(w.repo, '.git/worktrees'), { recursive: true }); }],
   ];
   for (const [name, keeps, change] of cases) {
@@ -487,9 +487,10 @@ test('clearWorktree: what no commit has is set aside; what is saved or ignored g
       w.worktree();
       change(w);
       const note = await clearWorktree({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' });
-      assert.equal(fs.existsSync(w.dir), false, `${name}: ${note}`);
-      assert.equal(asides(w).length, keeps ? 1 : 0, `${name}: ${note}`);
-      assert.equal(note !== '', keeps, `${name}: ${note}`);
+      assert.equal(fs.existsSync(w.dir), keeps === 'in place', `${name}: ${note}`);
+      assert.equal(asides(w).length, keeps === true ? 1 : 0, `${name}: ${note}`);
+      assert.equal(note !== '', !!keeps, `${name}: ${note}`);
+      if (keeps === 'in place') assert.match(note, /the repo at dep\/\.git .*It stays at /, name);
     } finally { w.done(); }
   }
 });
@@ -788,7 +789,7 @@ test('a cleanup never touches the git side of another card whose folder is away,
     fs.renameSync(w.dir, aside);
     fs.rmSync(three, { recursive: true }); // its folder is gone, git still lists it
     for (const dir of [two, three]) assert.equal(await clearWorktree({ repo: w.repo, dir, card: 'web.t-two', machine: 'box' }), '');
-    closeRepoView(w.repo, view);
+    await closeRepoView(w.repo, view);
     assert.equal(w.g(aside, 'show', ':README.md'), 'staged');
     assert.equal(w.g(w.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 2, 'the checkout and the moved one');
     w.g(w.repo, 'worktree', 'add', '-q', three, 'three');

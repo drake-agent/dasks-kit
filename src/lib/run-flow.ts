@@ -136,10 +136,10 @@ export function defaultBase(repo: string): string {
   throw new Error('no default branch (origin/HEAD, main or master) in ' + repo);
 }
 
-/** Remove the run's worktree, or keep what it alone holds and log where (clearWorktree). */
+/** Remove the run's worktree or spec view, or keep what it alone holds and log where. */
 async function dropWorktree(env: FlowEnv, card: string, r: RunRecord): Promise<string> {
   if (!r.repo || !r.dir) return '';
-  const kept = await clearWorktree({ repo: r.repo, dir: r.dir, card, machine: r.machine });
+  const kept = r.kind === 'spec' ? await closeRepoView(r.repo, r.dir) : await clearWorktree({ repo: r.repo, dir: r.dir, card, machine: r.machine });
   if (kept) env.log(`${card}: ${kept}`);
   return kept;
 }
@@ -151,7 +151,7 @@ function commitsAfter(repo: string, from: string, branch: string): number {
 function history(env: FlowEnv, card: string, r: RunRecord, outcome: HistoryRow['outcome'], detail: string, pr?: string) {
   env.update((s) => {
     delete s.running[card];
-    s.history.push({ card, tool: r.tool, started: r.since, ended: new Date().toISOString(), outcome, detail: oneLine(detail, 300), log: r.log, ...(pr ? { pr } : {}) });
+    s.history.push({ card, tool: r.tool, started: r.since, ended: new Date().toISOString(), outcome, detail: oneLine(detail, 1000), log: r.log, ...(pr ? { pr } : {}) });
     s.history = s.history.slice(-50);
   });
 }
@@ -187,12 +187,8 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
   if (!await releaseRun(env, card, r, `claim: #${r.job} closed (runner: ${oneLine(reason, 200)}). The runner gave the card back: ${oneLine(reason, 400)}.${where} Log: ${r.log}`, again)) return false;
   // Whatever `saved` says (it may be from before a restart, or tell of a save that failed), the worktree goes only when
   // nothing is lost with it. Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
-  let kept = '';
-  if (r.kind === 'spec') { if (r.dir) closeRepoView(r.repo, r.dir); }
-  else if (r.repo && r.dir) {
-    kept = await dropWorktree(env, card, r);
-    if (r.base && gitOk(r.repo, 'merge-base', '--is-ancestor', `refs/heads/${r.branch}`, r.base)) gitOk(r.repo, 'branch', '-D', r.branch);
-  }
+  const kept = await dropWorktree(env, card, r);
+  if (r.kind !== 'spec' && r.repo && r.dir && r.base && gitOk(r.repo, 'merge-base', '--is-ancestor', `refs/heads/${r.branch}`, r.base)) gitOk(r.repo, 'branch', '-D', r.branch);
   env.log(`${card}: released (${reason})${count ? '; attempt counted' : ''}`);
   if (count && r.kind !== 'spec') {
     const elapsedMs = Math.max(0, Date.now() - (Date.parse(r.since) || Date.now()));
@@ -263,9 +259,9 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
     if (now.status !== 'doing' || !held) {
       if (held && !await releaseRun(env, card, r, `claim: #${r.job} closed (runner: ${pr}). The card was changed since the hand-back began and stays as it is. Log: ${r.log}`, true)) return false;
       const inReview = now.status === 'review' && now.run_id === r.run_id;
-      if (inReview) await dropWorktree(env, card, r);
+      const stays = inReview ? await dropWorktree(env, card, r) : '';
       env.log(`${card}: draft PR ${pr}; the card was changed since (${now.status}${now.pr ? `, ${oneLine(String(now.pr), 200)}` : ''}) and stays as it is`);
-      history(env, card, r, inReview ? 'review' : 'error', `the card was changed since the hand-back began; ${summary}`, pr);
+      history(env, card, r, inReview ? 'review' : 'error', `the card was changed since the hand-back began; ${summary}${stays && ` ${stays}`}`, pr);
       return true;
     }
     seen(read);
@@ -317,10 +313,10 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
     }
   }
   if (!await releaseRun(env, card, r, `claim: #${r.job} closed (runner: review, ${pr}). The runner opened a draft PR and handed the card back for your review. Log: ${r.log}`, again)) return false;
-  await dropWorktree(env, card, r);
+  const stays = await dropWorktree(env, card, r);
   env.log(`${card}: draft PR ${pr}; card moved to review`);
   await env.onSuccess?.(card).catch(() => {});
-  history(env, card, r, 'review', summary, pr);
+  history(env, card, r, 'review', `${summary}${stays && ` ${stays}`}`, pr);
   return true;
 }
 
@@ -775,7 +771,7 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
   fs.appendFileSync(logFile, `# ${out.note}\n`);
   save({ phase: 'releasing', pending: { reason: out.note, count: false } });
   if (!await releaseRun(env, card, r, `claim: #${job} closed (runner spec). ${out.note} Log: ${logFile}`, false)) return;
-  closeRepoView(r.repo, r.dir);
+  const kept = await dropWorktree(env, card, r);
   env.log(`${card}: ${out.note}`);
-  history(env, card, r, out.state === 'ready' ? 'spec-ready' : 'spec-draft', out.note);
+  history(env, card, r, out.state === 'ready' ? 'spec-ready' : 'spec-draft', `${oneLine(out.note)}${kept && ` ${kept}`}`);
 }

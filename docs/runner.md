@@ -58,6 +58,10 @@ flowchart LR
   and before a new build. If either has unsaved changes, the runner keeps the worktree with its index. If Git cannot
   repair the link after a move, the runner tries to move the folder back. A folder still occupying the original path
   stops the next build on that machine. Git-ignored files are excluded unless explicitly added to the index.
+- **A Git repo inside the worktree** (a dependency cloned into `vendor/`, a bare cache, a checkout of another repo) keeps
+  the whole worktree in place, even when it is clean and ignored: it can be the only copy of a commit, or have its checkout
+  in another folder. The card's note names the repo. Move it out, or delete it once nothing needs it, and the next cleanup
+  removes the worktree. Submodules, and a repo whose every file the project tracks as test data, do not count.
 - **Limits** count from the card's start, across build, review and fix: never stopped before `timeout_min`. Past it, a
   run that is still writing is kept: new log output or a change in its worktree (an edit, a new file, a commit; checked
   every 30 s, without blocking the runner; a worktree that cannot be read in time counts as activity) counts. A run
