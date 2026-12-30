@@ -97,7 +97,8 @@ function item(it) {
   });
   const memo = h('input', { class: 'ds-input ask-memo', type: 'text', maxlength: 200, placeholder: tr('asks.memo.ph'), 'aria-label': tr('asks.memo'), disabled: sending });
   memo.value = S.memo.get(keyOf(it)) ?? '';
-  memo.addEventListener('input', () => { S.memo.set(keyOf(it), memo.value); });
+  const mine = left; // a field taken off the page can still report what was typed into it
+  memo.addEventListener('input', () => { if (mine === left) S.memo.set(keyOf(it), memo.value); });
   // The send button is filled only once there is something to send.
   const send = h('button', { type: 'button', class: 'ds-button ask-send', 'data-variant': pick ? 'primary' : 'secondary', disabled: !pick || sending, text: sending ? tr('asks.sending') : chosen ? (chosen === FIXED_CHOICE.key ? tr('asks.send.none') : tr('asks.send', { c: chosen })) : pick ? tr('asks.send.rec', { c: pick }) : tr('asks.pick') });
   send.addEventListener('click', () => answer(it, pick, memo.value.trim()));
@@ -143,10 +144,11 @@ function render() {
 let CSRF = '';
 let USER = ''; // the last person seen logged in; a lapsed session leaves it, so the same person logs in again and goes on
 let left = 0; // how often the person at this page logged out or gave way to another: an answer begun before is not sent
-/** That person is gone: their picks, memos and answers go from the page, whatever was on its way. */
+/** That person is gone: their picks, memos and answers go from the page at once, whatever was on its way. */
 function forget() {
   left++; CSRF = ''; USER = '';
-  for (const m of [S.pick, S.memo, S.err, S.done]) m.clear();
+  for (const m of [S.pick, S.memo, S.err, S.done, S.sending]) m.clear();
+  render(); // now, not when the list was read again
   load();
 }
 function loggedIn({ member, csrf: token }) {
@@ -212,9 +214,9 @@ async function answer(it, choice, comment) {
     else if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: eff })); S.pick.delete(keyOf(it)); }
     else why = tr('asks.err', { e: res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin') });
   } catch { why = tr('asks.err', { e: tr('asks.offline') }); }
-  S.sending.delete(keyOf(it));
-  if (why) S.err.set(keyOf(it), why);
-  render();
+  if (mine === left) S.sending.delete(keyOf(it));
+  if (why && !S.sending.has(keyOf(it))) S.err.set(keyOf(it), why); // the next person may be sending theirs
+  if (mine === left || !typing()) render();
   if (!why) load();
 }
 

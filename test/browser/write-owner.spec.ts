@@ -101,6 +101,25 @@ test('a login asked for by a write does not send it when another tab logged out 
   expect(seen.posts).toBe(1);
 });
 
+test('a first login asked for by a write does not send it after a logout in another tab', async ({ page, context }) => {
+  await page.goto('/#/board');
+  let posts = 0;
+  page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/tasks/beta.t-login')) posts++; });
+  await cardOpener(page, 'beta.t-login').dispatchEvent('click');
+  await panel(page).locator('[data-action="qv-full"]').click();
+  await title(page).fill('Someone wrote this');
+  await panel(page).locator('form[data-form="task"] [type="submit"]').click();
+  await expect(dialog(page)).toBeVisible(); // nobody was seen logged in on this page yet
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+  await other.close();
+  await expect(title(page)).not.toHaveValue('Someone wrote this');
+  await logIn(page);
+  await expect(page.locator('#toast')).toHaveText(LEFT);
+  expect(posts).toBe(1);
+});
+
 test.describe('alone', () => {
   test.use({ teamBoard: false });
   test('a move in two steps stops after the first when its person logged out between them', async ({ page }) => {
@@ -207,5 +226,30 @@ test.describe('quick picks', () => {
     await logInHere(page);
     await expect(page.locator('.ask-done')).toContainText('Launch day: B');
     expect(s.sent[1]).toMatchObject({ comment: 'Typed before the login' });
+  });
+  test('a logout in another tab empties the page at once, also while the list is read again and an answer is on its way', async ({ page }) => {
+    let answer = () => {}, list = () => {};
+    const s = await asks(page, 401, new Promise<void>((done) => { answer = done; }));
+    await send(page);
+    await expect(page.locator('.ask-send')).toHaveText('Sending…');
+    const old = await page.locator('.ask-memo').elementHandle();
+    const held = new Promise<void>((done) => { list = done; });
+    let reads = 0;
+    await page.route('**/api/asks', async (r) => { reads++; await held; await r.fallback(); });
+    await logOutElsewhere(page);
+    await expect.poll(() => reads).toBe(1); // asked for, not answered
+    await nothingOfAlex(page);
+    await expect(page.locator('.ask-memo')).toBeEnabled();
+    await expect(page.locator('.ask-send')).toBeDisabled();
+    await old!.evaluate((el) => { if (el instanceof HTMLInputElement) { el.value = 'Alex thinks so'; el.dispatchEvent(new Event('input')); } }); // the end of a composition
+    await page.locator('.ask-memo').fill('The next person');
+    answer(); list();
+    await expect.poll(() => s.sent.length).toBe(1);
+    await expect(page.locator('.ask-memo')).toHaveValue('The next person');
+    await page.locator('.ask-memo').fill('');
+    await page.locator('.ask-memo').blur();
+    await page.locator('[data-choice="A"]').click();
+    await expect(page.locator('.ask-memo')).toHaveValue('');
+    await expect(dialog(page)).toHaveCount(0);
   });
 });

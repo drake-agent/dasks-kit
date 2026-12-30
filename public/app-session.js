@@ -60,9 +60,10 @@ const accessListeners = [];
  *  who used the page is gone, and nothing of theirs may stay on it. */
 export function onAccessChange(fn) { accessListeners.push(fn); }
 const accessOf = (a) => (a.in ? JSON.stringify([a.member, a.role, a.teamMode]) : '');
-/** The one place the login state changes. `user`: whose page it is from now on; a lapse leaves it. */
-function setAuth(next, user = next.in ? next.member || 'user' : USER) {
-  const left = USER !== '' && user !== USER, changed = accessOf(next) !== accessOf(AUTH);
+/** The one place the login state changes. `user`: whose page it is from now on; a lapse leaves it. `left`: a logout ends what
+ *  is on the page even when nobody was seen logged in here, as a write may be waiting for its first login. */
+function setAuth(next, user = next.in ? next.member || 'user' : USER, left = USER !== '' && user !== USER) {
+  const changed = accessOf(next) !== accessOf(AUTH);
   AUTH = next; USER = user;
   if (left || changed) for (const fn of accessListeners) fn(left);
   renderAuth();
@@ -71,7 +72,7 @@ function setAuth(next, user = next.in ? next.member || 'user' : USER) {
 let asked = 0, settled = 0;
 function loggedOut() {
   settled = asked; CSRF = '';
-  setAuth({ known: true, in: false, until: '', member: '', role: '', teamMode: AUTH.teamMode }, '');
+  setAuth({ known: true, in: false, until: '', member: '', role: '', teamMode: AUTH.teamMode }, '', true);
 }
 /** Follow a logout made in another tab. */
 export function followLogouts() { window.addEventListener('storage', (e) => { if (e.key === LEFT_KEY) loggedOut(); }); }
