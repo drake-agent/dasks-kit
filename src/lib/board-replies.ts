@@ -28,10 +28,14 @@ const CARD_FULL = /^this card already has \d+ messages;/;
  *  error, "not now") leaves the outcome unknown: the card is read before the write is sent again. */
 export const isRefusal = (e: unknown): e is BoardError => e instanceof BoardError && e.status >= 400 && e.status < 500
   && (!NOT_NOW.includes(e.status) || (e.status === 429 && CARD_FULL.test(refusalOf(e.body).error)));
-/** Is this the board's own 404 of a GET of a card (`not found`) or of its spec (`<card> has no spec yet`)? Every kit version uses
- *  these words, the first also for a route it does not have. A 404 in other words may be a proxy's: it says nothing. */
-export const saysNone = (e: unknown, what: 'card' | 'spec', card: string): boolean => e instanceof BoardError && e.status === 404
-  && refusalOf(e.body).error === (what === 'spec' ? `${card} has no spec yet` : 'not found');
+/** Is this the board's own 404 of a GET of a card, or of its spec? For a card: `not found` with the ids close to it and where to
+ *  list them, as every kit since 1.3.0 answers. An older one says only `not found`, as any proxy may: that proves nothing. For a
+ *  spec, in every version: `<card> has no spec yet`. */
+export function saysNone(e: unknown, what: 'card' | 'spec', card: string): boolean {
+  if (!(e instanceof BoardError) || e.status !== 404) return false;
+  const { error, close, hint } = fieldsOf(e.body);
+  return what === 'spec' ? error === `${card} has no spec yet` : error === 'not found' && Array.isArray(close) && hint === 'list ids with GET /api/tasks?fields=id';
+}
 /** Did the board refuse a write because the card is not at the expected_version sent with it? */
 export const isVersionConflict = (e: unknown): boolean => e instanceof BoardError && e.status === 409 && refusalOf(e.body).error.startsWith('version conflict:');
 /** GET a card's spec: the reply, or null when the board says that there is none. A 404 that does not say so is no answer. */

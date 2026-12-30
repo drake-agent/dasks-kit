@@ -35,8 +35,13 @@ flowchart LR
 - **An answer that is not the board's** (a login page or a proxy, whatever its HTTP status, or a lost connection) is
   neither a success nor a refusal, and neither is "not now" (`408`, `425`, `429`), also as JSON. After a claim the runner starts no work: it reads the card, and gives the claim back only
   while the card's log shows it as the newest entry. A finish or a release counts once the card shows it. Until then the
-  record stays, also after a `401`, `403` or `404` while the card is still the run's own; the next look reads the card first and sends only what is still missing; a card corrected in the meantime stays as it is. Review passes that cannot be read
-  start no review.
+  record stays, also after a `401`, `403` or `404` while the card is still the run's own; the next look reads the card first and sends only what is still missing. Review passes that cannot be read
+  start no review, and a card whose spec cannot be read is not started.
+- **Your edits during a hand-back stay.** Before the first try the runner stores what the card says (PR, PR summary,
+  result, summary and the context lines), and it writes with `expected_version`, so an edit in between is never overwritten
+  unseen. A later try moves the card to review but keeps every field edited since; its note names the runner's own draft
+  PR. A card that already moved on (another status, or another PR in review) is left as it is and only the claim is given
+  back. A record from an older runner has no stored values: there every filled field counts as an edit.
 - **Success** means: the agent exited 0, was not stopped, ended with `RESULT: built …` and made commits after the
   branch tip it started from. Anything else is a failed attempt, and its work is saved for the next one (below).
 - **Giving a card back:** the work is saved first (below), then the failed attempt's outcome is recorded for that run (it

@@ -232,7 +232,8 @@ test('storedPasses: an unreadable answer is null, so no pass starts; a card with
   const log = () => {};
   const failing = (status: number) => ({ log, api: async () => { throw new BoardError(status, 'nope', { error: 'not found' }); } });
   assert.equal(await storedPasses(failing(503), 'web.t-one'), null);
-  assert.deepEqual(await storedPasses(failing(404), 'web.t-one'), []);
+  assert.equal(await storedPasses(failing(404), 'web.t-one'), null);
+  assert.deepEqual(await storedPasses({ log, api: async () => ({ passes: [] }) }, 'web.t-one'), []);
   assert.deepEqual(await storedPasses({ log, api: async () => ({ passes: [{ pass: 1 }] }) }, 'web.t-one'), [{ pass: 1 }]);
 });
 

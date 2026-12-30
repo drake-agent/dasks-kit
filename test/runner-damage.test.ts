@@ -11,10 +11,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { readParked } from '../src/lib/alarm-park.ts';
 import { answerOf, type BoardCall, claimReply, isRefusal, readSpec, runOnCard, saysNone, showsReleased } from '../src/lib/board-replies.ts';
+import { CONTEXT_LABEL, type ContextField } from '../src/lib/collab.ts';
 import { BoardError } from '../src/lib/flow-env.ts';
 import { handBack, runCard, runSpecCard, settle, type SpecRunEnv, storedPasses } from '../src/lib/run-flow.ts';
 import { runnerConfig } from '../src/lib/runner-settings.ts';
 import { emptyState, parseRunnerState, type RunRecord } from '../src/lib/runner-state.ts';
+import { fieldsOf } from '../src/lib/unknown.ts';
 import { task, tempRepo } from './helpers.ts';
 import { ROOT, world } from './runner-rig.ts';
 import { serve } from './state-support.ts';
@@ -160,14 +162,17 @@ test('a refusal is the board\'s last word; "not now", a server error and no answ
 
 const PR = 'https://github.com/example/proj/pull/7', HELD = { id: CARD, status: 'doing', claimed_by: ME, run_id: 'run-1', body: '' }, IN_REVIEW = { ...HELD, status: 'review', pr: PR };
 const STALE = { error: 'stale', rule: 'stale-run' }, OTHER_RUN = { error: 'on another run', rule: 'run' };
+const MISSING = { error: 'not found', close: [], hint: 'list ids with GET /api/tasks?fields=id' }, PLAIN_404 = { error: 'not found' }; // the board's own, and one that may be a proxy's
 const NO_ROUTE = { error: 'no route matches the requested URL' }; // a proxy's 404, as JSON
 /** Ends RECORD on a board that refuses `verb` with `status` and shows the card as `now`: is the record given up, and what was sent. */
 async function ended(verb: 'finish' | 'release' | 'outcome', status: number, body: object, now: unknown, times = 1) {
   const run = runnerOn(null), record: RunRecord = { ...RECORD, repo: '', dir: '' };
   run.env.update((s) => { s.running[CARD] = record; });
   const sent: string[] = [];
+  let first = verb === 'finish'; // the read before the first finish: the card as the run left it
   run.env.api = async (method, route) => {
-    if (method === 'GET') return now === 404 || now === NO_ROUTE ? answerOf(method, 404, JSON.stringify(now === 404 ? { error: 'not found' } : now)) : now;
+    if (method === 'GET' && first) { first = false; return HELD; }
+    if (method === 'GET') return now === 404 ? answerOf(method, 404, JSON.stringify(MISSING)) : now === NO_ROUTE || now === PLAIN_404 ? answerOf(method, 404, JSON.stringify(now)) : now;
     const did = route.split('/').at(-1)!;
     sent.push(did);
     if (did === verb) return answerOf(`${method} ${route}`, status, JSON.stringify(body));
@@ -198,8 +203,8 @@ test('handBack and settle: "not now" as JSON ends nothing; the next look reads t
       assert.deepEqual(await ended(verb, 404, { error: 'proxy' }, now), { done: [false], sent: [verb], kept: true, history: [] }, `${verb} 404, card read as ${JSON.stringify(now)}`);
     }
   // Neither is a 404 in a proxy's words, for the card alone or for every call.
-  for (const verb of ['finish', 'release'] as const) for (const [status, body] of [[429, { error: 'Too Many Requests' }], [404, NO_ROUTE]] as const)
-    assert.deepEqual(await ended(verb, status, body, NO_ROUTE, 2), { done: [false, false], sent: [verb], kept: true, history: [] }, `${verb} ${status}, no route to the card`);
+  for (const verb of ['finish', 'release'] as const) for (const [status, body, page] of [[429, { error: 'Too Many Requests' }, NO_ROUTE], [404, NO_ROUTE, NO_ROUTE], [429, { error: 'Too Many Requests' }, PLAIN_404], [404, PLAIN_404, PLAIN_404]] as const)
+    assert.deepEqual(await ended(verb, status, body, page, 2), { done: [false, false], sent: [verb], kept: true, history: [] }, `${verb} ${status}, no route to the card`);
   // In review without a word of its PR or its run: the finish may have landed, so it waits for a whole read.
   const { pr: _pr, ...noPr } = IN_REVIEW, { run_id: _inReview, ...noRun } = IN_REVIEW;
   for (const now of [noPr, { ...IN_REVIEW, pr: null }, noRun])
@@ -215,6 +220,83 @@ test('handBack and settle: "not now" as JSON ends nothing; the next look reads t
   for (const now of [HELD, older]) for (const verb of ['finish', 'release'] as const)
     assert.deepEqual(await ended(verb, 429, { error: 'Too Many Requests' }, now, 2), { done: [false, false], sent: [verb, verb], kept: true, history: [] }, `${verb}: still held`);
   assert.deepEqual(await ended('finish', 429, { error: 'Too Many Requests' }, IN_REVIEW, 2), { done: [false, true], sent: ['finish', 'release'], kept: false, history: ['review'] });
+});
+
+/** A hand-back of RECORD on a board that takes notes and finishes, shows the card as `card`, and refuses the finishes `refused`. */
+async function handedBack(card: Record<string, unknown>, handback: RunRecord['handback'] | undefined, over: (body: Record<string, unknown>) => unknown = () => undefined, blocked = false) {
+  const run = runnerOn(null), finishes: Record<string, unknown>[] = [];
+  let now = card;
+  run.env.update((s) => { s.running[CARD] = { ...RECORD, repo: '', dir: '', ...(handback ? { handback } : {}) }; });
+  run.env.api = async (method, route, body) => {
+    const sent = fieldsOf(body);
+    if (method === 'GET') return now;
+    if (route.endsWith('/finish')) { finishes.push(sent); const o = over(sent); if (o !== undefined) return o; const { note: _n, expected_version: _v, ...fields } = sent; now = { ...now, ...fields }; }
+    if (route.endsWith('/release')) now = { ...now, claimed_by: '' };
+    return now;
+  };
+  const go = (edit: Record<string, unknown> = {}) => { now = { ...now, ...edit }; return handBack(run.env, CARD, structuredClone(run.env.update(() => {}).running[CARD]), PR, 'T', 'S', 'N', [], blocked); };
+  return { go, finishes, now: () => now, record: () => run.env.update(() => {}).running[CARD], clean: run.clean };
+}
+const OLD_PR = 'https://github.com/example/proj/pull/3', TEAM_PR = PR.replace('/7', '/8'), LEGACY = { pr: PR, title: 'T', summary: 'S', review_note: 'N', open: [] };
+const says = (o: Record<string, string>) => `\n## Context\n${Object.entries(o).map(([k, v]) => `${CONTEXT_LABEL[k as ContextField]}: ${v}`).join('\n')}\n`;
+
+test('handBack: a card that starts with an old PR and summary gets the new ones, at the version read; also when the first try is refused for now', async () => {
+  for (const slow of [false, true]) {
+    let tries = 0;
+    const h = await handedBack({ ...HELD, version: 4, pr: OLD_PR, pr_summary: 'old', result: 'old', summary: 'old', body: says({ what: 'old' }) }, undefined, () => (slow && tries++ === 0 ? answerOf('POST /finish', 429, '{"error":"Too Many Requests"}') : undefined));
+    try {
+      assert.equal(await h.go(), !slow);
+      if (slow) { assert.equal(h.record().handback?.before?.pr, OLD_PR, 'stored before the write'); assert.equal(await h.go(), true); }
+      const last = h.finishes.at(-1)!;
+      assert.deepEqual([last.pr, last.expected_version, h.now().status, h.finishes.length], [PR, 4, 'review', slow ? 2 : 1]);
+      for (const k of ['pr_summary', 'result', 'summary', 'what']) assert.notEqual(last[k] ?? 'old', 'old', k);
+    } finally { h.clean(); }
+  }
+});
+
+test('handBack: each field edited in work after a failed finish keeps the edit, alone or with others', async () => {
+  const edits: [Record<string, unknown>, string[]][] = [
+    [{ pr: TEAM_PR, summary: 'Team' }, ['pr', 'summary']], [{ summary: 'Team' }, ['summary']], [{ pr: TEAM_PR }, ['pr']], [{ pr_summary: 'Team' }, ['pr_summary']], [{ result: 'Team' }, ['result']],
+    [{ body: says({ do: 'Team' }) }, ['do']], [{ version: 9, body: 'only a note came in between' }, []], [{ pr: PR }, []],
+  ];
+  for (const [edit, kept] of edits) {
+    let tries = 0;
+    const h = await handedBack({ ...HELD, version: 4, pr: OLD_PR, summary: 'old' }, undefined, () => (tries++ === 0 ? answerOf('POST /finish', 429, '{"error":"Too Many Requests"}') : undefined));
+    try {
+      assert.equal(await h.go(), false);
+      assert.equal(await h.go({ version: 5, ...edit }), true, JSON.stringify(edit));
+      const last = h.finishes[1];
+      assert.equal(last.expected_version, edit.version ?? 5);
+      for (const k of ['pr', 'pr_summary', 'result', 'summary', 'do']) assert.equal(last[k] === undefined || last[k] === 'Team', kept.includes(k), `${JSON.stringify(edit)}: ${k}`);
+      assert.equal(/Kept as edited meanwhile/.test(String(last.note)), kept.length > 0);
+      if (kept.length) assert.ok(String(last.note).includes(PR), 'the note names the draft PR of the run');
+      assert.deepEqual([h.now().status, h.now().claimed_by, h.record()], ['review', '', undefined]);
+    } finally { h.clean(); }
+  }
+});
+
+test('handBack: a record without the values from before keeps every filled field; an edit between read and write is refused and kept', async () => {
+  const old = await handedBack({ ...HELD, version: 4, pr: TEAM_PR, summary: 'Team' }, LEGACY);
+  try {
+    assert.equal(await old.go(), true);
+    assert.deepEqual([old.now().pr, old.now().summary, old.now().status], [TEAM_PR, 'Team', 'review']);
+  } finally { old.clean(); }
+  const bare = await handedBack({ ...HELD, version: 4 }, LEGACY);
+  try { assert.equal(await bare.go(), true); assert.equal(bare.now().pr, PR); } finally { bare.clean(); }
+  let tries = 0;
+  const raced = await handedBack({ ...HELD, version: 4 }, undefined, () => (tries++ === 0 ? answerOf('POST /finish', 409, '{"error":"version conflict: task is at version 5, you sent 4; re-read it and retry","current_version":5}') : undefined));
+  try {
+    assert.equal(await raced.go(), false);
+    assert.equal(await raced.go({ version: 5, summary: 'Team' }), true);
+    assert.deepEqual([raced.now().summary, raced.now().pr, raced.finishes[1].expected_version], ['Team', PR, 5]);
+  } finally { raced.clean(); }
+  const unread = await handedBack({}, undefined);
+  try {
+    assert.equal(await unread.go(), false);
+    assert.deepEqual([unread.finishes, unread.record().handback?.before], [[], undefined], 'nothing is written before the card is read');
+    assert.equal(await unread.go({ ...HELD, version: 2, summary: 'Team' }), true);
+    assert.equal(unread.now().summary, 'Team');
+  } finally { unread.clean(); }
 });
 
 test('handBack and settle: a refusal ends the run when the board means this card; one about who asks or where only when the card is no longer the run\'s', async () => {
@@ -239,17 +321,17 @@ test('readSpec: only the board\'s own words mean that a card has no spec; the wo
     assert.equal(await readSpec(real, REAL), null);
     const lost = 'beta.t-lost', gone = await real('GET', `/api/tasks/${lost}?log=0`).catch((e: unknown) => e);
     assert.equal(saysNone(gone, 'card', lost), true, String(gone));
-    assert.deepEqual(await storedPasses({ api: real, log: () => {} }, lost), []);
+    assert.equal(await storedPasses({ api: real, log: () => {} }, lost), null);
     assert.deepEqual(await storedPasses({ api: real, log: () => {} }, REAL), []);
   } finally { await srv.stop(); cleanup(); }
   for (const body of [NO_ROUTE, { error: 'Not Found' }, { error: 'beta.t-other has no spec yet' }])
     await assert.rejects(readSpec(async (m, r) => answerOf(`${m} ${r}`, 404, JSON.stringify(body)), REAL), (e: unknown) => e instanceof Error && !(e instanceof BoardError), JSON.stringify(body));
 });
 
-test('storedPasses: only the board\'s own 404 says there are none; a page with that status is unknown', async () => {
+test('storedPasses: only an empty list says there are none; a 404 is unknown', async () => {
   const passes = (status: number, body: string) => storedPasses({ api: async (m, r) => answerOf(`${m} ${r}`, status, body), log: () => {} }, CARD);
-  assert.deepEqual(await passes(404, '{"error":"not found"}'), []);
-  for (const [status, body] of [[404, HTML], [404, ''], [404, '{}'], [404, JSON.stringify(NO_ROUTE)], [404, '{"error":"Not Found"}'], [429, HTML], [429, '{"error":"too many"}'], [409, '{"error":"busy"}']] as const) assert.equal(await passes(status, body), null, `${status} ${body}`);
+  assert.deepEqual(await passes(200, '{"passes":[]}'), []);
+  for (const [status, body] of [[404, '{"error":"not found"}'], [404, HTML], [404, ''], [404, '{}'], [404, JSON.stringify(NO_ROUTE)], [404, '{"error":"Not Found"}'], [429, HTML], [429, '{"error":"too many"}'], [409, '{"error":"busy"}']] as const) assert.equal(await passes(status, body), null, `${status} ${body}`);
 });
 
 test('storedPasses: a list the board could not have stored is unknown, so no review pass starts on a wrong count', async () => {
@@ -265,7 +347,7 @@ test('runner state: every shape a runner has stored is read whole', () => {
   const full = {
     backoff: { claude: '2026-11-20T10:00:00Z' }, daily: { day: '2026-11-20', count: 2 }, held: { '/repo': 'over 5' }, update: { at: 't', note: 'n' },
     running: { [CARD]: RECORD, 'web.t-spec': { ...RECORD, kind: 'spec', phase: 'speccing' },
-      'web.t-back': { ...RECORD, saved: '', heavy: true, phase: 'handing-back', pending: { reason: 'r', count: true }, handback: { pr: 'u', title: 't', summary: 's', review_note: 'n', open: [], blocked: false, skipped: ['x'] } } },
+      'web.t-back': { ...RECORD, saved: '', heavy: true, phase: 'handing-back', pending: { reason: 'r', count: true }, handback: { pr: 'u', title: 't', summary: 's', review_note: 'n', open: [], blocked: false, skipped: ['x'], before: { pr: '', summary: 'x' } } } },
     history: [{ card: CARD, tool: 'codex', started: 'a', ended: 'b', outcome: 'review', detail: 'd', log: 'l', pr: 'u' }],
     spec_failures: { [CARD]: { hash: 'h', count: 1, at: 't' } }, parked: { [CARD]: { key: '', why: 'w', at: 't' } }, from_a_newer_runner: { x: 1 },
   };
@@ -276,7 +358,7 @@ test('runner state: every shape a runner has stored is read whole', () => {
 });
 
 test('runner state: a part that cannot be read is named and left out; the rest stays', () => {
-  for (const bad of [null, 'x', [], {}, { ...RECORD, tool: 'other' }, { ...RECORD, pid: '42' }, { ...RECORD, run_id: null }, { ...RECORD, dir: 7 }, { ...RECORD, pending: true }, { ...RECORD, handback: { pr: 'u' } }]) {
+  for (const bad of [null, 'x', [], {}, { ...RECORD, tool: 'other' }, { ...RECORD, pid: '42' }, { ...RECORD, run_id: null }, { ...RECORD, dir: 7 }, { ...RECORD, pending: true }, { ...RECORD, handback: { pr: 'u' } }, { ...RECORD, handback: { ...LEGACY, before: { pr: 7 } } }]) {
     const { state, problems } = parseRunnerState({ running: { 'web.t-bad': bad, [CARD]: RECORD }, daily: { day: 'd', count: 3 } });
     assert.deepEqual([Object.keys(state.running), state.daily.count, problems], [[CARD], 3, ['running.web.t-bad cannot be read']], JSON.stringify(bad));
   }

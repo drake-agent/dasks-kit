@@ -35,8 +35,9 @@ export interface RunRecord {
   saved?: string;
   /** Set when a release or hand-back failed: what the next look (or a restart) must still tell the board. */
   pending?: { reason: string; count: boolean };
-  /** Set once the draft PR is open: what the hand-back needs if it has to be retried. */
-  handback?: { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[] };
+  /** Set once the draft PR is open: what the hand-back needs if it has to be retried. `before`: the fields it writes as the card
+   *  had them before the first try (src/lib/hand-back-fields.ts); absent when that is not known. */
+  handback?: { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[]; before?: Record<string, string> };
   heavy?: boolean;
 }
 
@@ -76,7 +77,7 @@ function isRunRecord(r: Fields): r is Fields & RunRecord {
     && [r.run_id, r.machine, r.since, r.deadline, r.log, r.repo, r.dir, r.branch, r.base, r.start_sha].every(isText)
     && isCount(r.attempt) && isCount(r.pid) && isTexts(r.touches) && (r.saved === undefined || isText(r.saved)) && isFlag(r.heavy)
     && (wait === undefined || isFields(wait) && isText(wait.reason) && typeof wait.count === 'boolean')
-    && (back === undefined || isFields(back) && [back.pr, back.title, back.summary, back.review_note].every(isText) && isTexts(back.open) && isFlag(back.blocked) && (back.skipped === undefined || isTexts(back.skipped)));
+    && (back === undefined || isFields(back) && [back.pr, back.title, back.summary, back.review_note].every(isText) && isTexts(back.open) && isFlag(back.blocked) && (back.skipped === undefined || isTexts(back.skipped)) && (back.before === undefined || isFields(back.before) && Object.values(back.before).every(isText)));
 }
 /** One stored run, or null when it cannot be acted on (its agent, claim or worktree would be a guess). */
 export function runRecord(v: unknown): RunRecord | null {

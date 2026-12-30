@@ -35,7 +35,7 @@ import { ensureNoIndex } from '../lib/worktree-hygiene.ts';
 import type { ResolvedRunnerPolicy } from '../lib/runner-config.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { codeOf, fieldsOf, messageOf, parseJson } from '../lib/unknown.ts';
-import { answerOf, cardReply, readyReply, refusalOf, specHead, specReply } from '../lib/board-replies.ts';
+import { answerOf, cardReply, readSpec, readyReply, refusalOf, specHead, specReply } from '../lib/board-replies.ts';
 import { policyReply } from '../lib/runner-config.ts';
 
 const KIT = path.resolve(import.meta.dirname, '../..');
@@ -202,6 +202,7 @@ function flowEnv(cfg: RunnerConfig, policy?: ResolvedRunnerPolicy | null): FlowE
       getFingerprint: async () => {
         const t = cardReply(await env.api('GET', `/api/tasks/${card}?log=0`).catch(() => null));
         const info = await cardInfo(env, card);
+        if (!info) throw new Error('the card or its spec could not be read');
         return cardFingerprint({
           status: t?.status,
           lane: t?.lane,
@@ -258,17 +259,15 @@ function parkerFor(cfg: RunnerConfig) {
   });
 }
 
-/** A card's text (its spec, else the board body) and its answer key's authors (Acceptance tests, Oracle). */
-async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; authors: string[]; hasSpec: boolean }> {
+/** A card's text (its spec, else, when the board says that it has none, the board body) and its answer key's authors (Acceptance
+ *  tests, Oracle). Null when the board cannot say: without them its paths and the answer key's rule would be a guess. */
+async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; authors: string[]; hasSpec: boolean } | null> {
   try {
-    const sp = specReply(await env.api('GET', `/api/tasks/${id}/spec`));
+    const stored = await readSpec(env.api, id), sp = specReply(stored);
     if (sp) return { text: sp.text, authors: sp.keyAuthors, hasSpec: true };
-  } catch { /* no spec */ }
-  return { text: await cardText(env, id), authors: [], hasSpec: false };
-}
-async function cardText(env: FlowEnv, id: string): Promise<string> {
-  try { const sp = specReply(await env.api('GET', `/api/tasks/${id}/spec`)); if (sp) return sp.text; } catch { /* no spec */ }
-  try { return cardReply(await env.api('GET', `/api/tasks/${id}?log=0`))?.body ?? ''; } catch { return ''; }
+    const t = stored === null ? cardReply(await env.api('GET', `/api/tasks/${id}?log=0`)) : null;
+    return t?.id === id ? { text: t.body, authors: [], hasSpec: false } : null;
+  } catch { return null; }
 }
 
 // ---------- the loop ----------
@@ -360,6 +359,7 @@ async function look(): Promise<void> {
     titles.set(r.id, r.title);
     const eligible = isTool(r.lane) && repos.has(r.goal);
     const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [], hasSpec: false };
+    if (!info) { const why = 'the card or its spec could not be read'; if (lastSkip.get(r.id) !== why) { lastSkip.set(r.id, why); log(`${r.id}: skipped: ${why}`); } continue; }
     const touches = eligible ? cardTouches(info.text) : [];
     let breakerWhy: string | undefined;
     if (eligible && breakerState) {

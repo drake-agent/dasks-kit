@@ -89,7 +89,7 @@ for (const verb of ['claim', 'release']) {
 }
 
 test('dask: only the board\'s own 404 means that there is no card or no spec; a page with that status ends the command', async () => {
-  const none = specRead, pages: Answer[] = [{ ...PAGE_200, status: 404 }, { status: 404, body: 'Not Found' }, { status: 404, body: '' }, json({ message: 'no route' }, 404), json({ error: { code: 404 } }, 404), json({ error: 'no route matches the requested URL' }, 404), json({ error: 'Not Found' }, 404)];
+  const none = specRead, pages: Answer[] = [{ ...PAGE_200, status: 404 }, { status: 404, body: 'Not Found' }, { status: 404, body: '' }, json({ message: 'no route' }, 404), json({ error: { code: 404 } }, 404), json({ error: 'no route matches the requested URL' }, 404), json({ error: 'Not Found' }, 404), json({ error: 'not found' }, 404)];
   try {
     assert.match((await dask(PAGE_200, 'card', CARD)).out, /board body \(no spec yet\)/);
     for (const page of pages) {

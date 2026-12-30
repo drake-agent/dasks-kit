@@ -28,6 +28,7 @@ import { BoardError, type FlowEnv } from './flow-env.ts';
 import { fieldsOf, messageOf } from './unknown.ts';
 import { cardReply, claimReply, isRefusal, isVersionConflict, readSpec, refusalOf, rowsIn, runOnCard, saysNone, showsReleased, specHead } from './board-replies.ts';
 import { samePr } from './pr-status.ts';
+import { editedSince, handBackFields, type HandBackFields } from './hand-back-fields.ts';
 export { BoardError, type FlowEnv } from './flow-env.ts';
 
 // One card run of the runner, as one state flow: claim -> recovery record -> worktree -> build -> review pass 1 -> fix ->
@@ -231,21 +232,24 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
 /** The hand-back after the draft PR is open: card to review with its context, claim closed, released. Each skipped step
  *  (`skipped`: HUMAN-STEP lines) gets a card note first. `blocked`: the review
  *  stopped at the pass limit, so the card is also blocked and the user told. Only the card itself, in review with this PR,
- *  counts as moved; else the record stays and the hand-back is tried again. A retry reads the card first: it finishes only a
- *  card still in work and held by this run, at the version read, and notes no step twice. A card that was moved or corrected
- *  since (another status or PR) keeps what it says; only this run's claim on it is released. */
+ *  counts as moved; else the record stays and the hand-back is tried again. Every try reads the card first and writes at the
+ *  version read. It finishes only a card still in work and held by this run; a field somebody edited since the first try keeps
+ *  what they wrote, and no step is noted twice. A card moved on since (another status, or another PR in review) stays as it is;
+ *  only this run's claim on it is released. */
 export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: string, title: string, summary: string, reviewNote: string, open: string[], blocked = false, skipped: string[] = []): Promise<boolean> {
-  env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note: reviewNote, open, blocked, skipped } }); });
   const tool = TOOL_NAME[r.tool], again = !!r.handback;
-  /** Is this the card in review with this run's PR? */
-  const isMoved = (v: unknown) => { const t = cardReply(v); return t?.id === card && t.status === 'review' && t.run_id === r.run_id && samePr(t.pr, pr); };
-  const before = again ? await readCard(env, card) : null, moved = isMoved(before), noted = cardReply(before)?.body ?? '';
-  let version: number | undefined; // of the card as read or as this retry last wrote it: a change by anyone else in between is refused
-  const seen = (v: unknown) => { const t = fieldsOf(v); if (again && t.id === card && Number.isInteger(t.version)) version = Number(t.version); };
-  if (again && !moved && before !== NO_CARD) {
-    const now = fieldsOf(before), held = !showsReleased(before, card, env.actor, r.run_id);
+  let before = r.handback?.before;
+  const save = () => env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note: reviewNote, open, blocked, skipped, ...(before ? { before } : {}) } }); });
+  save();
+  /** Is this the card in review with this run, linking `link`? */
+  const isMoved = (v: unknown, link = pr) => { const t = cardReply(v); return t?.id === card && t.status === 'review' && t.run_id === r.run_id && samePr(t.pr, link); };
+  const read = await readCard(env, card), moved = isMoved(read), noted = cardReply(read)?.body ?? '';
+  let version: number | undefined; // of the card as read or as this try last wrote it: a change by anyone else in between is refused
+  const seen = (v: unknown) => { const t = fieldsOf(v); if (t.id === card && Number.isInteger(t.version)) version = Number(t.version); };
+  if (!moved && read !== NO_CARD) {
+    const now = fieldsOf(read), held = !showsReleased(read, card, env.actor, r.run_id);
     const half = now.status === 'review' && held && (typeof now.pr !== 'string' || (r.run_id !== '' && now.run_id === undefined));
-    if (!isTold(before, card) || half) { env.log(`${card}: PR ${pr} is open but the card is not moved yet: ${UNREAD}`); return false; }
+    if (!isTold(read, card) || half) { env.log(`${card}: PR ${pr} is open but the card is not moved yet: ${UNREAD}`); return false; }
     if (now.status !== 'doing' || !held) {
       if (held && !await releaseRun(env, card, r, `claim: #${r.job} closed (runner: ${pr}). The card was changed since the hand-back began and stays as it is. Log: ${r.log}`, true)) return false;
       const inReview = now.status === 'review' && now.run_id === r.run_id;
@@ -254,38 +258,46 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
       history(env, card, r, inReview ? 'review' : 'error', `the card was changed since the hand-back began; ${summary}`, pr);
       return true;
     }
-    seen(before);
+    seen(read);
+    if (!again) { before = handBackFields(read); save(); } // stored before the first write, so any later try can tell an edit
   }
+  const kept = moved ? {} : editedSince(before, handBackFields(read), pr), link = kept.pr ?? pr;
   const at = () => (version === undefined ? {} : { expected_version: version });
   if (!moved) try {
-    for (const note of skipped) if (!noted.includes(note)) seen(await env.api('POST', `/api/tasks/${card}`, { note, ...at() }));
+    for (const note of skipped) if (!again || !noted.includes(note)) seen(await env.api('POST', `/api/tasks/${card}`, { note, ...at() }));
   } catch (e) {
     if (!isRefusal(e) || isVersionConflict(e)) { env.log(`${card}: PR ${pr} is open but a skipped step was not noted (${messageOf(e)}); will retry`); return false; }
     env.log(`${card}: the board refused a skipped-step note: ${messageOf(e)}`);
   }
   const left = skipped.length ? `Do the ${skipped.length} step(s) the runner skipped (the card's HUMAN-STEP notes and the PR body). ` : '';
   if (!moved) try {
-    const reply = await env.api('POST', `/api/tasks/${card}/finish`, {
-      status: 'review', pr, pr_summary: `Draft PR for ${card}: ${summary}`, result: `runner (${r.tool}): PR ${pr}`, note: reviewNote,
+    const ours: HandBackFields = {
+      pr, result: `runner (${r.tool}): PR ${pr}`,
+      pr_summary: kept.pr ? `The card was linked to this PR while the runner handed back its own draft PR ${pr}` : `Draft PR for ${card}: ${summary}`,
       summary: [`Runner build by ${tool}: ${summary}`, `Review: ${oneLine(reviewNote, 190)}`, `Draft PR: ${pr}`, ...(left ? [`Not done: ${skipped.length} skipped step(s) wait for you`] : [])].join('\n'),
       what: `A draft PR for this card is open: ${title}`,
       why: `The runner built the card with ${tool}; ${oneLine(reviewNote, 200)}`,
-      do: blocked && (env.rethinks ?? 0) > 0 ? `Nothing while a rethink card takes it over (the runner's message on this card names it); with none, read the open findings in the PR body, fix the spec or the design, then unblock the card` : blocked ? 'Read the open findings in the PR body, fix the spec or the design, then unblock the card' : `${left}Read the PR and its checks; merge it or ask for changes`,
+      do: kept.pr ? `${left}Compare the runner's draft PR ${pr} with the PR this card links, and close the one you do not need` : blocked && (env.rethinks ?? 0) > 0 ? `Nothing while a rethink card takes it over (the runner's message on this card names it); with none, read the open findings in the PR body, fix the spec or the design, then unblock the card` : blocked ? 'Read the open findings in the PR body, fix the spec or the design, then unblock the card' : `${left}Read the PR and its checks; merge it or ask for changes`,
       rec: blocked ? `Do not merge: the review is not clean after ${REVIEW_PASSES} passes and gets no third pass` : open.length ? 'Check the findings listed in the PR body before merging' : 'Merge when the checks are green and the diff looks right',
-      after: `After the merge, mark the card done (dask done ${card} --pr <url>)`, ...at(),
+      after: `After the merge, mark the card done (dask done ${card} --pr <url>)`,
+    };
+    const names = Object.keys(kept), { result: _result, ...edits } = kept; // a finish always takes a result: an edited one is sent back as it is
+    const reply = await env.api('POST', `/api/tasks/${card}/finish`, {
+      status: 'review', ...Object.fromEntries(Object.entries({ ...ours, ...(kept.result ? { result: kept.result } : {}) }).filter(([k]) => !(k in edits))),
+      note: names.length ? `The runner's draft PR is ${pr}. Kept as edited meanwhile: ${names.join(', ')}. ${reviewNote}` : reviewNote, ...at(),
     });
-    if (!isMoved(reply) && !isMoved(await readCard(env, card))) { env.log(`${card}: PR ${pr} is open but the board move failed (${WILL_RETRY})`); return false; }
+    if (!isMoved(reply, link) && !isMoved(await readCard(env, card), link)) { env.log(`${card}: PR ${pr} is open but the board move failed (${WILL_RETRY})`); return false; }
   } catch (e) {
     if (!isRefusal(e) || isVersionConflict(e)) { env.log(`${card}: PR ${pr} is open but the board move failed (${messageOf(e)}); will retry`); return false; }
-    if (!isMoved(await readCard(env, card))) {
+    if (!isMoved(await readCard(env, card), link)) {
       if (!await isFinal(env, card, r, e)) { env.log(`${card}: PR ${pr} is open but the board move failed (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: PR ${pr} is open but the board refused the move: ${messageOf(e)}`);
       history(env, card, r, 'error', `board: ${messageOf(e)}`, pr);
       return true;
     }
   }
-  await recordPrFiles(env, card, pr);
-  if (blocked) {
+  if (!kept.pr) await recordPrFiles(env, card, pr);
+  if (blocked && !kept.pr) {
     try { await blockAtLimit(env, card, r, pr, open); } catch (e) {
       if (!isRefusal(e)) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: the board refused the block at the review limit: ${messageOf(e)}`);
@@ -326,7 +338,8 @@ export async function recordPrFiles(env: Pick<FlowEnv, 'api' | 'log'>, card: str
   } catch (e) { env.log(`${card}: ${pr} file list not stored (${messageOf(e)}); its touches line holds`); }
 }
 
-/** The review passes stored for a card, oldest first; null when the board cannot say, so no pass may start. */
+/** The review passes stored for a card, oldest first; null when the board cannot say, so no pass may start. Every kit version
+ *  answers a card without passes with an empty list, so a 404 never means that there are none. */
 export async function storedPasses(env: Pick<FlowEnv, 'api' | 'log'>, card: string): Promise<Record<string, unknown>[] | null> {
   try {
     const reply = await env.api('GET', `/api/tasks/${card}/review-runs`), passes = rowsIn(reply, 'passes'), of = fieldsOf(reply).card;
@@ -336,7 +349,6 @@ export async function storedPasses(env: Pick<FlowEnv, 'api' | 'log'>, card: stri
     return passes;
   }
   catch (e) {
-    if (saysNone(e, 'card', card)) return [];
     env.log(`${card}: review passes not read (${oneLine(messageOf(e), 200)})`);
     return null;
   }

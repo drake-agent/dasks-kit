@@ -72,17 +72,17 @@ test('e2e: 429 for the finish of a run with skipped steps: the retry does not no
   } finally { close(); await w.stop(); }
 });
 
-test('e2e: 429 for the finish, then a proxy without a route to the board: the record stays, and the hand-back ends once the board answers', async () => {
+for (const lost of ['no route matches the requested URL', 'not found']) test(`e2e: 429 for the finish, then a proxy's 404 "${lost}" for the card: the record stays, and the hand-back ends once the board answers`, async () => {
   const w = await world();
   let step = 0;
   const close = await proxied(w, (method, url) => (step === 0 && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 }
-    : step === 1 && url.startsWith(`/api/tasks/${w.card}`) ? { body: '{"error":"no route matches the requested URL"}', status: 404 } : null));
+    : step === 1 && url.startsWith(`/api/tasks/${w.card}`) ? { body: JSON.stringify({ error: lost }), status: 404 } : null));
   try {
     const first = await w.runner('--once');
     assert.ok(w.state().running[w.card]?.handback, first.out);
     step = 1;
-    const lost = await w.runner('--once');
-    assert.ok(w.state().running[w.card]?.handback, lost.out);
+    const second = await w.runner('--once');
+    assert.ok(w.state().running[w.card]?.handback, second.out);
     assert.equal((await w.get()).status, 'doing');
     step = 2;
     const next = await w.runner('--once'), card = await w.get();
@@ -108,6 +108,40 @@ for (const verb of ['finish', 'release'] as const)
       assert.deepEqual([w.state().running, w.state().history.map((h: { outcome: string }) => h.outcome)], [{}, ['review']]);
     } finally { close(); await w.stop(); }
   });
+
+for (const edit of [{ pr: 'https://github.com/example/proj/pull/8', summary: 'The team handed over PR 8 instead.' }, { summary: 'The team wrote this summary.' }] as { pr?: string; summary: string }[])
+  test(`e2e: the finish never landed and the team edits ${Object.keys(edit).join(' and ')} of the card in work: the retry hands back and keeps the edit`, async () => {
+    const w = await world();
+    let on = true;
+    const post = (body: unknown) => fetch(`${w.url}/api/tasks/${w.card}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${w.token}`, 'X-Dasks-Actor': 'codex@testbox' }, body: JSON.stringify(body) });
+    assert.equal((await post({ pr: 'https://github.com/example/proj/pull/3', summary: 'From an earlier attempt.' })).status, 200);
+    const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 } : null));
+    try {
+      const first = await w.runner('--once'), held = await w.get();
+      assert.equal(held.status, 'doing', first.out);
+      assert.equal((await post({ ...edit, expected_version: held.version })).status, 200);
+      on = false;
+      const next = await w.runner('--once'), card = await w.get();
+      assert.deepEqual([card.status, card.pr, card.summary, card.claimed_by], ['review', edit.pr ?? 'https://github.com/example/proj/pull/7', edit.summary, ''], next.out);
+      assert.match(card.body, /The runner's draft PR is https:\/\/github\.com\/example\/proj\/pull\/7\. Kept as edited meanwhile: /);
+      assert.deepEqual([count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1], 'each once');
+      assert.deepEqual([w.state().running, w.state().history.map((h: { outcome: string }) => h.outcome)], [{}, ['review']]);
+    } finally { close(); await w.stop(); }
+  });
+
+test('e2e: a ready card whose spec cannot be read is not started; once the board answers it is', async () => {
+  const w = await world();
+  let on = true;
+  const close = await proxied(w, (method, url) => (on && method === 'GET' && url.endsWith('/spec') ? { body: '{"error":"not found"}', status: 404 } : null));
+  try {
+    const first = await w.runner('--once');
+    assert.match(first.out, /skipped: the card or its spec could not be read/);
+    assert.deepEqual([w.read('claude.args'), (await w.get()).status], ['', 'todo']);
+    on = false;
+    const next = await w.runner('--once');
+    assert.equal((await w.get()).status, 'review', next.out);
+  } finally { close(); await w.stop(); }
+});
 
 test('e2e: the card changes between the read of a retry and its finish: the board refuses that finish, and the next look tries again', async () => {
   const w = await world();
