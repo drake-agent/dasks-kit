@@ -216,6 +216,79 @@ for (const [name, on] of STORES) {
       b.link(PR(1)); assert.deepEqual(b.read().blockers, BOTH);
     });
   });
+
+  const REAL = 'Real case: a person edits only the pr line of a card file and commits it';
+  /** PR 1 listed at a, with an open review and a failed check of a; then PR 2 listed at b. */
+  const onSecond = (b: Board) => { b.finish(PR(1)); list(b, A); b.review(); b.evidence(); b.link(PR(2)); list(b, B); assert.deepEqual([at(b), b.read().blockers], ['b', []]); };
+
+  test(`${REAL} (${name}): the PR it returns to is at its own commit, now and after the board's later writes`, () => {
+    for (const same of [false, true]) for (const step of [0, 60_000]) on((b, exportNow) => {
+      const what = `version kept ${same}, step ${step}`;
+      onSecond(b); exportNow(); b.outside({ pr: PR(1) }, { same });
+      for (let i = 0; i < 2; i++) assert.deepEqual([at(b), b.read().blockers], ['a', BOTH], what);
+      both(b, { head: A, evidence: PR(1), reviews: [PR(1)] }, what);
+      note(b); assert.deepEqual([at(b), b.read().blockers], ['a', BOTH], `${what}: noted`); both(b, { head: A }, `${what}: noted`);
+      for (let round = 1; round <= 2; round++) {
+        b.link(PR(2)); assert.deepEqual([at(b), b.read().blockers], ['b', []], `${what}: on PR 2, round ${round}`);
+        b.link(PR(1)); assert.deepEqual([at(b), b.read().blockers], ['a', BOTH], `${what}: on PR 1, round ${round}`);
+      }
+      both(b, { head: A }, `${what}: relinked`);
+    }, step);
+  });
+
+  test(`${REAL} (${name}): the file list stays with its PR while the card has none`, () => {
+    for (const same of [false, true]) for (const noted of [false, true]) on((b, exportNow) => {
+      const what = `version kept ${same}, noted ${noted}`;
+      onSecond(b); b.outside({ pr: '' }, { same }); exportNow(); assert.equal(at(b), undefined, `${what}: unlinked`);
+      if (noted) { note(b); assert.equal(at(b), undefined, `${what}: unlinked, noted`); }
+      b.outside({ pr: `${PR(1)}/files` }, { same });
+      assert.deepEqual([at(b), b.read().blockers], ['a', BOTH], what); both(b, { head: A }, what);
+      b.link(PR(2)); assert.equal(at(b), 'b', what); b.link(PR(1)); assert.equal(at(b), 'a', what);
+    });
+  });
+
+  test(`${REAL} (${name}): a PR never linked before has no commit until a file list is written for it`, () => {
+    for (const same of [false, true]) for (const sha of [B, C]) for (const noted of [false, true]) on((b, exportNow) => {
+      const what = `version kept ${same}, then ${sha[0]}, noted ${noted}`;
+      onSecond(b); b.outside({ pr: PR(3) }, { same }); exportNow();
+      assert.equal(at(b), undefined, what); both(b, { head: undefined }, what);
+      if (noted) { note(b); assert.equal(at(b), undefined, `${what}: noted`); }
+      list(b, sha); assert.equal(at(b), sha[0], `${what}: listed`); both(b, { head: sha }, `${what}: listed`);
+      note(b); b.link(PR(1)); assert.equal(at(b), 'a', what); b.link(PR(3)); assert.equal(at(b), sha[0], `${what}: and back`);
+      // the same commit written for PR 3 is its own from then on, whatever the card file alone shows
+      list(b, B); b.outside({ pr: PR(1) }, { same }); assert.equal(at(b), 'a', what); b.outside({ pr: PR(3) }, { same }); assert.equal(at(b), 'b', what);
+    });
+  });
+
+  test(`${REAL} (${name}): a file list written for the PR and put back in a later commit is still found after a board write`, () => {
+    for (const same of [false, true]) for (const step of [0, 60_000]) on((b, exportNow) => {
+      const what = `version kept ${same}, step ${step}`;
+      onSecond(b); b.outside({ pr: PR(3) }, { same }); note(b); assert.equal(at(b), undefined, what); exportNow();
+      b.outside({ pr: PR(1), touches_sha: C }); b.outside({ pr: PR(3), touches_sha: B });
+      for (let i = 0; i < 2; i++) assert.equal(at(b), 'b', what);
+      both(b, { head: B }, what); note(b); both(b, { head: B }, `${what}: noted`);
+      b.link(PR(1)); assert.equal(at(b), 'c', `${what}: PR 1`); b.link(PR(3)); assert.equal(at(b), 'b', `${what}: and back`);
+      // the same while the card has no PR: the list is then of the next one linked
+      b.link(PR(2)); list(b, B); b.outside({ pr: '' }, { same }); note(b); assert.equal(at(b), undefined, `${what}: unlinked`);
+      b.outside({ pr: PR(1), touches_sha: C }); b.outside({ pr: '', touches_sha: B });
+      b.link(PR(4)); assert.equal(at(b), 'b', `${what}: PR 4`); both(b, { head: B }, `${what}: PR 4`);
+    }, step);
+  });
+
+  test(`${REAL} (${name}): controls, a file list changed with the PR or after it, or written before any PR, does count`, () => {
+    for (const same of [false, true]) {
+      on((b) => { onSecond(b); b.outside({ pr: PR(1), touches_sha: C }, { same }); assert.deepEqual([at(b), b.read().blockers], ['c', BOTH], 'together'); both(b, { head: C }, 'together'); });
+      on((b, exportNow) => { onSecond(b); b.outside({ pr: PR(1) }, { same }); exportNow(); b.outside({ touches_sha: C }, { same }); assert.deepEqual([at(b), b.read().blockers], ['c', BOTH], 'after'); both(b, { head: C }, 'after'); });
+      on((b, exportNow) => { list(b, A); exportNow(); b.outside({ pr: PR(1) }, { same }); assert.equal(at(b), 'a', 'before any PR'); both(b, { head: A }, 'before any PR'); });
+    }
+  });
+
+  test(`${REAL} (${name}): the first PR takes work done before any PR in the order it was done, also when linked only for a moment`, () => {
+    for (const same of [false, true]) {
+      on((b, exportNow) => { list(b, B); b.evidence(); exportNow(); b.outside({ pr: PR(1) }, { same }); assert.equal(at(b), 'a', 'checks newer than the list'); note(b); assert.equal(at(b), 'a', 'noted'); });
+      on((b, exportNow) => { list(b, A); b.outside({ pr: PR(3) }, { same }); exportNow(); b.outside({ pr: '' }, { same }); b.link(PR(2)); assert.equal(at(b), undefined, 'the list went to PR 3'); });
+    }
+  });
 }
 
 test('old work committed together with a link is placed only when its version tells on which side', () => {

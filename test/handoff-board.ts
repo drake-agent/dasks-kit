@@ -68,7 +68,7 @@ export function board(first: Partial<Task> = {}, step = 60_000) {
     evidence: (sha = A) => writeEvidence(root, ID, { ci_sha: sha, checks: [{ name: 'unit', status: 'fail' }] }, AGENT, { now: now() }),
     read: () => {
       const t = readTask(root, ID), f = readCardFacts(root, ID);
-      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, unsure: f.unsure, decisions: { state: 'verified' as const, entries: [] } };
+      const base = { ...f, task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), decisions: { state: 'verified' as const, entries: [] } };
       const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: DEFAULT_TEAM });
       return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base), last: d.last_agent, own: d.last_agent_changes, since: d.changes_since_last_agent };
     },

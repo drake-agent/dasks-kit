@@ -22,8 +22,10 @@ export interface PrStamp { card_pr: string }
 export const prStamp = (t: Pick<Task, 'pr'>): PrStamp => ({ card_pr: t.pr?.trim() ?? '' });
 
 /** links: the card's PRs in order. heads: the commits each was at, the latest named last. whole: nothing older is missing, as
- *  the card was created with its log or its stored versions were taken in. listed: the head its file list named then, undefined in format 1. */
-interface PrLog { links: PrLink[]; heads: PrHead[]; whole: boolean; listed?: string }
+ *  the card was created with its log or its stored versions were taken in. listed: the head its file list named then, undefined in format 1.
+ *  listedFor: the PR that list is of, when it is not the card's: a change of only the link, by hand, leaves the list behind.
+ *  seen: with listedFor, the card's version up to which every change is taken in. */
+interface PrLog { links: PrLink[]; heads: PrHead[]; whole: boolean; listed?: string; listedFor?: string; seen?: number }
 /** The newest heads kept per card. */
 const MAX_HEADS = 50;
 
@@ -36,18 +38,34 @@ function readLog(root: string, id: string, pending?: string): PrLog {
       const heads: PrHead[] = Array.isArray(log.heads) ? log.heads : [];
       // Format 1 did not notice changes made outside the board: it is whole only while still as the card's creation wrote it.
       const whole = log.whole === true && (log.v === 2 || (log.links.length === 1 && !heads.length));
-      return { links: log.links, heads, whole, listed: log.v === 2 ? String(log.listed ?? '') : undefined };
+      return { links: log.links, heads, whole, listed: log.v === 2 ? String(log.listed ?? '') : undefined, ...(typeof log.listed_for === 'string' && log.listed_for ? { listedFor: log.listed_for, seen: parseOptionalVersion(log.seen) ?? undefined } : {}) };
     }
   } catch { /* none yet */ }
   return { links: [], heads: [], whole: false };
 }
-const logFile = (id: string, { links, heads, whole, listed }: PrLog) =>
-  ({ rel: logPath(id), content: JSON.stringify({ v: 2, card: id, ...(whole ? { whole } : {}), ...(listed ? { listed } : {}), links, heads }, null, 1) + '\n' });
+const logFile = (id: string, { links, heads, whole, listed, listedFor, seen }: PrLog) =>
+  ({ rel: logPath(id), content: JSON.stringify({ v: 2, card: id, ...(whole ? { whole } : {}), ...(listed ? { listed } : {}), ...(listed && listedFor ? { listed_for: listedFor, seen } : {}), links, heads }, null, 1) + '\n' });
 
 const prName = (t: Task) => cardPr(t.pr) ?? t.pr?.trim() ?? '';
 const stateOf = (t: Task): StoredCard => ({ version: versionOf(t), pr: prName(t), sha: t.touches_sha?.trim() ?? '' });
 const listsHead = (log: PrLog, card: StoredCard) => (log.listed !== undefined ? log.listed === card.sha : log.heads.some((h) => isHead(h, card.pr, card.sha)));
 const endsAt = (log: PrLog, card: StoredCard) => log.links.length > 0 && samePr(log.links.at(-1)!.pr, card.pr) && (!card.sha || listsHead(log, card));
+
+/** The PR the log says this file list is of: '' for the next one linked, undefined when it ends at another list. */
+const loggedFor = (log: PrLog, sha: string) => (sha && log.listed === sha ? log.listedFor ?? log.links.at(-1)?.pr : undefined);
+/** The PR the card's file list is of, when it is not the card's own. */
+function listedElsewhere(log: PrLog, card: StoredCard, past: PrHistory | null): string | undefined {
+  if (!card.sha) return undefined;
+  let of = past?.last ? undefined : loggedFor(log, card.sha); // a list no stored version holds is not committed yet, so it is new
+  if (past?.listed && past.last?.sha === card.sha) {
+    const { pr, version } = past.listed;
+    // The board may list the same head for the next PR, which the card file does not show; nor does a cut-off history tell
+    // whose the list it begins with was.
+    const again = log.heads.findLast((h) => isPlaced(h) && h.source === 'touches_sha' && h.version > version && sameSha(h.sha, card.sha))?.pr;
+    of = again || (!past.whole && version === past.links[0].version && loggedFor(log, card.sha)) || pr;
+  }
+  return of && !samePr(of, card.pr) ? of : undefined;
+}
 
 function storedRecords(root: string, id: string): { checks: RecordStamp | null; reviews: RecordStamp[] } {
   const read = (dir: string, ext: string) => { try { return boardFiles.readFileSync(path.join(root, cardFile(dir, id, ext)), 'utf8'); } catch { return ''; } };
@@ -66,16 +84,18 @@ function waitingRecords(root: string, id: string, links: PrLink[]): RecordStamp[
 }
 
 /** Would a change of the card file by hand matter even when it was undone since? Neither the card nor its version need show it.
- *  A PR linked for a moment takes the waiting records of a card without one. A file list changed and put back names its head
- *  again, after the checks or the review that moved the PR on to another commit. */
-function isOpen(root: string, id: string, { links, heads }: PrLog, card: StoredCard): boolean {
-  if (!card.pr) return waitingRecords(root, id, links).length > 0;
+ *  A PR linked for a moment takes the waiting records and commits of a card without one. A file list changed and put back names its head
+ *  again, after the checks or the review that moved the PR on to another commit; one left behind by another PR may have been
+ *  written for this one since, which a card version the log has not seen tells. */
+function isOpen(root: string, id: string, { links, heads, listedFor, seen }: PrLog, card: StoredCard): boolean {
+  if (card.sha && listedFor && seen !== card.version) return true;
+  if (!card.pr) return heads.some((h) => !h.pr) || waitingRecords(root, id, links).length > 0;
   const own = heads.filter((h) => samePr(h.pr, card.pr)), last = own.at(-1);
   if (card.sha && last && !sameSha(last.sha, card.sha)) return true;
   const row = storedRecords(root, id).reviews.findLast((r) => { const pr = linkedAt(links, r); return pr === null || samePr(pr, card.pr); });
   if (!row?.head || own.some((h) => sameSha(h.sha, row.head!))) return false;
   // Back on a PR without a file list, its log alone tells the order, but for a review at the very version of its last list.
-  return card.sha ? !sameSha(row.head, card.sha) : isPlaced(last) && last.source === 'touches_sha' && parseOptionalVersion(row.card_version) === last.version;
+  return card.sha && !listedFor ? !sameSha(row.head, card.sha) : isPlaced(last) && last.source === 'touches_sha' && parseOptionalVersion(row.card_version) === last.version;
 }
 
 /** Both lists of links as one, by version; within one version the log's own come first, as it was written before a later edit.
@@ -98,7 +118,9 @@ function mergedHeads(log: PrLog, past: PrHistory, links: PrLink[]): PrHead[] {
     return pr === null ? [] : [{ ...h, pr }];
   });
   // The version a cut-off history begins at only says that the head was named by then.
-  const stored = past.heads.filter((h) => past.whole || !isPlaced(h) || h.version !== past.links[0].version || !own.some((o) => isPlaced(o) && isHead(o, h.pr, h.sha)));
+  // Nor does it tell a file list from one the log knows to be left behind by another PR.
+  const leftBehind = (h: LatestHead) => { const of = h.source === 'touches_sha' && loggedFor(log, h.sha); return !!of && h.version >= log.links.at(-1)!.version && !samePr(of, h.pr); };
+  const stored = past.heads.filter((h) => past.whole || !isPlaced(h) || h.version !== past.links[0].version || !(own.some((o) => isPlaced(o) && isHead(o, h.pr, h.sha)) || leftBehind(h)));
   const all = [...own.filter((h) => !isPlaced(h) && !stored.some((s) => isHead(s, h.pr, h.sha))), ...stored];
   const same = (a: PrHead) => (b: PrHead) => isPlaced(a) && isPlaced(b) && a.version === b.version && a.source === b.source && a.sha === b.sha;
   for (const [i, h] of own.entries()) {
@@ -116,14 +138,19 @@ function reconciled(root: string, id: string, log: PrLog, card: StoredCard, pend
   const current = pending || (endsAt(log, card) && !isOpen(root, id, log, card));
   if (log.whole && current) return log;
   // A card from before the log is asked about once, unless what is found leaves it open.
-  const latest = !current && log.links.length > 0, all = completed(root, id, log, card, current, prHistory(root, id, card, { latest }));
-  return latest || current || !isOpen(root, id, all, card) ? all : completed(root, id, log, card, current, prHistory(root, id, card, { latest: true }));
+  const taken = (latest: boolean): PrLog => {
+    const past = prHistory(root, id, card, { latest }), all = completed(root, id, log, card, current, past);
+    return latest && past ? { ...all, seen: card.version } : all;
+  };
+  const latest = !current && log.links.length > 0, all = taken(latest);
+  return latest || current || !isOpen(root, id, all, card) ? all : taken(true);
 }
 
 /** The log with what the stored versions add. current: it ends at the card as it is, so nothing is missing at its end. */
 function completed(root: string, id: string, log: PrLog, card: StoredCard, current: boolean, read: PrHistory | null): PrLog {
   const past = read?.links.length ? read : null;
   if (current && !past) return log;
+  const listedFor = current && log.listed !== undefined ? log.listedFor : listedElsewhere(log, card, past);
   let links = past ? mergedLinks(log, past) : log.links, heads = past ? mergedHeads(log, past, links) : log.heads;
   if (!current) {
     // Entries past the card's own version are from a file that was put back since.
@@ -139,10 +166,10 @@ function completed(root: string, id: string, log: PrLog, card: StoredCard, curre
       if (k >= 0) links = links.toSpliced(k + 1, 0, { version, pr: '', gap: true });
     }
     // A file list the log does not know is newer than all it does, also where no stored version places it.
-    if (card.sha && log.links.length && (log.whole || log.listed !== undefined) && !listsHead(log, card) && !heads.some((h) => isPlaced(h) && isHead(h, card.pr, card.sha)))
+    if (card.sha && !listedFor && log.links.length && (log.whole || log.listed !== undefined) && !listsHead(log, card) && !heads.some((h) => isPlaced(h) && isHead(h, card.pr, card.sha)))
       heads = headNamed(heads, { pr: card.pr, sha: card.sha, source: 'touches_sha', version: card.version });
   }
-  return { ...log, links, heads, whole: !!past };
+  return { ...log, links, heads, whole: !!past, listedFor };
 }
 
 /** The commits the card's PR was at, in no known order, as its file list and last checks name them: those not in the log yet. */
@@ -151,7 +178,7 @@ function headsBefore(root: string, card: Task, log: PrLog): PrHead[] {
   const add = (sha: unknown, ofPr: () => boolean) => { if (typeof sha === 'string' && sha && ![...log.heads, ...out].some((h) => isHead(h, pr, sha)) && ofPr()) out.push({ pr, sha }); };
   const { checks } = storedRecords(root, card.id);
   add(checks?.ci_sha, () => { const of = originIn(root, card.id, log, stateOf(card))(checks!).made_for; return of !== null && samePr(of, pr); });
-  add(card.touches_sha, () => true);
+  add(card.touches_sha, () => !log.listedFor);
   return out;
 }
 
@@ -165,7 +192,7 @@ export const newPrLog = (t: Task) => logFile(t.id, { links: [{ version: versionO
 export function prLogFile(root: string, card: Task, { next = card, head = '', at, standing = () => null }: { next?: Task; head?: string; at?: string; standing?: () => CommitRef | null } = {}): { rel: string; content: string }[] {
   const id = card.id, stored = readLog(root, id), now = stateOf(card), after = stateOf(next), was = now.pr, pr = after.pr, leaves = !samePr(was, pr);
   // Any other write changes nothing the log keeps, unless the card shows a change made outside the board.
-  if (next !== card && !head && !leaves && now.sha === after.sha && (!stored.links.length || endsAt(stored, now))) return [];
+  if (next !== card && !head && !leaves && now.sha === after.sha && (!stored.links.length || (endsAt(stored, now) && !stored.listedFor))) return [];
   const old = reconciled(root, id, stored, now);
   const links = distinctLinks([...old.links, { version: now.version, pr: was }, { version: after.version, pr }]);
   let heads = head || leaves ? [...headsBefore(root, card, old), ...old.heads] : old.heads;
@@ -174,7 +201,8 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   // Work without a PR goes with this one, unless another may have come between.
   if (!was && pr) heads = old.links.at(-1)?.gap ? heads.filter((h) => h.pr) : headsLinked(heads, pr);
   if (head) heads = headNamed(heads, { pr, sha: head, source: next === card ? 'evidence' : 'touches_sha', version: after.version, ...(at ? { at } : {}) });
-  const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha });
+  const kept = after.sha === now.sha && !(head && next !== card) ? old.listedFor ?? was : pr; // whose the file list is after this write
+  const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha, ...(kept && !samePr(kept, pr) ? { listedFor: kept, seen: old.seen === now.version ? after.version : old.seen } : {}) });
   try { if (boardFiles.readFileSync(path.join(root, file.rel), 'utf8') === file.content) return []; } catch { /* none yet */ }
   return [file];
 }
@@ -230,15 +258,15 @@ function originIn(root: string, id: string, { links, heads }: PrLog, card: Store
 }
 
 /** What the card's PRs tell its handoff. cardText: the stored card file. originOf: which PR a record is of. head: the latest
- *  commit of the card's last PR, null when none was named, or an older record does not tell when. pending: the PR log a
- *  write is about to store (prLogFile). */
-export function prFacts(root: string, id: string, cardText: string, pending?: string): { originOf: (record: RecordStamp) => RecordOrigin; head: LatestHead | null } {
+ *  commit of the card's last PR, null when none was named, or an older record does not tell when. other_list: the card's file
+ *  list is of another PR. pending: the PR log a write is about to store (prLogFile). */
+export function prFacts(root: string, id: string, cardText: string, pending?: string): { originOf: (record: RecordStamp) => RecordOrigin; head: LatestHead | null; other_list: boolean } {
   const card = cardIn(cardText || null) ?? { version: 0, pr: '', sha: '' };
   const log = reconciled(root, id, readLog(root, id, pending), card, pending !== undefined), pr = log.links.at(-1)?.pr;
   const head = pr === undefined ? undefined : log.heads.findLast((h) => samePr(h.pr, pr));
-  const originOf = originIn(root, id, log, card);
-  if (!isPlaced(head) || !card.pr || !isOpen(root, id, log, card)) return { originOf, head: isPlaced(head) ? head : null };
+  const originOf = originIn(root, id, log, card), other_list = !!log.listedFor;
+  if (!isPlaced(head) || !card.pr || !isOpen(root, id, log, card)) return { originOf, head: isPlaced(head) ? head : null, other_list };
   // A version does not order a review and a file list put back by hand at that version; the stored order does.
   const beforeHead = (r: RecordStamp) => { const named = r.pass === undefined ? undefined : prHistory(root, id, card, { record: r.pass })?.places.get(r.pass)?.named; return !!named && sameSha(named, head.sha); };
-  return { originOf: (r) => ({ ...originOf(r), ...(beforeHead(r) ? { before_head: true as const } : {}) }), head };
+  return { originOf: (r) => ({ ...originOf(r), ...(beforeHead(r) ? { before_head: true as const } : {}) }), head, other_list };
 }

@@ -75,10 +75,10 @@ function standingByTime({ t, reviews, checks, named, checked, unsure }: Records,
 export const latestCommit = (i: CommitInput): CommitRef | null => commitOf(i).commit;
 type CommitInput = Omit<WorkSummaryInput, 'decisions'>;
 
-function commitOf({ task: t, activity: log, evidence, reviewRuns, pr_head, unsure, anchor }: CommitInput): { commit: CommitRef | null; proven: boolean } {
+function commitOf({ task: t, activity: log, evidence, reviewRuns, pr_head, unsure, other_list, anchor }: CommitInput): { commit: CommitRef | null; proven: boolean } {
   const reviews = reviewRuns.filter((x) => ofCardPr(t, x)), checks = evidence && ofCardPr(t, evidence) ? evidence : null;
   const records: Records = {
-    t, reviews, checks, unsure, named: t.touches_sha ? { sha: t.touches_sha, source: 'touches_sha' } : null, checked: checks?.ci_sha ? { sha: checks.ci_sha, source: 'evidence' } : null,
+    t, reviews, checks, unsure, named: t.touches_sha && !other_list ? { sha: t.touches_sha, source: 'touches_sha' } : null, checked: checks?.ci_sha ? { sha: checks.ci_sha, source: 'evidence' } : null,
   };
   const row = reviews.at(-1);
   // The log speaks for the PR the card links (one linked by hand is not in it). Without a PR it only orders what the card still names.
