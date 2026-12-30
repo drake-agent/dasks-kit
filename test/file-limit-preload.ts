@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 
 // Holds --test-timeout per test file on every Node version (newer Node applies it per test only).
 const flag = process.execArgv.findLast((a) => a.startsWith('--test-timeout='));
@@ -22,3 +23,13 @@ process.env.DASKS_ALLOW_UNPATCHED_NODE = '1';
 if (process.env.DASKS_TEST_REAL_FSYNC !== '1') {
   (fs as { fsyncSync: (fd: number) => void }).fsyncSync = (fd: number) => { fs.fstatSync(fd); };
 }
+
+// Every test request opens its own connection. A spawnSync longer than the board's 5 s keep-alive blocks this process while
+// the board closes the idle socket; the next request would go out on that dead socket ("fetch failed", ECONNRESET).
+http.globalAgent = new http.Agent({ keepAlive: false });
+const pooledFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+  headers.set('connection', 'close');
+  return pooledFetch(input, { ...init, headers });
+};
