@@ -25,7 +25,7 @@ import { livePusher } from './live-push.ts';
 import { redact } from './redact.ts';
 import { alarmOf } from './alarm-park.ts';
 import { BoardError, type FlowEnv } from './flow-env.ts';
-import { fieldsOf, isFields, messageOf } from './unknown.ts';
+import { fieldsOf, messageOf } from './unknown.ts';
 import { cardReply, claimReply, isRefusal, refusalOf, rowsIn, runOnCard, showsReleased, specHead } from './board-replies.ts';
 import { samePr } from './pr-status.ts';
 export { BoardError, type FlowEnv } from './flow-env.ts';
@@ -77,14 +77,21 @@ const keepLocalOnly = new WeakSet<RunRecord>();
 /** Runs whose changed worktree could not be set aside: settle leaves it in place rather than delete the files. */
 const keepWorktree = new WeakSet<RunRecord>();
 
-/** What the board says of the card now: {} when it has no such card, null when it cannot say. */
-const readCard = (env: FlowEnv, card: string): Promise<unknown> => env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`).catch((e: unknown) => (isRefusal(e) && e.status === 404 ? {} : null));
+/** The board's own 404 for a card: there is none. No reply can be mistaken for it. */
+const NO_CARD = Symbol('no such card');
+/** What the board says of the card now: this card, NO_CARD, or null when the read failed or its reply is not this card. */
+async function readCard(env: FlowEnv, card: string): Promise<unknown> {
+  try { const now = await env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`); return fieldsOf(now).id === card ? now : null; }
+  catch (e) { return isRefusal(e) && e.status === 404 ? NO_CARD : null; }
+}
+/** Does a read say enough to send a write again: that there is no card, or its status, holder and run (none on an older board)? */
+const isTold = (now: unknown, card: string): boolean => now === NO_CARD || (runOnCard(now, card) !== null && typeof fieldsOf(now).status === 'string' && typeof fieldsOf(now).claimed_by === 'string');
 /** Does a refusal of a write of this run end it? One about who asks or where may come from a proxy just as well: it ends the
  *  run only when the card shows that it is no longer this run's, or the board has no such card either. */
 async function isFinal(env: FlowEnv, card: string, r: RunRecord, refusal: BoardError): Promise<boolean> {
   if (![401, 403, 404, 407].includes(refusal.status)) return true;
   const now = await readCard(env, card);
-  return showsReleased(now, card, env.actor, r.run_id) || (refusal.status === 404 && isFields(now) && now.id === undefined);
+  return showsReleased(now, card, env.actor, r.run_id) || (refusal.status === 404 && now === NO_CARD);
 }
 const UNREAD = 'an earlier try may have landed and the card cannot be read; nothing is sent again until it can';
 const WILL_RETRY = 'the board did not confirm it; will retry';
@@ -97,7 +104,7 @@ async function releaseRun(env: FlowEnv, card: string, r: RunRecord, note: string
   if (again) {
     const now = await readCard(env, card);
     if (isFree(now)) return true;
-    if (now === null) { env.log(`${card}: not released yet: ${UNREAD}`); return false; }
+    if (!isTold(now, card)) { env.log(`${card}: not released yet: ${UNREAD}`); return false; }
   }
   let why = WILL_RETRY;
   try {
@@ -233,7 +240,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
   /** Is this the card in review with this run's PR? */
   const isMoved = (v: unknown) => { const t = cardReply(v); return t?.id === card && t.status === 'review' && t.run_id === r.run_id && samePr(t.pr, pr); };
   const before = again ? await readCard(env, card) : null, moved = isMoved(before), noted = cardReply(before)?.body ?? '';
-  if (again && before === null) { env.log(`${card}: PR ${pr} is open but the card is not moved yet: ${UNREAD}`); return false; }
+  if (again && !moved && !isTold(before, card)) { env.log(`${card}: PR ${pr} is open but the card is not moved yet: ${UNREAD}`); return false; }
   if (!moved) try {
     for (const note of skipped) if (!noted.includes(note)) await env.api('POST', `/api/tasks/${card}`, { note });
   } catch (e) {

@@ -189,6 +189,17 @@ test('handBack and settle: "not now" as JSON ends nothing; the next look reads t
   assert.deepEqual(await ended('release', 429, { error: 'Too Many Requests' }, { ...HELD, status: 'todo', claimed_by: '' }), { done: [true], sent: ['release'], kept: false, history: ['error'] });
   for (const verb of ['finish', 'release'] as const)
     assert.deepEqual(await ended(verb, 429, { error: 'Too Many Requests' }, null, 3), { done: [false, false, false], sent: [verb], kept: true, history: [] }, `${verb}: sent once while the card cannot be read`);
+  // A 200 that is not this card, or says too little of it, is no read either: nothing is sent again, and it is no missing card.
+  const { status: _status, ...noStatus } = HELD, { claimed_by: _by, ...noHolder } = HELD;
+  for (const now of [{}, [], 'x', { error: 'proxy' }, { ...HELD, id: undefined }, { ...HELD, id: 'web.t-other' }, { ...HELD, id: 'web.t-other', claimed_by: '' }, { id: CARD }, noStatus, noHolder, { ...HELD, run_id: null }])
+    for (const verb of ['finish', 'release'] as const) {
+      assert.deepEqual(await ended(verb, 429, { error: 'Too Many Requests' }, now, 2), { done: [false, false], sent: [verb], kept: true, history: [] }, `${verb} 429, card read as ${JSON.stringify(now)}`);
+      assert.deepEqual(await ended(verb, 404, { error: 'proxy' }, now), { done: [false], sent: [verb], kept: true, history: [] }, `${verb} 404, card read as ${JSON.stringify(now)}`);
+    }
+  // A card that is read is tried again, also from a board that sends no run_id.
+  const { run_id: _run, ...older } = HELD;
+  for (const now of [HELD, older]) for (const verb of ['finish', 'release'] as const)
+    assert.deepEqual(await ended(verb, 429, { error: 'Too Many Requests' }, now, 2), { done: [false, false], sent: [verb, verb], kept: true, history: [] }, `${verb}: still held`);
   assert.deepEqual(await ended('finish', 429, { error: 'Too Many Requests' }, IN_REVIEW, 2), { done: [false, true], sent: ['finish', 'release'], kept: false, history: ['review'] });
 });
 
