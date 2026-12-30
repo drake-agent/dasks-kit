@@ -147,6 +147,21 @@ for (const [name, on] of STORES) test(`${name}: a file list left behind by anoth
   }, 0);
 });
 
+for (const [name, on] of STORES) test(`${name}: a commit named without a PR goes to the first PR linked after it only, also when that was linked by hand for a moment`, () => {
+  const same = { same: true };
+  for (const by of ['checks', 'list', 'checks replaced since'] as const) for (const warm of [true, false]) on((b, exportNow) => {
+    const what = `${by}, read before ${warm}`, read = () => { if (warm) b.read(); };
+    b.finish(PR(2)); b.link(PR(2), files(B)); b.link('');
+    if (by === 'list') updateTask(b.root, ID, files(A), AGENT, { now: b.now() }); else b.evidence(A);
+    read(); b.outside({ pr: PR(1), ...files(A) }, same); exportNow(); read(); b.outside({ pr: '', ...files('') }, same); read();
+    const last = by === 'checks replaced since' ? D : B; // named after PR 1 was unlinked again, so of PR 2
+    if (last === D) b.evidence(D);
+    b.link(PR(2)); stays(b, PR(2), last, what);
+    if (by === 'checks') checksAreOf(b, 1, what);
+    b.link(PR(1)); assert.equal(here(b), A, `${what}: the first PR`);
+  }, 0);
+});
+
 test('the same checks sent twice in one second are taken both times', () => {
   const b = board({}, 0);
   try { b.finish(PR(1)); b.evidence(B); b.evidence(B); assert.equal(here(b), B); } finally { b.cleanup(); }
@@ -160,6 +175,82 @@ test('the log still tells the order of checks sent again when the history before
     away(); assert.deepEqual([here(b), cold(b)], [A, A], 'put back since');
     b.evidence(B); stays(b, PR(1), B, 'and checked again');
   } finally { b.cleanup(); }
+});
+
+test('commits named without a PR keep their order and go to the PR linked next when the history before them is gone', () => {
+  const same = { same: true }, clean = { verdict: 'clean', open: 0 };
+  const older = (b: Board) => { // a board from before the log counted what it named
+    const { named: _named, checked: _checked, ...old } = JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8'));
+    commitFiles(b.root, [{ rel: LOG, content: JSON.stringify(old, null, 1) + '\n' }], 'as an older board left it');
+  };
+  const away = (b: Board, n: number, sha = '') => { b.outside({ pr: PR(n), ...files(sha) }, same); b.outside({ pr: '', ...files('') }, same); };
+  const told = (b: Board, want: string, what: string) => assert.deepEqual([here(b), cold(b)], [want, want], what);
+  for (const legacy of [false, true]) for (const step of [0, 60_000]) for (const since of [false, true]) {
+    // since: another PR is linked for a moment after the cut, and takes them
+    const what = `legacy ${legacy}, step ${step}, linked since ${since}`, two = board({}, step), one = board({}, step);
+    const cut = (b: Board) => { if (legacy) older(b); squash(b.root); if (since) away(b, 3); b.outside({ pr: PR(since ? 3 : 2) }, same); };
+    try {
+      two.finish(PR(2)); two.link(PR(2), files(B)); two.link(''); away(two, 1); two.evidence(A); two.evidence(C); cut(two);
+      told(two, C, `${what}: the later of two`);
+      two.review(1, { head: C, ...clean }); two.review(2, { head: A, ...clean }); told(two, C, `${what}: a late review of the earlier`);
+      if (since) { two.link(PR(2)); assert.equal(here(two), B, `${what}: not of the PR after`); }
+
+      one.finish(PR(2)); one.link(PR(2), files(B)); one.link(''); one.evidence(''); away(one, 1, D); one.evidence(A); cut(one);
+      told(one, A, `${what}: after the list of another PR`);
+      one.link(PR(1)); assert.equal(here(one), D, `${what}: that PR`);
+      one.link(PR(2)); assert.equal(here(one), since ? B : A, `${what}: the PR before`);
+    } finally { two.cleanup(); one.cleanup(); }
+  }
+});
+
+test('commits named without a PR go to the PR linked by hand before the history was cut off, unless a version came between', () => {
+  const same = { same: true }, clean = { verdict: 'clean', open: 0 };
+  for (const [legacy, step] of [[false, 0], [true, 60_000]] as const) for (const how of ['at once', 'after another for a moment', 'at a later version'] as const) {
+    const what = `legacy ${legacy}, step ${step}, linked ${how}`, b = board({}, step);
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('');
+      if (how === 'after another for a moment') { b.outside({ pr: PR(1), ...files(D) }, same); b.outside({ pr: '', ...files('') }, same); }
+      b.evidence(A); b.evidence(C);
+      if (legacy) { // as a board from before the log counted what it named left it
+        const { named: _named, checked: _checked, ...old } = JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8'));
+        commitFiles(b.root, [{ rel: LOG, content: JSON.stringify(old, null, 1) + '\n' }], 'by an older board');
+      }
+      if (how === 'at a later version') { b.outside({ pr: PR(3) }); b.outside({ pr: '' }); b.outside({ pr: PR(2) }); } else b.outside({ pr: PR(2) }, same);
+      squash(b.root);
+      // PR 3 took them, but nothing is left to tell
+      const want = how === 'at a later version' ? B : C;
+      assert.deepEqual([here(b), cold(b)], [want, want], what);
+      if (want === B) continue;
+      b.review(1, { head: C, ...clean }); b.review(2, { head: A, ...clean });
+      assert.deepEqual([here(b), cold(b)], [C, C], `${what}: a late review of the earlier`);
+      b.outside({ pr: '' }, same); b.outside({ pr: PR(3) }, same); assert.deepEqual([here(b), cold(b)], [undefined, undefined], `${what}: not of the PR after`);
+      b.link(PR(2)); assert.equal(here(b), C, `${what}: linked again`);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('a file list committed with the PR link before the history was cut off is newer than work done without a PR', () => {
+  for (const by of ['list', 'checks'] as const) for (const step of [0, 60_000]) {
+    const b = board({}, step), what = `${by}, step ${step}`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('');
+      if (by === 'list') updateTask(b.root, ID, files(A), AGENT, { now: b.now() }); else b.evidence(A);
+      b.outside({ pr: PR(2), ...files(D) }, { same: true }); squash(b.root); assert.deepEqual([here(b), cold(b)], [D, D], what);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('work done without a PR stays with the PR that was linked when the history was cut off, not with the one linked after it', () => {
+  for (const by of ['list', 'checks'] as const) for (const step of [0, 60_000]) {
+    const b = board({}, step), what = `${by}, step ${step}`, same = { same: true };
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files(''));
+      if (by === 'list') updateTask(b.root, ID, files(A), AGENT, { now: b.now() }); else b.evidence(A);
+      b.outside({ pr: PR(1) }, same); squash(b.root); assert.deepEqual([here(b), cold(b)], [A, A], `${what}: PR 1`);
+      b.outside({ pr: '', ...files('') }, same); b.outside({ pr: PR(2) }, same); assert.deepEqual([here(b), cold(b)], [B, B], `${what}: PR 2`);
+      b.link(PR(1)); assert.equal(here(b), A, `${what}: PR 1 again`); b.link(PR(2)); assert.equal(here(b), B, `${what}: PR 2 again`);
+    } finally { b.cleanup(); }
+  }
 });
 
 test('a PR change written while git could not tell is completed once it can', () => {
