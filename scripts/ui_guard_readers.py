@@ -646,33 +646,43 @@ def react_hits(code, text):
 H_BUTTON = re.compile(r"(?<![\w$.])h(\(\s*([\"'])button\2\s*,)")
 
 
-def h_attributes(tokens):
-    """{name: literals()} of the object that is the only argument after the tag; None when there are children, or when
-    the object cannot be read in full."""
+def h_arguments(tokens):
+    """({name: literals()} of the object after the tag, [the tokens of each child]); None when the object cannot be read
+    in full."""
     arguments = [tokens[first:last] for first, last in comma_parts(tokens) if last > first]
-    if len(arguments) != 2 or arguments[1][0][0] != "{" or len(list(outer(arguments[1]))) != 2:
+    if len(arguments) < 2 or arguments[1][0][0] != "{" or len(list(outer(arguments[1]))) != 2:
         return None
     attributes = {}
     for _, _, name, value in object_parts(arguments[1]):
         if name is None:
             return None
         attributes[name] = literals(value)
-    return attributes
+    return attributes, arguments[2:]
+
+
+def blank(values):
+    """True when every value is written out and is empty or only spaces."""
+    return all(value is not None and not str(value).strip() for value in values)
+
+
+def shows_only_an_icon(attributes, children):
+    """True for a lone glyph as the text and no children, or for no text and one child: a direct call of icon()."""
+    words = attributes.get("text", [])
+    if children:
+        return len(children) == 1 and [token for _, token in outer(children[0])] == ["icon", "(", ")"] and blank(words)
+    return bool(words) and all(value is not None and GLYPH_ONLY.match(str(value).strip()) for value in words)
 
 
 def h_button_hits(code, text):
-    """h('button') calls whose text is a lone glyph and that have no name. What is built in code is not judged."""
+    """h('button') calls that show only an icon or a glyph and have no name. What is built in code is not judged."""
     for m in H_BUTTON.finditer(code):
         line = re.sub(JS_STRING, "", code[code.rfind("\n", 0, m.start()) + 1:m.start()])
         if TRAILING_COMMENT.search(line) or re.search(r"[\"']", line):  # in a comment, or in a string still open
             continue
         group = js_group(text, m.start(1))
-        attributes = group and h_attributes(group[0])
-        if not attributes or not all(value is not None and GLYPH_ONLY.match(str(value).strip())
-                                     for value in attributes.get("text", [None])):
-            continue
-        if all(value is not None and not str(value).strip() for name in ("aria-label", "aria-labelledby", "title")
-               for value in attributes.get(name, [])):
+        arguments = group and h_arguments(group[0])
+        if arguments and shows_only_an_icon(*arguments) and all(
+                blank(arguments[0].get(name, [])) for name in ("aria-label", "aria-labelledby", "title")):
             yield "icon-button-label", m.start()
 
 
