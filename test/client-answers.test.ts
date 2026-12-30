@@ -96,6 +96,38 @@ test('MCP write tools on a login page: isError, sent once; and they work again o
   } finally { m.stop(); }
 });
 
+test('dasks show and MCP get_task: only the card asked for is shown', async () => {
+  const m = mcp(), card = { ...TODO, title: 'Mine', goal: 'beta', version: 0, body: '' };
+  try {
+    for (const a of [json({ ...card, id: 'beta.t-other', title: 'Not mine' }), json({}), json([card]), json(null), json({ task: card })]) {
+      answers(a);
+      const shown = await cli('show', CARD, '--json'), got = await m.call('get_task', { id: CARD });
+      assert.deepEqual([shown.code === 0, shown.out, got.isError], [false, '', true], a.body);
+      for (const said of [shown.err, got.text]) { assert.match(said, /does not answer GET \/api\/tasks\/beta\.t-test/); assert.doesNotMatch(said, /Not mine/); }
+    }
+    answers(json(card));
+    const shown = await cli('show', CARD, '--json'), got = await m.call('get_task', { id: CARD });
+    assert.deepEqual([shown.code, JSON.parse(shown.out).id, got.isError], [0, CARD, false], shown.err + got.text);
+  } finally { m.stop(); }
+});
+
+test('MCP get_spec: only a stored spec, at the version asked for', async () => {
+  const m = mcp(), spec = (version: unknown) => ({ text: 'the spec', metadata: { version, by: 'helper' }, section_authors: { acceptance_tests: null, oracle: null } });
+  try {
+    for (const v of [{ text: 'x' }, { text: 'x', metadata: {} }, { text: 'x', metadata: [1] }, { ...spec(1), text: null }, spec(0), spec('1'), spec(null), {}, [], null, TODO]) {
+      answers(json(v));
+      const r = await m.call('get_spec', { id: CARD });
+      assert.equal(r.isError, true, JSON.stringify(v));
+      assert.match(r.text, /does not answer GET \/api\/tasks\/beta\.t-test\/spec/);
+    }
+    answers(json(spec(3)));
+    assert.equal((await m.call('get_spec', { id: CARD, version: 2 })).isError, true, 'another version than asked for');
+    for (const args of [{ id: CARD }, { id: CARD, version: 3 }]) assert.equal((await m.call('get_spec', args)).isError, false);
+    answers(json({ error: `${CARD} has no spec yet`, current_spec_version: 0 }, 404));
+    assert.match((await m.call('get_spec', { id: CARD })).text, /has no spec yet/, 'the board\'s refusal keeps its words');
+  } finally { m.stop(); }
+});
+
 test('every other 200 that confirms nothing is an error too', async () => {
   const b = client({ url, actor: ME, retryDelays: [] });
   const cases: [string, Answer][] = [

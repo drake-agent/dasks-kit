@@ -52,6 +52,10 @@ const UNCONFIRMED = 'whether it took effect is unknown: read the current state b
  *  words in every kit version). Any other may come after the write, e.g. a commit whose state git could not tell. */
 export const BOARD_BUSY = 'repo is busy (lock held), try again';
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+/** Is this a stored spec, and version `want` when one was asked for? Every kit version sends its text and metadata.version
+ *  (from 1). The reply does not name the card. */
+const isSpec = (v, want) => typeof v.text === 'string' && isObject(v.metadata) && Number.isInteger(v.metadata.version) && v.metadata.version >= 1
+  && (want === undefined || want === null || want === '' || v.metadata.version === Number(want));
 /** The media type of a reply, safe to show ('' when it sent none). */
 const mediaType = (r) => /^[\w.+-]+\/[\w.+-]+/.exec(r.headers.get('content-type') || '')?.[0].toLowerCase() ?? '';
 const isJson = (r) => /[/+]json$/.test(mediaType(r));
@@ -173,7 +177,7 @@ export function client({ url = boardUrl(), actor = envActor(), token, retryDelay
       return out.map((t) => ({ id: t.id, title: t.title, ...i18n(t), status: t.status, owner: t.owner, claimed_by: t.claimed_by || '', lane: t.lane, kind: t.kind, priority: t.priority, version: t.version ?? 0, updated: t.updated, ...(t.pr ? { pr: t.pr } : {}), ...(t.project ? { project: t.project } : {}), ...(t.now ? { now: t.now, now_at: t.now_at || '' } : {}) }));
     },
     /** One task. f.log = how many newest activity entries (0..50; omitted = the server's 50). */
-    task: (id, f = {}) => req('GET', `/api/tasks/${enc(id)}` + qs({ log: f.log })),
+    task: (id, f = {}) => req('GET', `/api/tasks/${enc(id)}` + qs({ log: f.log }), undefined, { isReply: (t) => t.id === id }),
     // Card messages (information only: they never approve, pass, merge or launch anything).
     participants: (id) => req('GET', `/api/tasks/${enc(id)}/participants`),
     postMessage: (id, m) => req('POST', `/api/tasks/${enc(id)}/messages`, clean({ request_id: m.request_id ?? randomUUID(), to: m.to, kind: m.kind, reply_to: m.reply_to, text: m.text, job_id: m.job_id })),
@@ -223,7 +227,7 @@ export function client({ url = boardUrl(), actor = envActor(), token, retryDelay
     setAlarm: (id, o) => req('POST', `/api/tasks/${enc(id)}/alarms`, clean(o)),
     cancelAlarm: (id, alarm) => req('DELETE', `/api/tasks/${enc(id)}/alarms/${enc(alarm)}`),
     /** Card spec store: the current spec or version N; a write sends the version it read (0 for the first). */
-    spec: (id, { version } = {}) => req('GET', `/api/tasks/${enc(id)}/spec${qs({ version })}`),
+    spec: (id, { version } = {}) => req('GET', `/api/tasks/${enc(id)}/spec${qs({ version })}`, undefined, { isReply: (s) => isSpec(s, version) }),
     putSpec: (id, o) => req('PUT', `/api/tasks/${enc(id)}/spec`, clean(o)),
     /** Spec state: the text review of any card, and Spec blocks. */
     reviewSpec: (id, o) => req('POST', `/api/tasks/${enc(id)}/spec/review`, o),
