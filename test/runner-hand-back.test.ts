@@ -26,13 +26,13 @@ async function proxied(w: Awaited<ReturnType<typeof world>>, take: (method: stri
   return () => { proxy.closeAllConnections(); proxy.close(); };
 }
 /** `world` behind a proxy that runs `first` before it passes a call on, and may change the JSON of the board's reply. `first` may
- *  answer itself (a body, sent as 429). */
-async function through(w: Awaited<ReturnType<typeof world>>, first: (method: string, url: string) => Promise<string | void>, reply: (method: string, url: string, body: string) => string = (_m, _u, body) => body) {
+ *  answer itself (a body, sent as 429 unless it says otherwise). */
+async function through(w: Awaited<ReturnType<typeof world>>, first: (method: string, url: string) => Promise<string | { status: number; body: string } | void>, reply: (method: string, url: string, body: string) => string = (_m, _u, body) => body) {
   const proxy = http.createServer(async (req, res) => {
     const sent: Buffer[] = [];
     for await (const c of req) sent.push(c as Buffer);
     const own = await first(req.method!, req.url!);
-    if (own) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(own); return; }
+    if (own) { const { status, body } = typeof own === 'string' ? { status: 429, body: own } : own; res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(body); return; }
     const { host: _h, connection: _c, 'content-length': _l, ...headers } = req.headers as Record<string, string>;
     const r = await fetch(w.url + req.url, { method: req.method, headers, ...(sent.length ? { body: Buffer.concat(sent) } : {}) }), text = await r.text();
     res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') ?? '' });
@@ -230,6 +230,52 @@ for (const clear of [{ summary: '' }, { pr: '', pr_summary: '' }] as { pr?: stri
       assert.deepEqual([count(card.activity, 'finish'), w.state().running], [1, {}]);
     } finally { close(); await w.stop(); }
   });
+
+test('e2e: a proxy answers in place of the board at each step of the block at the review limit: the claim is given back only after the block, the rethink card and one message', async () => {
+  const w = await world(), at = `/api/tasks/${w.card}`, NO_ROUTE = '{"error":"no route matches the requested URL"}';
+  w.config((c) => { c.runner.rethinks = 1; });
+  await usePasses(w);
+  // [the call, its status, its body, whether the board did it all the same: it then answers nothing more in that look]. The second
+  // read of the card is that of the block.
+  const looks: [string, number, string, boolean?][] = [
+    [`POST ${at}/spec/block`, 404, NO_ROUTE], [`POST ${at}/spec/block`, 401, NO_ROUTE], [`POST ${at}/spec/block`, 403, NO_ROUTE], [`POST ${at}/spec/block`, 407, NO_ROUTE],
+    [`GET ${at}?log=0`, 200, '{}'], [`GET ${at}?log=0`, 200, `{"id":"beta.t-other","status":"review"}`], [`GET ${at}/spec`, 404, NO_ROUTE], [`GET ${at}/spec`, 200, 'null'],
+    [`POST ${at}/spec/block`, 200, '{}', true], ['POST /api/tasks', 404, NO_ROUTE], ['POST /api/tasks', 200, '{}', true], [`POST ${at}/messages`, 403, NO_ROUTE], [`POST ${at}/messages`, 200, '{}', true],
+  ];
+  let look: typeof looks[number] | null = looks[0], reads = 0, dead = false;
+  const hit = (method: string, url: string) => look !== null && `${method} ${url}` === look[0] && (method !== 'GET' || !url.includes('?') || ++reads > 1);
+  const close = await through(w, async (method, url) => (dead ? SLOW : look && !look[3] && hit(method, url) ? { status: look[1], body: look[2] } : undefined),
+    (method, url, body) => { if (!look?.[3] || !hit(method, url)) return body; dead = true; return look[2]; });
+  const told = async () => (await (await fetch(`${w.url}${at}/messages`)).json()).messages.filter((m: { to: string }) => m.to === 'user').length;
+  try {
+    for (look of looks) {
+      reads = 0; dead = false;
+      const r = await w.runner('--once'), held = await w.get();
+      assert.match(r.out, /blocking at the review limit failed/, look.join(' '));
+      assert.deepEqual([held.status, held.claimed_by, !!w.state().running[w.card]?.handback], ['review', 'runner@testbox', true], `${look.join(' ')}\n${r.out}`);
+    }
+    look = null; dead = false;
+    const last = await w.runner('--once'), card = await w.get(), rethink = await w.get(`${w.card}-rethink-1`);
+    assert.deepEqual([card.status, card.claimed_by, card.spec_state, w.state().running, await told()], ['review', '', 'blocked', {}, 1], last.out);
+    assert.match(rethink.body, /^\s*rethink: beta\.t-build$/m);
+    assert.deepEqual([count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1], 'each once');
+  } finally { close(); await w.stop(); }
+});
+
+test('e2e: the block at the review limit gets a proxy\'s 404, then the team links another PR: no block, no message, the claim is given back', async () => {
+  const w = await world(), pr = 'https://github.com/example/proj/pull/8';
+  let on = true;
+  await usePasses(w);
+  const close = await through(w, async (method, url) => (on && method === 'POST' && url.endsWith('/spec/block') ? { status: 404, body: '{"error":"no route matches the requested URL"}' } : undefined));
+  try {
+    await w.runner('--once');
+    await teamWrites(w, '', { pr, pr_summary: 'The team handed over PR 8 instead.' });
+    on = false;
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.pr, card.claimed_by, card.spec_state === 'blocked', w.state().running], ['review', pr, '', false, {}], next.out);
+    assert.deepEqual((await (await fetch(`${w.url}/api/tasks/${w.card}/messages`)).json()).messages, []);
+  } finally { close(); await w.stop(); }
+});
 
 test('e2e: a team note lands just before the block at the review limit: the record stays, and the next look blocks the card and tells the user once', async () => {
   const w = await world();

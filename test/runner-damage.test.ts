@@ -204,6 +204,7 @@ test('handBack and settle: "not now" as JSON ends nothing; the next look reads t
       assert.deepEqual(await ended(verb, 404, { error: 'proxy' }, now), { done: [false], sent: [verb], kept: true, history: [] }, `${verb} 404, card read as ${JSON.stringify(now)}`);
     }
   // Neither is a 404 in a proxy's words, for the card alone or for every call.
+  for (const status of [401, 403, 404, 405, 407]) assert.deepEqual(await ended('outcome', status, NO_ROUTE, HELD), { done: [false], sent: ['outcome'], kept: true, history: [] }, `the attempt is still to be counted: ${status}`);
   for (const verb of ['finish', 'release'] as const) for (const [status, body, page] of [[429, { error: 'Too Many Requests' }, NO_ROUTE], [404, NO_ROUTE, NO_ROUTE], [429, { error: 'Too Many Requests' }, PLAIN_404], [404, PLAIN_404, PLAIN_404]] as const)
     assert.deepEqual(await ended(verb, status, body, page, 2), { done: [false, false], sent: [verb], kept: true, history: [] }, `${verb} ${status}, no route to the card`);
   // In review, but not the whole card: the finish may have landed, so it waits for a whole read.
@@ -301,6 +302,30 @@ test('handBack: a PR or summary cleared after a failed finish stays cleared, and
   }
   const legacy = await handedBack({ ...HELD, version: 4 }, LEGACY);
   try { assert.equal(await legacy.go(), true); assert.equal(legacy.now().pr, PR, 'no clear is known without the values from before'); } finally { legacy.clean(); }
+});
+
+test('at the review limit: a block that was lifted is not set again; a card that left review with this PR gets none', async () => {
+  const sentOn = async (card: Record<string, unknown>, over: Partial<NonNullable<RunRecord['handback']>>) => {
+    const run = runnerOn(null), sent: string[] = [];
+    let now = card;
+    run.env.update((s) => { s.running[CARD] = { ...RECORD, repo: '', dir: '', handback: { ...LEGACY, blocked: true, before: { pr: '' }, ...over } }; });
+    run.env.api = async (method, route) => {
+      if (method === 'GET') { if (route.endsWith('/spec')) return answerOf(method, 404, JSON.stringify({ error: `${CARD} has no spec yet` })); return now; }
+      const did = route.split('/').at(-1)!;
+      if (did !== CARD) sent.push(did);
+      if (did === 'release') now = { ...now, claimed_by: '' };
+      return now;
+    };
+    const done = await handBack(run.env, CARD, structuredClone(run.env.update(() => {}).running[CARD]), PR, 'T', 'S', 'N', ['R1'], true);
+    const kept = CARD in run.env.update(() => {}).running;
+    run.clean();
+    return { done, sent, kept };
+  };
+  const ended = { done: true, sent: ['release'], kept: false };
+  assert.deepEqual(await sentOn({ ...IN_REVIEW, spec_state: 'ready' }, { block_seen: true }), ended, 'lifted');
+  assert.deepEqual(await sentOn({ ...IN_REVIEW, spec_state: 'ready', pr: TEAM_PR }, {}), ended, 'another PR');
+  assert.deepEqual(await sentOn({ ...IN_REVIEW, spec_state: 'ready', run_id: 'run-2' }, {}), { done: true, sent: [], kept: false }, 'another run');
+  assert.deepEqual(await sentOn({ ...IN_REVIEW, spec_state: 'blocked' }, {}), { done: false, sent: ['messages'], kept: true }, 'the message is not confirmed by just any reply');
 });
 
 test('handBack: the first read fails: what is filled at the next one is kept, and so is a clear after it', async () => {
@@ -436,7 +461,7 @@ test('runner state: every shape a runner has stored is read whole', () => {
   const full = {
     backoff: { claude: '2026-11-20T10:00:00Z' }, daily: { day: '2026-11-20', count: 2 }, held: { '/repo': 'over 5' }, update: { at: 't', note: 'n' },
     running: { [CARD]: RECORD, 'web.t-spec': { ...RECORD, kind: 'spec', phase: 'speccing' },
-      'web.t-back': { ...RECORD, saved: '', heavy: true, phase: 'handing-back', pending: { reason: 'r', count: true }, handback: { pr: 'u', title: 't', summary: 's', review_note: 'n', open: [], blocked: false, skipped: ['x'], before: { pr: '', summary: 'x' }, edited: ['summary'] } } },
+      'web.t-back': { ...RECORD, saved: '', heavy: true, phase: 'handing-back', pending: { reason: 'r', count: true }, handback: { pr: 'u', title: 't', summary: 's', review_note: 'n', open: [], blocked: false, skipped: ['x'], before: { pr: '', summary: 'x' }, edited: ['summary'], block_seen: true } } },
     history: [{ card: CARD, tool: 'codex', started: 'a', ended: 'b', outcome: 'review', detail: 'd', log: 'l', pr: 'u' }],
     spec_failures: { [CARD]: { hash: 'h', count: 1, at: 't' } }, parked: { [CARD]: { key: '', why: 'w', at: 't' } }, from_a_newer_runner: { x: 1 },
   };

@@ -60,6 +60,13 @@ test('file: the third rethink is the last one; off at 0; a retried create finds 
   assert.match((await fileRethink(idea, 'web.t-login', '', [], 3)).why, /todo limit.*idea-7/);
   const down = fakeApi({ 'web.t-login': { ...old, id: 'web.t-login' } }, (m, r) => (m === 'POST' && r === '/api/tasks' ? new BoardError(503, 'down') : undefined));
   await assert.rejects(fileRethink(down, 'web.t-login', '', [], 3), /down/);
+  // An answer that may be a proxy's decides nothing: at the create, at the read of the card, its spec, or the card that is there.
+  const web = { ...old, id: 'web.t-login' }, filed = 'web.t-login-rethink-1', no = (status: number) => new BoardError(status, 'proxy', { error: 'no route' });
+  const odd: [string, any][] = [['POST /api/tasks', no(401)], ['POST /api/tasks', no(403)], ['POST /api/tasks', no(404)], ['POST /api/tasks', no(407)], ['POST /api/tasks', {}], ['GET /api/tasks/web.t-login?log=0', {}],
+    ['GET /api/tasks/web.t-login?log=0', { ...web, id: 'web.t-other' }], ['GET /api/tasks/web.t-login/spec', no(404)], ['GET /api/tasks/web.t-login/spec', no(403)], ['GET /api/tasks/web.t-login/spec', { text: 1 }]];
+  for (const [call, answer] of odd) await assert.rejects(fileRethink(fakeApi({ 'web.t-login': web }, (m, r) => (`${m} ${r}` === call ? answer : undefined)), 'web.t-login', '', [], 3), Error, `${call} ${JSON.stringify(answer)}`);
+  for (const there of [no(404), {}]) await assert.rejects(fileRethink(fakeApi({ 'web.t-login': web, [filed]: { ...old, id: filed } }, (m, r) => (m === 'GET' && r.startsWith(`/api/tasks/${filed}`) ? there : undefined)), 'web.t-login', '', [], 3), /unknown|no card/);
+  assert.match((await fileRethink(fakeApi({ 'web.t-login': web }, (m, r) => (m === 'POST' && r === '/api/tasks' ? new BoardError(422, 'too long', { error: 'too long' }) : undefined)), 'web.t-login', '', [], 3)).why, /refused the rethink card: too long/);
 });
 
 function closeWorld(old: any, pr: { state: string; comments?: string[] } | null, extra: any[] = [], o: { done?: any; post?: (route: string, body: any) => any } = {}) {

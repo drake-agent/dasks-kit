@@ -28,6 +28,9 @@ const CARD_FULL = /^this card already has \d+ messages;/;
  *  error, "not now") leaves the outcome unknown: the card is read before the write is sent again. */
 export const isRefusal = (e: unknown): e is BoardError => e instanceof BoardError && e.status >= 400 && e.status < 500
   && (!NOT_NOW.includes(e.status) || (e.status === 429 && CARD_FULL.test(refusalOf(e.body).error)));
+/** Is this refusal about what was sent, which only the board can judge? Any other (401, 403, 404, 405, 407, …) is about who asks or
+ *  where, and may be a proxy's: it settles nothing before the card is read. */
+export const isJudged = (refusal: BoardError): boolean => [400, 409, 413, 422, 429].includes(refusal.status);
 /** Is this the board's own 404 of a GET of a card, or of its spec? For a card: `not found` with the ids close to it and where to
  *  list them, as every kit since 1.3.0 answers. An older one says only `not found`, as any proxy may: that proves nothing. For a
  *  spec, in every version: `<card> has no spec yet`. */

@@ -14,7 +14,7 @@ import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
 import { readCodeReview } from './review-findings.ts';
 import { redact } from './redact.ts';
 import { fieldsOf, listOf, messageOf, parseJson } from './unknown.ts';
-import { type CardReply, cardReply, cardsReply, isRefusal, readSpec, rowsIn } from './board-replies.ts';
+import { type CardReply, cardReply, cardsReply, isJudged, isRefusal, readSpec, rowsIn, saysNone } from './board-replies.ts';
 
 // A line of its own; markdown around the key (`**rethink:**`, `**rethink**:`, a `- ` bullet) or a code span around the id
 // is the same link, so an edited body never hides a card's line from the walk.
@@ -171,15 +171,15 @@ export function rethinkCard(old: Pick<CardReply, 'id' | 'goal'> & Partial<CardRe
 export interface Filed { id: string; why: string; fresh: boolean }
 
 /** File the rethink of a card blocked at the review limit. `{id}` when the card exists (made now or by an earlier try),
- *  else `{why}` not. Throws only when the board did not decide (isRefusal), so the caller tries again. */
+ *  else `{why}` not. Throws when the board did not decide (isRefusal, isJudged) or its answer cannot be read, so the caller tries
+ *  again. */
 export async function fileRethink(env: Pick<FlowEnv, 'api'>, card: string, pr: string, open: string[], max: number): Promise<Filed> {
   if (max <= 0) return { id: '', why: 'rethinks are off (runner.rethinks is 0)', fresh: false };
   const old = cardReply(await env.api('GET', `/api/tasks/${card}?log=0`));
-  if (!old) throw new Error(`the board answered no card for ${card}`);
+  if (old?.id !== card) throw new Error(`the board answered no card for ${card}`);
   const gen = rethinkGen(card, old.body) + 1;
   if (gen > max) return { id: '', why: `this line of cards already had ${max} rethink(s)`, fresh: false };
-  let text = '';
-  try { text = (await readSpec(env.api, card))?.text ?? ''; } catch (e) { if (!isRefusal(e)) throw e; }
+  const text = (await readSpec(env.api, card))?.text ?? '';
   const body = old.body.replace(/(^|\n)## Notes[ \t]*(\n[\s\S]*?)?(?=\n## |$)/, '$1');   // its notes are the old run's log
   // The stored review rows: an unreadable list files the card without the section (the old card still names them).
   let prior = '';
@@ -189,11 +189,13 @@ export async function fileRethink(env: Pick<FlowEnv, 'api'>, card: string, pr: s
   try {
     const made = fieldsOf(await env.api('POST', '/api/tasks', fields));
     if (made.intake) return { id: '', why: `the goal is over its todo limit, so the rethink became idea ${fieldsOf(made.idea).id ?? ''}`.trim(), fresh: false };
-    return { id: cardReply(made)?.id || id, why: '', fresh: true };
+    if (made.id !== id) throw new Error('the board did not confirm the rethink card'); // tried again: one that landed is found below
+    return { id, why: '', fresh: true };
   } catch (e) {
-    if (!isRefusal(e)) throw e;
+    if (!isRefusal(e) || !isJudged(e)) throw e;
     if (e.status === 409) {
-      const there = cardReply(await env.api('GET', `/api/tasks/${id}?log=0`).catch(() => null));
+      const there = await env.api('GET', `/api/tasks/${id}?log=0`).then(cardReply, (x: unknown) => { if (saysNone(x, 'card', id)) return null; throw new Error(`${messageOf(x)}: whether ${id} is the rethink card is unknown`); });
+      if (there && there.id !== id) throw new Error(`the board answered no card for ${id}`);
       if (rethinkOf(there?.body) === card) return { id, why: '', fresh: false };
     }
     return { id: '', why: `the board refused the rethink card: ${oneLine(messageOf(e), 200)}`, fresh: false };
