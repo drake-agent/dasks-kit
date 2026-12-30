@@ -103,21 +103,23 @@ for (const kind of KINDS) {
   });
 
   // Real case: a disk that does not tell capitals apart, as a Mac's: a tool wrote a `.git` name in capitals, and git opens it all the same.
-  test(`${kind}: a checkout or repo whose .git is spelled in capitals stays where git can open it`, async (t) => {
+  test(`${kind}: a checkout or repo whose .git is spelled in capitals stays`, async () => {
     const w = world(kind), other = w.at('other'), at = path.join(w.vendor, 'theirs'), meta = path.join(w.vendor, 'meta'), outside = w.at('outside');
     const capitals = (folder: string) => { fs.renameSync(path.join(folder, '.git'), path.join(folder, '.git-')); fs.renameSync(path.join(folder, '.git-'), path.join(folder, '.GIT')); };
     try {
-      if (!fs.existsSync(w.repo.toUpperCase())) return t.skip('this disk tells them apart');
+      const opens = fs.existsSync(path.join(w.repo, '.GIT')); // git can open it on this disk; on any other the files still stay
       w.add(); git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at);
-      capitals(at); stage(at);
+      stage(at); capitals(at);
       let note = await w.clean();
       git(other, 'worktree', 'prune', '--expire', 'now');
-      assert.deepEqual([git(at, 'show', ':README.md'), read(path.join(at, 'README.md'))], ['staged', 'on disk'], note);
+      assert.equal(read(path.join(at, 'README.md')), 'on disk', note);
+      if (opens) assert.equal(git(at, 'show', ':README.md'), 'staged', note);
       fs.rmSync(at, { recursive: true });
       fs.mkdirSync(meta); git(w.tmp, 'clone', '-q', `--separate-git-dir=${path.join(meta, '.git')}`, w.bare, outside); git(meta, 'reset', '-q', '--hard', 'HEAD');
       capitals(meta);
       note = await w.clean();
-      assert.equal(git(outside, 'status', '--porcelain'), '', note);
+      assert.ok(fs.existsSync(path.join(meta, '.GIT/HEAD')), note);
+      if (opens) assert.equal(git(outside, 'status', '--porcelain'), '', note);
       fs.rmSync(meta, { recursive: true });
       await goes(w, kind);
     } finally { w.done(); }
