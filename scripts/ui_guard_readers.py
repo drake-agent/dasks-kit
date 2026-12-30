@@ -30,7 +30,8 @@ RULES = {
     "link-text": "say where the link goes; \"click here\" means nothing when it is read on its own",
     "input-autocomplete": "add autocomplete (email, current-password, one-time-code, tel …) so the browser can fill it in",
     "field-text-size": "make field text 16px or larger on phones; below that the phone zooms in on a tap",
-    "current-page": "mark the current page in the menu with aria-current=\"page\" on its link",
+    "current-page": "mark the current page in the menu: aria-current=\"page\" on its link on the web; in GPUI, style the row "
+                    "itself with .when(selected, …) or an `if` on the open screen",
     "nav-name": "name the menu with aria-label, so a screen reader can tell it from the others",
     "allow-zoom": "let people zoom in: drop user-scalable=no and maximum-scale",
     "real-link": "send the link somewhere real, or use a button",
@@ -281,10 +282,10 @@ def script_style_hits(code):
             yield rule, m.start(1)
 
 
-def balanced(text, at, pair="{}"):
-    """The offset just past the bracket that closes the one at `at`, or None when it never closes."""
+def balanced(text, at, pair="{}", limit=6000):
+    """The offset just past the bracket that closes the one at `at`, or None when it does not close within `limit`."""
     depth = 0
-    for i in range(at, min(len(text), at + 6000)):
+    for i in range(at, min(len(text), at + limit)):
         if text[i] == pair[0]:
             depth += 1
         elif text[i] == pair[1]:
@@ -362,16 +363,59 @@ def button_is_unnamed(inside):
     return bool(GLYPH_ONLY.match(words)) if words else bool(re.search(r"<(?:svg|img|i|span)\b", inside))
 
 
+# A link to a page of this site: not a page anchor, nor an outside, mail or phone address.
+SITE_PAGE = r"(?!#|https?:|mailto:|tel:)([^\"'{]+)"
+CODE_OR_TAG = re.compile(r"\{|<([A-Za-z][\w.:-]*)")
+
+
+def plain_links(inside):
+    """The addresses of the <a> and <Link> to a site page written directly in a menu. A link in a code block is left out,
+    and so is one with a spread, which may mark it. There are none when a block or a tag never closes."""
+    links, at = [], 0
+    while True:
+        m = CODE_OR_TAG.search(inside, at)
+        if not m:
+            return links
+        if m.group() == "{":
+            at = balanced(inside, m.start())
+            if at is None:
+                return []
+            continue
+        read = read_attributes(inside, m.end())
+        if not read:
+            return []
+        attributes, spread, at, _ = read
+        address = attributes.get("href", attributes.get("to", ""))
+        if m.group(1) in ("a", "Link") and not spread and re.fullmatch(SITE_PAGE, address):
+            links.append(address)
+
+
+STYLE_BLOCK = re.compile(r"<style(?=[\s>])[^>]*>.*?</style\s*>", re.S | re.I)
+
+
+# The pages that a menu can link to without their name, each with those links: a site's home page, by the folder the site is
+# served from, and any folder page by its own file. A link to a section (/#pricing) is a place on a page, not a page.
+UNNAMED_LINKS = (
+    (re.compile(r"(?:(?:.*/)?(?:public|static|www|site|web)/)?index\.html?"), re.compile(r"/(?:index(?:\.html?)?)?(?:\?[^#]*)?")),
+    (re.compile(r"(?:.*/)?index\.html?"), re.compile(r"(?:\./|(?:\./)?index\.html?)(?:\?[^#]*)?")),
+)
+
+
 def menu_hides_current_page(code, end, path):
     """True when the menu whose content starts at `end` lists this very page and nothing in the file marks it current. In
     React the page is not in the file's name, so only a menu part (SiteNav.tsx, Sidebar.tsx), which its pages share, is
-    judged. Links built in code are not."""
-    inside = code[end:max(end, code.find("</nav", end))]
-    links = re.findall(r"<(?:a|Link)\b[^>]*\b(?:href|to)=[\"'](?!#|https?:|mailto:|tel:)([^\"'{]+)[\"']", inside)
-    if len(links) < 2 or "aria-current" in code or "{" in inside:
+    judged, by its plain links. An HTML menu with code in it is not judged, and a style block of an HTML page marks nothing."""
+    html = path.endswith((".html", ".htm"))
+    if "aria-current" in (STYLE_BLOCK.sub("", code) if html else code):
         return False
-    if not path.endswith((".html", ".htm")):
-        return bool(MENU_PART.search(path))
+    inside = code[end:max(end, code.find("</nav", end))]
+    if not html:
+        return bool(MENU_PART.search(path)) and len(plain_links(inside)) > 1
+    links = re.findall(r"<(?:a|Link)\b[^>]*\b(?:href|to)=[\"']%s[\"']" % SITE_PAGE, inside)
+    if len(links) < 2 or "{" in inside:
+        return False
+    if any(pages.fullmatch(path) and any(map(own.fullmatch, links)) for pages, own in UNNAMED_LINKS):
+        return True
     page = re.sub(r"(?:/index)?\.html?$", "", path).rsplit("/", 1)[-1]
     return any(re.sub(r"(?:/index)?(?:\.html?)?/?(?:[?#].*)?$", "", link).rsplit("/", 1)[-1] == page for link in links)
 
