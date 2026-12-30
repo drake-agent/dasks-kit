@@ -1,6 +1,6 @@
 // The commit a card is at, told from its PR file list, its evidence and its reviews.
-import { type Activity } from './collab.ts';
-import { ofCardPr, reviewRef, sinceAnchor } from './handoff-facts.ts';
+import { type Activity, readActivity } from './collab.ts';
+import { ofCardPr, readAnchor, readCardFacts, reviewRef, sinceAnchor } from './handoff-facts.ts';
 import { movedHead, rowAfterReview, rowVersions, summaryRow, versionBounds } from './handoff-log.ts';
 import { type CommitRef, type EvidenceFacts, type LatestHead, type ReviewFacts, type SummaryAnchor, type WorkSummaryInput } from './handoff-types.ts';
 import { parseOptionalVersion, sameSha, secOf, versionOf } from './handoff-values.ts';
@@ -83,3 +83,7 @@ export function latestCommit({ task: t, activity: log, evidence, reviewRuns, pr_
   if (row.left_head || (left && sameSha(left.sha, read.sha))) return at;
   return !sameSha(at.sha, read.sha) && reviewLater && readBefore(reviews, at.sha) ? read : at;
 }
+
+/** The same for the card as it is stored now, with all a read of it goes by. */
+export const commitNow = (root: string, t: Task): CommitRef | null =>
+  latestCommit({ ...readCardFacts(root, t.id), task: t, activity: readActivity(root, t.id), anchor: readAnchor(root, t) });

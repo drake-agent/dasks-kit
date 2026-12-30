@@ -28,7 +28,8 @@ import { cardPr, samePr } from './pr-status.ts';
 import { cleanProfileInput } from './profile.ts';
 import { summaryAnchorFile } from './card-handoff.ts';
 import { sameSha } from './handoff-values.ts';
-import { latestHead, prLogFile } from './pr-links.ts';
+import { commitNow } from './handoff-commit.ts';
+import { prLogFile } from './pr-links.ts';
 import { gateCard, versionRows, versionStatus, versionTarget, type VersionStatus } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor, isTeamMode } from './team.ts';
@@ -249,10 +250,11 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       const ce = contextErrors(next);
       if (ce.length) throw new HttpError(400, ce.join('; '), { rule: 'context' });
     }
-    // The commit this write names for the PR it leaves the card on. Naming it again is news when something else named another since.
-    const head = fields.touches_sha ?? '', last = head && !otherPr ? latestHead(root, id) : null;
-    const renamed = !!last && samePr(last.pr, cur.pr) && !sameSha(last.sha, head);
-    const changes = describeChanges(cur, next, fields, opts) || (beatOnly && next.claim_seen !== cur.claim_seen ? 'alive' : '') || (renamed ? 'edit touches_sha' : '');
+    // The commit this write names for the PR it leaves the card on. Naming it again, with nothing else to write, is news when
+    // the card reads as being at another one since: checks or a review came in between.
+    const head = fields.touches_sha ?? '';
+    const movesBack = () => { const at = head ? commitNow(root, cur) : null; return !!at && !sameSha(at.sha, head); };
+    const changes = describeChanges(cur, next, fields, opts) || (beatOnly && next.claim_seen !== cur.claim_seen ? 'alive' : '') || (movesBack() ? 'edit touches_sha' : '');
     if (!changes && !opts.extraFiles && !opts.resetAttempts) return cur;
     next.version = String(curVersion + 1);
     const action = opts.housekeeping ? 'rename' : opts.action ?? (next.status !== cur.status ? 'status' : opts.appendNote?.trim() && Object.keys(fields).length === 0 ? 'note' : i18nOnly ? 'i18n' : changes === 'edit now' ? 'now' : 'edit');

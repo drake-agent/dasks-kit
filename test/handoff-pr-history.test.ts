@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { task, tempRepo } from './helpers.ts';
-import { setBoardBackend } from '../src/lib/board-files.ts';
+import { readFileSync, setBoardBackend } from '../src/lib/board-files.ts';
 import { closeSqliteBoard } from '../src/lib/board-sqlite.ts';
 import { useBoardStore } from '../src/lib/board-store-open.ts';
 import { buildHandoffDelta, buildWorkSummary, readAnchor, readCardFacts } from '../src/lib/card-handoff.ts';
@@ -293,6 +293,21 @@ for (const [name, on] of STORES) {
       b.link(PR(2)); b.evidence(A); b.link(PR(1)); sums(b, 'b', 'stale', 'checks replaced since');
     });
   });
+
+  test(`${name}: the file list alone, sent again after a review of a newer commit, takes the PR back to its head once`, () => on((b) => {
+    const C = 'c'.repeat(40), clean = { verdict: 'clean', open: 0 };
+    const list = (sha: string) => updateTask(b.root, ID, { touches_actual: `${sha[0]}.ts`, touches_sha: sha }, AGENT, { now: b.now() });
+    const log = () => readFileSync(path.join(b.root, 'data/pr-links/beta/t-old.json'), 'utf8');
+    const told = () => { const { commit, review } = b.read().summary.coverage; return [commit.current!.sha[0], review.status]; };
+    b.finish(PR(1)); list(A); list(B); b.review(1, { head: B, ...clean }); b.review(2, { head: C, ...clean });
+    const before = b.link(PR(1), { summary: 'At C.' });
+    assert.deepEqual(told(), ['c', 'current']);
+    const again = list(B);
+    assert.deepEqual([Number(again.version), again.updated, told()], [Number(before.version) + 1, before.updated, ['b', 'stale']]);
+    const kept = [log(), readActivity(b.root, ID).length];
+    assert.deepEqual([list(B).version, log(), readActivity(b.root, ID).length], [again.version, ...kept], 'the same once more writes nothing');
+    for (const summary of ['Once.', 'Twice.']) { b.link(PR(1), { summary }); assert.deepEqual(told(), ['b', 'stale'], summary); }
+  }));
 
   test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
     b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(1)); exportNow();
