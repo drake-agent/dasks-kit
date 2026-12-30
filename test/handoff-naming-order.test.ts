@@ -116,6 +116,25 @@ for (const [name, on] of STORES) test(`${name}: checks without a commit sent twi
   }, 0);
 });
 
+for (const [name, on] of STORES) test(`${name}: an older log put back by hand does not take back the commit of checks recorded since`, () => {
+  for (const by of ['list', 'checks', 'list after the same checks'] as const) for (const warm of [true, false]) on((b, exportNow) => {
+    const what = `${by} in the old log, read before ${warm}`;
+    b.finish(PR(1)); b.link(PR(1), files(A)); if (by === 'checks') b.evidence(A);
+    if (by === 'list after the same checks') { b.evidence(B); b.link(PR(1), files(A)); }
+    const log = readFileSync(path.join(b.root, LOG), 'utf8');
+    b.evidence(B); if (warm) assert.equal(here(b), B, what);
+    exportNow(); commitFiles(b.root, [{ rel: LOG, content: log }], 'by hand');
+    stays(b, PR(1), B, what);
+    b.link(PR(1), files(C)); assert.equal(here(b), C, `${what}: a newer file list`);
+  }, 0);
+  // a file list newer than the checks stands
+  on((b, exportNow) => {
+    b.finish(PR(1)); b.link(PR(1), files(A)); const log = readFileSync(path.join(b.root, LOG), 'utf8');
+    b.evidence(B); b.link(PR(1), files(C)); exportNow(); commitFiles(b.root, [{ rel: LOG, content: log }], 'by hand');
+    stays(b, PR(1), C, 'a newer list');
+  }, 0);
+});
+
 test('the same checks sent twice in one second are taken both times', () => {
   const b = board({}, 0);
   try { b.finish(PR(1)); b.evidence(B); b.evidence(B); assert.equal(here(b), B); } finally { b.cleanup(); }

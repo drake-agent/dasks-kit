@@ -67,15 +67,25 @@ function waitingRecords(root: string, id: string, links: PrLink[]): RecordStamp[
   return [...(checks ? [checks] : []), ...reviews].filter((r) => !linkedAt(links, r));
 }
 
+/** Does the log hold the commit these checks named, as this record of them or a later file list did? One put back by hand may not. */
+const holdsChecks = (own: PrHead[], checks: RecordStamp) => own.some((h) => {
+  if (!sameSha(h.sha, String(checks.ci_sha))) return false;
+  const version = parseOptionalVersion(checks.card_version);
+  if (!isPlaced(h) || version === null) return true; // from before the log told the order
+  return h.source === 'evidence' ? h.version === version && h.at === checks.recorded_at : h.version > version;
+});
+
 /** Would a change of the card file by hand matter even when it was undone since? Neither the card nor its version need show it.
  *  A PR linked for a moment takes the waiting records of a card without one. A file list changed and put back names its head
  *  again, after the checks or the review that moved the PR on to another commit; one made and cleared leaves the PR at a head
- *  that nothing on the card names. */
+ *  that nothing on the card names. So does an older log put back by hand, which lacks the last checks. */
 function isOpen(root: string, id: string, { links, heads }: PrLog, card: StoredCard): boolean {
   if (!card.pr) return waitingRecords(root, id, links).length > 0;
   const own = heads.filter((h) => samePr(h.pr, card.pr)), last = own.at(-1);
   if (!card.sha || (last && !sameSha(last.sha, card.sha))) return true;
-  const row = storedRecords(root, id).reviews.findLast((r) => { const pr = linkedAt(links, r); return pr === null || samePr(pr, card.pr); });
+  const { checks, reviews } = storedRecords(root, id);
+  if (checks?.ci_sha && samePr(linkedAt(links, checks) ?? '', card.pr) && !holdsChecks(own, checks)) return true;
+  const row = reviews.findLast((r) => { const pr = linkedAt(links, r); return pr === null || samePr(pr, card.pr); });
   return !!row?.head && !own.some((h) => sameSha(h.sha, row.head!)) && !sameSha(row.head, card.sha);
 }
 
