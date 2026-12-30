@@ -8,6 +8,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { A, AGENT, B, board, type Board, ID, PR, squash, STORES } from './handoff-board.ts';
 import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
+import { readCardFacts } from '../src/lib/card-handoff.ts';
 import { prLogFile } from '../src/lib/pr-links.ts';
 import { commitFiles, readTask, serializeTask, updateTask } from '../src/lib/write.ts';
 
@@ -21,6 +22,17 @@ function cold(b: Board): string | undefined {
   const code = `const { commitNow } = await import(process.argv[1]), { readTask } = await import(process.argv[2]);
     process.stdout.write(commitNow(process.argv[3], readTask(process.argv[3], ${JSON.stringify(ID)}))?.sha ?? '')`;
   return execFileSync(process.execPath, ['--input-type=module', '-e', code, COMMIT, WRITE, b.root], { encoding: 'utf8' }) || undefined;
+}
+const FACTS = path.resolve(import.meta.dirname, '../src/lib/card-handoff.ts');
+/** The PR the card's checks were made for, told alike by this process and a new one, whichever PR is linked; they block only on theirs. */
+function checksAreOf(b: Board, n: number, what: string): void {
+  for (const pr of [2, 1, 2]) {
+    b.link(PR(pr)); if (pr === 1) note(b);
+    assert.deepEqual([readCardFacts(b.root, ID).evidence?.made_for, b.read().blockers], [PR(n), pr === n ? ['evidence_failed'] : []], `${what}, on ${pr}`);
+    if (boardBackend() !== 'git') continue;
+    const code = 'const { readCardFacts } = await import(process.argv[1]); process.stdout.write(String(readCardFacts(process.argv[2], process.argv[3]).evidence.made_for))';
+    assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', code, FACTS, b.root, ID], { encoding: 'utf8' }), PR(n), `${what}, on ${pr}, cold`);
+  }
 }
 /** Told alike by this process and a new one, and still after later writes and with the PR left and linked again. */
 function stays(b: Board, pr: string, want: string, what: string): void {
@@ -72,6 +84,22 @@ for (const [name, on] of STORES) for (const [step, same] of TIMES) {
     }, step);
   });
 }
+
+for (const [name, on] of STORES) test(`${name}: checks sent again after a PR was linked and unlinked by hand are of the next PR, those not sent again of that one`, () => {
+  const same = { same: true };
+  for (const sha of [B, '']) for (const again of [true, false]) for (const warm of [true, false]) on((b, exportNow) => {
+    const what = `commit ${sha && 'b'}, again ${again}, read before ${warm}`, read = () => { if (warm) b.read(); };
+    b.evidence(sha); read(); b.outside({ pr: PR(1) }, same); exportNow(); b.outside({ pr: '' }, same); read();
+    if (again) b.evidence(sha); else note(b);
+    read(); checksAreOf(b, again ? 2 : 1, what);
+  }, 0);
+  // an older log put back by hand records no checks
+  on((b, exportNow) => {
+    b.evidence(A); const log = readFileSync(path.join(b.root, LOG), 'utf8'); b.evidence(B);
+    b.outside({ pr: PR(1) }, same); exportNow(); b.outside({ pr: '' }, same); commitFiles(b.root, [{ rel: LOG, content: log }], 'by hand');
+    checksAreOf(b, 1, 'an older log');
+  }, 0);
+});
 
 test('the same checks sent twice in one second are taken both times', () => {
   const b = board({}, 0);

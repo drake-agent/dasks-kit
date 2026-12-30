@@ -81,12 +81,12 @@ function recordsIn(file: 'reviews' | 'evidence', text: string | null): { key: Re
   });
 }
 
-/** What a stored log says the board named last, and how many times it had named one by then; null for a log without the count. */
-function namedIn(text: string | null): { count: number; head: LatestHead } | null {
+/** What a stored log counts: the writes that named a commit, the last of them `head`, and those that recorded checks. 0 for none told. */
+function countsIn(text: string | null): { named: number; head?: PrHead; checked: number } {
   try {
-    const { named, heads }: { named?: unknown; heads?: PrHead[] } = JSON.parse(text ?? '{}'), head = heads?.at(-1), count = parseOptionalVersion(named);
-    return count !== null && isPlaced(head) ? { count, head } : null;
-  } catch { return null; }
+    const log: { named?: unknown; checked?: unknown; heads?: PrHead[] } = JSON.parse(text ?? '{}');
+    return { named: parseOptionalVersion(log.named) ?? 0, head: log.heads?.at(-1), checked: parseOptionalVersion(log.checked) ?? 0 };
+  } catch { return { named: 0, checked: 0 }; }
 }
 
 interface Files { card: string; reviews: string; evidence: string; log: string }
@@ -98,7 +98,7 @@ interface Change { write: string; file: keyof Files; added: boolean; text: strin
  *  the commit that brought the card (its `id:` line), with a PR or without. tip: the card file at `rev`, when asked for.
  *  Throws when git cannot tell. */
 function committed(repo: string, rev: string, files: Files, fileOf: (rel: string) => keyof Files, wantTip: boolean): { changes: Change[]; tip: string | null } {
-  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr|named)":', rev, '--', ...Object.values(files)],
+  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr|named|checked)":', rev, '--', ...Object.values(files)],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_MS, killSignal: 'SIGKILL' });
   let write = '';
   const rows: { write: string; file: keyof Files; old: string; blob: string; added: boolean }[] = [];
@@ -120,7 +120,8 @@ class CardPast {
   whole = false;
   begins: PrHistory['begins'] = null;
   last: StoredCard | null = null;
-  private named = 0;
+  private counts = countsIn(null);
+  private checkedAgain = false;
 
   private name(head: PrHead): void {
     if (this.begins && isHead(this.begins, head.pr, head.sha)) this.begins = null;
@@ -161,11 +162,13 @@ class CardPast {
     this.name({ pr, sha, ...(alone && version !== null ? { source: 'evidence', version, at } : {}) });
   }
 
-  /** The board's own word on which commit a write named, also where it named the same one again and no other file shows it. */
+  /** The board's own word that a write named a commit or recorded checks, also where they were the same again and no other
+   *  file shows it. A lower count is an older log put back by hand: no news. */
   log(c: Change): void {
-    const last = namedIn(c.text);
-    if (last && last.count !== this.named) this.name(last.head);
-    this.named = last?.count ?? 0;
+    const now = countsIn(c.text);
+    if (now.named > this.counts.named && isPlaced(now.head)) this.name(now.head);
+    this.checkedAgain = now.checked > this.counts.checked;
+    this.counts = now;
   }
 
   /** Places the records one write brought, once its card change, if any, is followed. A write of both is one card version on
@@ -185,6 +188,9 @@ class CardPast {
     };
     // The board creates a card before it has records: one that came with them has a past nobody kept, at any version.
     if (changed?.added && now && changes.length > 1) { this.whole = false; this.links = [{ version: now.version, pr: now.pr }]; }
+    // Checks recorded again are of this write, whatever they were of before.
+    if (this.checkedAgain) for (const key of this.places.keys()) if (typeof key === 'string') this.places.set(key, placeOf(null));
+    this.checkedAgain = false;
     for (const c of changes) if (c.file === 'reviews' || c.file === 'evidence') {
       const records = recordsIn(c.file, c.text);
       if (c.file === 'evidence') for (const key of this.places.keys()) if (typeof key === 'string' && key !== records[0]?.key) this.places.delete(key); // replaced
