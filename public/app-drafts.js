@@ -8,10 +8,10 @@ const formsIn = (root, sel = 'form[data-form]') => [...root.querySelectorAll(sel
 const fieldsOf = (f) => [...f.elements].filter((el) => el.name);
 /** One person's stretch on this page. A draft of an earlier one is nobody's, and a write of it is not sent any more. */
 export let era = 0;
-const drafts = new WeakMap(); // form element -> its draft ({ sending, era }), handed on to the element a redraw puts in its place
+const drafts = new WeakMap(); // form element -> its draft ({ sending }), handed on to the element a redraw puts in its place
 /** The draft a form holds; take it before an await, as the form may be drawn anew or emptied meanwhile. */
 export function draftOf(f) {
-  if (!drafts.has(f)) drafts.set(f, { sending: false, era });
+  if (!drafts.has(f)) drafts.set(f, { sending: false });
   return drafts.get(f);
 }
 /** The form that holds `draft`, on the screen or kept; undefined once the draft ended. */
