@@ -267,6 +267,8 @@ const BEFORE: [string, (b: Board) => void, string, string][] = [
   ['checks, and the old file list put back with the link', (b) => b.evidence(A), B, B],
   ['checks, then PR 1 for a moment at other versions', (b) => { b.evidence(A); b.outside({ pr: PR(1) }); b.outside({ pr: '' }); }, '', B],
   ['a file list, then PR 1 for a moment at other versions', (b) => { list(b, A); b.outside({ pr: PR(1), ...files('') }); b.outside({ pr: '' }); }, '', B],
+  ['a file list kept while PR 1 was linked for a moment at other versions', (b) => { list(b, A); b.outside({ pr: PR(1) }); b.outside({ pr: '' }); }, '', B],
+  ['checks, then PR 1 with a file list of their commit, kept since', (b) => { b.evidence(A); b.outside({ pr: PR(1), ...files(A) }); b.outside({ pr: '' }); }, '', B],
 ];
 for (const [what, work, listed, want] of BEFORE) test(`a PR linked by hand after ${what} is at the same commit whether its history was cut off or not`, () => {
   for (const legacy of [false, true]) for (const cut of ['no', 'before the link', 'after the link'] as const) {
@@ -368,6 +370,21 @@ test('work without a PR still waits for the next one after board notes and a squ
   for (const by of ['list', 'checks'] as const) inStore((b, exportNow) => { note(b); exportNow(); b.link(PR(2)); assert.equal(here(b), A, `store, ${by}`); }, 0, (b) => {
     b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); if (by === 'list') list(b, A); else b.evidence(A); note(b); squash(b.root);
   });
+});
+
+test('a commit another PR may have taken goes to no PR, also when the history is cut off again', () => {
+  // Real case: a board is squashed again after a manual link and a note.
+  for (const by of ['list', 'checks'] as const) {
+    const b = board({}, 0), told = (want: string | undefined, what: string) => assert.deepEqual([here(b), cold(b)], [want, want], `${by}: ${what}`);
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); if (by === 'list') list(b, A); else b.evidence(A);
+      b.outside({ pr: PR(1) }); b.outside({ pr: '' }); squash(b.root);
+      b.outside({ pr: PR(2) }, same); squash(b.root); told(B, 'cut twice');
+      note(b); squash(b.root); told(B, 'cut after a note');
+      b.link(PR(3)); squash(b.root); told(undefined, 'a PR without a commit'); b.link(PR(2)); told(B, 'linked again');
+      b.link(PR(2), files(A)); told(A, 'listed for it');
+    } finally { b.cleanup(); }
+  }
 });
 
 test('a PR change written while git could not tell is completed once it can', () => {

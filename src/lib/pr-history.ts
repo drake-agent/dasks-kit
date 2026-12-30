@@ -32,8 +32,8 @@ export interface Place { pr: string; since: number; before: number | null; next:
 /** A card's review passes by number, and its evidence bundle, of which it has one at a time, by when and of what it was made. */
 export type RecordKey = number | string;
 export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorded_at?: unknown }): string => JSON.stringify([e.recorded_at, e.card_version, e.ci_sha]);
-/** Whose a file list is when nothing proves it: no PR's, now or later, until it is written again. */
-const UNKNOWN_PR = '?';
+/** The PR of a file list listed without one, when another PR may have taken it since: it is no PR's own, now or later. */
+const UNKNOWN_PR = 'unknown';
 /** The PR a card's file list was listed for ('' = none yet: the next one linked; or UNKNOWN_PR), and the card's version then. */
 export interface ListedFor { pr: string; version: number }
 /** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. begins:
@@ -195,14 +195,14 @@ class CardPast {
     // A gap from an earlier cut says nothing of what was seen to wait since.
     const waiting = !!end && !end.pr && (!end.gap || log.seen === version) && known === version;
     const heads = waiting ? (pr ? headsLinked(log.heads, pr) : log.heads) : log.heads.filter((h) => h.pr);
-    // The card's file list is of the PR the log says; one the log does not hold is the latest word, for the card's PR.
-    const held = log.listed === undefined ? log.heads.some((h) => !h.pr && sameSha(h.sha, sha)) : log.listed === sha;
-    const listedFor = held ? log.listedFor || end?.pr || (waiting ? pr : UNKNOWN_PR) : pr;
+    const leftOut = (sha: string) => !waiting && log.heads.some((h) => !h.pr && sameSha(h.sha, sha));
+    // A file list and checks for the same unplaced commit cannot establish each other's owner.
+    const listedFor = log.listed === sha ? log.listedFor || end?.pr || (waiting ? pr : UNKNOWN_PR) : leftOut(sha) ? UNKNOWN_PR : pr;
     if (sha) this.listed = { pr: listedFor, version };
     const inLog = (h: PrHead) => heads.some((x) => isHead(x, h.pr, h.sha));
     const news = sha && samePr(listedFor, pr) && ((log.listed ?? sha) !== sha || !inLog({ pr, sha }));
     // Checks the log lacks are in no known order.
-    const others = this.heads.filter((h) => !isHead(h, pr, sha) && !inLog(h));
+    const others = this.heads.filter((h) => !isHead(h, pr, sha) && !inLog(h) && !leftOut(h.sha));
     this.heads = [...others, ...heads, ...(news ? [{ pr, sha, source: 'touches_sha' as const, version }] : [])].reduce(headNamed, []);
     this.links = [{ version, pr }];
     this.begins = null; this.whole = false; this.counts = log;
