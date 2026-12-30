@@ -82,25 +82,24 @@ for (const kind of KINDS) {
     } finally { w.done(); }
   });
 
-  // Real case: a tool wrote the name `.git` in capitals. A disk that does not tell them apart, as a Mac's, opens it for git all the
-  // same; on any other git sees no checkout there, only files the project ignores.
-  test(`${kind}: a checkout, repo or submodule whose .git is spelled in capitals stays where git can open it`, async () => {
+  // Real case: a tool wrote the name `.git` in capitals. A Mac's disk opens it for git all the same; copied to a disk that tells them
+  // apart, git does not find it, but it still leads to the index, and naming it back is all it takes.
+  test(`${kind}: a checkout, repo or submodule whose .git is spelled in capitals stays, on a disk that tells them apart too`, async () => {
     const w = world(kind), other = w.at('other'), at = path.join(w.vendor, 'theirs'), meta = path.join(w.vendor, 'meta'), outside = w.at('outside'), sub = path.join(w.dir, 'sub');
     const capitals = (folder: string) => { fs.renameSync(path.join(folder, '.git'), path.join(folder, '.git-')); fs.renameSync(path.join(folder, '.git-'), path.join(folder, '.GIT')); };
     try {
       git(w.repo, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
       w.add(); git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at);
-      stage(at); capitals(at);
-      if (!fs.existsSync(w.at('REPO'))) { await goes(w, kind); return; }
+      stage(at); const index = git(at, 'rev-parse', '--absolute-git-dir'); capitals(at);
       let note = await w.clean();
-      git(other, 'worktree', 'prune', '--expire', 'now');
-      assert.deepEqual([git(at, 'show', ':README.md'), read(path.join(at, 'README.md'))], ['staged', 'on disk'], note);
+      if (fs.existsSync(path.join(at, '.git'))) git(other, 'worktree', 'prune', '--expire', 'now'); // elsewhere its own repo takes it for gone
+      assert.deepEqual([git(w.tmp, '--git-dir', index, '--work-tree', at, 'show', ':README.md'), read(path.join(at, 'README.md'))], ['staged', 'on disk'], note);
       assert.ok(note.includes('another checkout is at vendor/theirs'), note);
       fs.rmSync(at, { recursive: true });
       fs.mkdirSync(meta); git(w.tmp, 'clone', '-q', `--separate-git-dir=${path.join(meta, '.git')}`, w.bare, outside); git(meta, 'reset', '-q', '--hard', 'HEAD');
       capitals(meta);
       note = await w.clean();
-      assert.equal(git(outside, 'status', '--porcelain'), '', note);
+      assert.equal(git(w.tmp, '--git-dir', path.join(meta, '.GIT'), '--work-tree', outside, 'status', '--porcelain'), '', note);
       assert.ok(note.includes('the repo at vendor/meta/.GIT can hold'), note);
       fs.rmSync(meta, { recursive: true });
       // Of this one only the pointer tells: the project has none to it, and its repo does not say where it is.
@@ -112,7 +111,22 @@ for (const kind of KINDS) {
       note = await w.clean();
       const around = path.dirname(w.dir);
       assert.deepEqual(fs.readdirSync(around).map((n) => read(path.join(around, n, 'sub/README.md'))), ['mine'], note);
-      assert.ok(note.includes('sub/README.md is in no commit'), note);
+      assert.match(note, /sub\/README\.md is in no commit|the files in sub cannot be compared with a commit/);
+    } finally { w.done(); }
+  });
+
+  // Real case: build output and data have such names too: a `Head` template, an `OBJECTS` folder of models, a pointer to a repo long gone.
+  test(`${kind}: files that only have a name of git's, in capitals or not, go; a repo the project tracks as data does too`, async () => {
+    const w = world(kind), data = path.join(w.repo, 'data/repo.gitted'), from = w.at('data');
+    try {
+      git(w.tmp, 'init', '-q', from); fs.cpSync(path.join(from, '.git'), data, { recursive: true });
+      for (const d of ['objects', 'refs']) fs.writeFileSync(path.join(data, d, '.keep'), '');
+      git(w.repo, 'add', '-f', 'data'); git(w.repo, 'commit', '-qm', 'data'); git(w.repo, 'push', '-q', 'origin', 'main');
+      w.add();
+      for (const [name, text] of [['a/.GIT', 'notes'], ['b/.Git', 'gitdir: ../../../nowhere/.git/modules/x\n'], ['b/file', 'x'], ['c/Head', '<head>'], ['d/OBJECTS/cup.obj', 'v 0 0 0'], ['e/.GIT/readme', 'x'], ['f/worktrees/a/GITDIR', 'x']]) {
+        fs.mkdirSync(path.dirname(path.join(w.vendor, name)), { recursive: true }); fs.writeFileSync(path.join(w.vendor, name), text);
+      }
+      await goes(w, kind);
     } finally { w.done(); }
   });
 
