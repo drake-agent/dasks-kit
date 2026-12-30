@@ -1,6 +1,6 @@
 // The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
 import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
-import { giveBack, holdForm, isOver, redraw } from './app-drafts.js';
+import { era, giveBack, holdForm, isOver, redraw } from './app-drafts.js';
 import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
@@ -202,16 +202,16 @@ export async function specUnblock(el) {
   const expected = Number(el.dataset.version); // the card as drawn, never re-read
   const d = el.closest('[data-qv="specblock"]')?.dataset || {};
   SB_INFLIGHT.add(id); el.disabled = true;
-  let lifted = false;
+  let lifted = false; const owner = era;
   try {
     let sv = 0;
     try { sv = Number((await api(`/api/tasks/${encodeURIComponent(id)}/spec`)).metadata.version) || 0; }
     catch (e) { if (e.status !== 404) throw e; }
     if (!window.confirm(t('sb.confirm', { note: d.note, by: d.by, at: String(d.at || '').slice(0, 16).replace('T', ' '), bv: d.bv, cv: sv }))) return;
-    await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => r.id === id);
+    await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => r.id === id, owner);
     lifted = true;
   } catch (e) {
-    toast(e.unconfirmed ? e.message : e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
+    toast(e.unconfirmed || e.left ? e.message : e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
   } finally {
     SB_INFLIGHT.delete(id);
     for (const b of document.querySelectorAll(`[data-action="spec-unblock"][data-id="${CSS.escape(id)}"]`)) b.disabled = false;

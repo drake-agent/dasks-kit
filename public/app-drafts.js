@@ -5,7 +5,8 @@
 const nameOf = (f) => `${f.dataset.form}|${f.dataset.id ?? ''}`;
 const formsIn = (root, sel = 'form[data-form]') => [...root.querySelectorAll(sel)];
 const fieldsOf = (f) => [...f.elements].filter((el) => el.name);
-let era = 0; // one person's stretch on this page; a draft of an earlier one is nobody's
+/** One person's stretch on this page. A draft of an earlier one is nobody's, and a write of it is not sent any more. */
+export let era = 0;
 const drafts = new WeakMap(); // form element -> its draft ({ sending, era }), handed on to the element a redraw puts in its place
 /** The draft a form holds; take it before an await, as the form may be drawn anew or emptied meanwhile. */
 export function draftOf(f) {

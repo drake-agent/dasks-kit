@@ -1,4 +1,5 @@
 // Changes to a card from the board screens, each guarded by the version on screen.
+import { era } from './app-drafts.js';
 import { toast } from './app-html.js';
 import { stLabel, t } from './app-lang.js';
 import { write } from './app-session.js';
@@ -8,13 +9,13 @@ import { D } from './app-state.js';
 /** Every write from this page names the version the user was looking at: if the card changed meanwhile (a new PR, a
  *  status move), the server answers 409 and nothing lands. Then say so and show the fresh card. */
 export async function writeTask(id, body, okMsg) {
-  const x = D.task(id);
+  const x = D.task(id), owner = era;
   const guarded = { ...body, ...(x ? { expected_version: x.version ?? 0 } : {}) };
   try {
     // A card that asks the user (review, blocked-on-user) moves on only with a signed decision.
     // A card waiting on a user decision (user_ask) is answered in /asks; a hand move needs no approve/reject receipt.
     if (x && !x.user_ask && body.status && body.status !== x.status && ASKING.includes(x.status)) await decideFirst(x, body.status === 'done' ? 'approve' : 'reject');
-    await write(`/api/tasks/${encodeURIComponent(id)}`, guarded, (r) => r.id === id);
+    await write(`/api/tasks/${encodeURIComponent(id)}`, guarded, (r) => r.id === id, owner);
   // A refused move (state rule) says why; only a version conflict means someone else changed the card.
   } catch (e) { toast(e.status === 409 && e.rule !== 'transition' ? t('toast.changed') : e.message, true); await load(); return false; }
   toast(okMsg);

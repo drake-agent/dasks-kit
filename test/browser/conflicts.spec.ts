@@ -214,3 +214,19 @@ test.describe('team board', () => {
     await expect(note).toHaveValue(kept);
   });
 });
+
+for (const [kind, first, other, name, key] of [['card', 'beta.t-login', 'beta.t-search', 'task', 'title'], ['goal', 'beta', 'alpha', 'node', 'why']]) test(`a ${kind} saved late does not take the focus from another panel`, async ({ page }) => {
+  const open = (id: string) => (name === 'task' ? openFull(page, id) : select(page, id));
+  await page.goto(name === 'task' ? '/#/board' : '/#/goals');
+  await logInFromMenu(page);
+  await open(first);
+  await field(page, name, key).fill('Mine');
+  const release = await holdPosts(page, name === 'task' ? `**/api/tasks/${first}` : `**/api/nodes/${first}`);
+  await save(page, name).click();
+  await open(other);
+  await field(page, name, key).fill('Typed in the other one');
+  release();
+  await expect(toast(page)).toHaveText('Saved');
+  await expect(field(page, name, key)).toBeFocused();
+  await expect(field(page, name, key)).toHaveValue('Typed in the other one');
+});

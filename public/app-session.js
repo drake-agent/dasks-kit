@@ -1,4 +1,5 @@
 // Login state and the board API. AUTH and the CSRF token change only here; onAuthChange tells whoever draws from them.
+import { era } from './app-drafts.js';
 import { esc, toast } from './app-html.js';
 import { LANG, t } from './app-lang.js';
 import { store } from './app-storage.js';
@@ -7,33 +8,36 @@ import { store } from './app-storage.js';
 // browser) and this session's CSRF token. A 401 asks for the passphrase, then retries once.
 let CSRF = '';
 async function csrfToken() {
-  if (CSRF) return CSRF;
-  const r = await fetch('/api/session', { credentials: 'same-origin' });
-  if (r.ok) CSRF = (await r.json().catch(() => null))?.csrf || '';
+  if (!CSRF) await refreshAuth(); // tells who is logged in now, too: it may be another person
   return CSRF;
 }
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 /** A write whose answer does not say it was made: a login page, a proxy, a cut reply. It may have landed, so nobody reports
  *  it done, drops what was typed or sends it again unasked; the answer itself is never shown. */
 const unconfirmed = () => Object.assign(new Error(t('write.unknown')), { unconfirmed: true });
-/** Change something on the board. `shows` tells from the board's answer that this very change was made. */
-export async function write(path, body, shows) {
-  const r = await api(path, body);
+/** Change something on the board. `shows` tells from the board's answer that this very change was made. `owner`: whose change
+ *  it is, taken before the first await of a change made in steps. */
+export async function write(path, body, shows, owner = era) {
+  const r = await api(path, body, owner);
   if (!shows(r)) throw unconfirmed();
   return r;
 }
 /** One request to the board; with a `body` it is a write, sent through write(). */
-export async function api(path, body, retried = false) {
+export async function api(path, body, owner = era, retried = false) {
+  // A write goes out, the first time and again, only while its person has the page: never under the next login.
+  const stillTheirs = () => { if (body !== undefined && owner !== era) throw Object.assign(new Error(t('write.left')), { left: true }); };
+  const token = body === undefined ? '' : await csrfToken();
+  stillTheirs();
   const actorHdr = AUTH.teamMode && AUTH.member ? AUTH.member : 'user';
-  const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actorHdr, 'X-Dasks-CSRF': await csrfToken() }, body: JSON.stringify(body) };
+  const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actorHdr, 'X-Dasks-CSRF': token }, body: JSON.stringify(body) };
   const r = await fetch(path, opts);
   const ct = r.headers.get('content-type') || '';
   let data = null;
   try { data = ct.includes('json') ? await r.json() : await r.text(); } catch (e) { if (body === undefined) throw e; }
   if (body !== undefined && !isObject(data) && (r.ok || r.status >= 500)) throw unconfirmed();
   if (body !== undefined && !retried && data && typeof data === 'object') {
-    if (r.status === 401 && data.login) { CSRF = ''; await login(); return api(path, body, true); }
-    if (r.status === 403 && /CSRF/.test(data.error || '')) { CSRF = ''; return api(path, body, true); } // token of an older session
+    if (r.status === 401 && data.login) { stillTheirs(); CSRF = ''; await login(); return api(path, body, owner, true); }
+    if (r.status === 403 && /CSRF/.test(data.error || '')) { stillTheirs(); CSRF = ''; return api(path, body, owner, true); } // token of an older session
   }
   if (!r.ok) { const err = new Error((data && data.error) || `HTTP ${r.status}`); err.status = r.status; err.data = data; err.rule = data && data.rule; throw err; }
   return data;

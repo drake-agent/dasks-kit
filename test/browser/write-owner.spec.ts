@@ -1,0 +1,121 @@
+// Real case: a write still waiting for its answer or for a login was sent again once the next person had logged in, as theirs.
+import type { Page, Route } from '@playwright/test';
+import { cardOpener, expect, logIn, moreButton, panel, test } from './fixture.ts';
+import { HUMAN_PASS } from '../state-support.ts';
+
+test.use({ teamBoard: true, expectedFailures: [/^40[13] \S+\/api\/(tasks|session)\b/] });
+const CARD = '**/api/tasks/beta.t-login';
+const REFUSED = { 401: { error: 'login required', login: true }, 403: { error: 'missing or wrong CSRF token' } };
+const button = (page: Page) => page.locator('#auth-btn');
+const title = (page: Page) => panel(page).locator('form[data-form="task"] [name="title"]');
+const dialog = (page: Page) => page.locator('dialog.login');
+const LEFT = /^Not saved: the login ended/;
+async function logInFromMenu(page: Page) {
+  if (!(await button(page).isVisible())) await moreButton(page).click();
+  await button(page).click();
+  await logIn(page);
+  await expect(button(page)).toHaveAttribute('data-state', 'in');
+  await page.keyboard.press('Escape');
+}
+async function logOut(page: Page) {
+  if (!(await button(page).isVisible())) await moreButton(page).click();
+  await button(page).click();
+  await expect(button(page)).toHaveAttribute('data-state', 'out');
+}
+/** Refuse the first write of the card with `status` once `until` is over; the board answers the later ones. */
+async function refuseFirst(page: Page, status: 401 | 403, until: Promise<void> = Promise.resolve()) {
+  const seen = { posts: 0 };
+  await page.route(CARD, async (route: Route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    if (seen.posts++) return route.fallback();
+    await until; return route.fulfill({ status, json: REFUSED[status] });
+  });
+  return seen;
+}
+async function saveTitle(page: Page) {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await cardOpener(page, 'beta.t-login').dispatchEvent('click');
+  await panel(page).locator('[data-action="qv-full"]').click();
+  await title(page).fill('Alex wrote this');
+  return () => panel(page).locator('form[data-form="task"] [type="submit"]').click();
+}
+/** The session calls answer for mina from now on. */
+const asMina = (page: Page) => page.route('**/api/session', (r) => r.fulfill({ json: { ok: true, logged_in: true, member: 'mina', role: 'member', team_mode: true, csrf: 'c-mina', expires_at: '2030-01-01T00:00:00Z' } }));
+
+for (const status of [401, 403] as const) {
+  test(`a write refused with ${status} after its person logged out is not sent again, nor for the next login`, async ({ page, board }) => {
+    const save = await saveTitle(page);
+    let release = () => {};
+    const seen = await refuseFirst(page, status, new Promise<void>((done) => { release = done; }));
+    await save();
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    await logOut(page);
+    release();
+    await expect(page.locator('#toast')).toHaveText(LEFT);
+    await expect(dialog(page)).toHaveCount(0); // nobody is asked to log in for it
+    await logInFromMenu(page);
+    expect(seen.posts).toBe(1);
+    expect((await board.card('beta.t-login')).title).toBe('Build the login page');
+  });
+  test(`a write refused with ${status} goes out once more for the same person`, async ({ page, board }) => {
+    const save = await saveTitle(page);
+    const seen = await refuseFirst(page, status);
+    await save();
+    if (status === 401) await logIn(page);
+    await expect(page.locator('#toast')).toHaveText('Saved');
+    expect(seen.posts).toBe(2);
+    expect((await board.card('beta.t-login')).title).toBe('Alex wrote this');
+  });
+  test(`a write refused with ${status} is not sent as another person who has the session by then`, async ({ page }) => {
+    const save = await saveTitle(page);
+    const seen = await refuseFirst(page, status);
+    if (status === 403) await asMina(page);
+    await save();
+    if (status === 401) {
+      await expect(dialog(page)).toBeVisible();
+      await asMina(page);
+      await dialog(page).getByRole('textbox').fill(HUMAN_PASS);
+      await dialog(page).locator('[type="submit"]').click();
+    }
+    await expect(page.locator('#toast')).toHaveText(LEFT);
+    await expect(button(page)).toHaveAttribute('data-state', 'in');
+    await expect(title(page)).not.toHaveValue('Alex wrote this');
+    expect(seen.posts).toBe(1);
+  });
+}
+
+test('a login asked for by a write does not send it when another tab logged out meanwhile', async ({ page, context }) => {
+  const save = await saveTitle(page);
+  const seen = await refuseFirst(page, 401);
+  await save();
+  await expect(dialog(page)).toBeVisible();
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+  await other.close();
+  await expect(title(page)).not.toHaveValue('Alex wrote this');
+  await logIn(page);
+  await expect(page.locator('#toast')).toHaveText(LEFT);
+  expect(seen.posts).toBe(1);
+});
+
+test.describe('alone', () => {
+  test.use({ teamBoard: false });
+  test('a move in two steps stops after the first when its person logged out between them', async ({ page }) => {
+    let release = () => {}, moves = 0, decided = 0;
+    const held = new Promise<void>((done) => { release = done; });
+    await page.route('**/api/tasks/beta.t-ship', (r) => { if (r.request().method() === 'POST') moves++; return r.fallback(); });
+    await page.route('**/api/decisions', async (r) => { const { card, choice } = r.request().postDataJSON(); decided++; await held; await r.fulfill({ status: 201, json: { card, choice } }); });
+    await page.goto('/#/today');
+    await logInFromMenu(page);
+    await page.locator('.need[data-id="beta.t-ship"] [data-action="done"]').click();
+    await expect.poll(() => decided).toBe(1);
+    await logOut(page);
+    release();
+    await expect(page.locator('#toast')).toHaveText(LEFT);
+    await expect(dialog(page)).toHaveCount(0);
+    expect(moves).toBe(0);
+  });
+});
