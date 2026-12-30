@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { A, AGENT, B, board, type Board, BOTH, CTX, git, ID, PR, squash, STORES } from './handoff-board.ts';
 import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
 import { readCardFacts } from '../src/lib/card-handoff.ts';
+import { prLogFile } from '../src/lib/pr-links.ts';
 import { commitFiles, readTask, serializeTask, updateTask } from '../src/lib/write.ts';
 
 const C = 'c'.repeat(40), LOG = 'data/pr-links/beta/t-old.json';
@@ -143,6 +144,20 @@ for (const [name, on] of STORES) {
     b.link(PR(1)); assert.deepEqual(b.read().blockers, BOTH);
   }));
 
+  test(`${name}: a PR linked and unlinked by hand at one version takes the work from before it, when the board links the next`, () => {
+    for (const kind of ['today', 'version only', 'no version'] as const) for (const warm of [false, true]) on((b, exportNow) => {
+      const what = `${kind}, read before ${warm}`, read = () => { if (warm) b.read(); };
+      if (kind === 'today') { b.review(); b.evidence(); } else { b.old.review(1, kind === 'version only' ? { card_version: 1 } : {}); b.old.evidence(); }
+      read(); b.outside({ pr: PR(1) }, { same: true }); exportNow(); b.outside({ pr: '' }, { same: true }); read();
+      for (const n of [2, 1, 2, 1]) {
+        b.link(PR(n), { summary: `On ${n}.` });
+        assert.deepEqual([b.read().blockers, at(b)], n === 1 ? [BOTH, 'a'] : [[], undefined], `${what}, on ${n}`);
+        both(b, { evidence: PR(1), reviews: [PR(1)] }, `${what}, on ${n}`);
+      }
+      b.link(PR(2)); b.review(2, { head: B }); assert.deepEqual(b.read().blockers, ['review_open'], `${what}: its own review`);
+    });
+  });
+
   test(`${name}: work that names a version but no PR goes by the order it was stored in when links by hand kept that version`, () => {
     for (const stamp of [{}, { card_version: 1 }]) for (const readBefore of [false, true]) on((b, exportNow) => {
       const what = `${JSON.stringify(stamp)}, read before ${readBefore}`;
@@ -188,6 +203,32 @@ test('old work committed together with a link is placed only when its version te
   }
 });
 
+test('at the first link, waiting work is of that PR only when the stored versions show that no other came between', () => {
+  for (const lose of ['squashed', 'cut before the work', 'unreadable'] as const) for (const old of [false, true]) {
+    if (lose === 'unreadable' && old) continue; // nothing tells of old work then, linked or not
+    const b = board(), what = `${lose}, old ${old}`;
+    try {
+      if (lose === 'cut before the work') { note(b); squash(b.root); }
+      if (old) { b.old.review(1, { card_version: Number(readTask(b.root, ID).version) }); b.old.evidence(); } else { b.review(); b.evidence(); }
+      if (lose !== 'cut before the work') { b.outside({ pr: PR(1) }, { same: true }); b.outside({ pr: '' }, { same: true }); }
+      if (lose === 'squashed') squash(b.root);
+      const want = lose === 'cut before the work' ? PR(2) : null;
+      if (lose === 'unreadable') {
+        const repo = path.join(b.root, '.git'), away = path.join(b.root, 'not-git'), cur = readTask(b.root, ID);
+        fs.renameSync(repo, away);
+        const next = { ...cur, version: '2', pr: PR(2) }, [log] = prLogFile(b.root, cur, { next });
+        fs.renameSync(away, repo);
+        commitFiles(b.root, [{ rel: cur.file, content: serializeTask(next) }, log], 'linked while git could not tell');
+        assert.deepEqual([origins(b).reviews, origins(b).head, b.read().blockers], [[null], undefined, BOTH], what);
+        assert.deepEqual(cold(b), { evidence: PR(1), reviews: [PR(1)] }, `${what}: readable again`);
+        continue;
+      }
+      b.link(PR(2)); both(b, { evidence: want, reviews: [want] }, what); assert.deepEqual(b.read().blockers, BOTH, what);
+      b.link(PR(3)); assert.deepEqual(b.read().blockers, want ? [] : BOTH, `${what}: replaced`);
+    } finally { b.cleanup(); }
+  }
+});
+
 test('old checks edited since keep the PR they were made on; new ones of the same version are of theirs', () => {
   const b = board();
   try {
@@ -215,14 +256,19 @@ test('old work of a version that links by hand kept stays unknown when no histor
   }
 });
 
-test('git is asked once for a card changed by hand, and never for what the board writes', () => {
+test('git is asked once for a card changed by hand and once at the first link of waiting work, and never for what else the board writes', () => {
   const b = board();
   try {
     b.review(); b.evidence(); // the first of them reads what came before the log
     assert.equal(lookups(b, () => {
       for (let i = 0; i < 3; i++) { note(b); b.read(); updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }); b.read(); }
-      b.link(PR(1)); list(b, A); for (let i = 0; i < 3; i++) { note(b); b.read(); }
-    }), 0, 'the board alone');
+    }), 0, 'the board alone, while the work waits for a PR');
+    assert.equal(lookups(b, () => { b.link(PR(1), { summary: 'Linked.' }); }), 1, 'the first link of a card with waiting work');
+    assert.equal(lookups(b, () => {
+      list(b, A); for (let i = 0; i < 3; i++) { note(b); b.read(); updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }); b.read(); }
+      for (const pr of ['', PR(1), PR(3), '', PR(1)]) { b.link(pr); b.read(); } // nothing waits any more
+      list(b, A);
+    }), 0, 'the board alone, after it');
     b.outside({ pr: PR(2) });
     assert.equal(lookups(b, () => { for (let i = 0; i < 4; i++) b.read(); }), 1, 'one change by hand');
     assert.equal(lookups(b, () => { note(b); for (let i = 0; i < 3; i++) { note(b); b.read(); } }), 0, 'taken in by the next write');

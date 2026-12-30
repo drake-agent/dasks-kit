@@ -62,10 +62,10 @@ const isCurrent = (root: string, id: string, log: PrLog, card: StoredCard) =>
  *  A gap stays where the stored versions do not reach back to the log's end. */
 function mergedLinks(log: PrLog, past: PrHistory): PrLink[] {
   const from = past.whole ? 0 : past.links[0].version;
-  const own = log.links.map((l, i) => (l.gap && i > 0 && from <= log.links[i - 1].version ? { version: l.version, pr: l.pr } : l));
+  const own = log.links.map((l, i) => (l.gap && i > 0 && (past.whole || from < log.links[i - 1].version) ? { version: l.version, pr: l.pr } : l));
   const same = (a: PrLink) => (b: PrLink) => a.version === b.version && samePr(a.pr, b.pr);
   const cut = own.length > 0 && from > Math.max(own.at(-1)!.version, log.seen ?? 0);
-  const stored = past.links.map((l, i) => ((cut && i === 0) || own.find(same(l))?.gap ? { ...l, gap: true as const } : l));
+  const stored = past.links.map((l, i) => ((cut && i === 0) || own.some((o) => o.gap && same(l)(o)) ? { ...l, gap: true as const } : l));
   return distinctLinks([...own.filter((l) => !stored.some(same(l))), ...stored].sort((a, b) => a.version - b.version));
 }
 
@@ -89,11 +89,11 @@ function mergedHeads(log: PrLog, past: PrHistory, links: PrLink[]): PrHead[] {
 }
 
 /** The log made to say all that is known of a card that now reads `card`. pending: the log is of a write in progress, already
- *  ahead of the stored card. */
-function reconciled(root: string, id: string, log: PrLog, card: StoredCard, pending = false): PrLog {
-  const current = pending || isCurrent(root, id, log, card);
+ *  ahead of the stored card. recheck: read the stored versions whatever the log says. */
+function reconciled(root: string, id: string, log: PrLog, card: StoredCard, { pending = false, recheck = false } = {}): PrLog {
+  const current = pending || (!recheck && isCurrent(root, id, log, card));
   if (log.whole && current) return log;
-  const read = prHistory(root, id, card, log.links.length ? { log: JSON.stringify(log), exact: !current } : {}), past = read?.links.length ? read : null;
+  const read = prHistory(root, id, card, { ...(log.links.length ? { log: JSON.stringify(log), exact: !current } : {}), fresh: recheck }), past = read?.links.length ? read : null;
   if (current && !past) return log;
   let links = past ? mergedLinks(log, past) : log.links, heads = past ? mergedHeads(log, past, links) : log.heads;
   if (!current) {
@@ -109,12 +109,34 @@ function reconciled(root: string, id: string, log: PrLog, card: StoredCard, pend
   return { ...log, links, heads, whole: !!past };
 }
 
+function storedRecords(root: string, id: string): { checks: RecordStamp | null; reviews: RecordStamp[] } {
+  const read = (dir: string, ext: string) => { try { return boardFiles.readFileSync(path.join(root, cardFile(dir, id, ext)), 'utf8'); } catch { return ''; } };
+  const parse = (text: string): RecordStamp[] => { try { const r = JSON.parse(text); return r && typeof r === 'object' ? [r] : []; } catch { return []; } };
+  return { checks: parse(read('evidence', 'json'))[0] ?? null, reviews: read('review-runs', 'jsonl').split('\n').flatMap(parse) };
+}
+/** The records of a card without a PR that go with the next one linked, as far as the log tells. */
+function waitingRecords(root: string, id: string, { links }: PrLog): RecordStamp[] {
+  const { checks, reviews } = storedRecords(root, id);
+  return [...(checks ? [checks] : []), ...reviews].filter((r) => {
+    const version = parseOptionalVersion(r.card_version), unlinked = r.card_pr === '';
+    return !(typeof r.card_pr === 'string' && r.card_pr.trim()) && (version === null || sameVersion(links, version, unlinked) || !prAt(links, version, unlinked));
+  });
+}
+/** The log of a card without a PR right before one is linked. That link takes the waiting records for good, and a change by hand
+ *  that kept the card's version shows in the stored versions only: they are read once here, and a record they do not place is
+ *  of no known PR. */
+function beforeFirstLink(root: string, id: string, stored: PrLog, now: StoredCard): PrLog {
+  const waiting = waitingRecords(root, id, stored);
+  const log = reconciled(root, id, stored, now, { recheck: waiting.length > 0 });
+  if (!log.links.length || log.links.at(-1)!.gap || waiting.every((r) => { const key = keyOf(r); return !!prHistory(root, id, now, { record: key })?.places.get(key); })) return log;
+  return { ...log, links: [...log.links, { version: now.version, pr: '', gap: true }] };
+}
+
 /** The commits the card's PR was at, in no known order, as its file list and last checks name them: those not in the log yet. */
 function headsBefore(root: string, card: Task, log: PrLog): PrHead[] {
   const pr = prName(card), out: PrHead[] = [];
   const add = (sha: unknown, ofPr: () => boolean) => { if (typeof sha === 'string' && sha && ![...log.heads, ...out].some((h) => isHead(h, pr, sha)) && ofPr()) out.push({ pr, sha }); };
-  let checks: { ci_sha?: unknown; card_pr?: unknown; card_version?: unknown } | null = null;
-  try { checks = JSON.parse(boardFiles.readFileSync(path.join(root, cardFile('evidence', card.id, 'json')), 'utf8')); } catch { /* none yet */ }
+  const { checks } = storedRecords(root, card.id);
   add(checks?.ci_sha, () => { const of = originIn(root, card.id, log, stateOf(card))(checks!).made_for; return of !== null && samePr(of, pr); });
   add(card.touches_sha, () => true);
   return out;
@@ -131,12 +153,13 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   const id = card.id, stored = readLog(root, id), now = stateOf(card), after = stateOf(next), was = now.pr, pr = after.pr, leaves = !samePr(was, pr);
   // Any other write only keeps up the version, while the card is open, and takes in a change made outside the board.
   if (next !== card && !head && !leaves && now.sha === after.sha && !isOpen(root, id, stored, after) && (!stored.links.length || isCurrent(root, id, stored, now))) return [];
-  const old = reconciled(root, id, stored, now);
+  const old = !was && pr ? beforeFirstLink(root, id, stored, now) : reconciled(root, id, stored, now);
   const links = distinctLinks([...old.links, { version: now.version, pr: was }, { version: after.version, pr }]);
   let heads = head || leaves ? [...headsBefore(root, card, old), ...old.heads] : old.heads;
   const own = heads.filter((h) => samePr(h.pr, was)), stood = leaves && own.length && !own.some(isPlaced) ? standing() : null;
   if (stood) heads = headNamed(heads, { pr: was, ...stood, version: now.version });
-  if (!was && pr) heads = headsLinked(heads, pr);
+  // Work without a PR goes with this one, unless another may have come between.
+  if (!was && pr) heads = old.links.at(-1)?.gap ? heads.filter((h) => h.pr) : headsLinked(heads, pr);
   if (head) heads = headNamed(heads, { pr, sha: head, source: next === card ? 'evidence' : 'touches_sha', version: after.version, ...(at ? { at } : {}) });
   const open = (next === card && !pr) || isOpen(root, id, { heads }, after); // the record being written is one too
   const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, seen: open ? after.version : undefined, listed: after.sha });
@@ -159,6 +182,7 @@ function prAt(links: PrLink[], version: number, unlinked = false): string | null
  *  times the card had none at it. Only the order they were stored in tells. */
 function sameVersion(links: PrLink[], version: number, unlinked: boolean): boolean {
   const at = links.filter((l) => l.version === version), linked = at.findIndex((l) => l.pr);
+  if (at.some((l) => l.gap)) return true;
   return unlinked ? linked >= 0 && at.slice(linked).some((l) => !l.pr) : at.length > 0;
 }
 
@@ -168,13 +192,15 @@ function sameVersion(links: PrLink[], version: number, unlinked: boolean): boole
 export interface RecordOrigin { made_for: string | null; made_before?: number; made_since?: number; left_head?: true }
 interface RecordStamp { card_pr?: unknown; card_version?: unknown; pass?: number; head?: string; ci_sha?: unknown; recorded_at?: unknown }
 
+const keyOf = (r: RecordStamp) => r.pass ?? bundleKey(r);
+
 /** Tells the origin of each of the card's records, by its reconciled log. */
 function originIn(root: string, id: string, { links, heads }: PrLog, card: StoredCard): (record: RecordStamp) => RecordOrigin {
   const originOf = (record: RecordStamp): RecordOrigin => {
     const stamp = typeof record.card_pr === 'string' ? record.card_pr.trim() : null, version = parseOptionalVersion(record.card_version);
     if (stamp) return { made_for: stamp };
     if (version !== null && !sameVersion(links, version, stamp === '')) return { made_for: prAt(links, version, stamp === '') };
-    const key = record.pass ?? bundleKey(record), place = prHistory(root, id, card, { record: key })?.places.get(key);
+    const key = keyOf(record), place = prHistory(root, id, card, { record: key })?.places.get(key);
     if (!place) return { made_for: null };
     // The stored versions end at the card's last link, or just before one not committed yet.
     const made_for = place.pr || (place.next ?? links.at(-1))?.pr || '';
@@ -195,7 +221,7 @@ function originIn(root: string, id: string, { links, heads }: PrLog, card: Store
  *  write is about to store (prLogFile). */
 export function prFacts(root: string, id: string, cardText: string, pending?: string): { originOf: (record: RecordStamp) => RecordOrigin; head: LatestHead | null } {
   const card = cardIn(cardText || null) ?? { version: 0, pr: '', sha: '' };
-  const log = reconciled(root, id, readLog(root, id, pending), card, pending !== undefined), pr = log.links.at(-1)?.pr;
+  const log = reconciled(root, id, readLog(root, id, pending), card, { pending: pending !== undefined }), pr = log.links.at(-1)?.pr;
   const head = pr === undefined ? undefined : log.heads.findLast((h) => samePr(h.pr, pr));
   return { originOf: originIn(root, id, log, card), head: isPlaced(head) ? head : null };
 }

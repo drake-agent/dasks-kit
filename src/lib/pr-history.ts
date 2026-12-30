@@ -87,7 +87,7 @@ interface Change { write: string; file: keyof Files; added: boolean; text: strin
  *  the commit that brought the card (its `id:` line), with a PR or without. tip: the card file at `rev`, when asked for.
  *  Throws when git cannot tell. */
 function committed(repo: string, rev: string, files: Files, fileOf: (rel: string) => keyof Files, wantTip: boolean): { changes: Change[]; tip: string | null } {
-  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"pass":|"recorded_at":', rev, '--', ...Object.values(files)],
+  const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"(pass|recorded_at|card_version|ci_sha|card_pr)":', rev, '--', ...Object.values(files)],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_MS, killSignal: 'SIGKILL' });
   let write = '';
   const rows: { write: string; file: keyof Files; old: string; blob: string; added: boolean }[] = [];
@@ -152,6 +152,8 @@ class CardPast {
       if (version === now.version) return after;
       return version === was.version ? { pr: was.pr, since: was.version, before: now.version, next: now.pr ? { version: now.version, pr: now.pr } : null } : null;
     };
+    // The board creates a card before it has records: one that came with them has a past nobody kept, at any version.
+    if (changed?.added && now && changes.length > 1) { this.whole = false; this.links = [{ version: now.version, pr: now.pr }]; }
     for (const c of changes) if (c.file !== 'card') {
       const records = recordsIn(c.file, c.text);
       if (c.file === 'evidence') for (const key of this.places.keys()) if (typeof key === 'string' && key !== records[0]?.key) this.places.delete(key); // replaced
@@ -198,12 +200,12 @@ const retryAt = new Map<string, number>();
 
 /** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold. log: the
  *  board's log to merge it with; a history read for an earlier log may lack what the board wrote since, also when the card
- *  says the same again. exact: nor will one read at an earlier version do.
+ *  says the same again. exact: nor will one read at an earlier version do. fresh: nor one read before the board's last commit.
  *  A change not committed yet is in no history: that is asked again once per commit, not on every read. */
-export function prHistory(root: string, id: string, card: StoredCard, { record, log, exact = false }: { record?: RecordKey; log?: string; exact?: boolean }): PrHistory | null {
+export function prHistory(root: string, id: string, card: StoredCard, { record, log, exact = false, fresh = false }: { record?: RecordKey; log?: string; exact?: boolean; fresh?: boolean }): PrHistory | null {
   const key = `${path.resolve(root)}\n${id}`, hit = known.get(key);
   const inStep = !!hit && (log === undefined || hit.log === log);
-  if (hit && inStep && (!exact || hit.seen === card.version) && endsAt({ pr: hit.past.last?.pr ?? '', seen: hit.seen }, hit.past.last?.sha === card.sha, card, () => !card.pr && hasRecords(root, id)) && (record === undefined || hit.past.places.has(record))) return hit.past;
+  if (hit && inStep && !fresh && (!exact || hit.seen === card.version) && endsAt({ pr: hit.past.last?.pr ?? '', seen: hit.seen }, hit.past.last?.sha === card.sha, card, () => !card.pr && hasRecords(root, id)) && (record === undefined || hit.past.places.has(record))) return hit.past;
   const asked = [card.version, card.pr, card.sha, headSha(root)].join('\n');
   if (hit && inStep && hit.asked === asked) return hit.past;
   if (Date.now() < (retryAt.get(root) ?? 0)) return null;

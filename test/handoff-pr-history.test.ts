@@ -373,21 +373,23 @@ test('without proof the blockers stay: a past that is cut off or unreadable', ()
   } finally { gone.cleanup(); }
 });
 
-test('an old card is looked up in git once, however often it is read, and a card of today never', () => {
+test('an old card is looked up in git once, however often it is read, and a card of today only when its first PR takes work from before it', () => {
   const today = board(), C = 'c'.repeat(40);
   const lookups = (b: Board, write: () => void) => {
     const trace = path.join(b.root, 'trace.log'); process.env.GIT_TRACE = trace;
     try { write(); if (b !== today) for (let i = 0; i < 3; i++) b.read(); return (fs.readFileSync(trace, { encoding: 'utf8', flag: 'a+' }).match(/built-in: git log/g) ?? []).length; } finally { delete process.env.GIT_TRACE; }
   };
   try {
-    assert.equal(lookups(today, () => {
-      const id = createTask(today.root, { goal: 'beta', title: 'Today' }, 'user', today.now()).id, opts = () => ({ now: today.now(), context: CTX });
-      const facts = () => readCardFacts(today.root, id);
-      writeEvidence(today.root, id, { ci_sha: C }, AGENT, { now: today.now() }); facts(); // before any PR
-      for (const pr of [PR(1), PR(2), PR(1)]) { updateTask(today.root, id, { pr, pr_summary: 'A PR' }, AGENT, opts()); facts(); }
+    const opts = () => ({ now: today.now(), context: CTX });
+    for (const waiting of [false, true]) assert.equal(lookups(today, () => {
+      fs.rmSync(path.join(today.root, 'trace.log'), { force: true });
+      const id = createTask(today.root, { goal: 'beta', title: waiting ? 'Tested early' : 'Today' }, 'user', today.now()).id;
+      const facts = () => readCardFacts(today.root, id), check = () => { writeEvidence(today.root, id, { ci_sha: C }, AGENT, { now: today.now() }); facts(); };
+      if (waiting) check();
+      for (const pr of [PR(1), PR(2), PR(1)]) { updateTask(today.root, id, { pr, pr_summary: 'A PR' }, AGENT, opts()); facts(); check(); }
       updateTask(today.root, id, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { ...opts(), appendNote: 'Ready.' });
       updateTask(today.root, id, { summary: 'Done.' }, AGENT, opts()); assert.equal(facts().pr_head!.sha, B);
-    }), 0);
+    }), waiting ? 1 : 0, `waiting ${waiting}`);
   } finally { today.cleanup(); }
   const noted = board();
   try {
