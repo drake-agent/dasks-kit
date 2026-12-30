@@ -496,6 +496,8 @@ async function detach(dir: string): Promise<string> {
  *  `stuck`: git could not be told; it all stays as it is, locked, and nothing may be pruned or removed. */
 async function finishMove(repo: string, dir: string, machine: string): Promise<{ note: string; stuck: boolean }> {
   let stuck = false;
+  // Somebody put the files elsewhere: every step from here on would work on that place, which is not the card's folder.
+  if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${dir} is a symbolic link; what it leads to was left alone`);
   if (!fs.existsSync(path.dirname(dir))) return { note: '', stuck };
   if (fs.existsSync(path.join(dir, '.git'))) {
     if (await relink(repo, dir) !== 'missing') return { note: '', stuck };

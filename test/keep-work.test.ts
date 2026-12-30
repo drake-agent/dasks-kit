@@ -778,6 +778,24 @@ test('clearWorktree: a submodule commit that only a commit of the project names 
   }
 });
 
+// Real case: a person moves the card's folder to a bigger disk and leaves a link in its place.
+test('cleanup and save leave a worktree alone that a link in the card\'s place leads to', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    const real = path.join(w.tmp, 'elsewhere');
+    w.g(w.repo, 'worktree', 'move', w.dir, real);
+    fs.symlinkSync(real, w.dir);
+    for (const staged of [false, true]) {
+      if (staged) stage({ ...w, dir: real }, 'staged', 'on disk');
+      for (const note of [await saveWork(w.input()), await keepLocal(w.repo, w.dir, 'box'), await clearWorktree(clear(w))]) assert.match(note, /is a symbolic link/);
+      assert.equal(w.g(real, 'symbolic-ref', 'HEAD'), `refs/heads/${BRANCH}`);
+    }
+    assert.equal(w.g(real, 'show', ':README.md'), 'staged');
+    assert.deepEqual(asides(w), []);
+  } finally { w.done(); }
+});
+
 // Real case: the Mac restarts during a cleanup, and git cannot repair the worktree when the runner comes back.
 test('e2e: no build starts while an unfinished move cannot be finished; the next look with a working repair goes on', async () => {
   const w = await runnerWorld();
