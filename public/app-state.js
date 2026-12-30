@@ -15,7 +15,8 @@ export const PROPER = { north: 'North Star' };
 
 /** Every key the app keeps is named here; the object is sealed, so a key set from anywhere else throws. */
 export const S = Object.seal({
-  data: null, view: null, selected: null, expanded: new Set(JSON.parse(stored('dasks.expanded') || 'null') || []),
+  data: null, shown: null, // the board as loaded, and as drawn on the screen (a redraw may wait for a syllable being typed)
+  view: null, selected: null, expanded: new Set(JSON.parse(stored('dasks.expanded') || 'null') || []),
   scope: stored('dasks.scope') || 'all', mode: stored('dasks.mode') || (window.matchMedia?.('(max-width: 760px)').matches ? 'list' : 'board'), q: '',
   link: null, commenting: null,
   // read beside the board: a project page's layout and ideas, the daily summary, the review triage
@@ -38,6 +39,8 @@ export const appOf = (id) => String(id).split('.')[0];
 /** Lookups into the loaded board data. */
 export const D = {
   task: (id) => S.data.tasks.find((x) => x.id === id),
+  /** The card as the screen shows it: what a button on it means. */
+  shown: (id) => (S.shown ?? S.data).tasks.find((x) => x.id === id),
   goal: (id) => S.data.goals.find((g) => g.id === id),
   milestone: (id) => { for (const g of S.data.goals) { const m = g.milestones.find((x) => x.id === id); if (m) return m; } return null; },
   roll: (id) => {

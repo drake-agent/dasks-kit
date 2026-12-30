@@ -1,6 +1,6 @@
 // The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
 import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
-import { era, giveBack, holdForm, isOver, redraw } from './app-drafts.js';
+import { era, formChanges, formDirty, giveBack, holdForm, isOver, keepForms, norm, putBack, redraw, waitsInFull } from './app-drafts.js';
 import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
@@ -15,7 +15,7 @@ import { cardLead, foldLog } from './app-text.js';
 // opacity animate. A task opens in quick view; "Open card" turns the same panel into FULL mode (taskPanel).
 // Live reloads redraw the content in place: no new animation, same scroll spot, same focus.
 export const SHEET_MQ = window.matchMedia('(max-width: 1023.98px)');
-export function openPanel(id) { if (S.selected !== id) S.panelMode = 'quick'; seenCard(id); S.selected = id; S.link = null; renderPanel(); }
+export function openPanel(id) { if (S.selected !== id) S.panelMode = waitsInFull(id) ? 'full' : 'quick'; seenCard(id); S.selected = id; S.link = null; renderPanel(); }
 /** Longest transition on `el` in ms (0 with reduced motion: the design-system durations are 0 there). */
 function motionMs(el) {
   const cs = getComputedStyle(el);
@@ -36,6 +36,7 @@ export function closePanel(clear = true) {
   if (clear) { S.selected = null; S.link = null; S.panelMode = 'quick'; }
   const p = $('#panel'), s = $('#scrim');
   if (p.hidden || !p.classList.contains('open')) { if (clear) returnFocus(); return; } // closed, or already on its way out
+  keepForms(p);
   p.classList.remove('open'); s.classList.remove('open'); document.body.classList.remove('panel-open');
   if (clear) returnFocus();
   afterMotion(p, () => { if (p.classList.contains('open')) return; p.hidden = true; s.hidden = true; p.innerHTML = ''; delete p.dataset.id; delete p.dataset.mode; });
@@ -60,6 +61,7 @@ export function showPanel(inner, key, mode = 'node') {
   const body = $('.qv-body', p);
   const keepScroll = same && body ? body.scrollTop : 0;
   const had = p.contains(document.activeElement) ? focusKey(document.activeElement) : null;
+  keepForms(p);
   p.innerHTML = `<div class="qv-grab" aria-hidden="true"></div><button type="button" class="ds-button close" data-variant="ghost" data-size="icon" data-action="close-panel" aria-label="${esc(t('close'))}">✕</button>${mode === 'node' ? `<div class="qv-bar"></div><div class="qv-body">${inner}</div>` : inner}`;
   giveBack(p);
   p.dataset.id = key; p.dataset.mode = mode;
@@ -96,7 +98,7 @@ export function renderPanel() {
   const p = $('#panel');
   const mode = n.kind === 'task' ? (S.panelMode === 'full' ? 'full' : 'quick') : 'node';
   // Don't clobber a form the user is typing in, or has changed and not saved yet, when a live update arrives.
-  if (!p.hidden && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
+  if (p.classList.contains('open') && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
   if (n.kind === 'task') {
     showPanel(mode === 'full' ? fullPanel(n.obj) : quickPanel(n.obj), id, mode); fillActivity(id, mode === 'quick' ? QV_ACTS : 0); fillEvidence(id); fillDelegate(id);
     if (mode === 'quick') fillLive(id);
@@ -418,13 +420,6 @@ const field = (label, html) => `<label>${esc(label)}${html}</label>`;
  *  fields the user changed, measured against that, never against data a live reload brought in meanwhile. */
 const valueOf = (o, k) => (k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? ''));
 const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, valueOf(o, k)]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
-const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
-export function formChanges(f) {
-  let base = {}; try { base = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
-  const changed = {};
-  for (const [k, v] of new FormData(f)) if (Object.hasOwn(base, k) && norm(k, v) !== norm(k, base[k])) changed[k] = String(v);
-  return { base, changed };
-}
 /** After a successful save the baseline becomes what was sent (normalized like the server stores it): anything typed
  *  while the request was on its way still differs from it, so it stays an unsaved edit. */
 export function rebase(f, sent, version) {
@@ -485,7 +480,6 @@ export function resolveConflict(f, mine) {
   f.querySelector('[type=submit]').focus({ preventScroll: true });
   renderPanel(); // nothing unsaved left in the panel: draw it fresh
 }
-export const formDirty = (f) => (f.dataset.base ? Object.keys(formChanges(f).changed).length > 0 : [...f.querySelectorAll('textarea,input')].some((el) => el.value.trim()));
 const saveBtn = () => `<div class="actions"><button class="ds-button" data-variant="primary" type="submit">${esc(t('save'))}</button></div>`;
 
 function nsPanel(ns) {
@@ -664,7 +658,10 @@ export async function fillDelegate(id) {
     if ([...el.querySelectorAll('form')].some(formDirty)) {
       for (const run of el.querySelectorAll('.del-run')) run.remove();
       el.querySelector('h3').insertAdjacentHTML('afterend', runsHtml);
-    } else redraw(el, `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`);
+    } else {
+      redraw(el, `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`);
+      if (!el.querySelector('form')) putBack(el.firstElementChild, 'team-delegate', id);
+    }
   } catch { /* optional */ }
 }
 

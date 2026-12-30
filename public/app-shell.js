@@ -9,7 +9,7 @@ import { renderDoneTicker, renderSummary } from './app-notices.js';
 import { closePanel, renderPanel } from './app-panel.js';
 import { viewProject } from './app-project.js';
 import { viewReview } from './app-review.js';
-import { AUTH, api, lapsed, refreshAuth, renderAuth } from './app-session.js';
+import { AUTH, api, refreshAuth, renderAuth } from './app-session.js';
 import { D, PAGE, S, appOf } from './app-state.js';
 import { store } from './app-storage.js';
 import { forgetTeamTools, loadTeamToolData } from './app-team.js';
@@ -46,14 +46,16 @@ export async function load() {
     ]);
   } finally { loadsInFlight--; }
   if (seq !== loadSeq) return; // a newer load started meanwhile: never paint older data over it
-  S.data = data; S.pview = view; S.ideas = ideas;
   // The daily summary and (on its page) the review triage: a failure keeps the last copy and never stops the board.
+  let sum = null, tri = null;
   if (!PAGE) {
-    const [sum, tri] = await Promise.all([api('/api/summary').catch(() => null), S.view === 'review' ? api('/api/review-triage').catch(() => null) : null]);
+    [sum, tri] = await Promise.all([api('/api/summary').catch(() => null), S.view === 'review' ? api('/api/review-triage').catch(() => null) : null]);
     if (seq !== loadSeq) return;
-    if (sum) S.summary = sum.summary;
-    if (tri) S.triage = tri;
   }
+  // All at once with the drawing: between the two, a button would act on a card nobody has seen.
+  S.data = data; S.pview = view; S.ideas = ideas;
+  if (sum) S.summary = sum.summary;
+  if (tri) S.triage = tri;
   render();
 }
 
@@ -89,11 +91,12 @@ export function render() {
   const main = $('#main');
   const y = window.scrollY;
   // A project page keeps an open panel across live reloads, like the board views.
-  if (S.view === 'project') { redraw(main, viewProject(), lapsed()); window.scrollTo(0, y); if (S.selected) renderPanel(); else closePanel(false); return; }
+  if (S.view === 'project') { redraw(main, viewProject()); S.shown = S.data; window.scrollTo(0, y); if (S.selected) renderPanel(); else closePanel(false); return; }
   // A live reload while a Korean syllable is being typed waits until it is done (onCompositionEnd draws then).
   if (S.composing && main.contains(document.activeElement)) { S.drawLater = true; return; }
   S.drawLater = false;
-  redraw(main, S.view === 'home' ? viewHome() : S.view === 'today' ? viewToday() : S.view === 'board' ? viewBoard() : S.view === 'connections' ? viewConnections() : S.view === 'review' ? viewReview() : viewGoals(), lapsed());
+  redraw(main, S.view === 'home' ? viewHome() : S.view === 'today' ? viewToday() : S.view === 'board' ? viewBoard() : S.view === 'connections' ? viewConnections() : S.view === 'review' ? viewReview() : viewGoals());
+  S.shown = S.data;
   window.scrollTo(0, y);
   if (S.selected && (S.view === 'home' || S.view === 'goals' || S.view === 'board' || S.view === 'today')) renderPanel();
   else if (S.view === 'connections' && S.link !== null) renderLinkPanel();

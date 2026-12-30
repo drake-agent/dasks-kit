@@ -62,7 +62,7 @@ document.addEventListener('click', (e) => {
   if (e.target.closest('#more-menu a') || !e.target.closest('#more-menu')) setMenu(false);
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
+  if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
   const menu = document.getElementById('more-menu');
   if (!menu || menu.hidden) return;
   // This Escape closes the menu only: the board's own Escape (panel, drawer) must not also run.

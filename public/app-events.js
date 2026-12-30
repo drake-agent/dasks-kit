@@ -2,11 +2,11 @@
 import { setStatus, writeTask } from './app-actions.js';
 import { noteAnswered } from './app-board.js';
 import { isTurn } from './app-cards.js';
-import { draftOf, settle, whileSending } from './app-drafts.js';
+import { draftOf, formChanges, formDirty, resetForms, settle, whileSending } from './app-drafts.js';
 import { $, safeUrl, toast } from './app-html.js';
 import { enumLabel, t } from './app-lang.js';
 import { dismissSummary, tickSeen, toggleDoneTicker, toggleSummary } from './app-notices.js';
-import { SHEET_MQ, closePanel, fillDelegate, formChanges, formDirty, openPanel, rebase, renderPanel, resolveConflict, saveRefused, specUnblock } from './app-panel.js';
+import { SHEET_MQ, closePanel, fillDelegate, openPanel, rebase, renderPanel, resolveConflict, saveRefused, specUnblock } from './app-panel.js';
 import { authClick, write } from './app-session.js';
 import { closeDrawer, load, refocus, render, setLang, toggleArchive } from './app-shell.js';
 import { D, S, appOf } from './app-state.js';
@@ -45,8 +45,11 @@ async function onClick(e) {
   } else if (a === 'spec-unblock') {
     if (await specUnblock(el)) await load();
   } else if (a === 'qv-full' || a === 'qv-back') {
-    // Leaving full mode redraws the panel: unsaved edits there are only dropped after the user says so.
-    if (a === 'qv-back' && [...$('#panel').querySelectorAll('form')].some(formDirty) && !window.confirm(t('confirm.discard'))) return;
+    // Back to the summary drops unsaved edits, only after the user says so; every other way out of the panel keeps them.
+    if (a === 'qv-back' && [...$('#panel').querySelectorAll('form')].some(formDirty)) {
+      if (!window.confirm(t('confirm.discard'))) return;
+      resetForms('form[data-form]', $('#panel'));
+    }
     S.panelMode = a === 'qv-full' ? 'full' : 'quick'; renderPanel();
     $(`#panel [data-action="${a === 'qv-full' ? 'qv-back' : 'qv-full'}"]`)?.focus({ preventScroll: true });
   } else if (a === 'goto') {
@@ -57,26 +60,32 @@ async function onClick(e) {
     S.selected = id; S.keepSelection = true; S.expanded.add(id); location.hash = '#/goals';
   } else if (a === 'close-panel') closePanel();
   else if (a === 'done') {
+    const x = D.shown(id); if (!x) return;
     el.disabled = true;
     // A green line says it went through (the reload drops the card from the list).
-    if (await writeTask(id, { status: 'done', if_status: 'review,blocked-on-user', note: t('note.fromToday') }, t('toast.done'))) { noteAnswered(id, 'need.answered.done'); render(); }
+    if (await writeTask(x, { status: 'done', if_status: 'review,blocked-on-user', note: t('note.fromToday') }, t('toast.done'))) { noteAnswered(id, 'need.answered.done'); render(); }
   } else if (a === 'approve') {
+    const x = D.shown(id); if (!x) return;
     el.disabled = true;
-    const x = D.task(id);
     // The approval names what was approved: the version and the PR the user saw (only while it is still in review).
-    const pr = x && safeUrl(x.pr);
-    if (await writeTask(id, { status: 'done', if_status: 'review', note: `${t('note.approved')}${x && x.approvals !== 'none' ? ` (${enumLabel('appr', x.approvals)})` : ''}${pr ? ` ${pr}` : ''} v${x ? x.version ?? 0 : 0}` }, t('toast.approved'))) { noteAnswered(id, 'need.answered.approve'); render(); }
+    const pr = safeUrl(x.pr);
+    if (await writeTask(x, { status: 'done', if_status: 'review', note: `${t('note.approved')}${x.approvals !== 'none' ? ` (${enumLabel('appr', x.approvals)})` : ''}${pr ? ` ${pr}` : ''} v${x.version ?? 0}` }, t('toast.approved'))) { noteAnswered(id, 'need.answered.approve'); render(); }
   } else if (a === 'reset') {
     // Retry cap reached: the user resets the attempt count with a one-line reason (the server requires one).
+    const x = D.shown(id); if (!x) return;
     const reason = window.prompt(t('prompt.reset'));
     if (!reason || !reason.trim()) return;
     el.disabled = true;
-    const x = D.task(id);
-    try { await write(`/api/tasks/${encodeURIComponent(id)}/reset-attempts`, { reason: reason.trim(), ...(x ? { expected_version: x.version ?? 0 } : {}) }, (r) => r.id === id); toast(t('toast.reset')); }
+    try { await write(`/api/tasks/${encodeURIComponent(id)}/reset-attempts`, { reason: reason.trim(), expected_version: x.version ?? 0 }, (r) => r.id === id); toast(t('toast.reset')); }
     catch (e) { toast(e.message, true); }
     await load();
-  } else if (a === 'comment') { S.commenting = id; render(); const ta = document.querySelector('form[data-form="comment"] textarea'); ta && ta.focus(); }
-  else if (a === 'cancel-comment') { S.commenting = null; render(); }
+  } else if (a === 'comment') { S.commenting = id; render(); document.querySelector(`form[data-form="comment"][data-id="${CSS.escape(id)}"] textarea`)?.focus(); }
+  else if (a === 'cancel-comment') {
+    const { id: card } = el.closest('form').dataset;
+    resetForms(`form[data-form="comment"][data-id="${CSS.escape(card)}"]`);
+    if (S.commenting === card) S.commenting = null;
+    render();
+  }
   else if (a === 'mode') { S.mode = el.dataset.mode; store('dasks.mode', S.mode); render(); }
   else if (a === 'archive') toggleArchive();
   else if (a === 'more') { const k = el.dataset.key; S.more.has(k) ? S.more.delete(k) : S.more.add(k); render(); }
@@ -154,7 +163,7 @@ function onCompositionEnd(e) {
 async function onChange(e) {
   const el = e.target;
   if (el.dataset.action === 'scope') { S.scope = el.value; store('dasks.scope', S.scope); render(); }
-  else if (el.dataset.action === 'set-status') await setStatus(el.dataset.id, el.value);
+  else if (el.dataset.action === 'set-status') { const x = D.shown(el.dataset.id); if (x) await setStatus(x, el.value); }
 }
 function onSubmit(e) {
   e.preventDefault();
@@ -179,7 +188,7 @@ async function sendForm(f, draft) {
       if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; }
       throw err;
     }
-    rebase(f, sent, saved.version);
+    rebase(f, sent, saved.version); draft.sending = false;
     toast(t('saved')); if (f.contains(document.activeElement)) document.activeElement.blur(); await load();
   } else if (f.dataset.form === 'node') {
     // Only what changed, with what it was: the server refuses (409) if an agent changed one of these fields meanwhile.
@@ -189,7 +198,7 @@ async function sendForm(f, draft) {
     for (const [k, v] of Object.entries(changed)) { body[k] = k === 'done_criteria' ? v.split('\n').map((x) => x.trim()).filter(Boolean) : v; body.expected[k] = base[k]; }
     try { await write(`/api/nodes/${encodeURIComponent(id)}`, body, (r) => r.ok === true); }
     catch (err) { if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; } throw err; }
-    rebase(f, changed);
+    rebase(f, changed); draft.sending = false;
     toast(t('saved')); if (f.contains(document.activeElement)) document.activeElement.blur(); await load();
   } else if (f.dataset.form === 'note' || f.dataset.form === 'comment') {
     const note = String(fd.get('note') || '').trim(); if (!note) return;
@@ -197,7 +206,7 @@ async function sendForm(f, draft) {
     await write(`/api/tasks/${encodeURIComponent(id)}`, { note }, (r) => showsNote(r, id, was, note));
     // Sent: the field is empty again, so the panel no longer counts as "being edited" and can refresh, and Today closes the
     // comment. A newer text stays open, with its focus.
-    if (settle(draft, fd)) { if (f.dataset.form === 'comment') S.commenting = null; document.activeElement?.blur(); }
+    if (settle(draft, fd)) { if (S.commenting === id && f.dataset.form === 'comment') S.commenting = null; document.activeElement?.blur(); }
     toast(t('toast.comment')); await load();
   } else if (f.dataset.form === 'team-propose') {
     const r = await sendTeamForm(f.dataset.form, draft, fd);
@@ -213,7 +222,8 @@ async function sendForm(f, draft) {
 }
 
 // drag & drop (desktop); touch uses the per-card status select
-function onDragStart(e) { const c = e.target.closest?.('[data-drag]'); if (!c) return; e.dataTransfer.setData('text/plain', c.dataset.drag); c.classList.add('dragging'); }
+let dragged = null; // the card as it was when the drag began
+function onDragStart(e) { const c = e.target.closest?.('[data-drag]'); if (!c) return; dragged = D.shown(c.dataset.drag); e.dataTransfer.setData('text/plain', c.dataset.drag); c.classList.add('dragging'); }
 function onDragEnd(e) { e.target.classList?.remove('dragging'); document.querySelectorAll('[data-drop].drop').forEach((c) => c.classList.remove('drop')); }
 function onDragOver(e) { const col = e.target.closest?.('[data-drop]'); if (!col) return; e.preventDefault(); col.classList.add('drop'); }
 function onDragLeave(e) { const col = e.target.closest?.('[data-drop]'); if (col && !col.contains(e.relatedTarget)) col.classList.remove('drop'); }
@@ -222,11 +232,12 @@ async function onDrop(e) {
   e.preventDefault(); col.classList.remove('drop');
   // A card dropped on the column it is already shown in does nothing: a review PR waiting for the user's OK sits under
   // your turn (isTurn) while its status stays review, so a drop there must not write blocked-on-user (a reject).
-  const id = e.dataTransfer.getData('text/plain'), x = D.task(id);
-  if (x && (isTurn(x) ? 'blocked-on-user' : x.status) === col.dataset.drop) return;
-  await setStatus(id, col.dataset.drop);
+  const x = dragged?.id === e.dataTransfer.getData('text/plain') ? dragged : null;
+  if (!x || (isTurn(x) ? 'blocked-on-user' : x.status) === col.dataset.drop) return;
+  await setStatus(x, col.dataset.drop);
 }
 function onKeydown(e) {
+  if (document.querySelector('dialog[open]')) return; // the login is modal: its Escape and Tab are not the page's
   const p = $('#panel'); const open = !p.hidden && p.classList.contains('open');
   if (e.key === 'Escape' && open) { closePanel(); return; }
   // Home: Esc closes the records drawer, then the open count list (the card panel above goes first).

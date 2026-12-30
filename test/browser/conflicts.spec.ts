@@ -19,7 +19,9 @@ async function logInFromMenu(page: Page) {
 const select = (page: Page, id: string) => cardOpener(page, id).dispatchEvent('click');
 async function openFull(page: Page, id: string) {
   await select(page, id);
-  await panel(page).locator(`[data-action="qv-full"][data-id="${id}"]`).click();
+  // a card whose edits wait opens in full at once
+  await panel(page).locator(`[data-action="qv-full"][data-id="${id}"], form[data-form="task"][data-id="${id}"]`).waitFor();
+  if (!(await form(page, 'task').count())) await panel(page).locator('[data-action="qv-full"]').click();
   await expect(form(page, 'task')).toHaveAttribute('data-id', id);
 }
 /** Hold every POST to `url` until the returned function is called. */

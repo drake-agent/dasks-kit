@@ -53,8 +53,6 @@ export function onAuthChange(fn) { authListeners.push(fn); }
  *  it, so the same person logs in again and goes on; logging out, here or in another tab, or another person ends it. */
 export let USER = '';
 const LEFT_KEY = 'dasks.loggedOut'; // written at each logout: the other tabs of this browser hear of it
-/** The session lapsed under the person who used this page: they may log in again and go on. */
-export const lapsed = () => !AUTH.in && USER !== '';
 const accessListeners = [];
 /** Run `fn(left)` when what may be seen or done here changed: a login, a lapse, another role or person. `left`: the person
  *  who used the page is gone, and nothing of theirs may stay on it. */

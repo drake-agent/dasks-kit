@@ -1,5 +1,6 @@
 // The Today, Board and Connections screens.
 import { STUCK_MS, byPrio, ctxOf, isArchived, isTurn, needsYou, runningOf, runningOrder, turnAsk, turnKind, visibleTasks } from './app-cards.js';
+import { draftIds } from './app-drafts.js';
 import { ago, esc, prioIcon, safeUrl, stamp } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { closePanel, showPanel } from './app-panel.js';
@@ -10,6 +11,8 @@ import { cardLead, plainResult, resultLine } from './app-text.js';
 
 export function viewToday() {
   const needs = needsYou();
+  // A card that is not your turn any more (someone closed it) stays while a comment on it is unsent.
+  const unsent = draftIds('comment').filter((id) => !needs.some((x) => x.id === id)).map(D.task).filter(Boolean);
   const running = runningOf(S.data.tasks);
   const dayAgo = Date.now() - 24 * 3600_000;
   const finished = S.data.tasks.filter((x) => x.status === 'done' && Date.parse(x.updated) >= dayAgo).sort((a, b) => b.updated.localeCompare(a.updated));
@@ -22,7 +25,7 @@ export function viewToday() {
   return `<div class="view-head"><h1>${esc(t('today'))}</h1></div>${teamBannersHtml()}<div class="today">
   <section><h2><span class="dot st-blocked-on-user"></span>${esc(t('today.needs'))} <span class="n">${needs.length}</span></h2>
     ${needs.length ? `<p class="turn-split">${turnSplitHtml(needs)}</p>` : ''}
-    ${answeredLines()}<div class="items">${needs.length ? needs.map(needItem).join('') : `<p class="empty">${esc(t('today.noneeds'))}</p>`}</div>
+    ${answeredLines()}<div class="items">${unsent.map((x) => needItem(x, true)).join('')}${needs.length ? needs.map((x) => needItem(x)).join('') : `<p class="empty">${esc(t('today.noneeds'))}</p>`}</div>
     ${noDate.length ? `<details class="needs-date"><summary class="more-link">${esc(t('today.nodate', { n: noDate.length }))}</summary><ul>${noDate.map((id) => { const m = D.milestone(id); return `<li data-action="select" data-id="${esc(id)}"><span class="chip app">${esc(appName(appOf(id)))}</span>${esc(tt(m))}</li>`; }).join('')}</ul></details>` : ''}
   </section>
   <section class="compact"><h2><span class="dot st-doing"></span>${esc(t('today.running'))} <span class="n">${running.length}</span></h2>
@@ -46,19 +49,20 @@ function needParts(x) {
   const ask = turnAsk(x) || (x.status === 'review' ? t('review.ready') : '');
   return { ask, rec: same ? '' : row('Recommend'), same, more: rows.length > 0 && !same };
 }
-/** A card with an open user ask (A/B choice) is answered on /asks, not marked done here. */
-function needItem(x) {
+/** A card with an open user ask (A/B choice) is answered on /asks, not marked done here. `left`: no longer your turn, here
+ *  for its unsent comment. */
+function needItem(x, left = false) {
   const pr = safeUrl(x.pr);
   const p = needParts(x);
-  const commenting = S.commenting === x.id;
+  const commenting = left || S.commenting === x.id;
   const btn = (action, key, primary) => `<button type="button" class="ds-button" data-variant="${primary ? 'primary' : 'secondary'}" data-action="${action}" data-id="${esc(x.id)}">${esc(t(key))}</button>`;
   const prsum = x.pr_summary && x.status === 'review' && ctxOf(x);
   const more = p.more || prsum ? `<details class="need-more" data-need="${esc(x.id)}"${S.needOpen.has(x.id) ? ' open' : ''}><summary class="more-link">${esc(t('need.more'))}</summary>
       ${p.more ? ctxHtml(x) : ''}${prsum ? `<p class="need-prsum"><b>${esc(t('kv.prsum'))}</b> ${esc(x.pr_summary)}</p>` : ''}</details>` : '';
   return `<div class="item card need" data-id="${esc(x.id)}">
-    <div class="top"><span class="chip app">${esc(appName(x.goal))}</span><span class="turn-tag">${esc(t(`turn.${turnKind(x)}`))}</span>${x.priority === 'p0' ? prioIcon(x.priority) : ''}<span class="need-age">${esc(ago(x.updated))}</span></div>
+    <div class="top"><span class="chip app">${esc(appName(x.goal))}</span>${left ? `<span class="status st-${esc(x.status)}">${esc(stLabel(x.status))}</span>` : `<span class="turn-tag">${esc(t(`turn.${turnKind(x)}`))}</span>`}${x.priority === 'p0' ? prioIcon(x.priority) : ''}<span class="need-age">${esc(ago(x.updated))}</span></div>
     <div class="t" data-action="select" data-id="${esc(x.id)}" tabindex="0" role="button">${esc(tt(x))}</div>
-    ${p.ask ? `<p class="need-q">${esc(p.ask)}</p>` : ''}
+    ${p.ask && !left ? `<p class="need-q">${esc(p.ask)}</p>` : ''}
     ${p.same ? `<p class="need-dup"><span class="ds-badge" data-tone="warning">${esc(t('need.same'))}</span></p>` : ''}
     ${p.rec ? `<p class="need-rec"><span class="ds-badge" data-tone="accent">${esc(t('ctx.Recommend'))}</span><span>${esc(p.rec)}</span></p>` : ''}
     ${pr ? `<a class="sub" href="${esc(pr)}" target="_blank" rel="noopener noreferrer">${esc(pr.replace(/^https?:\/\//, ''))}</a>` : ''}
