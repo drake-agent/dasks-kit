@@ -771,9 +771,8 @@ test('clearWorktree: a submodule commit that only a commit of the project names 
       if (!reflog) fs.rmSync(path.join(w.g(sub, 'rev-parse', '--absolute-git-dir'), 'logs'), { recursive: true });
       assert.match(await clearWorktree(clear(w)), /local submodule commits in modules\/sub/);
       const at = path.join(w.tmp, asides(w)[0]);
-      w.g(at, 'checkout', '-q', '--detach', BRANCH);
-      w.g(at, 'submodule', '--quiet', 'update');
-      assert.equal(w.g(path.join(at, 'sub'), 'rev-parse', 'HEAD'), local);
+      assert.equal(w.g(w.repo, 'rev-parse', `${BRANCH}:sub`), local);
+      w.g(path.join(at, 'sub'), 'checkout', '-q', '--detach', local); // `submodule update` would ask the remote for it
       assert.equal(fs.readFileSync(path.join(at, 'sub/n.txt'), 'utf8'), 'only here');
     } finally { w.done(); }
   }

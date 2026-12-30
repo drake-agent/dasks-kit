@@ -96,11 +96,14 @@ async function unsavedIn(dir: string, card: string): Promise<string> {
   if (fs.realpathSync((await ask(['rev-parse', '--show-toplevel'])).trim()) !== fs.realpathSync(dir)) return 'it is no git worktree';
   const head = (await ask(['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
   if (!(await ask(['for-each-ref', '--count=1', '--contains', head])).trim()) return 'no branch holds its last commit';
-  // A deinitialized or removed submodule can still have local branches under the worktree's Git directory.
+  /** Has the repo a commit that none of its remotes has? One no ref holds counts too: a commit of the project may name it. */
+  const localCommits = async (cwd: string, at: string[] = []) =>
+    !!(await ask([...at, 'rev-list', '--max-count=1', 'HEAD', '--all', '--not', '--remotes'], cwd)).trim()
+    || /^unreachable commit /m.test(await ask([...at, 'fsck', '--connectivity-only', '--unreachable', '--no-reflogs', '--no-progress'], cwd, { ...process.env, LC_ALL: 'C' }));
+  // A deinitialized or removed submodule can still have local commits under the worktree's Git directory.
   const side = gitSide(dir);
   if (side) for (const repo of moduleRepos(side)) {
-    if ((await ask(['--git-dir', repo, '--work-tree', dir, 'rev-list', '--max-count=1', 'HEAD', '--all', '--not', '--remotes'])).trim())
-      return `local submodule commits in ${path.relative(side, repo)}`;
+    if (await localCommits(dir, ['--git-dir', repo, '--work-tree', dir])) return `local submodule commits in ${path.relative(side, repo)}`;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-clean-'));
   try {
@@ -121,7 +124,7 @@ async function unsavedIn(dir: string, card: string): Promise<string> {
       if (staged.length) return `a staged version of ${staged[0]}`;
       // A repo inside (a submodule, a clone) is only a pointer in the commit: its own commits must be on a remote of it.
       for (const p of names(await ask(['ls-files', '-s', '-z'], dir, own)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)))
-        if (fs.existsSync(path.join(dir, p, '.git')) && (await ask(['rev-list', '--max-count=1', 'HEAD', '--all', '--not', '--remotes'], path.join(dir, p))).trim()) return p;
+        if (fs.existsSync(path.join(dir, p, '.git')) && await localCommits(path.join(dir, p))) return p;
       return '';
     };
     const first = await missingFrom(head);
@@ -139,7 +142,8 @@ export async function clearWorktree(o: { repo: string; dir: string; card: string
   try {
     const { note: earlier, stuck } = await finishMove(repo, dir, machine);
     if (stuck) return earlier;
-    if (fs.existsSync(dir)) {
+    if (!fs.existsSync(dir)) await forget(repo, dir);
+    else {
       const unsaved = await unsavedIn(dir, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
       if (unsaved) {
         const kept = await setAside(repo, dir, machine);
@@ -151,10 +155,14 @@ export async function clearWorktree(o: { repo: string; dir: string; card: string
       const removed = await git(repo, ['worktree', 'remove', '--force', dir], undefined, PUSH_MS);
       if (removed.code !== 0) return `The worktree at ${dir} could not be removed: ${said(why(removed))}.`;
     }
-    await git(repo, ['worktree', 'prune']);
     return earlier;
   } catch (e) { return `The worktree at ${dir} could not be removed: ${said(messageOf(e))}.`; }
 }
+
+/** Free the branch of a worktree whose folder is gone; git says no when it knows none there, or when it is locked. Never
+ *  `git worktree prune`: that judges every card's worktree, and reads the lock before it looks for the folder, so one that
+ *  began just before another card's move would still delete that card's git side. */
+const forget = (repo: string, dir: string) => git(repo, ['worktree', 'remove', '--force', dir]);
 
 /** The git side of the worktree at `dir` (its index and HEAD), which lives in the repo and not in the folder; '' = gone. */
 function gitSide(dir: string): string {
@@ -210,9 +218,9 @@ async function pointSubmodules(side: string, from: string, to: string): Promise<
 async function setAside(repo: string, dir: string, machine: string): Promise<string> {
   const aside = `${dir}.kept-${Date.now()}`, side = gitSide(dir);
   const not = (e: string) => `The uncommitted files could not be set aside (${said(e, 240)}).`;
-  if (!side) { // nothing of it is in the repo any more: only the folder is left, and a prune frees its branch
+  if (!side) { // nothing of it is in the repo any more: only the folder is left
     try { fs.renameSync(dir, aside); } catch (e) { return not(messageOf(e)); }
-    await git(repo, ['worktree', 'prune']);
+    await forget(repo, dir);
     return `The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`;
   }
   const locked = await git(repo, ['worktree', 'lock', '--reason', MOVE_LOCK, dir]), lock = lockOf(side);
