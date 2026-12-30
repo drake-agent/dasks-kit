@@ -286,11 +286,36 @@ async function mustStay(dir: string, side = gitSide(dir), searched?: ProcResult)
   const tied = await tiedBy(dir, side, searched);
   return tied && `The worktree was not moved or removed: ${tied}. It stays at ${dir}.`;
 }
-/** Why a spec view must stay, '' = it need not: another checkout or repo is tied to it, or its git side has what no commit has. Its
- *  own files are a read-only copy, and say nothing. `side`: its git folder ('' = none). */
+/** The first file in the checkout `top` that somebody only announced to the index of its git folder `at` (`git add -N`, also of an
+ *  ignored one), '' = none: its text is on disk and nowhere else. Both are given: what either says of the other can be lost. */
+const announcedIn = async (ask: Ask, at: string, top: string) =>
+  names(await ask(['--git-dir', at, '--work-tree', top, 'diff-files', '--name-only', '--ita-invisible-in-index', '--ignore-submodules=all', '--diff-filter=A', '-z'], top))[0] ?? '';
+/** The same for a spec view and each submodule checkout in it, down to the last one: found by its `.git` file (`ties`: what
+ *  `search` found), or by the folder its repo names when that file is gone. */
+async function announcedInView(ask: Ask, dir: string, side: string, ties: string): Promise<string> {
+  const checkouts: [string, string][] = side ? [[side, dir]] : [];
+  for (const file of names(ties)) if (path.basename(file) === '.git' && isFile(file)) checkouts.push([repoNamedIn(file), path.dirname(file)]);
+  for (const at of side ? moduleRepos(side) : []) {
+    const tree = await git(side, ['config', '--file', path.join(at, 'config'), 'core.worktree']);
+    if (tree.code !== 0 && tree.code !== 1) throw new Error(why(tree, 120)); // 1: not set
+    if (tree.out.trim()) checkouts.push([at, path.resolve(at, tree.out.trim())]);
+  }
+  for (const [at, top] of checkouts) {
+    if (!at || !isThere(at) || !isThere(top)) continue;
+    const file = await announcedIn(ask, at, top);
+    if (file) return `${path.relative(dir, path.join(top, file))} was added with git add -N, and its text is in no commit`;
+  }
+  return '';
+}
+/** Why a spec view must stay, '' = it need not: another checkout or repo is tied to it, somebody announced a file in it to git, or
+ *  its git side has what no commit has. The other files in it are a read-only copy or output, and say nothing. `side`: its git
+ *  folder ('' = none). */
 export async function viewHolds(dir: string, side: string): Promise<string> {
-  const tied = isThere(dir) ? await tiedBy(dir, side) : '';
-  if (tied || !side) return tied;
+  if (isThere(dir)) {
+    const searched = await search(dir), holds = await tiedBy(dir, side, searched) || await announcedInView(asker(dir, side), dir, side, searched.out);
+    if (holds) return holds;
+  }
+  if (!side) return '';
   const from = checkoutFrom(side);
   return from ? madeFromIt(from) : unsavedInSide(side, '', dir);
 }

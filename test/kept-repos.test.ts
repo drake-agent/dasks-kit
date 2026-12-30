@@ -133,6 +133,35 @@ for (const kind of KINDS) {
     }
   });
 
+  // Real case: a post-checkout hook sets up the submodules and announces a file the project ignores (`git add -f -N`), in the project
+  // or in a submodule whose commits its remote on this disk has. The text is on disk only, also when a tool then took a `.git` file.
+  test(`${kind}: an ignored file only announced to git stays, in the checkout or in a submodule of any depth`, async () => {
+    for (const [where, lost] of [['.', ''], ['sub', ''], ['sub/deep', ''], ['sub', 'pointer'], ['sub/deep', 'pointer'], ['sub', 'index entry'], ['sub', 'setting']]) {
+      const w = world(kind), told = `${kind}, in ${where}${lost && `, without its ${lost}`}`, at = path.join(w.dir, where), file = path.join(at, 'out/work.ts');
+      try {
+        const middle = w.at('middle.git'), made = w.at('middle');
+        git(w.tmp, 'clone', '-q', '--bare', w.bare, middle); git(w.tmp, 'clone', '-q', middle, made);
+        git(made, 'submodule', '--quiet', 'add', w.bare, 'deep'); git(made, 'commit', '-qm', 'deep'); git(made, 'push', '-q', 'origin', 'main');
+        git(w.repo, 'submodule', '--quiet', 'add', middle, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+        w.add(); git(w.dir, 'submodule', '--quiet', 'update', '--init', '--recursive');
+        fs.mkdirSync(path.dirname(file)); fs.writeFileSync(file, 'the only copy'); git(at, 'add', '-f', '-N', 'out/work.ts');
+        const index = path.join(git(at, 'rev-parse', '--absolute-git-dir'), 'index'), before = fs.readFileSync(index);
+        if (lost === 'pointer') fs.rmSync(path.join(at, '.git'));
+        if (lost === 'index entry') git(w.dir, 'update-index', '--force-remove', where);
+        if (lost === 'setting') git(w.tmp, 'config', '--file', path.join(path.dirname(index), 'config'), '--unset', 'core.worktree');
+        const note = await w.clean();
+        const kept = fs.readdirSync(path.dirname(w.dir)).map((n) => path.join(path.dirname(w.dir), n, where));
+        assert.deepEqual(kept.map((k) => read(path.join(k, 'out/work.ts'))), ['the only copy'], `${told}: ${note}`);
+        if (kind === 'spec') assert.ok(before.equals(fs.readFileSync(index)), told); // before git status writes it anew
+        if (!lost) assert.match(git(kept[0], 'status', '--porcelain'), /^ ?A out\/work\.ts$/m, told);
+        if (kind === 'card') continue; // set aside, or left there: the other tests say which
+        assert.ok(note.includes(path.join(where, 'out/work.ts')) && note.includes(w.dir) && /Git keeps its part of it, locked, at /.test(note), `${told}: ${note}`);
+        fs.rmSync(file);
+        await goes(w, told);
+      } finally { w.done(); }
+    }
+  });
+
   // Real case: the project's .git folder is on a disk that became read-only, or belongs to another user: git can lock nothing.
   test(`${kind}: a lock that fails is told, with the place that is at risk, and the next cleanup tries again`, async () => {
     const w = world(kind);
