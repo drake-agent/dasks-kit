@@ -6,7 +6,7 @@ import { draftOf, settle, whileSending } from './app-drafts.js';
 import { $, safeUrl, toast } from './app-html.js';
 import { enumLabel, t } from './app-lang.js';
 import { dismissSummary, tickSeen, toggleDoneTicker, toggleSummary } from './app-notices.js';
-import { SHEET_MQ, closePanel, fillDelegate, formChanges, formDirty, openPanel, rebase, renderPanel, specUnblock } from './app-panel.js';
+import { SHEET_MQ, closePanel, fillDelegate, formChanges, formDirty, openPanel, rebase, renderPanel, resolveConflict, saveRefused, specUnblock } from './app-panel.js';
 import { authClick, write } from './app-session.js';
 import { closeDrawer, load, refocus, render, setLang, toggleArchive } from './app-shell.js';
 import { D, S, appOf } from './app-state.js';
@@ -40,6 +40,8 @@ async function onClick(e) {
     // Focus goes back here on close; a card picked inside the panel (a blocker, a milestone's task) keeps the first one.
     if (!el.closest('#panel')) S.opener = { id };
     openPanel(id); if (S.view === 'goals' || S.view === 'home') render();
+  } else if (a === 'conflict-mine' || a === 'conflict-theirs') {
+    resolveConflict(el.closest('form'), a === 'conflict-mine');
   } else if (a === 'spec-unblock') {
     if (await specUnblock(el)) await load();
   } else if (a === 'qv-full' || a === 'qv-back') {
@@ -174,11 +176,11 @@ async function sendForm(f, draft) {
     catch (err) {
       if (err.status === 409 && err.rule === 'transition') { toast(err.message, true); return; } // refused move: keep the form, say why
       if (err.status === 409 && err.data?.decision_request) { toast(err.message, true); return; } // a decision this form must not sign: keep the form, say why
-      if (err.status === 409) { toast(t('toast.changed'), true); $('#panel').innerHTML = ''; await load(); return; }
+      if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; }
       throw err;
     }
     rebase(f, sent, saved.version);
-    toast(t('saved')); document.activeElement?.blur(); await load();
+    toast(t('saved')); if (f.contains(document.activeElement)) document.activeElement.blur(); await load();
   } else if (f.dataset.form === 'node') {
     // Only what changed, with what it was: the server refuses (409) if an agent changed one of these fields meanwhile.
     const { base, changed } = formChanges(f);
@@ -186,9 +188,9 @@ async function sendForm(f, draft) {
     const body = { expected: {} };
     for (const [k, v] of Object.entries(changed)) { body[k] = k === 'done_criteria' ? v.split('\n').map((x) => x.trim()).filter(Boolean) : v; body.expected[k] = base[k]; }
     try { await write(`/api/nodes/${encodeURIComponent(id)}`, body, (r) => r.ok === true); }
-    catch (err) { if (err.status === 409) { toast(t('toast.changed'), true); $('#panel').innerHTML = ''; await load(); return; } throw err; }
+    catch (err) { if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; } throw err; }
     rebase(f, changed);
-    toast(t('saved')); document.activeElement?.blur(); await load();
+    toast(t('saved')); if (f.contains(document.activeElement)) document.activeElement.blur(); await load();
   } else if (f.dataset.form === 'note' || f.dataset.form === 'comment') {
     const note = String(fd.get('note') || '').trim(); if (!note) return;
     const was = D.task(id)?.version;

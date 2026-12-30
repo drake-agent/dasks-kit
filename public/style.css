@@ -1021,6 +1021,9 @@ button.fold-btn[aria-expanded="true"] { background: var(--ds-color-bg-surface-su
 .ms-crit { color: var(--ds-color-text-secondary); }
 .ms-warn { background: var(--ds-color-status-danger-bg); color: var(--ds-color-status-danger-text); margin-bottom: var(--ds-space-3); }
 .ms-warn ul { margin: 4px 0; padding-left: 1.2em; }
+.form-conflict dl { margin: 4px 0; }
+.form-conflict dt { font-weight: var(--ds-weight-semibold); }
+.form-conflict dd { margin: 0 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 640px) { .ms-line { grid-template-columns: minmax(0, 1fr); padding: var(--ds-space-2) var(--ds-space-3); } .ms-meta { justify-content: flex-start; } }
 /* Card stage held too long (stage_stall_min): amber, as a needs-a-look sign. The alarm row stays on one line. */
 .panel .kv .stage-stall { color: var(--ds-color-status-warning-text); font-weight: var(--ds-weight-semibold); }

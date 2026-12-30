@@ -1,0 +1,216 @@
+// Real case: a save refused with 409 cleared the whole panel: the edits, a half-written note, a prompt, even another card's.
+import type { Page } from '@playwright/test';
+import { cardOpener, expect, logIn, moreButton, panel, test } from './fixture.ts';
+
+test.use({ expectedFailures: [/^409 \S+\/api\/(tasks|nodes)\/[\w.-]+$/] });
+const form = (page: Page, name: string) => panel(page).locator(`form[data-form="${name}"]`);
+const field = (page: Page, name: string, key: string) => form(page, name).locator(`[name="${key}"]`);
+const save = (page: Page, name: string) => form(page, name).locator('[type="submit"]');
+const conflict = (page: Page) => panel(page).locator('.form-conflict');
+const toast = (page: Page) => page.locator('#toast');
+async function logInFromMenu(page: Page) {
+  await moreButton(page).click();
+  await page.locator('#auth-btn').click();
+  await logIn(page);
+  await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'in');
+  await page.keyboard.press('Escape');
+}
+/** Select on the page behind the panel (on a phone the sheet covers it). */
+const select = (page: Page, id: string) => cardOpener(page, id).dispatchEvent('click');
+async function openFull(page: Page, id: string) {
+  await select(page, id);
+  await panel(page).locator(`[data-action="qv-full"][data-id="${id}"]`).click();
+  await expect(form(page, 'task')).toHaveAttribute('data-id', id);
+}
+/** Hold every POST to `url` until the returned function is called. */
+async function holdPosts(page: Page, url: string) {
+  let release = () => {};
+  const held = new Promise<void>((done) => { release = done; });
+  await page.route(url, async (route) => { if (route.request().method() === 'POST') await held; await route.fallback(); });
+  return release;
+}
+
+test('a card that changed meanwhile: every edit stays, the board\'s values show, and only a choice lets a save through', async ({ page, board }) => {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-login');
+  await field(page, 'note', 'note').fill('Half a note');
+  await field(page, 'task', 'title').fill('My title');
+  await board.agentEdits('beta.t-login', { title: 'Their title', owner: 'mina', lane: 'codex' });
+  const release = await holdPosts(page, '**/api/tasks/beta.t-login');
+  await save(page, 'task').click();
+  await field(page, 'task', 'title').fill('My later title'); // while the save is on its way
+  release();
+  await expect(conflict(page)).toContainText('Their title');
+  await expect(conflict(page)).toContainText('mina');
+  await expect(field(page, 'task', 'title')).toHaveValue('My later title');
+  await expect(field(page, 'note', 'note')).toHaveValue('Half a note');
+  await expect(panel(page).locator('[data-action="conflict-theirs"]')).toBeInViewport();
+  await expect(toast(page)).toBeHidden(); // it would cover the choice on a phone
+  const again = page.waitForResponse((r) => r.status() === 409);
+  await save(page, 'task').click(); // no choice made: refused again
+  await again;
+  await expect(save(page, 'task')).toBeEnabled();
+  expect((await board.card('beta.t-login')).title).toBe('Their title');
+
+  await panel(page).locator('[data-action="conflict-mine"]').click();
+  await expect(conflict(page)).toHaveCount(0);
+  await expect(field(page, 'task', 'owner')).toHaveValue('mina');
+  await expect(field(page, 'task', 'lane')).toHaveValue('codex');
+  await board.agentEdits('beta.t-login', { priority: 'p0' }); // changed once more after the choice: guarded as before
+  await save(page, 'task').click();
+  await expect(conflict(page)).toContainText('p0');
+  await panel(page).locator('[data-action="conflict-mine"]').click();
+  await save(page, 'task').click();
+  await expect(toast(page)).toHaveText('Saved');
+  const now = await board.card('beta.t-login');
+  expect([now.title, now.owner, now.lane, now.priority]).toEqual(['My later title', 'mina', 'codex', 'p0']);
+  await expect(field(page, 'note', 'note')).toHaveValue('Half a note');
+});
+
+test('taking the board\'s values drops the edits; a change outside the form is said as such', async ({ page, board }) => {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-login');
+  await field(page, 'task', 'title').fill('My title');
+  await board.agentEdits('beta.t-login', { note: 'a note only' });
+  await save(page, 'task').click();
+  await expect(conflict(page)).toContainText('something else about this changed');
+  await panel(page).locator('[data-action="conflict-theirs"]').click();
+  await expect(field(page, 'task', 'title')).toHaveValue('Build the login page');
+  await expect(conflict(page)).toHaveCount(0);
+});
+
+test('a refusal that comes late leaves another card alone; the refused edits are there when the card opens again', async ({ page, board }) => {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-login');
+  await field(page, 'task', 'title').fill('My title');
+  await board.agentEdits('beta.t-login', { title: 'Their title' });
+  const release = await holdPosts(page, '**/api/tasks/beta.t-login');
+  await save(page, 'task').click();
+  await field(page, 'task', 'title').fill('My later title');
+  await openFull(page, 'beta.t-search');
+  await field(page, 'note', 'note').fill('For the search card');
+  release();
+  await expect(toast(page)).toHaveText(/^Their title: not saved/);
+  await expect(field(page, 'note', 'note')).toHaveValue('For the search card');
+  await expect(field(page, 'note', 'note')).toBeFocused();
+  await expect(conflict(page)).toHaveCount(0);
+  await field(page, 'note', 'note').fill('');
+  await openFull(page, 'beta.t-login');
+  await expect(field(page, 'task', 'title')).toHaveValue('My later title');
+  await expect(conflict(page)).toContainText('Their title');
+  await panel(page).locator('[data-action="conflict-mine"]').click();
+  await save(page, 'task').click();
+  await expect(toast(page)).toHaveText('Saved');
+  expect((await board.card('beta.t-login')).title).toBe('My later title');
+});
+
+for (const [kind, id, key, mine, theirs] of [['goal', 'beta', 'why', 'My reason', 'Their reason'], ['milestone', 'beta.m1', 'done_criteria', 'My check', 'Their check']]) test(`a ${kind} that changed meanwhile keeps the edits, on screen and after another panel`, async ({ page, server }) => {
+  const theirsNow = async (value: string) => { const r = await server.post(`/api/nodes/${id}`, { [key]: key === 'done_criteria' ? [value] : value }, 'codex@desktop'); expect(r.status, await r.text()).toBe(200); };
+  await page.goto('/#/goals');
+  await logInFromMenu(page);
+  await page.locator('[data-action="toggle"][data-id="beta"]').click();
+  await select(page, id);
+  await field(page, 'node', key).fill(mine);
+  await theirsNow(theirs);
+  await save(page, 'node').click();
+  await expect(conflict(page)).toContainText(theirs);
+  await expect(field(page, 'node', key)).toHaveValue(mine);
+  await panel(page).locator('[data-action="conflict-mine"]').click();
+
+  await theirsNow(`${theirs} 2`);
+  const release = await holdPosts(page, `**/api/nodes/${id}`);
+  await save(page, 'node').click();
+  await field(page, 'node', key).fill(`${mine} 2`);
+  await select(page, 'alpha');
+  await field(page, 'node', 'why').fill('For alpha');
+  release();
+  await expect(toast(page)).toHaveText(/not saved, it changed meanwhile/);
+  await expect(field(page, 'node', 'why')).toHaveValue('For alpha');
+  await select(page, id);
+  await expect(field(page, 'node', key)).toHaveValue(`${mine} 2`);
+  await expect(conflict(page)).toContainText(`${theirs} 2`);
+  await panel(page).locator('[data-action="conflict-mine"]').click();
+  await save(page, 'node').click();
+  await expect(toast(page)).toHaveText('Saved');
+  await page.reload();
+  await select(page, id);
+  await expect(field(page, 'node', key)).toHaveValue(`${mine} 2`);
+});
+
+test('a refusal after the logout brings nothing back for the next login', async ({ page, board }) => {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-login');
+  await field(page, 'task', 'title').fill('Private title');
+  await board.agentEdits('beta.t-login', { title: 'Their title' });
+  let release = () => {}, refused = false;
+  const held = new Promise<void>((done) => { release = done; });
+  await page.route('**/api/tasks/beta.t-login', async (route) => { // refused before the logout, heard of after it
+    if (route.request().method() !== 'POST') return route.fallback();
+    const response = await route.fetch(); refused = response.status() === 409;
+    await held; await route.fulfill({ response });
+  });
+  const answered = page.waitForResponse((r) => r.status() === 409);
+  await save(page, 'task').click();
+  await expect.poll(() => refused).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(panel(page)).toBeHidden();
+  await moreButton(page).click();
+  await page.locator('#auth-btn').click();
+  await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'out');
+  await page.keyboard.press('Escape');
+  release();
+  await answered;
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-login');
+  await expect(field(page, 'task', 'title')).toHaveValue('Their title');
+  await expect(conflict(page)).toHaveCount(0);
+});
+
+test.describe('team board', () => {
+  test.use({ teamBoard: true });
+  test('a refused save leaves the instructions for a runner in the same panel', async ({ page, board }) => {
+    await page.route('**/api/delegates?*', (r) => r.fulfill({ json: { enabled: true, runs: [], providers: [{ id: 'first', label: 'First' }] } })); // made up
+    await page.goto('/#/board');
+    await logInFromMenu(page);
+    await openFull(page, 'beta.t-login');
+    await field(page, 'team-delegate', 'prompt').fill('Keep it small');
+    await field(page, 'task', 'title').fill('My title');
+    await board.agentEdits('beta.t-login', { title: 'Their title' });
+    await save(page, 'task').click();
+    await expect(conflict(page)).toContainText('Their title');
+    await expect(field(page, 'team-delegate', 'prompt')).toHaveValue('Keep it small');
+  });
+
+  for (const [how, kept] of [['the same person logs in again', 'laptop'], ['another tab logs out first', '']]) test(`a token form off the screen in a lapse is not lost to a redraw of the panel: ${how}`, async ({ page, context, board }) => {
+    let runs = 0;
+    await page.route('**/api/delegates?*', (r) => { runs++; return r.fulfill({ json: { enabled: true, runs: [], providers: [{ id: 'first', label: 'First' }] } }); });
+    await page.goto('/#/today');
+    await logInFromMenu(page);
+    await page.locator('.team-toolbar [data-key="tokens"]').click();
+    const note = page.locator('form[data-form="team-token"] [name="note"]');
+    await note.fill('laptop');
+    await page.locator('#main [data-action="select"][data-id="beta.t-search"], #main [data-action="select"][data-id="alpha.t-docs"]').first().dispatchEvent('click');
+    await expect(form(page, 'team-delegate')).toBeVisible();
+    await context.clearCookies();
+    const before = runs;
+    await board.agentEdits('beta.t-search', { title: 'Add fuzzy search' });
+    await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'out');
+    await expect(note).toHaveCount(0);
+    await expect.poll(() => runs).toBeGreaterThan(before);
+    await expect(form(page, 'team-delegate')).toBeVisible();
+    if (!kept) {
+      const other = await context.newPage();
+      await other.goto('/');
+      await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+      await other.close();
+    }
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    await logInFromMenu(page);
+    await expect(note).toHaveValue(kept);
+  });
+});

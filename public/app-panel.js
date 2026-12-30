@@ -1,6 +1,6 @@
 // The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
 import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
-import { redraw } from './app-drafts.js';
+import { giveBack, holdForm, isOver, redraw } from './app-drafts.js';
 import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
@@ -61,6 +61,7 @@ export function showPanel(inner, key, mode = 'node') {
   const keepScroll = same && body ? body.scrollTop : 0;
   const had = p.contains(document.activeElement) ? focusKey(document.activeElement) : null;
   p.innerHTML = `<div class="qv-grab" aria-hidden="true"></div><button type="button" class="ds-button close" data-variant="ghost" data-size="icon" data-action="close-panel" aria-label="${esc(t('close'))}">✕</button>${mode === 'node' ? `<div class="qv-bar"></div><div class="qv-body">${inner}</div>` : inner}`;
+  giveBack(p);
   p.dataset.id = key; p.dataset.mode = mode;
   if ($('#panel-title', p)) p.setAttribute('aria-labelledby', 'panel-title'); else p.removeAttribute('aria-labelledby');
   sheetMode();
@@ -415,22 +416,69 @@ function fullPanel(x) {
 const field = (label, html) => `<label>${esc(label)}${html}</label>`;
 /** A form remembers what it showed (data-base) and the version it was rendered from (data-version): a save sends only the
  *  fields the user changed, measured against that, never against data a live reload brought in meanwhile. */
-const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? '')]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
+const valueOf = (o, k) => (k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? ''));
+const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, valueOf(o, k)]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
+const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
 export function formChanges(f) {
   let base = {}; try { base = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
   const changed = {};
-  const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
   for (const [k, v] of new FormData(f)) if (Object.hasOwn(base, k) && norm(k, v) !== norm(k, base[k])) changed[k] = String(v);
   return { base, changed };
 }
 /** After a successful save the baseline becomes what was sent (normalized like the server stores it): anything typed
  *  while the request was on its way still differs from it, so it stays an unsaved edit. */
 export function rebase(f, sent, version) {
-  let old = {}; try { old = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
-  const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
-  for (const [k, v] of Object.entries(sent)) if (Object.hasOwn(old, k)) old[k] = norm(k, v);
-  f.dataset.base = JSON.stringify(old);
+  const { base } = formChanges(f);
+  for (const [k, v] of Object.entries(sent)) if (Object.hasOwn(base, k)) base[k] = norm(k, v);
+  setBase(f, base, version);
+}
+/** Measure the form against `base` from now on; the values in it stay. */
+function setBase(f, base, version) {
+  f.dataset.base = JSON.stringify(base);
   if (version !== undefined) f.dataset.version = String(version);
+  for (const el of f.elements) if (Object.hasOwn(base, el.name)) { // what a reset goes back to, too
+    const v = el.value;
+    if (el.matches('select')) for (const o of el.options) o.defaultSelected = o.value === base[el.name]; else el.defaultValue = base[el.name];
+    el.value = v;
+  }
+}
+
+// ---------- a save refused because the board had moved on ----------
+/** The card, goal or milestone as the board has it now. */
+async function currentOf(form, id) {
+  if (form === 'task') return api(`/api/tasks/${encodeURIComponent(id)}`);
+  const b = await api('/api/board');
+  return id === 'north' ? b.northstar : b.goals.flatMap((g) => [g, ...g.milestones]).find((x) => x.id === id);
+}
+/** A save of `f` got a 409: nothing was written. The form keeps every edit, later ones too, and shows what the board says
+ *  now; nothing else on the page is touched. A form that left the screen meanwhile waits until its panel is drawn again. */
+export async function saveRefused(f, draft, err) {
+  const { id, form, version } = f.dataset, { base } = formChanges(f);
+  const o = await currentOf(form, id);
+  if (isOver(draft)) return;
+  const now = o && Object.fromEntries(Object.keys(base).map((k) => [k, valueOf(o, k)]));
+  const moved = now ? Object.keys(base).filter((k) => norm(k, now[k]) !== norm(k, base[k])) : [];
+  if (!moved.length && (!o || String(o.version ?? 0) === String(version ?? 0))) { toast(err.message, true); return; } // refused for another reason
+  const shown = (k) => { const el = f.elements.namedItem(k); return (el.matches('select') && [...el.options].find((x) => x.value === now[k])?.textContent) || now[k] || '—'; };
+  f.querySelector('.form-conflict')?.remove();
+  f.querySelector('.actions').insertAdjacentHTML('beforebegin', `<div class="ds-banner form-conflict" data-tone="warning" role="alert" data-now="${esc(JSON.stringify({ now, version: o.version }))}"><div class="ds-banner-body"><div class="ds-banner-title">${esc(t(moved.length ? 'conflict.fields' : 'conflict.other'))}</div>
+    <dl>${moved.map((k) => `<dt>${esc(t(`f.${{ needs_user: 'needs', done_criteria: 'criteria' }[k] ?? k}`))}</dt><dd>${esc(shown(k))}</dd>`).join('')}</dl>
+    <div class="actions"><button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="conflict-mine">${esc(t('conflict.mine'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="conflict-theirs">${esc(t('conflict.theirs'))}</button></div></div></div>`);
+  if (f.isConnected) { f.querySelector('.form-conflict').scrollIntoView({ block: 'nearest' }); return; } // no toast: on a phone it would cover the choice
+  holdForm(f, draft);
+  toast(t('conflict.waiting', { title: tt(o) }), true);
+}
+/** The reader chose, having seen the board's values. `mine`: their edits stay and every other field takes the board's value;
+ *  else all fields do. Either way the next save names the version they saw, so a change after it is refused again. */
+export function resolveConflict(f, mine) {
+  const note = f.querySelector('.form-conflict'), { now, version } = JSON.parse(note.dataset.now), { changed } = formChanges(f);
+  for (const el of f.elements) if (Object.hasOwn(now, el.name) && !(mine && Object.hasOwn(changed, el.name))) {
+    if (el.matches('select') && ![...el.options].some((o) => o.value === now[el.name])) el.add(new Option(now[el.name], now[el.name]));
+    el.value = now[el.name];
+  }
+  setBase(f, now, version); note.remove();
+  f.querySelector('[type=submit]').focus({ preventScroll: true });
+  renderPanel(); // nothing unsaved left in the panel: draw it fresh
 }
 export const formDirty = (f) => (f.dataset.base ? Object.keys(formChanges(f).changed).length > 0 : [...f.querySelectorAll('textarea,input')].some((el) => el.value.trim()));
 const saveBtn = () => `<div class="actions"><button class="ds-button" data-variant="primary" type="submit">${esc(t('save'))}</button></div>`;

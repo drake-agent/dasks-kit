@@ -1,6 +1,6 @@
 // Team mode on the board: the workspace tools (propose, tokens, Slack), collisions, projects waiting for approval.
 import { formOf, resetForms, settle } from './app-drafts.js';
-import { esc } from './app-html.js';
+import { $, esc } from './app-html.js';
 import { t } from './app-lang.js';
 import { AUTH, USER, api, write } from './app-session.js';
 import { S } from './app-state.js';
@@ -86,7 +86,7 @@ function teamToolPanelHtml() {
 /** Open tool `kind`, or close it when it is the open one (or none is named). What was typed
  *  into a tool, and what it showed once, goes when it closes. */
 export async function toggleTeamTool(kind) {
-  resetForms('#main .team-tool-form');
+  resetForms($('#main'), '.team-tool-form');
   S.teamTool = S.teamTool === kind ? null : kind;
   if (S.teamTool !== 'tokens') { S.teamMintedToken = ''; S.teamMintedPrompt = ''; }
   if (S.teamTool !== 'slack') S.teamSyncCmd = '';

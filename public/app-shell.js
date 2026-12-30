@@ -1,7 +1,7 @@
 // Load, route and draw: the one place that reads the board, picks the screen for the address and paints it.
 import { renderLinkPanel, viewBoard, viewConnections, viewToday } from './app-board.js';
 import { needsYou } from './app-cards.js';
-import { redraw, resetForms } from './app-drafts.js';
+import { forgetForms, redraw } from './app-drafts.js';
 import { viewGoals, viewHome } from './app-home.js';
 import { $ } from './app-html.js';
 import { LANG, setLanguage, t } from './app-lang.js';
@@ -104,7 +104,7 @@ export function render() {
 /** Draw what may be seen and done here now. When the person who used the page `left`, what they typed, on the screen or in
  *  the panel, goes first, and what only they may see. */
 export function accessChanged(left) {
-  if (left) { resetForms('form[data-form]'); S.commenting = null; forgetTeamTools(); }
+  if (left) { forgetForms(); S.commenting = null; forgetTeamTools(); }
   render();
   if (S.teamTool && AUTH.in) loadTeamToolData(S.teamTool).then(render);
 }
