@@ -138,15 +138,75 @@ def swift_hits(text):
 
 # GPUI (Rust) ------------------------------------------------------------------------------------------------------
 
-RUST_NOISE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
+RUST_NOISE = re.compile(r'''\bb?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|//[^\n]*|/\*.*?\*/''', re.S)
 RUST_SIZE = re.compile(r"\.(text_size|rounded(?:_[a-z]+)?|gap(?:_[xy])?|[pm][xytrbl]?)\(\s*px\(\s*(-?)(%s)" % r"\d+(?:\.\d*)?")
 RUST_COLOR = re.compile(r"\b(?:rgba?\(\s*0x|hsla\(\s*[\d.])")
+RUST_MENU = re.compile(r"\bfn\s+(?:\w*_)?(?:sidebar|nav|menu|tabs)(?:_\w*)?\s*[<(]")
+RUST_DIV = re.compile(r"\bdiv\(\s*\)")
+RUST_CALL = re.compile(r"\s*\.\s*(\w+)\s*(?=\()")
+# open_url opens a website, not a page of the app.
+OPENS_PAGE = re.compile(r"\bopen_(?!url\b)\w+\s*\(")
+# Calls that never mark the open page: the row's content, name and handlers, and its styles for the pointer and the keys.
+NOT_A_MARK = re.compile(r"(?:child|children|id|key_context|tooltip|on_\w+|(?:group_)?(?:hover|active)|focus\w*|in_focus)$")
+OPEN_STATE = re.compile(r"(?<![a-zA-Z])(?:selected|active|current)(?![a-zA-Z])")
+COMPARED_SCREEN = re.compile(r"\bscreen\b.*[=!]=|[=!]=.*\bscreen\b|\b(?:matches!|let\b).*\bscreen\b", re.S)
+
+
+def rust_menu_bodies(code):
+    """(start, end) of the body of each function named as a menu, whatever its length."""
+    for m in RUST_MENU.finditer(code):
+        at = m.end() - 1
+        while at is not None and at < len(code) and code[at] not in "{;":  # `;` ends a trait method without a body
+            at = balanced(code, at, "()" if code[at] == "(" else "[]", len(code)) if code[at] in "([" else at + 1
+        end = at is not None and code[at:at + 1] == "{" and balanced(code, at, limit=len(code))
+        if end:
+            yield at, end
+
+
+def rust_chain(code, at):
+    """(method, its arguments) for each call of the chain that goes on at `at`."""
+    while True:
+        m = RUST_CALL.match(code, at)
+        end = m and balanced(code, m.end(), "()", len(code))
+        if not end:
+            return
+        yield m.group(1), code[m.end() + 1:end - 1]
+        at = end
+
+
+def rust_first_argument(arguments):
+    depth = 0
+    for i, c in enumerate(arguments):
+        depth += (c in "([{") - (c in ")]}")
+        if c == "," and not depth:
+            return arguments[:i]
+    return arguments
+
+
+def rust_marks_open_page(name, arguments):
+    """True when this call styles its row by whether the page is open: .when(selected, …) or .bg(if selected { … })."""
+    if NOT_A_MARK.match(name):
+        return False
+    tests = [rust_first_argument(arguments)] if name.startswith("when") else re.findall(r"\bif\b([^{]*)", arguments)
+    return any(OPEN_STATE.search(test) or COMPARED_SCREEN.search(test) for test in tests)
+
+
+def rust_unmarked_rows(code):
+    """Offsets of the menu rows, div() chains whose own click opens a page, that look the same when that page is open."""
+    rows = {m.start(): m.end() for body in rust_menu_bodies(code) for m in RUST_DIV.finditer(code, *body)}
+    for at, end in rows.items():
+        calls = list(rust_chain(code, end))
+        opens = any(name == "on_click" and OPENS_PAGE.search(arguments) for name, arguments in calls)
+        if opens and not any(rust_marks_open_page(*call) for call in calls):
+            yield at
 
 
 def rust_hits(text):
     if not re.search(r"\bgpui\b", text):
         return
     code = RUST_NOISE.sub(lambda m: spaces(m.group()), text)
+    for at in rust_unmarked_rows(code):
+        yield "current-page", at
     for m in RUST_COLOR.finditer(code):
         yield "color-token", m.start()
     for m in RUST_SIZE.finditer(code):
