@@ -144,6 +144,38 @@ for (const [name, on] of STORES) {
     b.link(PR(1)); assert.deepEqual(b.read().blockers, BOTH);
   }));
 
+  test(`${name}: work made before a PR linked by hand is set aside as soon as that PR is unlinked, whatever the version says`, () => {
+    for (const same of [true, false]) for (const kind of ['today', 'version only', 'no version'] as const) on((b, exportNow) => {
+      const what = `${kind}, version kept ${same}`;
+      if (kind === 'today') { b.review(); b.evidence(); } else { b.old.review(1, kind === 'version only' ? { card_version: 1 } : {}); b.old.evidence(); }
+      assert.deepEqual(b.read().blockers, BOTH, what);
+      b.outside({ pr: PR(1) }, { same }); exportNow(); b.outside({ pr: '' }, { same });
+      for (let i = 0; i < 2; i++) { assert.deepEqual(b.read().blockers, [], what); note(b); }
+      both(b, { evidence: PR(1), reviews: [PR(1)] }, what);
+      b.review(2, { head: B }); assert.deepEqual(b.read().blockers, ['review_open'], `${what}: newer work waits for the next PR`);
+      b.outside({ pr: PR(2) }, { same: true }); b.outside({ pr: '' }, { same: true }); assert.deepEqual(b.read().blockers, [], `${what}: and is set aside with it`);
+      b.link(PR(2)); assert.deepEqual(b.read().blockers, ['review_open']); both(b, { evidence: PR(1), reviews: [PR(1), PR(2)] }, what);
+    });
+  });
+
+  test(`${name}: a file list changed and put back by hand names its commit again, after checks or a review of another`, () => {
+    const clean = { verdict: 'clean', open: 0 };
+    for (const same of [true, false]) for (const by of ['checks', 'review', 'old checks'] as const) for (const step of [0, 60_000]) on((b, exportNow) => {
+      const what = `${by}, version kept ${same}, step ${step}`, old = by === 'old checks';
+      if (old) { b.old.finish(PR(1)); b.old.edit(files(A)); b.old.evidence(B); } else { b.finish(PR(1)); list(b, A); }
+      if (by === 'checks') b.evidence(B);
+      if (by === 'review') { b.review(1, { head: A, ...clean }); b.review(2, { head: B, ...clean }); }
+      assert.equal(at(b), 'b', what); note(b); assert.equal(at(b), 'b', what);
+      b.outside(files(C), { same }); exportNow(); b.outside(files(A), { same });
+      for (let i = 0; i < 2; i++) { assert.equal(at(b), 'a', what); note(b); }
+      both(b, { head: A }, what);
+      if (by === 'review') b.review(3, { head: B, ...clean }); else b.evidence(B);
+      assert.equal(at(b), 'b', `${what}: and moves on again`);
+      b.outside(files(C), { same: true }); b.outside(files(A), { same: true }); assert.equal(at(b), 'a', `${what}: and back again`);
+      b.link(PR(2)); b.link(PR(1)); assert.equal(at(b), 'a', `${what}: kept when the PR was left`);
+    }, step);
+  });
+
   test(`${name}: a PR linked and unlinked by hand at one version takes the work from before it, when the board links the next`, () => {
     for (const kind of ['today', 'version only', 'no version'] as const) for (const warm of [false, true]) on((b, exportNow) => {
       const what = `${kind}, read before ${warm}`, read = () => { if (warm) b.read(); };
@@ -256,21 +288,28 @@ test('old work of a version that links by hand kept stays unknown when no histor
   }
 });
 
-test('git is asked once for a card changed by hand and once at the first link of waiting work, and never for what else the board writes', () => {
-  const b = board();
+test('git is asked nothing for ordinary cards and writes, once for a change by hand, and once per board commit while a card is open', () => {
+  const b = board(), other = () => commitFiles(b.root, [{ rel: 'data/x.txt', content: String(b.now()) }], 'another card');
+  const beat = () => updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }), reads = () => { for (let i = 0; i < 4; i++) b.read(); };
   try {
     b.review(); b.evidence(); // the first of them reads what came before the log
+    assert.equal(lookups(b, () => { for (let i = 0; i < 3; i++) { note(b); beat(); } }), 0, 'writes, while the work waits for a PR');
+    assert.equal(lookups(b, reads), 1, 'reads, while it waits');
+    assert.equal(lookups(b, () => { other(); reads(); other(); reads(); }), 2, 'once per commit');
+    assert.equal(lookups(b, () => { other(); b.link(PR(1), { summary: 'Linked.' }); }), 1, 'the first link');
     assert.equal(lookups(b, () => {
-      for (let i = 0; i < 3; i++) { note(b); b.read(); updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }); b.read(); }
-    }), 0, 'the board alone, while the work waits for a PR');
-    assert.equal(lookups(b, () => { b.link(PR(1), { summary: 'Linked.' }); }), 1, 'the first link of a card with waiting work');
-    assert.equal(lookups(b, () => {
-      list(b, A); for (let i = 0; i < 3; i++) { note(b); b.read(); updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }); b.read(); }
+      list(b, A); for (let i = 0; i < 3; i++) { note(b); b.read(); beat(); b.read(); other(); b.read(); }
       for (const pr of ['', PR(1), PR(3), '', PR(1)]) { b.link(pr); b.read(); } // nothing waits any more
-      list(b, A);
-    }), 0, 'the board alone, after it');
+      list(b, A); b.review(2, { head: A }); b.evidence(A); reads();
+      list(b, B); reads(); // the last review and checks are of a commit the PR left
+    }), 0, 'a linked card, at its file list');
+    b.evidence(C);
+    assert.equal(lookups(b, () => { for (let i = 0; i < 3; i++) { note(b); beat(); } }), 0, 'writes, while checks are ahead of the file list');
+    assert.equal(lookups(b, () => { reads(); other(); reads(); }), 2, 'reads, once per commit');
+    assert.equal(lookups(b, () => { list(b, C); }), 0, 'the file list follows, read before at this commit');
+    assert.equal(lookups(b, () => { reads(); other(); reads(); }), 0, 'and closes it');
     b.outside({ pr: PR(2) });
-    assert.equal(lookups(b, () => { for (let i = 0; i < 4; i++) b.read(); }), 1, 'one change by hand');
+    assert.equal(lookups(b, reads), 1, 'one change by hand');
     assert.equal(lookups(b, () => { note(b); for (let i = 0; i < 3; i++) { note(b); b.read(); } }), 0, 'taken in by the next write');
     assert.deepEqual(links(b).at(-1), [Number(readTask(b.root, ID).version) - 4, PR(2)]);
   } finally { b.cleanup(); }

@@ -5,9 +5,9 @@
 // proof. Read only; nothing old is rewritten.
 //
 // Bounded: one `git log` of the card's three files and one `cat-file` of the versions it names, each killed after GIT_MS. An
-// answer is kept while it still ends at what the card says now, so git is asked again only for a card changed since; a failed
-// read is `null` (unknown) and stops all lookups in that repo for RETRY_MS, so a slow or broken git never holds up every
-// card read.
+// answer is kept while it ends at what the card says now or, for a caller to whom a change undone since would matter, until the
+// board's next commit; a failed read is `null` (unknown) and stops all lookups in that repo for RETRY_MS, so a slow or broken
+// git never holds up every card read.
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import * as boardFiles from './board-files.ts';
@@ -25,8 +25,9 @@ export interface PrLink { version: number; pr: string; gap?: true }
 export type PrHead = LatestHead | { pr: string; sha: string };
 export const isPlaced = (h: PrHead | undefined): h is LatestHead => !!h && 'source' in h && 'version' in h;
 /** Where a record came in: while the card linked `pr`, after the change that made version `since`, before the one that made
- *  version `before` (null: none since). Bounds, not the card's version then. next: the first PR linked after it, if any. */
-export interface Place { pr: string; since: number; before: number | null; next: PrLink | null }
+ *  version `before` (null: none since). Bounds, not the card's version then. next: the first PR linked after it, if any;
+ *  named: the last commit its PR was named at after it. */
+export interface Place { pr: string; since: number; before: number | null; next: PrLink | null; named?: string }
 /** A card's review passes by number, and its evidence bundle, of which it has one at a time, by when and of what it was made. */
 export type RecordKey = number | string;
 export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorded_at?: unknown }): string => JSON.stringify([e.recorded_at, e.card_version, e.ci_sha]);
@@ -109,6 +110,11 @@ class CardPast {
   whole = false;
   last: StoredCard | null = null;
 
+  private name(head: PrHead): void {
+    this.heads = headNamed(this.heads, head);
+    for (const place of this.places.values()) if (place && samePr(place.pr || place.next?.pr, head.pr)) place.named = head.sha;
+  }
+
   /** alone: the same write stored nothing else of the card. */
   card(c: Change, alone: boolean): void {
     const now = cardIn(c.text), was = this.last;
@@ -119,15 +125,15 @@ class CardPast {
     // A card file put back to an older version takes back the links made since.
     this.links = distinctLinks([...this.links.filter((l) => l.version <= now.version), { version: now.version, pr: now.pr }]);
     if (now.pr) this.heads = headsLinked(this.heads, now.pr);
-    // In a history cut off before this version the head may be older than checks it no longer shows.
-    const placed = alone && (c.added || !!was);
-    if (now.sha && !(was && was.sha === now.sha && samePr(was.pr, now.pr)))
-      this.heads = headNamed(this.heads, { pr: now.pr, sha: now.sha, ...(placed ? { source: 'touches_sha', version: now.version } : {}) });
     for (const place of this.places.values()) if (place) {
       place.before ??= now.version;
       if (place.next && place.next.version > now.version) place.next = null; // taken back
       if (now.pr) place.next ??= { version: now.version, pr: now.pr };
     }
+    // In a history cut off before this version the head may be older than checks it no longer shows.
+    const placed = alone && (c.added || !!was);
+    if (now.sha && !(was && was.sha === now.sha && samePr(was.pr, now.pr)))
+      this.name({ pr: now.pr, sha: now.sha, ...(placed ? { source: 'touches_sha', version: now.version } : {}) });
     this.last = now;
   }
 
@@ -135,7 +141,7 @@ class CardPast {
     const checks = checksIn(c.text), pr = this.links.at(-1)?.pr;
     if (!checks || pr === undefined) return;
     const { sha, version, at } = checks;
-    this.heads = headNamed(this.heads, { pr, sha, ...(alone && version !== null ? { source: 'evidence', version, at } : {}) });
+    this.name({ pr, sha, ...(alone && version !== null ? { source: 'evidence', version, at } : {}) });
   }
 
   /** Places the records one write brought, once its card change, if any, is followed. A write of both is one card version on
@@ -184,35 +190,25 @@ function readHistory(root: string, files: Files): CardPast {
   return past;
 }
 
-/** Does what is known of a card's PR end at what its file says now? Told without git: the link and the head of the file list are
- *  the known ones and, where a change and its undoing would matter (`open`), so is the version: they show nowhere else. */
-export const endsAt = (end: { pr: string; seen?: number }, listed: boolean, card: StoredCard, open: () => boolean): boolean =>
-  samePr(end.pr, card.pr) && (!card.sha || listed) && (end.seen === card.version || !open());
-/** Has the card reviews or checks, which may have been made before its next PR? */
-export const hasRecords = (root: string, id: string) => [cardFile('review-runs', id, 'jsonl'), cardFile('evidence', id, 'json')].some((f) => boardFiles.existsSync(path.join(root, f)));
-
-/** One answer: the card's version then, `asked`, the card and the board's head it was read for, and the log it was read to
- *  complete. */
-interface Known { past: CardPast; seen: number; asked: string; log?: string }
+/** One answer, and `asked`, the card and the board's head it was read for. */
+interface Known { past: CardPast; asked: string }
 const known = new Map<string, Known>();
 /** Board -> when its history may be asked again after a failed read. */
 const retryAt = new Map<string, number>();
 
-/** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold. log: the
- *  board's log to merge it with; a history read for an earlier log may lack what the board wrote since, also when the card
- *  says the same again. exact: nor will one read at an earlier version do. fresh: nor one read before the board's last commit.
+/** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold. latest: it
+ *  must hold every change up to the board's last commit; else one that ends at the card's PR and file list will do.
  *  A change not committed yet is in no history: that is asked again once per commit, not on every read. */
-export function prHistory(root: string, id: string, card: StoredCard, { record, log, exact = false, fresh = false }: { record?: RecordKey; log?: string; exact?: boolean; fresh?: boolean }): PrHistory | null {
-  const key = `${path.resolve(root)}\n${id}`, hit = known.get(key);
-  const inStep = !!hit && (log === undefined || hit.log === log);
-  if (hit && inStep && !fresh && (!exact || hit.seen === card.version) && endsAt({ pr: hit.past.last?.pr ?? '', seen: hit.seen }, hit.past.last?.sha === card.sha, card, () => !card.pr && hasRecords(root, id)) && (record === undefined || hit.past.places.has(record))) return hit.past;
+export function prHistory(root: string, id: string, card: StoredCard, { record, latest = false }: { record?: RecordKey; latest?: boolean } = {}): PrHistory | null {
+  const key = `${path.resolve(root)}\n${id}`, hit = known.get(key), last = hit?.past.last;
+  if (hit && !latest && samePr(last?.pr, card.pr) && (!card.sha || last?.sha === card.sha) && (record === undefined || hit.past.places.has(record))) return hit.past;
   const asked = [card.version, card.pr, card.sha, headSha(root)].join('\n');
-  if (hit && inStep && hit.asked === asked) return hit.past;
+  if (hit?.asked === asked) return hit.past;
   if (Date.now() < (retryAt.get(root) ?? 0)) return null;
   try {
     const past = readHistory(root, { card: cardFile('tasks', id, 'md'), reviews: cardFile('review-runs', id, 'jsonl'), evidence: cardFile('evidence', id, 'json') });
     if (known.size >= MAX_CARDS) known.delete(known.keys().next().value!);
-    known.set(key, { past, seen: card.version, asked, log });
+    known.set(key, { past, asked });
     return past;
   } catch (e) {
     retryAt.set(root, Date.now() + RETRY_MS);

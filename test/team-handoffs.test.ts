@@ -316,7 +316,7 @@ test('anchor: committed with the summary write, refreshed when sent again with n
     assert.equal(fs.existsSync(path.join(root, rel)), false, 'a write without a summary stores none');
     writeEvidence(root, t.id, { ci_sha: A.slice(0, 12) }, 'claude-code@laptop');
     const a = updateTask(root, t.id, { summary: 'One.\nTwo.' }, 'claude-code@laptop');
-    assert.deepEqual(git('show', '--name-only', '--format=', 'HEAD').split('\n').sort(), ['data/activity/beta/t-card.jsonl', rel, 'data/pr-links/beta/t-card.json', 'data/tasks/beta/t-card.md'].sort(), 'one commit; the PR log keeps up while checks wait for a PR');
+    assert.deepEqual(git('show', '--name-only', '--format=', 'HEAD').split('\n').sort(), ['data/activity/beta/t-card.jsonl', rel, 'data/tasks/beta/t-card.md'].sort(), 'one commit');
     const anchor = readAnchor(root, a)!;
     assert.equal(anchor.card_version, Number(a.version)); assert.equal(anchor.summary_sha256, sha256(readTask(root, t.id).summary!));
     assert.equal(anchor.activity_count, readActivity(root, t.id).length); assert.equal(anchor.covered.commit!.source, 'evidence'); assert.equal(anchor.covered.evidence_version, 2);
