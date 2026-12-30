@@ -191,19 +191,28 @@ test('e2e: files the build left uncommitted beside its commits are set aside whe
   } finally { await w.stop(); }
 });
 
-for (const stuck of [false, true]) test(`e2e: a new run never deletes what an earlier one left in its worktree: ${stuck ? 'it cannot be set aside, so no build starts' : 'it is set aside and the build goes on'}`, { skip: stuck && process.getuid?.() === 0 && 'root may write anywhere' }, async () => {
+for (const stuck of [false, true]) test(`e2e: a new run never deletes what an earlier one left in its worktree: ${stuck ? 'it cannot be set aside, so no build starts' : 'it is set aside and the build goes on'}`, async () => {
   const w = await world();
   const trees = path.join(w.home, '.dasks/worktrees'), dir = path.join(trees, w.card);
   try {
     fs.mkdirSync(trees, { recursive: true });
     fs.writeFileSync(path.join(w.home, '.dasks/worktrees/.metadata_never_index'), '');
     w.g(w.proj, 'worktree', 'add', '-q', '-b', `dasks/${w.card}`, dir, 'origin/main');
+    if (stuck) {
+      // Git refuses to move a locked worktree. A plain folder would lose the staged version.
+      w.g(w.proj, 'worktree', 'lock', dir);
+      fs.writeFileSync(path.join(dir, 'half.txt'), 'staged version');
+      w.g(dir, 'add', 'half.txt');
+    }
     fs.writeFileSync(path.join(dir, 'half.txt'), 'half done');
-    if (stuck) fs.chmodSync(trees, 0o555);
     const r = await w.runner('--once'), t = await w.get();
     assert.equal(t.status, stuck ? 'todo' : 'review', r.out);
     const at = stuck ? w.card : fs.readdirSync(trees).find((n) => n.startsWith(`${w.card}.kept-`));
     assert.equal(fs.readFileSync(path.join(trees, at!, 'half.txt'), 'utf8'), 'half done');
-    if (stuck) { assert.match(t.body, /could not set up the worktree: .*half\.txt is in no commit/); assert.equal(w.read('claude.args'), '', 'no agent ran'); }
-  } finally { fs.chmodSync(trees, 0o755); await w.stop(); }
+    if (stuck) {
+      assert.match(t.body, /could not set up the worktree/);
+      assert.equal(w.g(dir, 'show', ':half.txt'), 'staged version');
+      assert.equal(w.read('claude.args'), '', 'no agent ran');
+    }
+  } finally { await w.stop(); }
 });
