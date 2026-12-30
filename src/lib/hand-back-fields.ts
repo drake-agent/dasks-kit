@@ -1,7 +1,7 @@
 // What a hand-back may write on a card that others edit too: each field as the card had it before the first try is kept in
 // the run's record, and a field somebody changed or cleared since stays as they left it.
 import { cardReply } from './board-replies.ts';
-import { CONTEXT_FIELDS, parseContext } from './collab.ts';
+import { CONTEXT_FIELDS, hasText, parseContext } from './collab.ts';
 import { samePr } from './pr-status.ts';
 import { fieldsOf } from './unknown.ts';
 
@@ -25,11 +25,13 @@ export function handBackFields(card: unknown): HandBackFields {
 
 /** The fields of `now` that are somebody's edit since `before`, '' for one they cleared. `edited`: the fields an earlier try
  *  found edited; they stay theirs whatever they say now. Without `before` (nothing stored yet: a record of an older runner, or no
- *  usable read until now) every filled field may be an edit. What a card in review must have is filled again: the result, the
- *  context, and the PR summary of a card with a PR. */
+ *  usable read until now) every filled field may be an edit. What a card in review must have is filled again, also when what they
+ *  left is not enough for the board: a blank result (parseCardAction), or a context field, or the PR summary of a card with a PR,
+ *  that has no text (contextErrors). */
 export function editedSince(before: Record<string, string> | undefined, now: HandBackFields, pr: string, edited: readonly string[] = []): Partial<HandBackFields> {
   const cleared = (k: typeof FIELDS[number]) => now[k] === '' && (!!before?.[k] || edited.includes(k)), unlinked = cleared('pr');
+  const isEnough = (k: typeof FIELDS[number]) => k === 'pr' || k === 'summary' || (k === 'result' ? now.result.trim() !== '' : (k === 'pr_summary' && unlinked) || hasText(now[k]));
   return Object.fromEntries(FIELDS.filter((k) => (now[k] === ''
     ? cleared(k) && (k === 'pr' || k === 'summary' || (k === 'pr_summary' && unlinked))
-    : (edited.includes(k) || now[k] !== (before?.[k] ?? '')) && !(k === 'pr' && samePr(now.pr, pr)))).map((k) => [k, now[k]]));
+    : isEnough(k) && (edited.includes(k) || now[k] !== (before?.[k] ?? '')) && !(k === 'pr' && samePr(now.pr, pr)))).map((k) => [k, now[k]]));
 }

@@ -14,8 +14,9 @@ export const CONTEXT_LABEL: Record<ContextField | 'pr_summary', string> = {
 };
 export type Context = Partial<Record<ContextField, string>>;
 
-/** A context field counts when it has real text (any language). */
 const TEXT = /[\p{L}\p{N}]/u;
+/** A context field or PR summary counts when it has real text: a letter or digit of any language, not a dash or an emoji alone. */
+export const hasText = (v: string | undefined): boolean => TEXT.test(v || '');
 const BLOCK_RE = /(^|\n)## Context[ \t]*\n([\s\S]*?)(?=\n## |$)/;
 
 /** Parse the "## Context" block of a body into API fields (unknown labels are ignored). */
@@ -91,11 +92,11 @@ export const NEEDS_CONTEXT = ['review', 'blocked-on-user'];
 export function contextErrors(t: Pick<Task, 'status' | 'body' | 'pr' | 'pr_summary'>): string[] {
   if (!NEEDS_CONTEXT.includes(t.status)) return [];
   const c = parseContext(t.body) ?? {};
-  const missing = CONTEXT_FIELDS.filter((k) => !c[k] || !TEXT.test(c[k]!));
+  const missing = CONTEXT_FIELDS.filter((k) => !hasText(c[k]));
   const errs: string[] = [];
   if (missing.length)
     errs.push(`status ${t.status} needs context: ${missing.join(', ')} (${missing.map((k) => CONTEXT_LABEL[k]).join(', ')}) — pass them as fields what/why/do/rec/after`);
-  if (t.pr && !TEXT.test(t.pr_summary || '')) errs.push(`status ${t.status} with a PR needs a pr_summary`);
+  if (t.pr && !hasText(t.pr_summary)) errs.push(`status ${t.status} with a PR needs a pr_summary`);
   return errs;
 }
 

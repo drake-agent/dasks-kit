@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { parseContext } from '../src/lib/collab.ts';
 import { world } from './runner-rig.ts';
 
 /** `world` behind a proxy that answers some calls itself: `take` returns the body to send, or null to pass the call on;
@@ -181,6 +182,42 @@ for (const edit of [{ pr: 'https://github.com/example/proj/pull/8', summary: 'Th
       assert.deepEqual([w.state().running, w.state().history.map((h: { outcome: string }) => h.outcome)], [{}, ['review']]);
     } finally { close(); await w.stop(); }
   });
+
+// Real case: while the hand-back waited, a teammate put a placeholder in a field. The runner kept it as an edit, the board refused
+// the finish for it, and the runner gave up its record with the card still in work.
+const RUNNER: Record<string, RegExp> = {
+  pr_summary: /^Draft PR for beta\.t-build: /, result: /^runner \(claude\): PR /, what: /^A draft PR for this card is open: /, why: /^The runner built the card with /,
+  do: /^Read the PR and its checks; /, rec: /^(?:Merge when|Check the findings) /, after: /^After the merge, /,
+};
+const PLACEHOLDERS: [string, Record<string, string>, string[]][] = [ // what is wrong, what the team sets, the fields that say nothing
+  ['a PR summary without text', { pr_summary: '-' }, ['pr_summary']],
+  ['one context field without text', { do: '⏳' }, ['do']],
+  ['no context field with text', { what: '⏳', why: '—', do: '…', rec: '✅', after: '?!' }, ['what', 'why', 'do', 'rec', 'after']],
+  ['a blank result', { result: ' ' }, ['result']], ['a result of blank lines', { result: '\n\t \n' }, ['result']],
+  ['some of both', { do: 'Wait for Mina', rec: '⏳', pr_summary: '-', result: 'Built, not tried' }, ['rec', 'pr_summary']],
+  ['nothing: one letter or digit is enough', { pr_summary: '- 1', what: 'é', do: '⏳ 가', after: '٣', result: ' ok ' }, []],
+  ['nothing: without a PR its summary needs no text', { pr: '', pr_summary: '-', summary: '' }, []],
+];
+for (const [wrong, edit, filled] of PLACEHOLDERS) test(`e2e: the finish gets a 429, then the team leaves ${wrong}: the retry hands back, fills only what the board needs and keeps the rest`, async () => {
+  const w = await world();
+  let on = true;
+  const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 } : null));
+  try {
+    await teamWrites(w, '', { pr: 'https://github.com/example/proj/pull/3', summary: 'From an earlier attempt.' });
+    const first = await w.runner('--once'), held = await w.get();
+    assert.deepEqual([held.status, !!w.state().running[w.card]?.handback], ['doing', true], first.out);
+    await teamWrites(w, '', { ...edit, expected_version: held.version });
+    on = false;
+    const next = await w.runner('--once'), card = await w.get(), now = { ...parseContext(card.body), ...card } as Record<string, string | undefined>;
+    assert.deepEqual([card.status, card.claimed_by, w.state().running], ['review', '', {}], next.out);
+    for (const [k, v] of Object.entries(edit)) if (filled.includes(k)) assert.match(now[k] ?? '', RUNNER[k], k); else assert.equal((now[k] ?? '').trim(), v.trim(), k);
+    for (const k of Object.keys(RUNNER)) if (!(k in edit)) assert.ok(now[k]?.trim(), `${k} is filled`);
+    const said = /Kept as edited meanwhile: ([^.]*)\./.exec(card.body)?.[1] ?? '';
+    for (const k of Object.keys(edit)) assert.equal(said.split(', ').some((x) => x.replace(' (cleared)', '') === k), !filled.includes(k), `${k} in "${said}"`);
+    assert.deepEqual([count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1], 'each once');
+    assert.deepEqual(w.state().history.map((h: { outcome: string }) => h.outcome), ['review']);
+  } finally { close(); await w.stop(); }
+});
 
 for (const answer of [{ body: '{"error":"not found"}', status: 404 }, { body: 'null' }]) test(`e2e: a ready card whose spec is answered with ${answer.body} is not started; once the board answers it is`, async () => {
   const w = await world();
