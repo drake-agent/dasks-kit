@@ -58,7 +58,8 @@ test('a deinitialized submodule keeps its local-only branch even when the parent
     assert.equal(git(side, 'rev-parse', 'main'), w.subTip);
     const result = cleanup(w);
     git(w.repo, 'worktree', 'prune');
-    assert.equal(git(side, 'rev-parse', 'main'), w.subTip);
+    const now = path.join(git(kept(w)[0], 'rev-parse', '--absolute-git-dir'), 'modules/sub'); // the move gives it a new name
+    assert.equal(git(now, 'rev-parse', 'main'), w.subTip);
     assert.ok(result.note.includes(kept(w)[0]));
   } finally { w.done(); }
 });

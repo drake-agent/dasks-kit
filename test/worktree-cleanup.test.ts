@@ -90,6 +90,90 @@ test('a registered path reused as a plain folder is not a lost worktree to remov
   } finally { w.done(); }
 });
 
+// Real case: a person, or an older runner, runs `git worktree prune` in the same moment. It looks for each lock, then at the
+// folder: here it looked for the lock before the runner had one, and at the folder when that has moved.
+test('a prune of somebody else that looked for the lock too early takes nothing of a worktree set aside', async () => {
+  for (const submodule of [false, true]) {
+    const w = world();
+    try {
+      w.add(w.dir, BRANCH);
+      let sha = '';
+      if (submodule) {
+        git(w.dir, 'submodule', '--quiet', 'add', w.bare, 'libs/sub'); git(w.dir, 'commit', '-qm', 'submodule');
+        const sub = path.join(w.dir, 'libs/sub');
+        fs.writeFileSync(path.join(sub, 'n.txt'), 'n'); git(sub, 'add', '-A'); git(sub, 'commit', '-qm', 'never pushed'); sha = git(sub, 'rev-parse', 'HEAD');
+        fs.writeFileSync(path.join(sub, 'README.md'), 'staged in sub'); git(sub, 'add', 'README.md');
+        fs.writeFileSync(path.join(w.dir, 'libs/.sub.dasks-link'), 'unrelated work');
+      }
+      w.stage(w.dir);
+      const free = `"$T/free"`;
+      const a = process_(w, clearJs(w, w.dir, CARD), `if [ "$CALL" = "worktree lock" ]; then for s in "$SIDES"/*; do [ -e "$s/locked" ] || echo "$s" >> ${free}; done; fi
+if [ "$CALL" = "worktree repair" ]; then while read -r s; do [ -f "$s/gitdir" ] && [ -e "$(cat "$s/gitdir")" ] || rm -rf "$s"; done < ${free}; "$GIT" -C "$T/repo" worktree prune; touch "$T/swept"; fi`);
+      const note = await a.ended, [at] = kept(w);
+      assert.ok(fs.existsSync(path.join(w.tmp, 'swept')), note);
+      assert.ok(note.includes(at), note);
+      git(w.repo, 'worktree', 'prune');
+      assert.deepEqual([git(at, 'show', ':README.md'), fs.readFileSync(path.join(at, 'README.md'), 'utf8')], ['staged', 'on disk']);
+      if (submodule) {
+        assert.equal(fs.readFileSync(path.join(at, 'libs/.sub.dasks-link'), 'utf8'), 'unrelated work');
+        const sub = path.join(at, 'libs/sub');
+        assert.deepEqual([git(sub, 'rev-parse', 'HEAD'), git(sub, 'show', ':README.md'), git(sub, 'rev-parse', '--show-toplevel')], [sha, 'staged in sub', sub]);
+      }
+      assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /^locked/m);
+      git(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+      assert.equal(await w.clear(), '');
+      assert.equal(git(at, 'show', ':README.md'), 'staged', 'the next worktree of the card shares nothing with it');
+    } finally { w.done(); }
+  }
+});
+
+// Real case: the Mac restarts between two steps of the move that are no git call: the git side has its new name, and the
+// folder does not know it yet, or its submodules do not.
+test('a move stopped right after the git side got its new name is taken up again, with nothing lost', async () => {
+  for (const step of ['side renamed', 'folder linked', 'folder linked and moved']) for (const reason of ['dasks runner: setting this worktree aside', 'on a USB disk']) {
+    const w = world(), sides = path.join(w.repo, '.git/worktrees'), told = `${step}, ${reason}`;
+    try {
+      w.add(w.dir, BRANCH);
+      git(w.dir, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.dir, 'commit', '-qm', 'submodule');
+      const sub = path.join(w.dir, 'sub');
+      fs.writeFileSync(path.join(sub, 'n.txt'), 'n'); git(sub, 'add', '-A'); git(sub, 'commit', '-qm', 'never pushed');
+      const sha = git(sub, 'rev-parse', 'HEAD');
+      w.stage(w.dir);
+      git(w.repo, 'worktree', 'lock', '--reason', reason, w.dir);
+      const [id] = fs.readdirSync(sides), side = path.join(sides, `${id}.kept-1`);
+      fs.renameSync(path.join(sides, id), side);
+      if (step !== 'side renamed') fs.writeFileSync(path.join(w.dir, '.git'), `gitdir: ${side}\n`);
+      if (step === 'folder linked and moved') fs.renameSync(w.dir, `${w.dir}.kept-1`);
+      git(w.repo, 'worktree', 'prune');
+      const note = await w.clear();
+      assert.equal(kept(w).length, 1, `${told}: ${note}`);
+      const [at] = kept(w);
+      git(w.repo, 'worktree', 'prune');
+      assert.deepEqual([git(at, 'show', ':README.md'), fs.readFileSync(path.join(at, 'README.md'), 'utf8'), git(path.join(at, 'sub'), 'rev-parse', 'HEAD')], ['staged', 'on disk', sha], told);
+      assert.ok(note.includes(at), `${told}: ${note}`);
+      assert.deepEqual(git(w.repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('locked')), reason === 'on a USB disk' ? [`locked ${reason}`] : [], told);
+      assert.deepEqual(fs.readdirSync(w.trees).filter((n) => n.includes('dasks-link')), []);
+      if (step !== 'folder linked and moved') git(w.repo, 'worktree', 'add', '-q', '--force', w.dir, BRANCH);
+    } finally { w.done(); }
+  }
+});
+
+test('the git side cannot get its new name: nothing moved, nothing lost, no lock left, and a later cleanup keeps it', async () => {
+  const w = world(), sides = path.join(w.repo, '.git/worktrees');
+  try {
+    w.add(w.dir, BRANCH); w.stage(w.dir);
+    // After the lock the folder of the sides takes no change: neither the rename nor taking the lock off again needs more.
+    const a = process_(w, clearJs(w, w.dir, CARD), 'if [ "$CALL" = "symbolic-ref -q" ]; then chmod 500 "$SIDES"; fi');
+    const note = await a.ended;
+    fs.chmodSync(sides, 0o700);
+    assert.match(note, /could not be set aside .* It stays at /);
+    assert.deepEqual([kept(w), git(w.dir, 'show', ':README.md'), git(w.dir, 'symbolic-ref', 'HEAD')], [[], 'staged', `refs/heads/${BRANCH}`]);
+    assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /^locked/m);
+    await w.clear();
+    assert.equal(git(kept(w)[0], 'show', ':README.md'), 'staged');
+  } finally { w.done(); }
+});
+
 // Real case: somebody deleted worktree folders by hand (a full disk); each card's next run needs its own path and branch.
 test('a lost worktree is forgotten by its own card only, wherever it was, and the card can have a new one', async () => {
   const w = world(), two = path.join(w.trees, 'web.t-two'), old = path.join(w.tmp, 'old-home', CARD);
@@ -227,6 +311,45 @@ test('the same in a clone the card tracks as a pointer, and in a submodule of th
       assert.equal(git(path.join(kept(w)[0], deep ? 'dep/in' : 'dep'), 'cat-file', '-t', sha), 'commit');
     } finally { w.done(); }
   }
+});
+
+// Real case: `git worktree add` leaves a submodule's folder empty; an agent wrote its files there without setting it up, and
+// git shows no change: the path is a pointer to it.
+test('files where a submodule was never set up keep the worktree; an empty folder does not', async () => {
+  const cases: [string, boolean, (sub: string) => void][] = [
+    ['empty, as git leaves it', false, () => {}], ['no folder: a deletion no commit has', true, (sub) => fs.rmdirSync(sub)],
+    ['a file', true, (sub) => fs.writeFileSync(path.join(sub, 'mine.txt'), 'mine')], ['a hidden file', true, (sub) => fs.writeFileSync(path.join(sub, '.env'), 'mine')],
+    ['only a folder', true, (sub) => fs.mkdirSync(path.join(sub, 'src'))], ['a link in it', true, (sub) => fs.symlinkSync('/nowhere', path.join(sub, 'l'))],
+    ['a .git that leads nowhere', true, (sub) => fs.symlinkSync('/nowhere', path.join(sub, '.git'))],
+    ['a file in its place', true, (sub) => { fs.rmdirSync(sub); fs.writeFileSync(sub, 'mine'); }], ['a link in its place', true, (sub) => { fs.rmdirSync(sub); fs.symlinkSync('/nowhere', sub); }],
+    ['a folder that cannot be read', true, (sub) => { fs.writeFileSync(path.join(sub, 'mine.txt'), 'mine'); fs.chmodSync(sub, 0); }],
+  ];
+  for (const [what, keeps, make] of cases) {
+    const w = withSub(), sub = path.join(w.dir, 'sub');
+    try {
+      fs.rmSync(w.dir, { recursive: true }); assert.equal(await w.clear(), '');
+      git(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+      assert.deepEqual(fs.readdirSync(sub), []);
+      make(sub);
+      const note = await w.clear();
+      if (what === 'a folder that cannot be read') fs.chmodSync(path.join(kept(w)[0] ?? w.dir, 'sub'), 0o700);
+      assert.deepEqual([kept(w).length, note !== '', fs.existsSync(w.dir)], [keeps ? 1 : 0, keeps, false], `${what}: ${note}`);
+      if (keeps && fs.existsSync(path.join(kept(w)[0], 'sub/mine.txt'))) assert.equal(fs.readFileSync(path.join(kept(w)[0], 'sub/mine.txt'), 'utf8'), 'mine');
+    } finally { w.done(); }
+  }
+});
+
+test('the same one level down: files where a submodule of a submodule was never set up', async () => {
+  const w = withSub();
+  try {
+    git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
+    git(w.dir, 'commit', '-qam', 'deep');
+    git(w.sub, 'submodule', '--quiet', 'deinit', '-f', 'in');
+    fs.writeFileSync(path.join(w.sub, 'in/mine.txt'), 'mine');
+    assert.equal(git(w.dir, 'status', '--porcelain'), '');
+    assert.match(await w.clear(), /The worktree was not removed: sub\/in is in no commit/);
+    assert.equal(fs.readFileSync(path.join(kept(w)[0], 'sub/in/mine.txt'), 'utf8'), 'mine');
+  } finally { w.done(); }
 });
 
 test('a submodule that moved only between commits of its remote does not keep the worktree', async () => {

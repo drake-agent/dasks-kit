@@ -3,6 +3,7 @@
 // before the next build, on any Mac: it finds the saved branch and says where the worktree starts. Neither ever throws
 // (a failed save must not hold up the hand-back), every git step has a deadline, and nothing here blocks the runner.
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { runBounded, why, type ProcResult } from './proc.ts';
@@ -79,7 +80,8 @@ export async function saveWork(o: SaveInput): Promise<string> {
  *  Committed work stays on the local branch as always. Answers the sentence for the note. Never throws. */
 export async function keepLocal(repo: string, dir: string, machine: string, card = path.basename(dir)): Promise<string> {
   try {
-    if (!fs.existsSync(dir)) return (await finishMove(repo, dir, machine)).note;
+    const { note } = await finishMove(repo, dir, machine);
+    if (!fs.existsSync(dir)) return note;
     const st = await git(dir, ['status', '--porcelain=v1', '--untracked-files=all']);
     if (st.code === 0 && !st.out.trim()) return '';
     return await setAside(repo, dir, machine, card);
@@ -122,6 +124,22 @@ async function stagedBeside(ask: Ask, sha: string): Promise<string> {
 const keptTips = async (ask: Ask, card: string) => (await ask(['for-each-ref', '--format=%(objectname)', `refs/dasks/kept/${card}/`])).split('\n').filter(Boolean);
 const isHeld = async (ask: Ask, sha: string) => !!(await ask(['for-each-ref', '--count=1', '--contains', sha])).trim();
 
+/** A path of the checkout at `top` that is only a pointer in its commit (a submodule, a clone) and holds more than that: a repo
+ *  with commits no remote has, or files where no repo is (a submodule never set up). git shows neither. '' = none. */
+async function behindPointer(ask: Ask, top: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  for (const p of names(await ask(['ls-files', '-s', '-z'], top, env)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1))) {
+    const at = path.join(top, p), st = fs.lstatSync(at, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (!st.isDirectory()) return p;
+    if (!fs.existsSync(path.join(at, '.git'))) { if (fs.readdirSync(at).length) return p; continue; }
+    const own = (await ask(['rev-parse', '--absolute-git-dir'], at)).trim();
+    if (await hasLocalCommits(ask, own) || await localModule(ask, own)) return p;
+    const deeper = await behindPointer(ask, at);
+    if (deeper) return path.join(p, deeper);
+  }
+  return '';
+}
+
 /** What removing the worktree would lose, '' = nothing: its files are those of its HEAD, or of a WIP commit kept aside for
  *  the card, so is all it has staged, and a ref holds its commits. Read from git and the disk now, never from what an earlier step said it saved.
  *  Any doubt (a git step that fails) is a reason too. Ignored files do not count, as in the WIP commit. */
@@ -145,13 +163,7 @@ async function unsavedIn(dir: string, card: string): Promise<string> {
       if (changed) return changed;
       const staged = await stagedBeside(ask, sha);
       if (staged) return `a staged version of ${staged}`;
-      // A repo inside (a submodule, a clone) is only a pointer in the commit: its own commits must be on a remote of it.
-      for (const p of names(await ask(['ls-files', '-s', '-z'], dir, own)).filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1))) {
-        if (!fs.existsSync(path.join(dir, p, '.git'))) continue;
-        const at = (await ask(['rev-parse', '--absolute-git-dir'], path.join(dir, p))).trim();
-        if (await hasLocalCommits(ask, at) || await localModule(ask, at)) return p;
-      }
-      return '';
+      return behindPointer(ask, dir, own);
     };
     const first = await missingFrom(head);
     if (!first) return '';
@@ -183,9 +195,8 @@ async function forgetLost(repo: string, dir: string, card: string, machine: stri
   const all = path.join(path.resolve(repo, common.out.trim()), 'worktrees'), here = fs.existsSync(path.dirname(dir)) ? path.join(fs.realpathSync(path.dirname(dir)), path.basename(dir)) : dir;
   const notes: string[] = [];
   for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
-    const side = path.join(all, id);
-    let folder = '', head = '';
-    try { folder = path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim())); head = fs.readFileSync(path.join(side, 'HEAD'), 'utf8').trim(); } catch { continue; }
+    let side = path.join(all, id), folder = '', head = '';
+    try { folder = folderOf(side); head = fs.readFileSync(path.join(side, 'HEAD'), 'utf8').trim(); } catch { continue; }
     if (fs.existsSync(path.join(folder, '.git')) || (folder !== here && head !== `ref: refs/heads/dasks/${card}`)) continue;
     // A reused path or an offline drive can still belong to someone. Neither may be removed or reassigned.
     if (fs.lstatSync(folder, { throwIfNoEntry: false })) {
@@ -200,8 +211,11 @@ async function forgetLost(repo: string, dir: string, card: string, machine: stri
     const unsaved = await unsavedInSide(side, card).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
     if (unsaved) {
       const aside = `${dir}.kept-${Date.now()}-${id}`;
+      const locked = await git(repo, ['worktree', 'lock', '--reason', MOVE_LOCK, folder]);
+      if (lockOf(side) === null) { notes.push(`The folder of the worktree at ${folder} is gone; what git still has of it could not be locked: ${said(why(locked))}.`); continue; }
+      side = renameSide(side);
       fs.mkdirSync(aside, { recursive: true });
-      fs.writeFileSync(path.join(aside, '.git'), `gitdir: ${side}\n`);
+      link(aside, side);
       notes.push(`The folder of the worktree at ${folder} was gone, but git still has of it: ${said(unsaved)}.`, (await finishMove(repo, dir, machine)).note);
       continue;
     }
@@ -246,7 +260,8 @@ function gitSide(dir: string): string {
   return fs.statSync(side, { throwIfNoEntry: false }) ? fs.realpathSync(side) : '';
 }
 /** The lock a move holds. git drops the git side of a folder it does not find (`worktree prune`, by anyone, at any time),
- *  but never a locked one; so from before the folder moves until git knows its new place, this lock is on it. */
+ *  but never a locked one; so from before the folder moves until git knows its new place, this lock is on it. A prune that
+ *  looked for the lock just before is no danger either: it deletes by name, and the side has a new one by then (renameSide). */
 const MOVE_LOCK = 'dasks runner: setting this worktree aside';
 const lockOf = (side: string): string | null => { try { return fs.readFileSync(path.join(side, 'locked'), 'utf8').trim(); } catch { return null; } };
 const stays = (machine: string, at: string) => `The uncommitted files stay on ${machine} at ${at}.`;
@@ -267,20 +282,44 @@ function* moduleRepos(side: string): Generator<string> {
   if (fs.existsSync(root)) yield* walk(root);
 }
 
-/** Tell the submodules of a worktree that its folder is now `to`. Their repos are in its git side, and each names its folder
- *  by path, which `git worktree repair` leaves as it was: git in a moved submodule would work on whatever is at the old one. */
+/** Give the git side, locked already, a name in the repo no prune can have seen without its lock. One rename: it is whole
+ *  under the old name or the new one. Answers the new place; the folder must be linked to it next (link), and until then
+ *  finishMove finds it by the folder it names. */
+function renameSide(side: string): string {
+  const to = path.join(path.dirname(side), `${path.basename(side).replace(/\.kept-\d+$/, '')}.kept-${Date.now()}`);
+  fs.renameSync(side, to);
+  return to;
+}
+/** Make the `.git` file of a folder name its git side, in one step. */
+function link(folder: string, side: string): void {
+  const tmp = path.join(path.dirname(folder), `.dasks-link-${randomUUID()}`);
+  fs.writeFileSync(tmp, `gitdir: ${side}\n`, { flag: 'wx' });
+  try { fs.renameSync(tmp, path.join(folder, '.git')); }
+  catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
+}
+/** The folder the git side is of, as git has it. */
+const folderOf = (side: string) => path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()));
+const realFolder = (p: string) => path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+
+/** Tell the submodules of a worktree that its folder is now `to`, and that folder where they are. Their repos are in its git
+ *  side, and each names its folder by path, and the folder it; `git worktree repair` leaves both as they were: git in a moved
+ *  submodule would work on whatever is at the old place. */
 async function pointSubmodules(side: string, from: string, to: string): Promise<void> {
-  const real = (p: string) => path.join(fs.realpathSync(path.dirname(p)), path.basename(p)), was = real(from), now = real(to);
+  const was = realFolder(from), now = realFolder(to);
   for (const at of moduleRepos(side)) {
     const config = path.join(at, 'config');
     // Not from inside `at`: git reads the stale path there and stops.
     const tree = await git(side, ['config', '--file', config, 'core.worktree']);
     if (tree.code !== 0 && tree.code !== 1) throw new Error(why(tree, 120)); // 1: not set
     const folder = tree.out.trim() && path.resolve(at, tree.out.trim());
-    if (folder.startsWith(was + path.sep)) {
-      const told = await git(side, ['config', '--file', config, 'core.worktree', path.relative(at, now + folder.slice(was.length))]);
+    const base = [was, now].find((b) => folder.startsWith(b + path.sep));
+    if (!base) continue;
+    const here = now + folder.slice(base.length);
+    if (here !== folder) {
+      const told = await git(side, ['config', '--file', config, 'core.worktree', path.relative(at, here)]);
       if (told.code !== 0) throw new Error(why(told, 120));
     }
+    if (fs.lstatSync(path.join(here, '.git'), { throwIfNoEntry: false })?.isFile()) link(here, at);
   }
 }
 
@@ -288,7 +327,8 @@ async function pointSubmodules(side: string, from: string, to: string): Promise<
  *  staged, so removing the card's worktree cannot delete them and the next run can still check the branch out. Somebody
  *  else's lock stays on it. A move that stops half way is ended by finishMove. Answers the sentence for the note. */
 async function setAside(repo: string, dir: string, machine: string, card: string): Promise<string> {
-  const aside = `${dir}.kept-${Date.now()}`, side = gitSide(dir);
+  const aside = `${dir}.kept-${Date.now()}`;
+  let side = gitSide(dir);
   const not = (e: string) => `The uncommitted files could not be set aside (${said(e, 240)}).`;
   if (!side) { // the folder no longer names its git side: it is only a folder, and what git has of it goes by itself
     try { fs.renameSync(dir, aside); } catch (e) { return not(messageOf(e)); }
@@ -301,14 +341,34 @@ async function setAside(repo: string, dir: string, machine: string, card: string
   let failed = '';
   // Not `git worktree move`: it refuses a worktree with submodules, and any locked one.
   try {
+    side = renameSide(side);
+    link(dir, side);
     fs.renameSync(dir, aside);
     try { await tellGit(repo, side, dir, aside); } catch (e) { await pointSubmodules(side, aside, dir); fs.renameSync(aside, dir); throw e; }
   } catch (e) { failed = not(messageOf(e)); }
-  // It could not go back either: the lock holds its git side until finishMove tells git.
+  // It could not go back either, or not be linked again: the lock holds its git side until finishMove does that.
   if (failed && !fs.existsSync(path.join(dir, '.git'))) return `${failed} ${stays(machine, aside)}`;
+  if (failed) try { await relink(repo, dir); } catch { return failed; }
   if (failed && on && !off) await git(dir, ['symbolic-ref', 'HEAD', on]);
   if (lock === MOVE_LOCK) await git(repo, ['worktree', 'unlock', failed ? dir : aside]);
   return failed || (off ? `The uncommitted files stay on ${machine} at ${aside}, but it still holds the branch (${off}).` : stays(machine, aside));
+}
+/** Link the folder at `dir`, which did not move, to its git side again when that has a new name: a move got no further, or was
+ *  taken back. Takes the move's lock off. */
+async function relink(repo: string, dir: string): Promise<void> {
+  const file = path.join(dir, '.git');
+  if (!fs.lstatSync(file).isFile()) return;
+  const named = path.resolve(dir, /^gitdir: (.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1] ?? ''), all = path.dirname(named), here = realFolder(dir);
+  let side = named;
+  if (!fs.existsSync(named)) {
+    side = (fs.existsSync(all) ? fs.readdirSync(all) : []).filter((id) => id.startsWith(`${path.basename(named).replace(/\.kept-\d+$/, '')}.kept-`)).map((id) => path.join(all, id))
+      .find((s) => { try { return folderOf(s) === here; } catch { return false; } }) ?? '';
+    if (!side) return; // no git side any more: a plain folder
+    link(dir, side);
+  }
+  if (lockOf(side) !== MOVE_LOCK) { if (side !== named) await pointSubmodules(side, dir, dir); return; }
+  await pointSubmodules(side, dir, dir);
+  await git(repo, ['worktree', 'unlock', dir]);
 }
 /** Tell git that the folder of `dir` is now `aside`. The repair is last: until then git waits for the folder at the old place,
  *  which is how finishMove knows a move that did not end. */
@@ -330,12 +390,13 @@ async function detach(dir: string): Promise<string> {
  *  `stuck`: git could not be told; it all stays as it is, locked, and nothing may be pruned or removed. */
 async function finishMove(repo: string, dir: string, machine: string): Promise<{ note: string; stuck: boolean }> {
   let stuck = false;
-  if (fs.existsSync(path.join(dir, '.git')) || !fs.existsSync(path.dirname(dir))) return { note: '', stuck };
+  if (!fs.existsSync(path.dirname(dir))) return { note: '', stuck };
+  if (fs.existsSync(path.join(dir, '.git'))) { await relink(repo, dir); return { note: '', stuck }; }
   const ended: string[] = [];
   for (const name of fs.readdirSync(path.dirname(dir)).filter((n) => n.startsWith(`${path.basename(dir)}.kept-`))) {
     const aside = path.join(path.dirname(dir), name);
     let side = '', at = '';
-    try { side = gitSide(aside); at = side && path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()); } catch { continue; } // no worktree of ours
+    try { side = gitSide(aside); at = side && path.join(folderOf(side), '.git'); } catch { continue; } // no worktree of ours
     if (!side || (fs.existsSync(at) && lockOf(side) !== MOVE_LOCK)) continue;
     try { await tellGit(repo, side, dir, aside); } catch (e) {
       stuck = true;
