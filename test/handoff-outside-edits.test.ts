@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { A, AGENT, B, board, type Board, BOTH, CTX, git, ID, PR, squash, STORES } from './handoff-board.ts';
 import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
 import { readCardFacts } from '../src/lib/card-handoff.ts';
-import { commitFiles, readTask, updateTask } from '../src/lib/write.ts';
+import { commitFiles, readTask, serializeTask, updateTask } from '../src/lib/write.ts';
 
 const C = 'c'.repeat(40), LOG = 'data/pr-links/beta/t-old.json';
 const FACTS = path.resolve(import.meta.dirname, '../src/lib/card-handoff.ts');
@@ -108,6 +108,23 @@ for (const [name, on] of STORES) {
     }, step);
   });
 
+  test(`${name}: a file list that says the same again after the board wrote another is news each time`, () => {
+    for (const step of [0, 60_000]) on((b, exportNow) => {
+      b.finish(PR(1)); b.link(PR(1), files(A));
+      for (let round = 1; round <= 3; round++) {
+        b.outside(files(B)); if (round === 2) exportNow();
+        for (let i = 0; i < 2; i++) assert.equal(at(b), 'b', `round ${round}: by hand`);
+        both(b, { head: B }, `round ${round}`);
+        if (round === 2) { b.evidence(C); note(b); assert.equal(at(b), 'c'); b.outside(files(A)); b.outside(files(B)); assert.equal(at(b), 'b', 'changed and put back after checks'); both(b, { head: B }, 'put back'); }
+        b.link(PR(1), files(A)); assert.equal(at(b), 'a', `round ${round}: on the board`);
+      }
+      b.outside(files(B)); assert.equal(at(b), 'b'); b.evidence(A); assert.equal(at(b), 'a', 'checked last'); both(b, { head: A }, 'checked last');
+      note(b); assert.equal(at(b), 'a');
+      // the same for the link
+      for (let round = 1; round <= 2; round++) { b.outside({ pr: PR(2), touches_actual: '', touches_sha: '' }); assert.equal(at(b), undefined); b.link(PR(1)); assert.equal(at(b), 'a', `link, round ${round}`); }
+    }, step);
+  });
+
   test(`${name}: checks and reviews that came after a file list made by hand keep their order`, () => on((b) => {
     const clean = { verdict: 'clean', open: 0 };
     b.finish(PR(1)); list(b, A); b.outside(files(B)); b.evidence(A);
@@ -125,7 +142,78 @@ for (const [name, on] of STORES) {
     note(b); b.link(PR(2)); assert.deepEqual(b.read().blockers, [], 'not of the next one');
     b.link(PR(1)); assert.deepEqual(b.read().blockers, BOTH);
   }));
+
+  test(`${name}: work that names a version but no PR goes by the order it was stored in when links by hand kept that version`, () => {
+    for (const stamp of [{}, { card_version: 1 }]) for (const readBefore of [false, true]) on((b, exportNow) => {
+      const what = `${JSON.stringify(stamp)}, read before ${readBefore}`;
+      b.old.review(1, stamp); b.old.evidence(); if (readBefore) assert.deepEqual(b.read().blockers, BOTH);
+      b.outside({ pr: PR(1) }, { same: true }); exportNow(); if (readBefore) assert.deepEqual(b.read().blockers, BOTH);
+      b.outside({ pr: PR(2) }, { same: true });
+      assert.deepEqual(b.read().blockers, [], what); both(b, { evidence: PR(1), reviews: [PR(1)] }, what);
+      b.link(PR(1)); note(b); assert.deepEqual(b.read().blockers, BOTH, `${what}: back`); both(b, { evidence: PR(1), reviews: [PR(1)], head: A }, `${what}: back`);
+      b.review(2, { head: B }); b.link(PR(2)); assert.deepEqual(b.read().blockers, []);
+      both(b, { evidence: PR(1), reviews: [PR(1), PR(1)] }, `${what}: and a newer review, by its stamp`);
+      b.evidence(B); both(b, { evidence: PR(2), reviews: [PR(1), PR(1)] }, `${what}: and newer checks`);
+    });
+    // made between the two links, or between two times without a PR
+    for (const old of [true, false]) on((b, exportNow) => {
+      b.outside({ pr: PR(1) }, { same: true });
+      if (old) { b.old.review(1, { card_version: 1 }); b.old.evidence(); } else { b.outside({ pr: '' }, { same: true }); b.review(); b.evidence(); }
+      exportNow(); b.outside({ pr: PR(2) }, { same: true });
+      const want = old ? PR(1) : PR(2); both(b, { evidence: want, reviews: [want] }, `between, old ${old}`);
+      b.link(PR(3)); both(b, { evidence: want, reviews: [want] }, `between, old ${old}, replaced`);
+    });
+    on((b, exportNow) => {
+      b.review(); b.evidence(); b.outside({ pr: PR(1) }, { same: true }); exportNow(); b.outside({ pr: '' }, { same: true }); b.outside({ pr: PR(2) }, { same: true });
+      both(b, { evidence: PR(1), reviews: [PR(1)] }, 'linked, unlinked and linked at one version');
+      b.link(PR(1)); assert.deepEqual(b.read().blockers, BOTH);
+    });
+  });
 }
+
+test('old work committed together with a link is placed only when its version tells on which side', () => {
+  const together = (b: Board, version: number, same: boolean) => {
+    const cur = readTask(b.root, ID), bundle = { card: ID, card_version: version, ci_sha: A, checks: [{ name: 'unit', status: 'fail' }], recorded_at: '2026-12-01T01:00:00Z' };
+    const row = { pass: 1, head: A, verdict: 'open', open: 1, noted: 0, card_version: version };
+    commitFiles(b.root, [{ rel: cur.file, content: serializeTask({ ...cur, pr: PR(2), version: same ? cur.version : String(Number(cur.version) + 1) }) },
+      { rel: 'data/evidence/beta/t-old.json', content: JSON.stringify(bundle) }, { rel: 'data/review-runs/beta/t-old.jsonl', content: JSON.stringify(row) + '\n' }], 'by hand');
+  };
+  for (const [version, same, want] of [[2, false, PR(1)], [3, false, PR(2)], [2, true, null]] as const) {
+    const b = board();
+    try {
+      b.outside({ pr: PR(1) }); together(b, version, same); b.outside({ pr: PR(3) });
+      both(b, { evidence: want, reviews: [want] }, `version ${version}, kept ${same}`);
+      assert.deepEqual(b.read().blockers, want ? [] : BOTH);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('old checks edited since keep the PR they were made on; new ones of the same version are of theirs', () => {
+  const b = board();
+  try {
+    b.old.evidence(); b.outside({ pr: PR(1) }, { same: true });
+    const rel = 'data/evidence/beta/t-old.json', bundle = JSON.parse(readFileSync(path.join(b.root, rel), 'utf8'));
+    both(b, { evidence: PR(1) }, 'before'); b.old.evidence(B); both(b, { evidence: PR(1) }, 'new ones on it');
+    const again = JSON.parse(readFileSync(path.join(b.root, rel), 'utf8'));
+    commitFiles(b.root, [{ rel, content: JSON.stringify({ ...again, summary: 'x' }) }], 'by hand'); both(b, { evidence: PR(1) }, 'edited');
+    b.outside({ pr: PR(2) }, { same: true }); both(b, { evidence: PR(1) }, 'replaced');
+    commitFiles(b.root, [{ rel, content: JSON.stringify(again) }], 'by hand'); both(b, { evidence: PR(1) }, 'edited on the second');
+    commitFiles(b.root, [{ rel, content: JSON.stringify({ ...bundle, recorded_at: '2026-12-02T01:00:00Z' }) }], 'by hand'); both(b, { evidence: PR(2) }, 'made on the second');
+  } finally { b.cleanup(); }
+});
+
+test('old work of a version that links by hand kept stays unknown when no history tells the order', () => {
+  for (const lose of ['squashed', 'unreadable'] as const) {
+    const b = board();
+    try {
+      b.old.review(1, { card_version: 1 }); b.old.evidence(); if (lose === 'unreadable') b.read();
+      b.outside({ pr: PR(1) }, { same: true }); b.outside({ pr: PR(2) }, { same: true });
+      if (lose === 'squashed') squash(b.root); else fs.renameSync(path.join(b.root, '.git'), path.join(b.root, 'not-git'));
+      both(b, { evidence: null, reviews: [null] }, lose); assert.deepEqual(b.read().blockers, BOTH);
+      if (lose === 'squashed') { b.link(PR(3)); both(b, { evidence: null, reviews: [null] }, 'linked since'); assert.deepEqual(b.read().blockers, BOTH); }
+    } finally { b.cleanup(); }
+  }
+});
 
 test('git is asked once for a card changed by hand, and never for what the board writes', () => {
   const b = board();

@@ -24,11 +24,14 @@ export interface PrLink { version: number; pr: string; gap?: true }
  *  version after that write. One whose order among the others is unknown has only its sha. */
 export type PrHead = LatestHead | { pr: string; sha: string };
 export const isPlaced = (h: PrHead | undefined): h is LatestHead => !!h && 'source' in h && 'version' in h;
-/** Where a review pass came in: on the link of version `on`, to `pr`, after the change that made version `since`, before the one that
- *  made version `before` (null: none since). Bounds, not the card's version then. */
-export interface PassPlace { on: number; pr: string; since: number; before: number | null }
-/** passes: null for one the history does not order against the card. whole: it goes back to the card's creation. */
-export interface PrHistory { links: PrLink[]; heads: PrHead[]; passes: Map<number, PassPlace | null>; whole: boolean }
+/** Where a record came in: while the card linked `pr`, after the change that made version `since`, before the one that made
+ *  version `before` (null: none since). Bounds, not the card's version then. next: the first PR linked after it, if any. */
+export interface Place { pr: string; since: number; before: number | null; next: PrLink | null }
+/** A card's review passes by number, and its evidence bundle, of which it has one at a time, by when and of what it was made. */
+export type RecordKey = number | string;
+export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorded_at?: unknown }): string => JSON.stringify([e.recorded_at, e.card_version, e.ci_sha]);
+/** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. */
+export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean }
 
 const GIT_MS = 2000;
 const RETRY_MS = 60_000;
@@ -68,36 +71,41 @@ function checksIn(text: string | null): { sha: string; version: number | null; a
     return typeof e?.ci_sha === 'string' && e.ci_sha ? { sha: e.ci_sha, version: parseOptionalVersion(e.card_version), at: String(e.recorded_at ?? '') } : null;
   } catch { return null; }
 }
-/** The passes in a stored review file. */
-function passesIn(text: string | null): number[] {
-  return (text ?? '').split('\n').flatMap((l) => { try { return [Number(JSON.parse(l).pass)]; } catch { return []; } });
+/** The records in a stored file: review passes or an evidence bundle, each with the card version it names. */
+function recordsIn(file: 'reviews' | 'evidence', text: string | null): { key: RecordKey; version: number | null }[] {
+  return (file === 'reviews' ? (text ?? '').split('\n') : [text ?? '']).flatMap((l) => {
+    try { const r = JSON.parse(l); return [{ key: file === 'reviews' ? Number(r.pass) : bundleKey(r), version: parseOptionalVersion(r.card_version) }]; } catch { return []; }
+  });
 }
 
 interface Files { card: string; reviews: string; evidence: string }
-/** One file as one write left it. `write` tells writes apart; `added`: the file was not there before; text null: removed. */
-interface Change { write: string; file: keyof Files; added: boolean; text: string | null }
+/** One file as one write left it. `write` tells writes apart; `added`: the file was not there before; text null: removed.
+ *  was: the card file before it. */
+interface Change { write: string; file: keyof Files; added: boolean; text: string | null; was?: string | null }
 
 /** The committed changes of a card's PR and file list head, of its review rows and of its evidence, oldest first, and always
- *  the commit that brought the card (its `id:` line), with a PR or without. Throws when git cannot tell. */
-function committed(repo: string, rev: string, files: Files, fileOf: (rel: string) => keyof Files): Change[] {
+ *  the commit that brought the card (its `id:` line), with a PR or without. tip: the card file at `rev`, when asked for.
+ *  Throws when git cannot tell. */
+function committed(repo: string, rev: string, files: Files, fileOf: (rel: string) => keyof Files, wantTip: boolean): { changes: Change[]; tip: string | null } {
   const raw = execFileSync('git', ['-C', repo, 'log', '--reverse', `--max-count=${MAX_CHANGES}`, '--format=commit %H', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-G^(id|pr|touches_sha):|"pass":|"recorded_at":', rev, '--', ...Object.values(files)],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_MS, killSignal: 'SIGKILL' });
   let write = '';
-  const rows: { write: string; file: keyof Files; blob: string; added: boolean }[] = [];
+  const rows: { write: string; file: keyof Files; old: string; blob: string; added: boolean }[] = [];
   for (const line of raw.split('\n')) {
     if (line.startsWith('commit ')) { write = line.slice(7); continue; }
-    const m = /^:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) ([A-Z])\t(.+)$/.exec(line);
-    if (m) rows.push({ write, blob: m[1], added: m[2] === 'A', file: fileOf(m[3]) });
+    const m = /^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\t(.+)$/.exec(line);
+    if (m) rows.push({ write, old: m[1], blob: m[2], added: m[3] === 'A', file: fileOf(m[4]) });
   }
-  const blobs = readBlobs(repo, rows.map((r) => r.blob), GIT_MS);
-  return rows.map(({ write, file, added, blob }) => ({ write, file, added, text: blobs.get(blob) ?? null }));
+  const tip = `${rev}:${files.card}`;
+  const blobs = readBlobs(repo, [...rows.flatMap((r) => (r.file === 'card' && !r.added ? [r.old, r.blob] : [r.blob])), ...(wantTip ? [tip] : [])], GIT_MS);
+  return { changes: rows.map(({ write, file, added, old, blob }) => ({ write, file, added, text: blobs.get(blob) ?? null, was: blobs.get(old) ?? null })), tip: blobs.get(tip) ?? null };
 }
 
 /** Follows one card through its stored changes, oldest first. */
 class CardPast {
   links: PrLink[] = []; // nothing is known before the first version found
   heads: PrHead[] = [];
-  passes: PrHistory['passes'] = new Map();
+  places: PrHistory['places'] = new Map();
   whole = false;
   last: StoredCard | null = null;
 
@@ -115,7 +123,11 @@ class CardPast {
     const placed = alone && (c.added || !!was);
     if (now.sha && !(was && was.sha === now.sha && samePr(was.pr, now.pr)))
       this.heads = headNamed(this.heads, { pr: now.pr, sha: now.sha, ...(placed ? { source: 'touches_sha', version: now.version } : {}) });
-    for (const place of this.passes.values()) if (place) place.before ??= now.version;
+    for (const place of this.places.values()) if (place) {
+      place.before ??= now.version;
+      if (place.next && place.next.version > now.version) place.next = null; // taken back
+      if (now.pr) place.next ??= { version: now.version, pr: now.pr };
+    }
     this.last = now;
   }
 
@@ -126,50 +138,79 @@ class CardPast {
     this.heads = headNamed(this.heads, { pr, sha, ...(alone && version !== null ? { source: 'evidence', version, at } : {}) });
   }
 
-  reviews(c: Change, alone: boolean): void {
-    const link = this.links.at(-1), since = this.last?.version;
-    for (const p of passesIn(c.text)) if (!this.passes.has(p)) this.passes.set(p, !alone || !link || since === undefined ? null : { on: link.version, pr: link.pr, since, before: null });
+  /** Places the records one write brought, once its card change, if any, is followed. A write of both is one card version on
+   *  the old link or on the new: the version a record names tells which, unless the card kept its own. */
+  place(changes: Change[]): void {
+    const changed = changes.find((c) => c.file === 'card'), was = changed ? cardIn(changed.was ?? null) : null, now = this.last;
+    const placeOf = (version: number | null): Place | null => {
+      if (!now || !this.links.length) return null;
+      const after: Place = { pr: now.pr, since: now.version, before: null, next: null };
+      if (!changed) return after;
+      if (!was || now.version - was.version > 1 || now.version < was.version) return null; // more than one change of the card
+      if (samePr(was.pr, now.pr)) return after;
+      if (version === null || was.version === now.version) return null;
+      if (version === now.version) return after;
+      return version === was.version ? { pr: was.pr, since: was.version, before: now.version, next: now.pr ? { version: now.version, pr: now.pr } : null } : null;
+    };
+    for (const c of changes) if (c.file !== 'card') {
+      const records = recordsIn(c.file, c.text);
+      if (c.file === 'evidence') for (const key of this.places.keys()) if (typeof key === 'string' && key !== records[0]?.key) this.places.delete(key); // replaced
+      for (const { key, version } of records) if (!this.places.has(key)) this.places.set(key, placeOf(version)); // one edited since stays
+    }
   }
 }
 
 function readHistory(root: string, files: Files): CardPast {
   const { repo, rev, pending } = boardFiles.fileHistory(root, Object.values(files));
   const fileOf = (rel: string): keyof Files => (rel.endsWith(files.reviews) ? 'reviews' : rel.endsWith(files.evidence) ? 'evidence' : 'card');
-  const all = committed(repo, rev, files, fileOf);
-  for (const c of pending) { const file = fileOf(c.rel); all.push({ write: String(c.seq), file, added: !all.some((x) => x.file === file), text: c.content.toString('utf8') }); }
+  const { changes: all, tip } = committed(repo, rev, files, fileOf, pending.some((c) => fileOf(c.rel) === 'card'));
+  let was = tip;
+  for (const c of pending) {
+    const file = fileOf(c.rel), text = c.content.toString('utf8');
+    all.push({ write: String(c.seq), file, added: !all.some((x) => x.file === file), text, was });
+    if (file === 'card') was = text;
+  }
   // One write of the card and a record does not say which came first.
   const cardWrites = new Set(all.filter((c) => c.file === 'card').map((c) => c.write)), checkWrites = new Set(all.filter((c) => c.file === 'evidence').map((c) => c.write));
   const past = new CardPast();
-  for (const c of all) past[c.file](c, !(c.file === 'card' ? checkWrites : cardWrites).has(c.write));
+  for (let i = 0, end = 0; i < all.length; i = end) {
+    while (end < all.length && all[end].write === all[i].write) end++;
+    const write = all.slice(i, end);
+    for (const c of write) if (c.file !== 'reviews') past[c.file](c, !(c.file === 'card' ? checkWrites : cardWrites).has(c.write));
+    past.place(write);
+  }
   return past;
 }
 
 /** Does what is known of a card's PR end at what its file says now? Told without git: the link and the head of the file list are
- *  the known ones and, for a card without a PR that has records waiting for the next one, so is the version: a PR linked and
- *  unlinked again in between shows nowhere else. */
-export const endsAt = (end: { pr: string; seen?: number }, listed: boolean, card: StoredCard, waiting: () => boolean): boolean =>
-  samePr(end.pr, card.pr) && (!card.sha || listed) && (!!card.pr || end.seen === card.version || !waiting());
+ *  the known ones and, where a change and its undoing would matter (`open`), so is the version: they show nowhere else. */
+export const endsAt = (end: { pr: string; seen?: number }, listed: boolean, card: StoredCard, open: () => boolean): boolean =>
+  samePr(end.pr, card.pr) && (!card.sha || listed) && (end.seen === card.version || !open());
 /** Has the card reviews or checks, which may have been made before its next PR? */
 export const hasRecords = (root: string, id: string) => [cardFile('review-runs', id, 'jsonl'), cardFile('evidence', id, 'json')].some((f) => boardFiles.existsSync(path.join(root, f)));
 
-/** One answer: the card's version then, and `asked`, the card and the board's head it was read for. */
-interface Known { past: CardPast; seen: number; asked: string }
+/** One answer: the card's version then, `asked`, the card and the board's head it was read for, and the log it was read to
+ *  complete. */
+interface Known { past: CardPast; seen: number; asked: string; log?: string }
 const known = new Map<string, Known>();
 /** Board -> when its history may be asked again after a failed read. */
 const retryAt = new Map<string, number>();
 
-/** The PR history of a card that now reads `card`, or null when it cannot be read (now). pass: a review pass it should hold.
+/** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold. log: the
+ *  board's log to merge it with; a history read for an earlier log may lack what the board wrote since, also when the card
+ *  says the same again. exact: nor will one read at an earlier version do.
  *  A change not committed yet is in no history: that is asked again once per commit, not on every read. */
-export function prHistory(root: string, id: string, card: StoredCard, pass?: number): PrHistory | null {
+export function prHistory(root: string, id: string, card: StoredCard, { record, log, exact = false }: { record?: RecordKey; log?: string; exact?: boolean }): PrHistory | null {
   const key = `${path.resolve(root)}\n${id}`, hit = known.get(key);
-  if (hit && endsAt({ pr: hit.past.last?.pr ?? '', seen: hit.seen }, hit.past.last?.sha === card.sha, card, () => hasRecords(root, id)) && (pass === undefined || hit.past.passes.has(pass))) return hit.past;
+  const inStep = !!hit && (log === undefined || hit.log === log);
+  if (hit && inStep && (!exact || hit.seen === card.version) && endsAt({ pr: hit.past.last?.pr ?? '', seen: hit.seen }, hit.past.last?.sha === card.sha, card, () => !card.pr && hasRecords(root, id)) && (record === undefined || hit.past.places.has(record))) return hit.past;
   const asked = [card.version, card.pr, card.sha, headSha(root)].join('\n');
-  if (hit?.asked === asked) return hit.past;
+  if (hit && inStep && hit.asked === asked) return hit.past;
   if (Date.now() < (retryAt.get(root) ?? 0)) return null;
   try {
     const past = readHistory(root, { card: cardFile('tasks', id, 'md'), reviews: cardFile('review-runs', id, 'jsonl'), evidence: cardFile('evidence', id, 'json') });
     if (known.size >= MAX_CARDS) known.delete(known.keys().next().value!);
-    known.set(key, { past, seen: card.version, asked });
+    known.set(key, { past, seen: card.version, asked, log });
     return past;
   } catch (e) {
     retryAt.set(root, Date.now() + RETRY_MS);
