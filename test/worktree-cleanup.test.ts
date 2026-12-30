@@ -1166,3 +1166,111 @@ test('looking at a clone runs no command it names: no remote, no monitor', async
     assert.deepEqual([fs.existsSync(ran), kept(w).length || Number(fs.existsSync(w.dir))], [false, 1], note);
   } finally { w.done(); }
 });
+
+// Real case: a build hard-links files of the checkout next to its git folder, or has a link to its folder there.
+test('a hard link or a link to a folder next to a separate git folder does not make it the place of its files', async () => {
+  for (const how of ['hard link', 'folder link']) for (const spec of [false, true]) {
+    const w = withIgnored(), top = spec ? path.join(w.tmp, 'views/v') : w.dir, meta = path.join(top, 'vendor/meta/.git'), at = path.join(w.tmp, 'outside'), told = `${how}${spec ? ', spec view' : ''}`;
+    try {
+      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      git(w.repo, 'checkout', '-q', '-b', 'deep'); fs.mkdirSync(path.join(w.repo, 'd')); write(w.repo, 'd/f', 'f'); git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-qm', 'deep'); git(w.repo, 'push', '-q', 'origin', 'deep');
+      fs.mkdirSync(path.dirname(meta), { recursive: true });
+      git(w.tmp, 'clone', '-q', '-b', 'deep', `--separate-git-dir=${meta}`, w.bare, at);
+      if (how === 'hard link') fs.linkSync(path.join(at, 'd/f'), path.join(top, 'vendor/meta/f')); else fs.symlinkSync(path.join(at, 'd'), path.join(top, 'vendor/meta/d'));
+      if (how === 'hard link') { fs.mkdirSync(path.join(top, 'vendor/meta/d')); fs.linkSync(path.join(at, 'd/f'), path.join(top, 'vendor/meta/d/f')); }
+      w.stage(at);
+      if (spec) closeRepoView(w.repo, top); else assert.match(await w.clear(), /the repo at vendor\/meta\/\.git has its checkout in another folder.*It stays at /, told);
+      assert.deepEqual([kept(w), git(at, 'show', ':README.md')], [[], 'staged'], told);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: the disk of a repo is locked for a while, and a checkout of it is in an ignored folder.
+test('a .git file whose repo cannot be reached keeps everything in place; one whose repo is gone does not', { skip: process.getuid?.() === 0 }, async () => {
+  for (const how of ['clear', 'keep', 'save', 'spec', 'spec, no repo'] as const) {
+    const w = withIgnored(), spec = how.startsWith('spec'), top = spec ? path.join(w.tmp, 'views/v') : w.dir, safe = path.join(w.tmp, 'safe'), other = path.join(safe, 'other'), at = path.join(top, 'vendor/theirs');
+    try {
+      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      fs.mkdirSync(safe); git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at); w.stage(at);
+      if (how === 'keep' || how === 'save') { git(top, 'checkout', '-q', '--detach'); write(top, 'work.txt', 'other work'); }
+      fs.chmodSync(safe, 0);
+      const note = spec ? (closeRepoView(how === 'spec' ? w.repo : '', top), '') : how === 'clear' ? await w.clear() : how === 'keep' ? await keepLocal(w.repo, top, 'box')
+        : await saveWork({ repo: w.repo, dir: top, branch: BRANCH, base: 'origin/main', card: CARD, machine: 'box', reason: 'timeout', gitleaks: null });
+      fs.chmodSync(safe, 0o755);
+      git(other, 'worktree', 'prune');
+      assert.deepEqual([kept(w), git(at, 'show', ':README.md'), fs.readFileSync(path.join(at, 'README.md'), 'utf8')], [[], 'staged', 'on disk'], `${how}: ${note}`);
+      if (!spec) assert.match(note, /cannot be read .*It stays at /, how);
+      if (how !== 'clear' && !spec) continue;
+      fs.rmSync(safe, { recursive: true });
+      if (spec) closeRepoView(w.repo, top); else await w.clear();
+      assert.equal(fs.existsSync(top), false, `${how}: its repo is gone`);
+    } finally { if (fs.existsSync(safe)) fs.chmodSync(safe, 0o755); w.done(); }
+  }
+});
+
+test('a worktree or view whose own repo cannot be reached is left as it is', { skip: process.getuid?.() === 0 }, async () => {
+  const w = withIgnored(), view = path.join(w.tmp, 'views/v'), all = path.join(w.repo, '.git/worktrees');
+  try {
+    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH); w.stage(w.dir);
+    const before = pointer(w.dir);
+    fs.chmodSync(all, 0);
+    const note = await w.clear(); closeRepoView('', view);
+    fs.chmodSync(all, 0o755);
+    assert.deepEqual([kept(w), pointer(w.dir), git(w.dir, 'show', ':README.md'), fs.existsSync(path.join(view, 'README.md'))], [[], before, 'staged', true], note);
+  } finally { fs.chmodSync(all, 0o755); w.done(); }
+});
+
+// Real case: `git remote add local . && git fetch local`: every branch is then a remote branch too, and nothing left this Mac.
+test('a remote branch counts only when its remote is outside of what goes', async () => {
+  const push = (at: string, url: string, ...more: string[]) => { git(at, 'remote', 'add', 'x', url); for (const [k, v] of more.map((m) => m.split('='))) git(at, 'config', `remote.x.${k}`, v); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); };
+  const cases: Record<string, [keeps: boolean, (w: IgnoredWorld, at: string, inside: string) => void]> = {
+    'itself, as .': [true, (_w, at) => { git(at, 'remote', 'add', 'x', '.'); git(at, 'fetch', '-q', 'x'); }],
+    'itself, by its path': [true, (_w, at) => { git(at, 'remote', 'add', 'x', at); git(at, 'fetch', '-q', 'x'); }],
+    'itself, as file://': [true, (_w, at) => { git(at, 'remote', 'add', 'x', `file://${at}`); git(at, 'fetch', '-q', 'x'); }],
+    'itself, by a link outside': [true, (w, at) => { const l = path.join(w.tmp, 'l'); fs.symlinkSync(at, l); git(at, 'remote', 'add', 'x', l); git(at, 'fetch', '-q', 'x'); }],
+    'itself, by a short name of git': [true, (_w, at) => { git(at, 'config', `url.${at}.insteadOf`, 'https://example.invalid/dep'); git(at, 'remote', 'add', 'x', 'https://example.invalid/dep'); git(at, 'fetch', '-q', 'x'); }],
+    'itself, in the names of origin': [true, (_w, at) => { git(at, 'remote', 'add', 'x', '.'); git(at, 'config', 'remote.x.fetch', '+refs/heads/*:refs/remotes/origin/*'); git(at, 'fetch', '-q', 'x'); }],
+    'a repo beside it': [true, (_w, at, inside) => push(at, inside)],
+    'the same with a space, as file://': [true, (_w, at, inside) => { fs.renameSync(inside, `${inside} b`); push(at, `file://${inside}%20b`); }],
+    'pushed beside it, fetched from outside': [true, (w, at, inside) => { git(at, 'remote', 'add', 'x', w.bare); git(at, 'config', 'remote.x.pushurl', inside); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); }],
+    'a repo that is gone': [true, (w, at) => { const g = path.join(w.tmp, 'g.git'); git(w.tmp, 'init', '-q', '--bare', g); push(at, g); fs.rmSync(g, { recursive: true }); }],
+    'a repo outside': [false, (w, at) => push(at, w.bare)],
+    'a repo outside, as file://': [false, (w, at) => push(at, `file://${w.bare}`)],
+    'a repo outside, one branch': [false, (w, at) => { git(at, 'remote', 'add', 'x', w.bare); git(at, 'config', 'remote.x.fetch', '+refs/heads/fix:refs/remotes/x/fix'); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); }],
+    // Its address changes after the push: nothing is asked of the new one, and none of these exist.
+    'another machine': [false, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'https://example.invalid/dep.git'); }],
+    'another machine, by ssh': [false, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'git@example.invalid:me/dep.git'); }],
+    'this machine, by ssh': [true, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'ssh://me@localhost/dep.git'); }],
+    'a helper': [true, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'ext::sh -c x'); }],
+  };
+  for (const [what, [keeps, make]] of Object.entries(cases)) {
+    const w = withIgnored(), inside = path.join(w.dir, 'vendor/up');
+    try {
+      const at = w.clone('vendor/dep'), sha = commitIn(at);
+      if (what.includes('beside') || what.includes('space')) git(w.tmp, 'init', '-q', '--bare', inside);
+      make(w, at, inside);
+      const note = await w.clear();
+      assert.deepEqual([kept(w).length, fs.existsSync(w.dir)], [keeps ? 1 : 0, false], `${what}: ${note}`);
+      if (keeps) assert.equal(git(path.join(kept(w)[0], 'vendor/dep'), 'rev-parse', 'HEAD'), sha, what);
+    } finally { w.done(); }
+  }
+});
+
+test('the same for a submodule and a bare clone', async () => {
+  for (const where of ['submodule', 'submodule, folder gone', 'submodule pushed beside', 'bare']) {
+    const w = withIgnored();
+    try {
+      let at = w.sub, sha = '';
+      if (where === 'bare') { at = w.clone('vendor/dep.git', '--bare'); const x = path.join(w.tmp, 'x'); git(at, 'worktree', 'add', '-q', '--detach', x); sha = commitIn(x); git(at, 'branch', 'fix', sha); git(at, 'worktree', 'remove', x); } else sha = commitIn(at);
+      const up = where === 'submodule pushed beside' ? path.join(w.dir, 'vendor/up') : '.';
+      if (up !== '.') git(w.tmp, 'init', '-q', '--bare', up);
+      git(at, 'remote', 'add', 'x', up); if (up !== '.') git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); git(at, 'fetch', '-q', 'x');
+      if (where.startsWith('submodule')) { git(w.dir, 'add', 'sub'); git(w.dir, 'commit', '-qm', 'sub'); }
+      if (where === 'submodule, folder gone') fs.rmSync(w.dir, { recursive: true });
+      const note = await w.clear();
+      assert.equal(kept(w).length, 1, `${where}: ${note}`);
+      const repo = where === 'bare' ? path.join(kept(w)[0], 'vendor/dep.git') : path.join(git(kept(w)[0], 'rev-parse', '--absolute-git-dir'), 'modules/sub');
+      assert.equal(git(w.tmp, '--git-dir', repo, '--work-tree', w.tmp, 'cat-file', '-t', sha), 'commit', where);
+    } finally { w.done(); }
+  }
+});
