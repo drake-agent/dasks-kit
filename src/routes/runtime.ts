@@ -4,34 +4,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadBoard, loadGoals, reloadTaskFiles } from '../lib/load.ts';
 import { boardRoot, expandHome, intakeConfigErrors, isLoopback, loadConfig } from '../lib/config.ts';
-import { openRethinkTargets, replacedByRethink } from '../lib/rethink.ts';
 import { randomBytes } from 'node:crypto';
 import { git, HttpError, isOwnEcho, lastCommitted, committedSinceReload, recoverRepo } from '../lib/write-commit.ts';
-import { readActivity } from '../lib/collab.ts';
-import { holderSeenAt } from '../lib/lease.ts';
-import { stageStall } from '../lib/stage.ts'; // card stage (docs/cards.md "Stage")
-import { type Board, type Task, goalIdsOf, isClosedStatus } from '../lib/schema.ts';
-import { readLessons, relevantLessons, taskFiles } from '../lib/lessons.ts';
+import { type Board, goalIdsOf, isClosedStatus } from '../lib/schema.ts';
 import {
   type Authenticator, LoginLimiter, loadKey, PassphraseAuth, passphraseFile, secretsDir, Sessions, sessionTtlMs,
   UNSAFE_OWN_PASSPHRASE,
 } from '../lib/auth.ts';
-import { type Decision, decisionRequest, ledgerPath, verifiedEntries, WITNESS_REL, witnessProblem } from '../lib/decisions.ts';
+import { type Decision, ledgerPath, verifiedEntries, WITNESS_REL, witnessProblem } from '../lib/decisions.ts';
 import { isMember, isTeamMode } from '../lib/team.ts';
 import { checkTeamToken, isTeamTokenLive, revokeTeamToken, type TeamTokenCheck } from '../lib/team-tokens.ts';
 import { approvalsLedgerPath } from '../lib/team-approvals.ts';
 import { LiveStore } from '../lib/live-window.ts';
 import { committedSpecIndex, headSha, type SpecIndex } from '../lib/spec-state.ts';
-import { type Ask, askLive, askRequest, openAsks, readAsks } from '../lib/asks.ts';
-import { askLines, askText, askTitle } from '../../public/user-ask.js';
 import { migrateBoard, SchemaTooNew } from '../lib/migrate.ts';
 import { nodeProblem } from '../lib/node-floor.ts';
-import { handsOffOn, personOnly } from '../lib/hands-off.ts';
 import * as boardFiles from '../lib/board-files.ts';
 import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
 import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
-import { servedCardCache } from './served-cards.ts';
 
 export const ROOT = boardRoot();
 export const NODE_PROBLEM = nodeProblem(process.versions.node);
@@ -45,7 +36,7 @@ export const tokenIdOf = new WeakMap<http.IncomingMessage, string>();
 export const tokenExpiresMs = new WeakMap<http.IncomingMessage, number | null>();
 export const APPROVALS_LEDGER = approvalsLedgerPath(ROOT);
 export const approvalsHead = () => path.join(secretsDir(), 'approvals.head');
-const STORE_MODE = openBoardStore(ROOT, cfg); // git or sqlite (docs/storage.md)
+export const STORE_MODE = openBoardStore(ROOT, cfg); // git or sqlite (docs/storage.md)
 {
   const i = process.argv.indexOf('--listen');
   const listen = i > 0 ? process.argv[i + 1] : process.env.DASKS_LISTEN;
@@ -452,118 +443,6 @@ setInterval(() => {
     }
   }
 }, 25_000).unref();
-
-// ---------- helpers ----------
-/** When the card last moved to done (its activity log), or null. */
-export function lastDone(id: string): number | null {
-  const acts = readActivity(ROOT, id);
-  for (let i = acts.length - 1; i >= 0; i--) if (acts[i].to === 'done') { const ms = Date.parse(acts[i].at); return Number.isFinite(ms) ? ms : null; }
-  return null;
-}
-
-/** The lessons a task read carries: its project's live lessons, the ones on the Handoff `files:` first.
- *  A broken lessons file must not break task reads: it reads as none (`dasks check` reports the file). */
-export function lessonsForTask(app: string, handoff: string) {
-  try { return relevantLessons(readLessons(ROOT, app), taskFiles(handoff)); } catch { return []; }
-}
-
-
-const SPEC_FIELDS = ['spec_state', 'blocked_by', 'blocked_at', 'block_note', 'blocked_spec_version', 'spec_review'];
-/** Keys a served card leaves out: the file name and size, the loader's markers, the stored spec fields. */
-const PUBLIC_SKIP = new Set(['file', 'bytes', '__present', '__unknown', ...SPEC_FIELDS]);
-/** A card as served: its fields by name, the ones the board works out typed. */
-export interface PublicTask { [field: string]: unknown; spec_state?: string; blocked_by?: string; block_note?: string }
-export function publicTask(t: Task) {
-  // The card's own fields in their order (one plain copy: a rest spread plus deletes made every served card a slow
-  // dictionary object), then the spec fields as committed (specIndex), never a value another process wrote and may still
-  // roll back.
-  const out: PublicTask = {};
-  for (const [k, v] of Object.entries(t)) if (!PUBLIC_SKIP.has(k)) out[k] = v;
-  const facts = specIndex.facts.get(t.id);
-  Object.assign(out, facts?.fields ?? {});
-  // A card that asks the human carries its question (revision + exact scope text): the board UI signs this snapshot,
-  // the one it displays, never a newer one fetched at tap time (the server then refuses a scope that moved on).
-  // A card waiting on a user decision (an open ask) is answered only in the decision queue (/asks): no approve/reject.
-  const live = liveAsk(t);
-  const asks = live ? null : askOf(t);
-  // Assigned in the order a spread would put them: a key the card already has keeps its place.
-  out.version = Number(t.version || 0); out.claimed_by = t.claimed_by || ''; out.claimed_at = t.claimed_at || '';
-  out.spec_state = facts?.spec_state ?? 'none'; out.file = t.file;
-  if (asks) out.decision_request = asks;
-  if (live) out.user_ask = { id: live.id, kind: live.kind };
-  // The card stage held too long (src/lib/stage.ts), computed at read, with the holder's last sign of life. Its minutes
-  // are part of readKey (stallTag), so the shared build and every reply keyed on it move with the clock.
-  const stall = stageStall(t, new Date(), cfg.stage.stall_min);
-  if (stall !== null) { out.stage_stall_min = stall; out.holder_seen = new Date(holderSeenAt(t, readActivity(ROOT, t.id)) || Date.parse(t.claimed_at || '') || 0).toISOString(); }
-  return out;
-}
-
-// ---------- the served cards, kept per read key (src/routes/served-cards.ts) ----------
-const served = servedCardCache<PublicTask>({
-  boot: BOOT, store: STORE_MODE, version: () => version, tasks: () => board.tasks, handsOff: () => handsOffOn(ROOT), specFailed: () => !!specIndexFailed,
-  stall: (t, now) => stageStall(t, now, cfg.stage.stall_min), serve: publicTask, lastDone,
-});
-export const { readKey, stallKey, all: servedCards, warm: warmCards, lastDone: lastDoneCached } = served;
-/** Top of every request: a read input that changed without a board write moves `version` too (and tells the pages), so
- *  the list ETag and every cache keyed on the version see it. */
-export const noteReadInputs = () => served.noteInputs(publishChange);
-/** publicTask(t) from the shared build when t is a card of the current board. */
-export const servedCard = (t: Task, cards = servedCards()) => cards.get(t) ?? publicTask(t);
-// ---------- user decisions ----------
-let askCache: { key: number; map: Map<string, Ask> } | null = null;
-/** The open asks as committed now (cached per board version; every ask write is a board write). */
-const askMap = () => { if (askCache?.key !== version) askCache = { key: version, map: openAsks(ROOT) }; return askCache.map; };
-/** The card's live ask (open, and the card still waits on the user), or null. fresh = from disk, not the cache. */
-export function liveAsk(t: Task, fresh = false): Ask | null {
-  const a = fresh ? readAsks(ROOT, t.id)?.open ?? null : askMap().get(t.id) ?? null;
-  return askLive(ROOT, t, a) ? a : null;
-}
-let rethinkCache: { key: number; tasks: Task[]; targets: Set<string> | null } | null = null;
-/** An open rethink card replaces the card (src/lib/rethink.ts replacedByRethink), so it asks the user nothing. Spec facts
- *  as committed; a spec index that failed to rebuild, or any error, keeps the card asking. */
-export function replaced(t: Task): boolean {
-  if (specIndexFailed) return false;
-  try {
-    if (rethinkCache?.key !== version || rethinkCache.tasks !== board.tasks) rethinkCache = { key: version, tasks: board.tasks, targets: openRethinkTargets(board.tasks) };
-    return replacedByRethink(t, specIndex.facts.get(t.id), rethinkCache.targets);
-  } catch { return false; }
-}
-/** The approve/reject question a card asks (decisions.ts), unless an open rethink card replaces it. */
-const askOf = (t: Task) => (replaced(t) || quietReview(t) ? null : decisionRequest(t));
-/** Hands-off mode: a review card asks the person nothing (no approve/reject) unless its question is person-only. */
-const quietReview = (t: Task) => t.status === 'review' && handsOffOn(ROOT) && !personOnly(t.needs_user ?? '');
-/** The approve/reject question a card asks on the board, unless it waits on a user decision instead. fresh (the write
- *  checks and POST /api/decisions, read from disk): the rethink card's state is only cached, so a replaced card still
- *  asks there; it is left out of the lists only. */
-export const boardDecision = (t: Task, fresh = false) => (liveAsk(t, fresh) || quietReview(t) ? null : fresh ? decisionRequest(t) : askOf(t));
-
-/** GET /api/asks: the open user decisions, newest first. */
-export function asksDoc() {
-  const tasks = new Map(board.tasks.map((t) => [t.id, t]));
-  // A card whose facts cannot be read right now (an unreadable spec folder: 503) is listed under `unavailable` with the
-  // reason; every other card's decision is still served.
-  const unavailable: { card: string; error: string }[] = [];
-  const items = [...askMap()].flatMap(([card, a]) => {
-    const t = tasks.get(card);
-    try {
-      if (!t || !askLive(ROOT, t, a)) return [];
-      return [{ card, title: askTitle(t), app: t.goal, kind: a.kind, asked_at: a.asked_at, asked_by: a.asked_by, text: askText(a), lines: askLines(a),
-        options: a.options, rec: a.rec, request: askRequest(ROOT, t, a) }];
-    } catch (e) {
-      if (!(e instanceof HttpError && e.status === 503)) throw e;
-      unavailable.push({ card, error: e.message });
-      return [];
-    }
-  }).sort((x, y) => (x.asked_at < y.asked_at ? 1 : x.asked_at > y.asked_at ? -1 : x.card.localeCompare(y.card)));
-  return { format: 'dasks-asks/1', now: new Date().toISOString(), count: items.length, items, ...(unavailable.length ? { unavailable } : {}) };
-}
-export function asksMarkdown(d: ReturnType<typeof asksDoc>): string {
-  const out = ['# Decisions', `now: ${d.now}`, `count: ${d.count}`, ''];
-  if (!d.items.length) out.push('_none_', '');
-  for (const i of d.items) out.push(`## ${i.card}`, `- title: ${i.title}`, `- kind: ${i.kind}`, `- asked: ${i.asked_at} by ${i.asked_by}`, '', i.text, `choices: ${i.request.choices.join(' / ')}`, '');
-  for (const u of d.unavailable ?? []) out.push(`## ${u.card}`, `- unavailable: ${u.error}`, '');
-  return out.join('\n');
-}
 
 // ---------- verified ledger (merge OK reads, decisions) ----------
 /** The ledger's entries when it verifies (chain, HMACs, head, git witness), else null. No ledger file = no decisions yet,

@@ -23,12 +23,11 @@ import { etagMatches, filterTaskList, pageTasks, parseTaskQuery, projectTask } f
 import { versionRows, versionTargets } from '../lib/version-mode.ts';
 import { HttpError } from '../lib/write-commit.ts';
 import { rawActor, startCursorCaller, tokenActor, tokenProjectScope } from './access.ts';
+import { lastDoneCached, publicTask, readKey, servedCard, servedCards, stallKey, warmCards } from './card-view.ts';
 import { BOARD_REPLY_MS, cachedReply, SECURITY_HEADERS, send, sendReply } from './http.ts';
+import { replaced } from './open-asks.ts';
 import { flagParam, knownGoals, listParam, type ReadRequest, specFactsOf } from './read-request.ts';
-import {
-  board, BOOT, cfg, headOf, lastDoneCached, publicTask, readKey, replaced, ROOT, servedCard, servedCards,
-  specIndex, stallKey, TEAM_MODE, version, warmCards,
-} from './runtime.ts';
+import { board, BOOT, cfg, headOf, ROOT, specIndex, TEAM_MODE, version } from './runtime.ts';
 
 /** When the card last moved to done, as an ISO time; null when it never did. */
 function doneAt(t: Task): string | null {

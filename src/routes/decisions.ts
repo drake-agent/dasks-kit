@@ -14,9 +14,10 @@ import { handsOffOn } from '../lib/hands-off.ts';
 import { parseAnswer } from '../lib/bodies.ts';
 import {
   ROOT, cfg, TEAM_MODE, TEAM_PUBLIC_ORIGIN, tailscaleProxyReq, APPROVALS_LEDGER, approvalsHead, humanSecrets,
-  sessionsOrNull, authenticators, loginLimiter, LEDGER, board, reloadAfterWrite, publicTask, boardDecision,
-  verifiedLedger, ledgerHead,
+  sessionsOrNull, authenticators, loginLimiter, LEDGER, board, reloadAfterWrite, verifiedLedger, ledgerHead,
 } from './runtime.ts';
+import { publicTask } from './card-view.ts';
+import { boardDecision } from './open-asks.ts';
 import { send, readJson } from './http.ts';
 import { alarmIo } from './services.ts';
 import { verifiedProxyMember, requireBoardHuman, remoteReq, receipt } from './access.ts';

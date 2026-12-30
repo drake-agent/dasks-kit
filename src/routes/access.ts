@@ -25,8 +25,9 @@ import { handsOffOn, handsOffWrite } from '../lib/hands-off.ts';
 import { type Body } from '../lib/bodies.ts';
 import {
   ROOT, cfg, TEAM_MODE, TEAM_PUBLIC_ORIGIN, tailscaleProxyReq, tokenOwnerMember, tokenIdOf, tokenExpiresMs, humanSecrets,
-  sessionsOrNull, LEDGER, checkActiveTeamToken, board, boardDecision, ledgerHead,
+  sessionsOrNull, LEDGER, checkActiveTeamToken, board, ledgerHead,
 } from './runtime.ts';
+import { boardDecision } from './open-asks.ts';
 import { safeDecode } from './http.ts';
 import { prStatus } from './services.ts';
 import { messageOf } from '../lib/unknown.ts';

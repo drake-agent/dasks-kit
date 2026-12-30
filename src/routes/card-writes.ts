@@ -16,9 +16,10 @@ import {
   askRuleWrite, assertCardLeaseAllowsWrite, bool, cardIdOf, needsReceipt, receiptFirst, requireBoardHuman, setWarningHeader,
   unparkWrite, whoOf, type WriteOpts, writeOpts,
 } from './access.ts';
+import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
 import { humanDecisions } from './human-decisions.ts';
-import { board, cfg, publicTask, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
+import { board, cfg, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
 import { releasePr, slackBridge } from './services.ts';
 import { sendCard, type WriteRequest } from './write-request.ts';
 

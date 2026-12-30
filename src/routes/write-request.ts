@@ -5,8 +5,8 @@ import { type Body, versionOf } from '../lib/bodies.ts';
 import { type Task } from '../lib/schema.ts';
 import { HttpError } from '../lib/write-commit.ts';
 import { rawActor, setWarningHeader } from './access.ts';
+import { publicTask } from './card-view.ts';
 import { send } from './http.ts';
-import { publicTask } from './runtime.ts';
 
 /** One accepted write: origin, token scope and run fence are checked (writes.ts), the body is a JSON object. */
 export interface WriteRequest { req: http.IncomingMessage; res: http.ServerResponse; actor: string; body: Body }

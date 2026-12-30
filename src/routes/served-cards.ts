@@ -1,5 +1,5 @@
 // The cards as the read routes serve them, built once per read key, and what else is kept per board version: when a card was
-// done, which cards stall. It starts nothing and reads no file itself: the board (src/routes/runtime.ts) passes its inputs in.
+// done, which cards stall. It starts nothing and reads no file itself: src/routes/card-view.ts passes its inputs in.
 import { createHash } from 'node:crypto';
 import type { Task } from '../lib/schema.ts';
 

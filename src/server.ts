@@ -22,9 +22,10 @@ import { closeSyncDb } from './lib/sync-store.ts';
 import { loadSlackSecrets, verifySlackSignature } from './lib/slack.ts';
 import {
   ROOT, cfg, TEAM_MODE, tailscaleProxyReq, NETWORK, TLS, SCHEME, sessionsOrNull, board, refreshSpecIndex, clients,
-  disconnectTokenListeners, revokeTokenAndDisconnect, reloadAfterWrite, noteReadInputs, stopping, beginShutdown,
+  disconnectTokenListeners, revokeTokenAndDisconnect, reloadAfterWrite, stopping, beginShutdown,
   publishChange,
 } from './routes/runtime.ts';
+import { noteReadInputs } from './routes/card-view.ts';
 import { wantsGzip, send, sentLater, readRawBody, setAllowedHosts, hostOk, originOk, safeDecode } from './routes/http.ts';
 import { leaseSweepTimer, alarmCtx, slackBridge } from './routes/services.ts';
 import { requireBoardHuman, tokenActor, tokenStoreCfg, AUTH_ERROR, remoteReq, DELEGATE_CB_RE, remoteGate, logPath, resolveToken } from './routes/access.ts';

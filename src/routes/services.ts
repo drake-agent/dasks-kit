@@ -31,8 +31,10 @@ import { SlackBridge } from '../lib/slack.ts';
 import { readReviewRuns, type ReviewRow } from '../lib/review-runs.ts';
 import {
   ROOT, cfg, TEAM_MODE, APPROVALS_LEDGER, approvalsHead, CODE, humanSecrets, board, disconnectTokenListeners,
-  revokeTokenAndDisconnect, reloadAfterWrite, lastDone, liveAsk, replaced, boardDecision, stopping, publishChange,
+  revokeTokenAndDisconnect, reloadAfterWrite, stopping, publishChange,
 } from './runtime.ts';
+import { lastDone } from './card-view.ts';
+import { boardDecision, liveAsk, replaced } from './open-asks.ts';
 import { messageOf } from '../lib/unknown.ts';
 
 // ---------- fleet and captain (docs/fleet.md, docs/captain.md) ----------

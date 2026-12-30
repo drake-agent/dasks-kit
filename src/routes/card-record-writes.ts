@@ -12,8 +12,9 @@ import { assertSpecSize, parseSpecPut, writeSpec } from '../lib/specs.ts';
 import { isHumanActor } from '../lib/team.ts';
 import { readTask, updateTask, withRepoLock } from '../lib/write.ts';
 import { boardCard, cardIdOf, rawActor, tokenMachine } from './access.ts';
+import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
-import { broadcast, cfg, liveWindows, publicTask, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
+import { broadcast, cfg, liveWindows, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
 import { slackBridge } from './services.ts';
 import { namedWriter, type WriteRequest } from './write-request.ts';
 

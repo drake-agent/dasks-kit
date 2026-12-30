@@ -5,6 +5,7 @@ import { buildHandoffDelta, buildWorkSummary, dependencies, HIDDEN_ROW, readAnch
 import { type Activity, readActivity } from '../lib/collab.ts';
 import { readEvidence } from '../lib/evidence.ts';
 import { itemsProgress, itemsView } from '../lib/items.ts';
+import { readLessons, relevantLessons, taskFiles } from '../lib/lessons.ts';
 import { filterMessages, parseFilter, participants, readMessages, touch } from '../lib/messages.ts';
 import { handoffOf, taskOutcomes } from '../lib/outcome.ts';
 import { readReviewRuns } from '../lib/review-runs.ts';
@@ -13,10 +14,12 @@ import { parseVersionParam, readSpec } from '../lib/specs.ts';
 import { closeIds } from '../lib/task-reads.ts';
 import { HttpError } from '../lib/write-commit.ts';
 import { boardCard, cardIdOf, rawActor, tokenCardScope, tokenProjectScope } from './access.ts';
+import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
 import { humanDecisions } from './human-decisions.ts';
+import { liveAsk } from './open-asks.ts';
 import { cardOf, flagParam, type ReadRequest } from './read-request.ts';
-import { board, lessonsForTask, liveAsk, liveWindows, publicTask, ROOT } from './runtime.ts';
+import { board, liveWindows, ROOT } from './runtime.ts';
 
 /** May this token read that card? Asked before the board is: a scoped token must not learn even whether a card outside its
  *  scope exists. */
@@ -30,6 +33,11 @@ function visibleActivity(req: http.IncomingMessage, t: Task): Activity[] {
   const blind = dependencies(t).some((id) => !mayRead(req, id));
   const hidden = (a: Activity) => a.action === 'unblocked' && (blind || (String(a.note ?? '').match(/[a-z0-9]+\.t-[a-z0-9-]+/g) ?? []).some((id) => !mayRead(req, id)));
   return readActivity(ROOT, t.id).map((a) => (hidden(a) ? HIDDEN_ROW : a));
+}
+/** The lessons a task read carries: its project's live lessons, the ones on the Handoff `files:` first.
+ *  A broken lessons file must not break task reads: it reads as none (`dasks check` reports the file). */
+function lessonsForTask(app: string, handoff: string) {
+  try { return relevantLessons(readLessons(ROOT, app), taskFiles(handoff)); } catch { return []; }
 }
 /** The items a card read carries, when available. */
 const itemsOf = (id: string) => { try { return itemsView(ROOT, id).items; } catch { return []; } };
