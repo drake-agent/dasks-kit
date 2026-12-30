@@ -35,10 +35,10 @@ export function readCardFacts(root: string, id: string): CardFacts {
   const evidence = parseObject(readText(root, cardFile('evidence', id, 'json')));
   const reviews = readText(root, cardFile('review-runs', id, 'jsonl')).split('\n').map(parseObject).filter(isReview);
   const answered = parseObject(readText(root, cardFile('asks', id, 'json')))?.answered;
-  const madeFor = prResolver(root, id);
+  const originOf = prResolver(root, id);
   return {
-    evidence: isEvidence(evidence, id) ? { ...evidence, made_for: madeFor(evidence) } : null,
-    reviewRuns: reviews.map((r) => ({ ...r, made_for: madeFor(r) })),
+    evidence: isEvidence(evidence, id) ? { ...evidence, made_for: originOf(evidence).made_for } : null,
+    reviewRuns: reviews.map((r) => ({ ...r, ...originOf(r) })),
     answeredAsks: Array.isArray(answered) ? answered.filter(isAnswered) : [],
   };
 }
@@ -74,15 +74,16 @@ export function evidenceHash(e: EvidenceFacts | null): string | null {
   return sha256(JSON.stringify(stored));
 }
 
+/** The PR a record was made for: as worked out on read, else as stored. '' for none yet, null when unknown. */
+const prOf = (r: EvidenceFacts | ReviewFacts): string | null => (r.made_for !== undefined ? r.made_for : typeof r.card_pr === 'string' ? r.card_pr.trim() : null);
+/** Are these two known to be of one PR? */
+export const ofOnePr = (a: ReviewFacts, b: ReviewFacts) => prOf(a) !== null && prOf(b) !== null && samePr(prOf(a), prOf(b));
 /** Was this record made for a PR the card has since dropped? Only a known PR says so: an unknown one keeps counting, so
  *  open findings and failed checks never vanish on a guess. */
-function forDroppedPr(t: Pick<Task, 'pr'>, r: EvidenceFacts | ReviewFacts): boolean {
-  const pr = r.made_for ?? r.card_pr;
-  return typeof pr === 'string' && !!pr.trim() && !samePr(pr, t.pr);
-}
+const forDroppedPr = (t: Pick<Task, 'pr'>, r: EvidenceFacts | ReviewFacts) => !!prOf(r) && !samePr(prOf(r), t.pr);
 /** The evidence bundle, unless it was made for a PR the card has since dropped. */
 export const liveEvidence = (t: Pick<Task, 'pr'>, e: EvidenceFacts | null) => (e && !forDroppedPr(t, e) ? e : null);
-/** The last review pass of the card's PR, if any. */
+/** The last review pass that counts for the card's PR, if any. */
 export const liveReview = (t: Pick<Task, 'pr'>, rows: ReviewFacts[]) => rows.findLast((r) => !forDroppedPr(t, r));
 /** The review pass to show: the live one, else the last of any PR, which then reads as stale. */
 export const shownReview = (t: Pick<Task, 'pr'>, rows: ReviewFacts[]) => liveReview(t, rows) ?? rows.at(-1);

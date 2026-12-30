@@ -43,10 +43,12 @@ export function timeline(i: HandoffDeltaInput, versions: (number | null)[], summ
     const k = rowOf(r);
     if (k !== null) return { sec: Math.max(at, secs[k]), after: k };
     if (v !== null) return { sec: at, after: behind(at, (n) => high[n] <= v) };
-    if (anchor?.covered.review && r.pass <= anchor.covered.review.pass) return { sec: at, after: behind(at, (n) => (summaryAt === null ? high[n] < anchor.card_version : n < summaryAt)) };
+    // Without a version, only the rows that surely made an earlier one than a PR change known to have come after it.
+    const early = (n: number) => r.made_before === undefined || high[n] < r.made_before;
+    if (anchor?.covered.review && r.pass <= anchor.covered.review.pass) return { sec: at, after: behind(at, (n) => early(n) && (summaryAt === null ? high[n] < anchor.card_version : n < summaryAt)) };
     const from = anchor && summaryAt !== null ? summaryAt + 1 : 0;
     const person = log.findIndex((a, n) => n >= from && secs[n] === at && !isAgent(a.actor ?? '', team));
-    return { sec: at, after: behind(at, (n) => person < 0 || n < person) };
+    return { sec: at, after: behind(at, (n) => early(n) && (person < 0 || n < person)) };
   };
   for (const [k, r] of i.reviewRuns.entries()) {
     const ref = reviewRef(r)!, v = parseOptionalVersion(r.card_version);

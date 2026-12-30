@@ -64,7 +64,7 @@ function board(first: Partial<Task> = {}, step = 60_000) {
       const t = readTask(root, ID), f = readCardFacts(root, ID);
       const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, decisions: { state: 'verified' as const, entries: [] } };
       const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: DEFAULT_TEAM });
-      return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base) };
+      return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base), last: d.last_agent, own: d.last_agent_changes, since: d.changes_since_last_agent };
     },
   };
 }
@@ -77,6 +77,8 @@ const STORES: [string, (run: Scenario, step?: number) => void][] = [
   ['sqlite, not exported', (run, step) => inStore((b) => run(b, () => {}), step)],
   ['sqlite, partly exported', (run, step) => inStore(run, step)],
 ];
+/** The board's history as one commit: what came before it is gone. */
+const squash = (root: string) => git(root, 'reset', '-q', git(root, 'commit-tree', git(root, 'rev-parse', 'HEAD^{tree}'), '-m', 'squashed'));
 function inStore(run: Scenario, step?: number): void {
   const b = board({}, step), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-pr-')), cfg = path.join(dir, 'config.json');
   const store = { mode: 'sqlite' as const, sqlite_path: path.join(dir, 'board.db') };
@@ -122,6 +124,23 @@ for (const [name, on] of STORES) {
     }, 0);
   });
 
+  test(`${name}: a review stored before the PR was replaced is told before it, also within one second`, () => {
+    for (const step of [0, 60_000]) on((b, exportNow) => {
+      b.old.finish(PR(1)); b.old.review(); b.old.evidence(); exportNow(); b.old.finish(PR(2));
+      const x = b.read(), review = x.summary.coverage.review;
+      assert.deepEqual([x.last!.actor, x.last!.action, x.own.map((c) => c.action), x.since], [AGENT, 'finish', ['evidence', 'finish'], []], `step ${step}`);
+      assert.deepEqual([x.summary.state, review.status, review.covered, review.current!.pass], ['missing', 'stale', null, 1], 'no summary, and the review is of another PR');
+    }, step);
+    // nothing replaced: a review of the same second stays the last turn, and names no version it does not have
+    on((b, exportNow) => {
+      b.old.finish(PR(1)); b.old.review(); exportNow();
+      const x = b.read();
+      assert.deepEqual([x.last!.actor, x.last!.action, x.own.map((c) => c.version)], ['codex@laptop', 'review', [undefined]]);
+      assert.equal(x.summary.coverage.review.status, 'unlinked');
+      b.link(PR(2)); assert.deepEqual([b.read().last!.actor, b.read().own.map((c) => c.action)], [AGENT, ['edit']], 'replaced since, by a write the log of links holds');
+    }, 0);
+  });
+
   test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
     b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(1)); exportNow();
     b.old.finish('https://github.com/Acme/App/pull/1/files');
@@ -160,7 +179,7 @@ test('without proof the blockers stay: a past that is cut off or unreadable', ()
   const cut = board();
   try {
     cut.old.review(); cut.old.evidence(); cut.old.finish(PR(1)); cut.old.finish(PR(2));
-    git(cut.root, 'reset', '-q', git(cut.root, 'commit-tree', git(cut.root, 'rev-parse', 'HEAD^{tree}'), '-m', 'squashed'));
+    squash(cut.root);
     assert.deepEqual(cut.read().blockers, BOTH);
   } finally { cut.cleanup(); }
   const gone = board();
@@ -209,6 +228,58 @@ test('back on a PR, its own open review counts, not the clean one of the PR in b
     assert.deepEqual([x.blockers, x.next, x.summary.coverage.review.status, x.summary.coverage.review.current!.pass], [['review_open'], 'fix_findings', 'stale', 1]);
     assert.ok(x.summary.stale_reasons.some((r) => r.code === 'review_pr'));
   } finally { b.cleanup(); }
+});
+
+test('a review of a dropped PR proves nothing about the commits of the next one', () => {
+  for (const reviewedFirst of [true, false]) {
+    const b = board();
+    try {
+      b.finish(PR(1)); if (reviewedFirst) b.review(1, { verdict: 'clean', open: 0 });
+      b.link(PR(2)); updateTask(b.root, ID, { touches_actual: 'src/a.ts', touches_sha: A }, AGENT);
+      b.review(reviewedFirst ? 2 : 1, { head: B, verdict: 'clean', open: 0 }); // a late review of another head
+      b.link(PR(2), { summary: 'On the second PR.' });
+      const { commit, review } = b.read().summary.coverage;
+      assert.deepEqual([commit.current, review.status, b.read().summary.stale_reasons.map((r) => r.code)], [{ sha: A, source: 'touches_sha' }, 'stale', ['review_head']], `reviewed first: ${reviewedFirst}`);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('a review of an unknown PR keeps its findings but proves nothing about the commits of a known one', () => {
+  const b = board();
+  try {
+    b.old.finish(PR(1)); b.old.review(1, { verdict: 'clean', open: 0 }); squash(b.root);
+    b.link(PR(2)); updateTask(b.root, ID, { touches_actual: 'src/a.ts', touches_sha: A }, AGENT);
+    b.review(2, { head: B, verdict: 'clean', open: 0 }); b.link(PR(2), { summary: 'On the second PR.' });
+    assert.deepEqual(readCardFacts(b.root, ID).reviewRuns.map((r) => r.made_for), [null, PR(2)]);
+    const s = b.read().summary;
+    assert.deepEqual([s.coverage.commit.current, s.coverage.review.status, s.stale_reasons.map((r) => r.code)], [{ sha: A, source: 'touches_sha' }, 'stale', ['review_head']]);
+  } finally { b.cleanup(); }
+  // the same two reviews on one known PR: the second did read a newer head
+  const one = board();
+  try {
+    one.finish(PR(1)); updateTask(one.root, ID, { touches_actual: 'src/a.ts', touches_sha: A }, AGENT);
+    one.review(1, { verdict: 'clean', open: 0 }); one.review(2, { head: B, verdict: 'clean', open: 0 });
+    assert.deepEqual(one.read().summary.coverage.commit.current, { sha: B, source: 'review_run' });
+  } finally { one.cleanup(); }
+});
+
+test('a write that changes the PR keeps no half of the file list of the old one', () => {
+  const cases: [string, Record<string, string>, [string | undefined, string | undefined]][] = [
+    [PR(2), {}, [undefined, undefined]],
+    [PR(2), { touches_actual: 'src/b.ts' }, ['src/b.ts', undefined]],
+    [PR(2), { touches_sha: B }, [undefined, B]],
+    [PR(2), { touches_actual: 'src/b.ts', touches_sha: B }, ['src/b.ts', B]],
+    [`${PR(1)}/files`, { touches_actual: 'src/b.ts' }, ['src/b.ts', A]],
+    [`${PR(1)}/files`, { touches_sha: B }, ['src/a.ts', B]],
+  ];
+  for (const [pr, sent, [files, head]] of cases) {
+    const b = board();
+    try {
+      b.finish(PR(1)); updateTask(b.root, ID, { touches_actual: 'src/a.ts', touches_sha: A }, AGENT); b.link(pr, sent);
+      const t = readTask(b.root, ID);
+      assert.deepEqual([t.touches_actual, t.touches_sha, b.read().summary.coverage.commit.current?.sha], [files, head, head], `${pr} ${JSON.stringify(sent)}`);
+    } finally { b.cleanup(); }
+  }
 });
 
 test('one GitHub PR under any letter case or sub page is one PR; another number, repo or owner is not', () => {

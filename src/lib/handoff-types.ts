@@ -15,8 +15,9 @@ export interface HumanDecisions { state: 'verified' | 'unverified'; entries: Dec
 /** The parts of an evidence bundle (evidence.ts) read here. card_pr: the PR linked when it was recorded, as stored; made_for:
  *  the PR it belongs to, worked out on read (pr-links.ts). */
 export interface EvidenceFacts { card?: string; card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string; card_pr?: unknown; made_for?: string | null }
-/** The parts of a stored review row (review-runs.ts) read here; its PR as in EvidenceFacts. */
-export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null }
+/** The parts of a stored review row (review-runs.ts) read here; its PR as in EvidenceFacts. made_before: for a row that
+ *  names no card version, a later one it surely came before. */
+export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number }
 /** The parts of an ask (asks.ts) read here. */
 export interface AskFacts { id: string; kind?: string; wants?: string; asked_by?: string; asked_at?: string; options?: { key: string; text: string }[]; answer?: { choice: string; effect: string; at: string; entry: string } }
 /** The parts of a card message read here (the routes pass messages in; no module under src/lib/ reads them itself). */

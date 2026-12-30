@@ -1,13 +1,13 @@
 // The commit a card is at, told from its PR file list, its evidence and its reviews.
 import { type Activity } from './collab.ts';
-import { liveEvidence, liveReview, reviewRef, sinceAnchor } from './handoff-facts.ts';
+import { liveEvidence, liveReview, ofOnePr, reviewRef, sinceAnchor } from './handoff-facts.ts';
 import { rowAfterReview, wrote } from './handoff-log.ts';
 import { type CommitRef, type EvidenceFacts, type ReviewFacts, type SummaryAnchor } from './handoff-types.ts';
 import { sameSha, secOf } from './handoff-values.ts';
 import { type Task } from './schema.ts';
 
-/** A review pass before `row` read this commit: the one proof that `row`, on another commit, read a newer one. */
-const readBefore = (rows: ReviewFacts[], row: ReviewFacts | undefined, sha: string) => rows.some((p) => !!row && p.pass < row.pass && !!p.head && sameSha(p.head, sha));
+/** An earlier pass on the same PR as `row` read this commit: the one proof that `row`, on another commit, read a newer one. */
+const readBefore = (rows: ReviewFacts[], row: ReviewFacts | undefined, sha: string) => rows.some((p) => !!row && p.pass < row.pass && ofOnePr(p, row) && !!p.head && sameSha(p.head, sha));
 
 /** The commit the card is at: the later of its touches_sha and the evidence's commit, by time, or because the summary or
  *  an older review already knew the card at touches_sha. A review of another commit moves it only when an earlier pass

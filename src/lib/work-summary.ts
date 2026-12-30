@@ -45,7 +45,7 @@ function reviewCoverage({ t, a, reviewRuns, review: current, reviewWhen, when, f
   const covered = a ? a.covered.review : reviewRef(reviewRuns.findLast((r) => when(r.ts ?? r.at) === 'before'));
   if (!covered && !current) return { status: 'absent', covered: null, current: null };
   if (!current) return { status: 'stale', covered, current: null, reason: flag('review', 'review_gone', `review pass ${covered!.pass} is no longer on the card`) };
-  if (!liveReview(t, reviewRuns)) return { status: 'stale', covered, current, reason: flag('review', 'review_pr', `review pass ${current.pass} was for another PR`) };
+  if (!liveReview(t, reviewRuns)) return { status: 'stale', covered, current, reason: flag('review', 'review_pr', ofAnotherPr(current)) };
   if (covered && covered.pass > current.pass) return { status: 'stale', covered, current, reason: flag('review', 'review_pr', `the summary covers review pass ${covered.pass}, of another PR`) };
   if (reviewWhen === 'after') return { status: 'stale', covered, current, reason: flag('review', covered ? 'review_newer' : 'review_added', `review pass ${current.pass} (${current.verdict}) was recorded after the summary`) };
   if (head && current.head && !sameSha(current.head, head.sha)) return { status: 'stale', covered, current, reason: flag('review', 'review_head', `review pass ${current.pass} read ${short(current.head)}; the card is at ${short(head.sha)}`) };
@@ -72,12 +72,16 @@ function decisionStatus({ t, log, a, row, decisions, when, flag }: Facts): Cover
   return { status: 'current', covered, current };
 }
 
+const ofAnotherPr = (r: ReviewRef) => `review pass ${r.pass} was for another PR`;
+
 /** No summary: nothing is covered, but what is on the card still shows. */
 function uncovered({ task: t, anchor, activity, evidence, reviewRuns, decisions }: WorkSummaryInput): WorkSummary['coverage'] {
   const row = <T>(x: T | null): Coverage<T> => ({ status: x ? 'unlinked' : 'absent', covered: null, current: x });
   const decision = row(decisions.state === 'verified' ? bareDecision(decisions.entries.at(-1) ?? null) : null);
   if (decisions.state === 'unverified' || decision.current?.verified === false) decision.status = 'unverified';
-  return { commit: row(latestCommit(t, activity, evidence, reviewRuns, anchor)), review: row(reviewRef(shownReview(t, reviewRuns))), decision };
+  const review = row(reviewRef(shownReview(t, reviewRuns)));
+  if (review.current && !liveReview(t, reviewRuns)) { review.status = 'stale'; review.reason = ofAnotherPr(review.current); }
+  return { commit: row(latestCommit(t, activity, evidence, reviewRuns, anchor)), review, decision };
 }
 
 export function buildWorkSummary(i: WorkSummaryInput): WorkSummary {

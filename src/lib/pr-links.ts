@@ -39,16 +39,25 @@ function prAt(links: PrLink[], version: number): string | null {
   return k < 0 ? null : links.slice(k).find((l) => l.pr)?.pr ?? '';
 }
 
-/** Tells for each of the card's records the PR it was made for: '' for the next one to be linked, null when unknown. */
-export function prResolver(root: string, id: string): (record: { card_pr?: unknown; card_version?: unknown; pass?: number }) => string | null {
+/** made_for: the PR a record was made for, '' for the next one to be linked, null when unknown. made_before: for a review that
+ *  names no card version, the version of the PR change known to come after it. */
+export interface RecordOrigin { made_for: string | null; made_before?: number }
+
+/** Tells the origin of each of the card's records. */
+export function prResolver(root: string, id: string): (record: { card_pr?: unknown; card_version?: unknown; pass?: number }) => RecordOrigin {
   const log = readLog(root, id);
   return (record) => {
-    if (typeof record.card_pr === 'string' && record.card_pr.trim()) return record.card_pr;
+    if (typeof record.card_pr === 'string' && record.card_pr.trim()) return { made_for: record.card_pr };
     const version = parseOptionalVersion(record.card_version);
-    if (version !== null && log.length && log[0].version <= version) return prAt(log, version);
-    const past = prHistory(root, id), madeAt = version ?? past?.passes.get(record.pass ?? 0) ?? null;
-    if (!past || madeAt === null) return null;
+    if (version !== null && log.length && log[0].version <= version) return { made_for: prAt(log, version) };
+    const past = prHistory(root, id);
+    if (!past) return { made_for: null };
     // The log goes on where the stored versions were read, and may begin before their end.
-    return prAt(distinctLinks([...past.links.filter((l) => !log.length || l.version < log[0].version), ...log]), madeAt);
+    const links = distinctLinks([...past.links.filter((l) => !log.length || l.version < log[0].version), ...log]);
+    if (version !== null) return { made_for: prAt(links, version) };
+    const place = past.passes.get(record.pass ?? 0);
+    if (!place) return { made_for: null };
+    const before = place.before ?? links.find((l) => l.version > place.on)?.version;
+    return { made_for: prAt(links, place.on), ...(before !== undefined ? { made_before: before } : {}) };
   };
 }

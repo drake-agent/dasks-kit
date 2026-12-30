@@ -16,8 +16,11 @@ import { samePr } from './pr-status.ts';
 
 /** From this card version on, the card linked this PR ('' = none). */
 export interface PrLink { version: number; pr: string }
-/** passes: review pass -> the version of the link it came in on, null when the history does not order the two. */
-export interface PrHistory { links: PrLink[]; passes: Map<number, number | null> }
+/** Where a review pass came in: on the link of version `on`, before the PR change that made version `before` (null: none
+ *  since). Bounds, not the card's version then. */
+export interface PassPlace { on: number; before: number | null }
+/** passes: null for one the history does not order against the links. */
+export interface PrHistory { links: PrLink[]; passes: Map<number, PassPlace | null> }
 
 const GIT_MS = 2000;
 const RETRY_MS = 60_000;
@@ -89,9 +92,14 @@ function readHistory(root: string, card: string, reviews: string): PrHistory {
   let links: PrLink[] = start && (start.pr || cut) ? [start] : [NEVER_LINKED];
   const passes: PrHistory['passes'] = new Map();
   for (const c of all) {
-    if (c.rel === card) { links = linksAfter(links, c); continue; }
-    const cameOn = inCardWrite.has(c.write) ? null : links.at(-1)?.version ?? null;
-    for (const p of passesIn(c.text)) if (!passes.has(p)) passes.set(p, cameOn);
+    if (c.rel === card) {
+      links = linksAfter(links, c);
+      const made = linkIn(c.text)?.version;
+      if (made !== undefined) for (const place of passes.values()) if (place) place.before ??= made;
+      continue;
+    }
+    const on = inCardWrite.has(c.write) ? undefined : links.at(-1)?.version;
+    for (const p of passesIn(c.text)) if (!passes.has(p)) passes.set(p, on === undefined ? null : { on, before: null });
   }
   return { links, passes };
 }
