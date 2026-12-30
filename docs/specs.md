@@ -122,6 +122,9 @@ done_at: pr        # or: live
   reviews it. It refuses a card someone holds and never claims it (a claim would bar you from writing its answer key).
   `--repo PATH|owner/name` overrides the project's repo; without one it reads the checkout you are in. Exit 0 = ready,
   3 = still draft (the note says why). Ctrl-C or SIGTERM stops the agent and tries to remove the view.
-  After a hard kill, the next `dask spec` checks the path recorded in Git's worktree metadata before cleanup.
+  Git keeps its part of every view locked until cleanup, so a `git worktree prune` never deletes it. `dask spec` also notes
+  each view in `~/.dasks/spec-view-records/` before making it, and removes the note with the view. After a hard kill, the
+  next `dask spec` finds the view by its folder or, when that is gone too, by the note, and checks Git's worktree metadata
+  before cleanup.
   It reports and leaves unmarked views from older versions, missing registrations and replacement checkouts alone.
   Check the reported path and recover any work there before removing it manually.

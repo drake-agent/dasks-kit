@@ -94,8 +94,8 @@ test('another worktree of the same repo in the place of a view is not the view: 
     const w = viewed('out/\n'), told = `${by}, ${how}, ${work}`;
     try {
       w.make();
-      if (how === 'removed') git(w.repo, 'worktree', 'remove', '--force', w.view); else fs.rmSync(w.view, { recursive: true });
-      git(w.repo, 'worktree', 'add', '-q', '-f', '--detach', w.view, 'HEAD');
+      if (how === 'removed') git(w.repo, 'worktree', 'remove', '--force', '--force', w.view); else fs.rmSync(w.view, { recursive: true }); // twice, as it is locked
+      git(w.repo, 'worktree', 'add', '-q', '-f', '-f', '--detach', w.view, 'HEAD');
       w.put('out/only', 'mine'); if (work === 'edited') w.put('README.md', 'mine');
       for (const f of ['README.md', 'out/only']) fs.chmodSync(path.join(w.view, f), 0o444);
       const theirs = git(w.view, 'rev-parse', '--absolute-git-dir'), before = w.files();
@@ -1678,7 +1678,10 @@ test('a view git lost the way to stays, and its note says what a prune would tak
         git(w.repo, 'worktree', 'repair', dir); git(w.repo, 'worktree', 'prune', '--expire', 'now');
         assert.equal(git(dir, 'show', ':README.md'), 'staged', told);
         git(dir, 'reset', '-q', '--hard');
-      } else { git(w.repo, 'worktree', 'prune', '--expire', 'now'); fs.writeFileSync(path.join(dir, 'README.md'), 'one\n'); } // an edit would keep it
+      } else {
+        git(w.repo, 'worktree', 'prune', '--expire', 'now'); assert.ok(fs.existsSync(path.join(side, 'index')), `${told}: locked since it was made`);
+        fs.rmSync(side, { recursive: true }); fs.writeFileSync(path.join(dir, 'README.md'), 'one\n'); // an edit would keep it
+      }
       if (end === 'git side gone' && by === 'the next dask spec') { assert.match(await close(), /nothing in it shows that dask spec made it/, told); assert.ok(fs.existsSync(dir), told); continue; }
       assert.equal(await close(), '', told);
       assert.deepEqual([fs.existsSync(dir), fs.existsSync(side)], [false, false], told);
