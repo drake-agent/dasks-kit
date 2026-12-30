@@ -17,15 +17,15 @@ const json = (v: unknown, status = 200): Answer => ({ status, body: JSON.stringi
 const PAGE_200: Answer = { type: 'text/html', body: PAGE };
 
 /** What the board answers to the claim or release itself; every other call works. 'drop' ends the connection instead. */
-let answer: Answer | 'drop' = PAGE_200, writes: string[] = [], url = '', home = '';
+let cardRead: Answer | null = null, specRead = json({ error: 'no spec' }, 404), answer: Answer | 'drop' = PAGE_200, writes: string[] = [], url = '', home = '';
 const board = http.createServer((req, res) => {
   const p = req.url ?? '', target = /\/(claim|release)$/.test(p);
   req.resume();
   req.on('end', () => {
     if (target) writes.push(p);
     if (target && answer === 'drop') { req.socket.destroy(); return; }
-    const a = target && answer !== 'drop' ? answer : p.endsWith('/spec') ? json({ error: 'no spec' }, 404)
-      : json({ id: CARD, status: 'todo', version: 1, body: 'claim: #human-claude-1 open', claimed_by: '' });
+    const a = target && answer !== 'drop' ? answer : p.endsWith('/spec') ? specRead
+      : cardRead ?? json({ id: CARD, status: 'todo', version: 1, body: 'claim: #human-claude-1 open', claimed_by: '' });
     res.writeHead(a.status ?? 200, { 'Content-Type': a.type ?? 'application/json' });
     res.end(a.body);
   });
@@ -87,6 +87,29 @@ for (const verb of ['claim', 'release']) {
     assert.match(good.out, verb === 'claim' ? /claimed beta\.t-test as #human-claude-/ : /released beta\.t-test/);
   });
 }
+
+test('dask: only the board\'s own 404 means that there is no card or no spec; a page with that status ends the command', async () => {
+  const none = json({ error: 'no spec' }, 404), pages: Answer[] = [{ ...PAGE_200, status: 404 }, { status: 404, body: 'Not Found' }, { status: 404, body: '' }, json({ message: 'no route' }, 404), json({ error: { code: 404 } }, 404)];
+  try {
+    assert.match((await dask(PAGE_200, 'card', CARD)).out, /board body \(no spec yet\)/);
+    for (const page of pages) {
+      specRead = page;
+      const spec = await dask(PAGE_200, 'card', CARD);
+      assert.deepEqual([spec.code, spec.out], [1, ''], `${page.body}: the card body is not shown as if it had no spec`);
+      assert.match(spec.err, /-> 404/);
+      specRead = none; cardRead = page;
+      const card = await dask(PAGE_200, 'status', CARD);
+      assert.equal(card.code, 1);
+      assert.match(card.err, /-> 404/);
+      assert.doesNotMatch(spec.err + card.err, /no card|Traceback|<html|Sign in/);
+      cardRead = null;
+    }
+    cardRead = json({ error: 'not found' }, 404);
+    const gone = await dask(PAGE_200, 'status', CARD);
+    assert.equal(gone.code, 1);
+    assert.match(gone.err, /no card beta\.t-test on the board/);
+  } finally { cardRead = null; specRead = none; }
+});
 
 test('dask: a board that is not running is exit 69, and nothing was sent', async () => {
   const free = net.createServer().listen(0, '127.0.0.1');

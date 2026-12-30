@@ -28,9 +28,9 @@ async function proxied(w: Awaited<ReturnType<typeof world>>, take: (method: stri
 const count = (rows: { action: string }[], action: string) => rows.filter((a) => a.action === action).length;
 
 describe('runner-hand-back', { concurrency: 3 }, () => {
-const PAGE = '<html>Slow down</html>';
+const PAGE = '<html>Slow down</html>', SLOW = '{"error":"Too Many Requests"}';
 const HALF = '{"id":"beta.t-build","status":"review","claimed_by":"runner@testbox"}'; // the card as if in review, without its run
-for (const [verb, body, status = 200] of [['finish', '{}'], ['release', '{}'], ['finish', HALF], ['release', HALF], ['finish', PAGE, 429], ['release', PAGE, 429]] as const) for (const lost of [false, true]) {
+for (const [verb, body, status = 200] of [['finish', '{}'], ['release', '{}'], ['finish', HALF], ['release', HALF], ['finish', PAGE, 429], ['release', PAGE, 429], ['finish', SLOW, 429], ['release', SLOW, 429]] as const) for (const lost of [false, true]) {
   test(`e2e: ${status} ${body} in place of the ${verb} reply, ${lost ? 'the board did it' : 'the board never got it'}: ${lost ? 'seen on the card, nothing twice' : 'the record stays and the next start hands back once'}`, async () => {
     const w = await world();
     let on = true;
@@ -57,6 +57,20 @@ for (const [verb, body, status = 200] of [['finish', '{}'], ['release', '{}'], [
     } finally { close(); await w.stop(); }
   });
 }
+
+test('e2e: 429 for the finish of a run with skipped steps: the retry does not note a step again', async () => {
+  const w = await world({ FAKE_AGENT: 'humanstep' });
+  let on = true;
+  const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 } : null));
+  try {
+    const first = await w.runner('--once');
+    assert.ok(w.state().running[w.card]?.handback, first.out);
+    on = false;
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.claimed_by], ['review', ''], next.out);
+    for (const step of ['Sign the release build', 'Buy the domain']) assert.equal(card.body.split(`HUMAN-STEP: ${step}`).length - 1, 1, card.body);
+  } finally { close(); await w.stop(); }
+});
 
 test('e2e: a proxy\'s HTML 404 for the passes of a card that used both: no reviewer runs and the card goes back; the board\'s own list then blocks it', async () => {
   const w = await world();

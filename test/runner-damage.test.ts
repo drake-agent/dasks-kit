@@ -10,9 +10,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { readParked } from '../src/lib/alarm-park.ts';
-import { answerOf, type BoardCall, claimReply, runOnCard, showsReleased } from '../src/lib/board-replies.ts';
+import { answerOf, type BoardCall, claimReply, isRefusal, runOnCard, showsReleased } from '../src/lib/board-replies.ts';
 import { BoardError } from '../src/lib/flow-env.ts';
-import { runCard, runSpecCard, type SpecRunEnv, storedPasses } from '../src/lib/run-flow.ts';
+import { handBack, runCard, runSpecCard, settle, type SpecRunEnv, storedPasses } from '../src/lib/run-flow.ts';
 import { runnerConfig } from '../src/lib/runner-settings.ts';
 import { emptyState, parseRunnerState, type RunRecord } from '../src/lib/runner-state.ts';
 import { task, tempRepo } from './helpers.ts';
@@ -148,6 +148,63 @@ test('an answer that is no JSON is never a success, and its page is not repeated
     assert.throws(() => answerOf('POST /x', status, body), (e: unknown) => e instanceof Error && !(e instanceof BoardError) && /outcome is unknown/.test(e.message) && !/Sign in|slow down/.test(e.message), `${status} ${body}`);
   for (const status of [404, 409, 429, 503]) assert.throws(() => answerOf('POST /x', status, '{"error":"no"}'), (e: unknown) => e instanceof BoardError && e.status === status);
   assert.throws(() => answerOf('POST /x', 422, '{"error":"no","reasons":["a","b"]}'), (e: unknown) => e instanceof BoardError && e.message === 'POST /x -> 422 no: a; b');
+});
+
+test('a refusal is the board\'s last word; "not now", a server error and no answer are not', () => {
+  const says = (status: number, error = 'no') => { try { return answerOf('POST /x', status, JSON.stringify({ error })); } catch (e) { return isRefusal(e); } };
+  for (const status of [400, 401, 403, 404, 409, 422]) assert.equal(says(status), true, String(status));
+  for (const status of [302, 408, 425, 429, 500, 503]) assert.equal(says(status), false, String(status));
+  assert.equal(says(429, 'this card already has 500 messages; write a note or split the card'), true, 'a full card stays full');
+  assert.equal(isRefusal(new Error('fetch failed')), false);
+});
+
+const PR = 'https://github.com/example/proj/pull/7', HELD = { id: CARD, status: 'doing', claimed_by: ME, run_id: 'run-1', body: '' }, IN_REVIEW = { ...HELD, status: 'review', pr: PR };
+const STALE = { error: 'stale', rule: 'stale-run' }, OTHER_RUN = { error: 'on another run', rule: 'run' };
+/** Ends RECORD on a board that refuses `verb` with `status` and shows the card as `now`: is the record given up, and what was sent. */
+async function ended(verb: 'finish' | 'release' | 'outcome', status: number, body: object, now: unknown, times = 1) {
+  const run = runnerOn(null), record: RunRecord = { ...RECORD, repo: '', dir: '' };
+  run.env.update((s) => { s.running[CARD] = record; });
+  const sent: string[] = [], dead = { error: 'not found' };
+  run.env.api = async (method, route) => {
+    if (method === 'GET') return now === 404 ? answerOf(method, 404, JSON.stringify(dead)) : now;
+    const did = route.split('/').at(-1)!;
+    sent.push(did);
+    if (did === verb) return answerOf(`${method} ${route}`, status, JSON.stringify(body));
+    return did === 'finish' ? IN_REVIEW : did === 'release' ? { ...HELD, status: 'todo', claimed_by: '' } : { ...HELD, status: 'todo' };
+  };
+  const done: boolean[] = [];
+  for (let i = 0; i < times; i++) {
+    const r = structuredClone(run.env.update(() => {}).running[CARD]); // as read from the state file
+    done.push(verb === 'finish' ? await handBack(run.env, CARD, r, PR, 'T', 'S', 'N', []) : await settle(run.env, CARD, r, 'timeout', verb === 'outcome'));
+  }
+  const state = run.env.update(() => {});
+  run.clean();
+  return { done, sent: sent.filter((s) => ['finish', 'release', 'outcome'].includes(s)), kept: CARD in state.running, history: state.history.map((h) => h.outcome) };
+}
+
+test('handBack and settle: "not now" as JSON ends nothing; the next look reads the card and sends only what is missing', async () => {
+  for (const status of [408, 425, 429]) for (const verb of ['finish', 'release', 'outcome'] as const)
+    assert.deepEqual(await ended(verb, status, { error: 'Too Many Requests' }, HELD), { done: [false], sent: [verb], kept: true, history: [] }, `${verb} ${status}`);
+  // The write landed although the answer was 429: seen on the card, never sent again.
+  assert.deepEqual(await ended('release', 429, { error: 'Too Many Requests' }, { ...HELD, status: 'todo', claimed_by: '' }), { done: [true], sent: ['release'], kept: false, history: ['error'] });
+  for (const verb of ['finish', 'release'] as const)
+    assert.deepEqual(await ended(verb, 429, { error: 'Too Many Requests' }, null, 3), { done: [false, false, false], sent: [verb], kept: true, history: [] }, `${verb}: sent once while the card cannot be read`);
+  assert.deepEqual(await ended('finish', 429, { error: 'Too Many Requests' }, IN_REVIEW, 2), { done: [false, true], sent: ['finish', 'release'], kept: false, history: ['review'] });
+});
+
+test('handBack and settle: a refusal ends the run when the board means this card; one about who asks or where only when the card is no longer the run\'s', async () => {
+  for (const verb of ['finish', 'release'] as const) {
+    const gone = { done: [true], sent: [verb], kept: false, history: ['error'] }, held = { done: [false], sent: [verb], kept: true, history: [] };
+    assert.deepEqual(await ended(verb, 409, STALE, { ...HELD, run_id: 'run-2' }), gone, `${verb}: another run owns it`);
+    assert.deepEqual(await ended(verb, 404, { error: 'no task' }, 404), gone, `${verb}: no such card`);
+    for (const status of [401, 403, 404]) {
+      assert.deepEqual(await ended(verb, status, { error: 'Forbidden' }, HELD), held, `${verb} ${status}: still its own`);
+      assert.deepEqual(await ended(verb, status, { error: 'Forbidden' }, { ...HELD, claimed_by: 'codex@mini' }), gone, `${verb} ${status}: held by another`);
+    }
+  }
+  assert.deepEqual((await ended('release', 409, OTHER_RUN, null)).done, [true], 'the board named another run: the card need not be read');
+  assert.deepEqual(await ended('finish', 422, { error: 'the summary is too long' }, HELD), { done: [true], sent: ['finish'], kept: false, history: ['error'] }, 'what was sent is refused for good');
+  assert.deepEqual(await ended('finish', 409, { error: 'version conflict' }, IN_REVIEW), { done: [true], sent: ['finish', 'release'], kept: false, history: ['review'] }, 'the card shows the move all the same');
 });
 
 test('storedPasses: only the board\'s own 404 says there are none; a page with that status is unknown', async () => {

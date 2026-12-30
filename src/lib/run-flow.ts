@@ -25,8 +25,8 @@ import { livePusher } from './live-push.ts';
 import { redact } from './redact.ts';
 import { alarmOf } from './alarm-park.ts';
 import { BoardError, type FlowEnv } from './flow-env.ts';
-import { fieldsOf, messageOf } from './unknown.ts';
-import { cardReply, claimReply, refusalOf, rowsIn, runOnCard, showsReleased, specHead } from './board-replies.ts';
+import { fieldsOf, isFields, messageOf } from './unknown.ts';
+import { cardReply, claimReply, isRefusal, refusalOf, rowsIn, runOnCard, showsReleased, specHead } from './board-replies.ts';
 import { samePr } from './pr-status.ts';
 export { BoardError, type FlowEnv } from './flow-env.ts';
 
@@ -77,27 +77,39 @@ const keepLocalOnly = new WeakSet<RunRecord>();
 /** Runs whose changed worktree could not be set aside: settle leaves it in place rather than delete the files. */
 const keepWorktree = new WeakSet<RunRecord>();
 
-/** What the board says of the card now; null when it cannot say. */
-const readCard = (env: FlowEnv, card: string): Promise<unknown> => env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`).catch(() => null);
+/** What the board says of the card now: {} when it has no such card, null when it cannot say. */
+const readCard = (env: FlowEnv, card: string): Promise<unknown> => env.api('GET', `/api/tasks/${encodeURIComponent(card)}?log=0`).catch((e: unknown) => (isRefusal(e) && e.status === 404 ? {} : null));
+/** Does a refusal of a write of this run end it? One about who asks or where may come from a proxy just as well: it ends the
+ *  run only when the card shows that it is no longer this run's, or the board has no such card either. */
+async function isFinal(env: FlowEnv, card: string, r: RunRecord, refusal: BoardError): Promise<boolean> {
+  if (![401, 403, 404, 407].includes(refusal.status)) return true;
+  const now = await readCard(env, card);
+  return showsReleased(now, card, env.actor, r.run_id) || (refusal.status === 404 && isFields(now) && now.id === undefined);
+}
+const UNREAD = 'an earlier try may have landed and the card cannot be read; nothing is sent again until it can';
 const WILL_RETRY = 'the board did not confirm it; will retry';
 
 /** Release this run's claim. True: the board shows that the run holds the card no longer, or refused the release for good.
  *  False: not known, so the record stays and the release is tried again. An answer that does not show it is checked against
  *  the card before anything is sent twice; `again`: an earlier try may have landed, so the card is read first. */
 async function releaseRun(env: FlowEnv, card: string, r: RunRecord, note: string, again: boolean): Promise<boolean> {
-  const isFree = async () => showsReleased(await readCard(env, card), card, env.actor, r.run_id);
-  if (again && await isFree()) return true;
+  const isFree = (now: unknown) => showsReleased(now, card, env.actor, r.run_id);
+  if (again) {
+    const now = await readCard(env, card);
+    if (isFree(now)) return true;
+    if (now === null) { env.log(`${card}: not released yet: ${UNREAD}`); return false; }
+  }
   let why = WILL_RETRY;
   try {
     if (showsReleased(await env.api('POST', `/api/tasks/${card}/release`, { run_id: r.run_id, note }), card, env.actor, r.run_id)) return true;
   } catch (e) {
-    if (e instanceof BoardError && e.status < 500) {
+    if (isRefusal(e) && await isFinal(env, card, r, e)) {
       env.log(e.status === 409 && refusalOf(e.body).rule === 'run' ? `${card}: already on another run; nothing to release` : `${card}: release refused: ${messageOf(e)}`);
       return true;
     }
     why = `${messageOf(e)}; will retry`;
   }
-  if (await isFree()) return true;
+  if (isFree(await readCard(env, card))) return true;
   env.log(`${card}: release failed (${why})`);
   return false;
 }
@@ -165,7 +177,7 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
       const after = cardReply(await env.api('POST', `/api/tasks/${card}/outcome`, { state: 'failed', note: `${oneLine(`runner: ${reason}`, 600)}${where}`, evidence: [r.log], job: r.job, run_id: r.run_id, attempt: r.attempt }));
       if (after?.id !== card || !after.status || after.status === 'doing') { env.log(`${card}: outcome not recorded yet (${WILL_RETRY})`); return false; }
     } catch (e) {
-      if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: outcome not recorded yet (${messageOf(e)}); will retry`); return false; }
+      if (!isRefusal(e)) { env.log(`${card}: outcome not recorded yet (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: outcome refused: ${messageOf(e)}`);
     }
   }
@@ -214,17 +226,18 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
  *  (`skipped`: HUMAN-STEP lines) gets a card note first. `blocked`: the review
  *  stopped at the pass limit, so the card is also blocked and the user told. Only the card itself, in review with this PR,
  *  counts as moved; else the record stays and the hand-back is tried again. A retry first looks whether the move landed, and
- *  then sends nothing of it twice; it may note a step twice when it did not. */
+ *  then sends nothing of it twice, nor a step the card already notes. */
 export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: string, title: string, summary: string, reviewNote: string, open: string[], blocked = false, skipped: string[] = []): Promise<boolean> {
   env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note: reviewNote, open, blocked, skipped } }); });
   const tool = TOOL_NAME[r.tool], again = !!r.handback;
   /** Is this the card in review with this run's PR? */
   const isMoved = (v: unknown) => { const t = cardReply(v); return t?.id === card && t.status === 'review' && t.run_id === r.run_id && samePr(t.pr, pr); };
-  const moved = again && isMoved(await readCard(env, card));
+  const before = again ? await readCard(env, card) : null, moved = isMoved(before), noted = cardReply(before)?.body ?? '';
+  if (again && before === null) { env.log(`${card}: PR ${pr} is open but the card is not moved yet: ${UNREAD}`); return false; }
   if (!moved) try {
-    for (const note of skipped) await env.api('POST', `/api/tasks/${card}`, { note });
+    for (const note of skipped) if (!noted.includes(note)) await env.api('POST', `/api/tasks/${card}`, { note });
   } catch (e) {
-    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: PR ${pr} is open but a skipped step was not noted (${messageOf(e)}); will retry`); return false; }
+    if (!isRefusal(e)) { env.log(`${card}: PR ${pr} is open but a skipped step was not noted (${messageOf(e)}); will retry`); return false; }
     env.log(`${card}: the board refused a skipped-step note: ${messageOf(e)}`);
   }
   const left = skipped.length ? `Do the ${skipped.length} step(s) the runner skipped (the card's HUMAN-STEP notes and the PR body). ` : '';
@@ -240,15 +253,18 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
     });
     if (!isMoved(reply) && !isMoved(await readCard(env, card))) { env.log(`${card}: PR ${pr} is open but the board move failed (${WILL_RETRY})`); return false; }
   } catch (e) {
-    if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: PR ${pr} is open but the board move failed (${messageOf(e)}); will retry`); return false; }
-    env.log(`${card}: PR ${pr} is open but the board refused the move: ${messageOf(e)}`);
-    history(env, card, r, 'error', `board: ${messageOf(e)}`, pr);
-    return true;
+    if (!isRefusal(e)) { env.log(`${card}: PR ${pr} is open but the board move failed (${messageOf(e)}); will retry`); return false; }
+    if (!isMoved(await readCard(env, card))) {
+      if (!await isFinal(env, card, r, e)) { env.log(`${card}: PR ${pr} is open but the board move failed (${messageOf(e)}); will retry`); return false; }
+      env.log(`${card}: PR ${pr} is open but the board refused the move: ${messageOf(e)}`);
+      history(env, card, r, 'error', `board: ${messageOf(e)}`, pr);
+      return true;
+    }
   }
   await recordPrFiles(env, card, pr);
   if (blocked) {
     try { await blockAtLimit(env, card, r, pr, open); } catch (e) {
-      if (!(e instanceof BoardError) || e.status >= 500) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
+      if (!isRefusal(e)) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: the board refused the block at the review limit: ${messageOf(e)}`);
     }
   }
@@ -438,7 +454,7 @@ async function claim(env: FlowEnv, card: string, job: string, body: Record<strin
     if (claimed) return claimed;
   } catch (e) {
     why = messageOf(e);
-    if (e instanceof BoardError && e.status < 500) { env.log(`${card}: not claimed: ${why}`); return null; }
+    if (isRefusal(e)) { env.log(`${card}: not claimed: ${why}`); return null; }
   }
   env.log(`${card}: not started: ${why}`);
   await undoClaim(env, card, job, as);

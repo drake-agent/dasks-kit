@@ -240,7 +240,7 @@ def not_the_board(method, path, status):
     die("%s %s -> %s, but the answer is not a reply of the Dasks board (a login page or a proxy?)%s" % (method, path, status, "" if method == "GET" else "; " + UNKNOWN_WRITE))
 
 def call(method, path, body=None, who="dask", timeout=20, missing_ok=True):
-    """Board call: None for a GET 404, exit 1 on a refusal (with the board's reason) or an answer that is not the board's,
+    """Board call: None for a GET 404 of the board itself (JSON with its `error`), exit 1 on a refusal (with the board's reason) or an answer that is not the board's,
     69 when the board is unreachable."""
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     req = urllib.request.Request(BOARD + path, data=data, method=method, headers=headers(who, data, method, path))
@@ -248,8 +248,8 @@ def call(method, path, body=None, who="dask", timeout=20, missing_ok=True):
         with urllib.request.urlopen(req, timeout=timeout) as r: status, raw = r.status, hide_token(r.read())
     except urllib.error.HTTPError as e:
         raw = hide_token(e.read())
-        if method == "GET" and e.code == 404 and missing_ok: return None
         j = parsed(raw or b"{}")
+        if method == "GET" and e.code == 404 and missing_ok and isinstance(j, dict) and isinstance(j.get("error"), str) and j["error"]: return None
         if not isinstance(j, dict):
             if e.code >= 500: not_the_board(method, path, e.code)   # a gateway error: the write may have reached the board
             if raw.lstrip()[:1] == b"<": die("%s %s -> %s with a page, not a reply of the Dasks board (a login page or a proxy?)" % (method, path, e.code))

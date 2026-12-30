@@ -20,6 +20,14 @@ export function answerOf(call: string, status: number, text: string): unknown {
   if (!error) throw notTheBoard('JSON that names no error');
   throw new BoardError(status, `${call} -> ${status} ${oneLine(error, 300)}${reasons.length ? `: ${oneLine(reasons.join('; '), 500)}` : ''}`, reply);
 }
+/** 4xx answers that say "not now", and nothing of the card: a slow, early or rate-limited call. A proxy sends them as JSON too. */
+const NOT_NOW = [408, 425, 429];
+/** The board's one lasting 429: the card is full of messages (src/lib/messages.ts; the same words in every kit version). */
+const CARD_FULL = /^this card already has \d+ messages;/;
+/** Did the board refuse this call for good? Only then may a write be given up. Anything else (no reply of the board, a server
+ *  error, "not now") leaves the outcome unknown: the card is read before the write is sent again. */
+export const isRefusal = (e: unknown): e is BoardError => e instanceof BoardError && e.status >= 400 && e.status < 500
+  && (!NOT_NOW.includes(e.status) || (e.status === 429 && CARD_FULL.test(refusalOf(e.body).error)));
 const oneLine = (s: string, n: number) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
 const textOf = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
