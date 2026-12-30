@@ -15,13 +15,19 @@ const ROOT = path.resolve(import.meta.dirname, '..'), CARD = 'web.t-one', BRANCH
 const REAL_GIT = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
 const git = (cwd: string, ...a: string[]) => execFileSync(REAL_GIT, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'protocol.file.allow=always', ...a], { cwd, stdio: 'pipe', encoding: 'utf8' }).trim();
 
+/** The repo at `at` as a clone made now has it: its remote branches packed, with no log of a later step (what git writes then). */
+function asCloned(at: string) {
+  git(at, 'fetch', '-q'); git(at, 'pack-refs', '--all');
+  fs.rmSync(path.join(git(at, 'rev-parse', '--absolute-git-dir'), 'logs/refs/remotes'), { recursive: true, force: true });
+}
+
 function world() {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-cleanup-')));
   const bare = path.join(tmp, 'remote.git'), repo = path.join(tmp, 'repo'), trees = path.join(tmp, 'trees'), dir = path.join(trees, CARD);
   git(tmp, 'init', '-q', '--bare', '-b', 'main', bare);
   git(tmp, 'clone', '-q', bare, repo);
   git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/main');
-  fs.writeFileSync(path.join(repo, 'README.md'), 'one\n');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'one\n'); fs.writeFileSync(path.join(repo, 'LICENSE'), 'free\n');
   git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'init'); git(repo, 'push', '-q', 'origin', 'main');
   fs.mkdirSync(trees);
   const add = (at: string, branch: string) => git(repo, 'worktree', 'add', '-q', '-b', branch, at, 'origin/main');
@@ -440,7 +446,7 @@ test('the same in a clone the card tracks as a pointer, and in a submodule of th
     const w = withSub(), dep = path.join(w.dir, 'dep');
     try {
       git(w.dir, 'clone', '-q', w.bare, 'dep');
-      if (deep) { git(dep, 'submodule', '--quiet', 'add', w.bare, 'in'); git(dep, 'commit', '-qm', 'in'); git(dep, 'push', '-q', 'origin', 'HEAD:deep'); git(dep, 'fetch', '-q'); }
+      if (deep) { git(dep, 'submodule', '--quiet', 'add', w.bare, 'in'); git(dep, 'commit', '-qm', 'in'); git(dep, 'push', '-q', 'origin', 'HEAD:deep'); asCloned(dep); }
       git(w.dir, 'add', 'dep'); git(w.dir, 'commit', '-qm', 'dep');
       const at = deep ? path.join(dep, 'in') : dep, back = git(at, 'rev-parse', 'HEAD'), sha = w.commit(at);
       git(at, 'checkout', '-q', back); w.forget(at);
@@ -478,7 +484,7 @@ test('files where a submodule was never set up keep the worktree; an empty folde
 test('the same one level down: files where a submodule of a submodule was never set up', async () => {
   const w = withSub();
   try {
-    git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
+    git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); asCloned(w.sub);
     git(w.dir, 'commit', '-qam', 'deep');
     git(w.sub, 'submodule', '--quiet', 'deinit', '-f', 'in');
     fs.writeFileSync(path.join(w.sub, 'in/mine.txt'), 'mine');
@@ -491,7 +497,7 @@ test('the same one level down: files where a submodule of a submodule was never 
 /** The same with submodule `in` of `sub`, all pushed. */
 function withDeepSub() {
   const w = withSub(), inner = path.join(w.sub, 'in');
-  git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
+  git(w.sub, 'submodule', '--quiet', 'add', w.bare, 'in'); git(w.sub, 'commit', '-qm', 'in'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); asCloned(w.sub);
   git(w.dir, 'commit', '-qam', 'deep');
   return { ...w, inner };
 }
@@ -521,7 +527,7 @@ const HIDE: Record<string, (w: DeepWorld) => void> = {
   'submodule.<name>.ignore=all': (w) => { git(w.dir, 'config', 'submodule.sub.ignore', 'all'); git(w.sub, 'config', 'submodule.in.ignore', 'all'); },
   'diff.ignoreSubmodules=all': (w) => { for (const at of [w.dir, w.sub]) git(at, 'config', 'diff.ignoreSubmodules', 'all'); },
   'ignore = all in .gitmodules': (w) => { // committed, as a project does it
-    git(w.sub, 'config', '-f', '.gitmodules', 'submodule.in.ignore', 'all'); git(w.sub, 'commit', '-qam', 'quiet'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); git(w.sub, 'fetch', '-q');
+    git(w.sub, 'config', '-f', '.gitmodules', 'submodule.in.ignore', 'all'); git(w.sub, 'commit', '-qam', 'quiet'); git(w.sub, 'push', '-q', 'origin', 'HEAD:deep'); asCloned(w.sub);
     git(w.dir, 'config', '-f', '.gitmodules', 'submodule.sub.ignore', 'all'); git(w.dir, 'add', '-f', 'sub', '.gitmodules'); git(w.dir, 'commit', '-qm', 'quiet');
   },
 };
@@ -576,13 +582,13 @@ test('files staged in a submodule are kept when its files are gone: with the who
   }
 });
 
-test('a submodule that moved only between commits of its remote does not keep the worktree', async () => {
+test('a submodule that moved only between commits its clone brought does not keep the worktree', async () => {
   const w = withSub();
   try {
     const more = path.join(w.tmp, 'more');
     git(w.tmp, 'clone', '-q', w.bare, more);
     fs.writeFileSync(path.join(more, 'two.txt'), '2'); git(more, 'add', '-A'); git(more, 'commit', '-qm', 'two'); git(more, 'push', '-q', 'origin', 'HEAD:main');
-    git(w.sub, 'fetch', '-q'); git(w.sub, 'checkout', '-q', '--detach', 'origin/main'); git(w.dir, 'commit', '-qam', 'two');
+    asCloned(w.sub); git(w.sub, 'checkout', '-q', '--detach', 'origin/main'); git(w.dir, 'commit', '-qam', 'two');
     git(w.sub, 'checkout', '-q', w.pushed); git(w.dir, 'commit', '-qam', 'back');
     assert.equal(await w.clear(), '');
     assert.deepEqual([kept(w), known(w), fs.existsSync(w.dir)], [[], [], false]);
@@ -776,11 +782,11 @@ test('a spec view stays while a checkout was made from a submodule in it', () =>
 /** `vendor/` and `out/` are ignored by the project. */
 function withIgnored() {
   const w = withSub();
-  for (const at of [w.sub, w.dir]) { git(at, 'checkout', '-q', '-B', at === w.dir ? BRANCH : 'ignores'); fs.writeFileSync(path.join(at, '.gitignore'), 'vendor/\nout/\n'); git(at, 'add', '-A'); git(at, 'commit', '-qm', 'ignore'); if (at === w.sub) { git(at, 'push', '-q', 'origin', 'ignores'); git(at, 'fetch', '-q'); } }
+  for (const at of [w.sub, w.dir]) { git(at, 'checkout', '-q', '-B', at === w.dir ? BRANCH : 'ignores'); fs.writeFileSync(path.join(at, '.gitignore'), 'vendor/\nout/\n'); git(at, 'add', '-A'); git(at, 'commit', '-qm', 'ignore'); if (at === w.sub) { git(at, 'push', '-q', 'origin', 'ignores'); asCloned(at); } }
   const out = (at: string, name = 'built.js') => { fs.mkdirSync(path.join(at, 'out'), { recursive: true }); fs.writeFileSync(path.join(at, 'out', name), 'mine'); return path.join(at, 'out', name); };
   const clone = (rel: string, ...how: string[]) => { const at = path.join(w.dir, rel); fs.mkdirSync(path.dirname(at), { recursive: true }); git(w.tmp, 'clone', '-q', ...how, w.bare, at); return at; };
   /** A clone with a submodule, as its remote has it: nothing in it is only here. */
-  const cloneWithSub = (rel: string) => { const at = clone(rel); git(at, 'submodule', '--quiet', 'add', w.bare, 'in'); git(at, 'commit', '-qm', 'in'); git(at, 'push', '-q', 'origin', 'HEAD:with-sub'); git(at, 'fetch', '-q'); return at; };
+  const cloneWithSub = (rel: string) => { const at = clone(rel); git(at, 'submodule', '--quiet', 'add', w.bare, 'in'); git(at, 'commit', '-qm', 'in'); git(at, 'push', '-q', 'origin', 'HEAD:with-sub'); asCloned(at); return at; };
   return { ...w, out, clone, cloneWithSub };
 }
 type IgnoredWorld = ReturnType<typeof withIgnored>;
@@ -885,22 +891,23 @@ test('another checkout in a folder that cannot be listed keeps its place and its
 });
 
 test('a spec view stays for a checkout made from an ignored clone in it, or one that is in it; without them it goes', () => {
-  for (const what of ['clone', 'theirs', 'neither']) {
+  for (const what of ['clone', 'theirs', 'only a clone', 'neither']) {
     const w = withIgnored(), view = path.join(w.tmp, 'views', 'view-1'), other = path.join(w.tmp, 'other');
     try {
       git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
       fs.mkdirSync(path.join(view, 'vendor'));
       const at = path.join(view, 'vendor/dep');
-      if (what === 'theirs') { git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at); w.stage(at); } else git(w.tmp, 'clone', '-q', w.bare, at);
+      if (what === 'theirs') { git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at); w.stage(at); } else if (what !== 'neither') git(w.tmp, 'clone', '-q', w.bare, at);
       const x = what === 'clone' ? extraFrom(w, at) : null;
       execFileSync('chmod', ['-R', 'a-w', view]);
       closeRepoView(w.repo, view);
       if (what === 'neither') { assert.equal(fs.existsSync(view), false); continue; }
+      if (what === 'only a clone') { assert.equal(fs.existsSync(path.join(at, '.git/HEAD')), true); continue; } // made read-only, its files no longer show that they were checked out here
       git(w.repo, 'worktree', 'prune');
       x?.intact(what);
       if (what === 'theirs') { git(other, 'worktree', 'prune'); assert.equal(git(at, 'show', ':README.md'), 'staged'); }
       execFileSync('chmod', ['-R', 'u+w', view]);
-      if (x) x.remove(); else git(other, 'worktree', 'remove', '--force', at);
+      if (x) { x.remove(); fs.rmSync(at, { recursive: true }); } else git(other, 'worktree', 'remove', '--force', at);
       closeRepoView(w.repo, view);
       assert.deepEqual([fs.existsSync(view), known(w).includes(view)], [false, false], what);
     } finally { execFileSync('chmod', ['-R', 'u+w', w.tmp]); w.done(); }
@@ -985,6 +992,10 @@ test('work in a clone in an ignored folder keeps the worktree: staged, edited, o
       const check = make(path.join(w.dir, where));
       assert.equal(git(w.dir, 'status', '--porcelain'), '', told);
       const note = await w.clear();
+      if (what.endsWith('gone from disk')) { // that file may be in a checkout elsewhere: it all stays where it is
+        assert.match(note, /the repo at vendor\/dep\/\.git .*It stays at /, told); assert.deepEqual(kept(w), [], told); check(path.join(w.dir, where));
+        continue;
+      }
       assert.equal(kept(w).length, 1, `${told}: ${note}`);
       assert.match(note, /The worktree was not removed: .*vendor/, told);
       assert.ok(note.includes(kept(w)[0]), told);
@@ -1004,22 +1015,21 @@ test('a run that lost its card keeps such work too', async () => {
 });
 
 // Real case: package managers and build scripts clone their dependencies in one of these ways, on every build.
-test('clones whose commits a remote branch has go with the worktree, with what a build left in them; others are kept', async () => {
+test('clones with only what the clone brought go with the worktree, with what a build left in them; others are kept', async () => {
   const w = withIgnored(), up = path.join(w.tmp, 'up.git'), src = path.join(w.tmp, 'src'), url = `file://${up}`, v = path.join(w.dir, 'vendor');
   try {
     git(w.tmp, 'init', '-q', '--bare', '-b', 'main', up); git(up, 'config', 'uploadpack.allowAnySHA1InWant', 'true'); git(up, 'config', 'uploadpack.allowFilter', 'true');
     git(w.tmp, 'clone', '-q', up, src); git(src, 'symbolic-ref', 'HEAD', 'refs/heads/main');
-    const commit = (name: string) => { write(src, name, name); git(src, 'add', '-A'); git(src, 'commit', '-qm', name); };
-    commit('a'); git(src, 'tag', 'v1'); commit('b'); git(src, 'push', '-q', 'origin', 'main', 'v1'); const sha = git(src, 'rev-parse', 'v1');
+    const commit = (name: string) => { fs.mkdirSync(path.dirname(path.join(src, name)), { recursive: true }); write(src, name, name); git(src, 'add', '-A'); git(src, 'commit', '-qm', name); };
+    commit('a'); git(src, 'tag', 'v1'); commit('b'); git(src, 'checkout', '-q', '-b', 'side'); commit('dir/c'); git(src, 'checkout', '-q', 'main'); git(src, 'push', '-q', 'origin', 'main', 'side', 'v1'); const sha = git(src, 'rev-parse', 'v1');
     fs.mkdirSync(v);
     git(v, 'clone', '-q', url, 'full');
     git(v, 'clone', '-q', url, 'at-tag'); git(path.join(v, 'at-tag'), 'checkout', '-q', 'v1');
+    git(v, 'clone', '-q', '-b', 'side', url, 'a-branch');
     git(v, 'clone', '-q', '--depth', '1', url, 'shallow');
     git(v, 'clone', '-q', '--filter=blob:none', url, 'partial');
-    git(v, 'clone', '-q', '--no-checkout', url, 'no-files');
     git(v, 'clone', '-q', url, 'updated'); git(path.join(v, 'updated'), 'reset', '-q', '--hard', 'v1'); git(path.join(v, 'updated'), 'pull', '-q', '--ff-only', 'origin', 'main');
-    git(v, 'clone', '-q', url, 'file-gone'); fs.rmSync(path.join(v, 'file-gone/a'));
-    git(v, 'init', '-q', 'never-used');
+    git(v, 'clone', '-q', '--sparse', url, 'sparse');
     fs.mkdirSync(path.join(v, 'fixture/.git'), { recursive: true }); write(path.join(v, 'fixture/.git'), 'HEAD', 'no repo');
     for (const name of ['full', 'at-tag', 'shallow']) { fs.mkdirSync(path.join(v, name, 'build')); write(path.join(v, name, 'build'), 'a.o', 'output'); }
     const note = await w.clear();
@@ -1064,7 +1074,7 @@ test('a file staged as an earlier commit has it is kept: in the worktree, a subm
       const rel = where === 'folder gone' ? '' : where, at = path.join(w.dir, rel);
       const old = git(at, 'show', 'HEAD:README.md');
       write(at, 'README.md', 'two'); write(at, 'other.txt', 'other'); git(at, 'add', '-A'); git(at, 'commit', '-qm', message);
-      if (rel) { git(at, 'push', '-q', 'origin', 'HEAD:refs/heads/two'); git(at, 'fetch', '-q'); }
+      if (rel) { git(at, 'push', '-q', 'origin', 'HEAD:refs/heads/two'); asCloned(at); }
       if (rel === 'sub') { git(w.dir, 'add', 'sub'); git(w.dir, 'commit', '-qm', 'sub'); }
       git(at, 'restore', '--source=HEAD^', '--staged', '--', 'README.md');
       if (where === 'folder gone') fs.rmSync(w.dir, { recursive: true });
@@ -1135,7 +1145,7 @@ test('a repo that is only test data of the project, or of a clone, pins nothing'
       for (const d of ['objects', 'refs']) write(path.join(data, d), '.keep', '');
       git(at, 'add', '-f', 'data'); git(at, 'commit', '-qm', 'test data');
     }
-    const dep = path.join(w.dir, 'vendor/dep'); git(dep, 'push', '-q', 'origin', 'HEAD:data'); git(dep, 'fetch', '-q');
+    const dep = path.join(w.dir, 'vendor/dep'); git(dep, 'push', '-q', 'origin', 'HEAD:data'); asCloned(dep);
     const note = await w.clear();
     assert.deepEqual([note, kept(w), fs.existsSync(w.dir)], ['', [], false]);
   } finally { w.done(); }
@@ -1185,6 +1195,68 @@ test('a hard link or a link to a folder next to a separate git folder does not m
   }
 });
 
+// Real case: a developer keeps the git folder apart and moves files of the checkout next to it, or has checked nothing out yet.
+test('the git folder of a checkout elsewhere stays when files moved next to it, or when nothing is checked out', async () => {
+  const moved = ['LICENSE', 'README.md'];
+  const cases: Record<string, (w: IgnoredWorld, at: string, beside: string) => void> = {
+    'one file': (_w, at, beside) => fs.renameSync(path.join(at, 'README.md'), path.join(beside, 'README.md')),
+    'one file, and git looked at it there': (_w, at, beside) => { fs.renameSync(path.join(at, 'README.md'), path.join(beside, 'README.md')); git(beside, 'status'); },
+    'every file': (_w, at, beside) => { for (const f of moved) fs.renameSync(path.join(at, f), path.join(beside, f)); },
+    'a whole folder, all there is': (_w, at, beside) => { git(at, 'rm', '-q', ...moved); fs.mkdirSync(path.join(at, 'src')); write(at, 'src/a', 'a'); git(at, 'add', 'src'); fs.renameSync(path.join(at, 'src'), path.join(beside, 'src')); },
+    'nothing checked out': () => {},
+    'its folder named in the settings': (_w, at) => { git(at, 'config', 'core.worktree', at); },
+  };
+  for (const [what, make] of Object.entries(cases)) for (const spec of [false, true]) {
+    const w = withIgnored(), top = spec ? path.join(w.tmp, 'views/v') : w.dir, meta = path.join(top, 'vendor/meta/.git'), at = path.join(w.tmp, 'outside'), told = `${what}${spec ? ', spec view' : ''}`;
+    try {
+      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      fs.mkdirSync(path.dirname(meta), { recursive: true });
+      git(w.tmp, 'clone', '-q', ...(what === 'nothing checked out' ? ['--no-checkout'] : []), `--separate-git-dir=${meta}`, w.bare, at);
+      make(w, at, path.dirname(meta));
+      for (let i = 0; i < 2; i++) { if (spec) closeRepoView(w.repo, top); else assert.match(await w.clear(), /the repo at vendor\/meta\/\.git has its checkout in another folder.*It stays at /, told); }
+      assert.deepEqual(kept(w), [], told);
+      git(at, 'reset', '-q', '--hard');
+      assert.equal(git(at, 'status', '--porcelain'), '', told);
+    } finally { w.done(); }
+  }
+});
+
+test('a clone that cannot show that its files are its own stays in place: none checked out, one gone, or never used', async () => {
+  for (const what of ['no files', 'one gone', 'never used']) {
+    const w = withIgnored(), at = path.join(w.dir, 'vendor/dep');
+    try {
+      if (what === 'never used') git(w.tmp, 'init', '-q', at); else w.clone('vendor/dep', ...(what === 'no files' ? ['--no-checkout'] : []));
+      if (what === 'one gone') fs.rmSync(path.join(at, 'README.md'));
+      assert.match(await w.clear(), /the repo at vendor\/dep\/\.git has its checkout in another folder, as nothing here shows otherwise.*It stays at /, what);
+      assert.deepEqual([kept(w), fs.existsSync(path.join(at, '.git/HEAD'))], [[], true], what);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: a project stopped tracking a submodule but ignores its folder; an agent went on working in the files left there.
+test('work in a submodule the project no longer tracks is kept, at any depth; what a build left there is not', async () => {
+  const works: Record<string, [keeps: boolean, (at: string) => void]> = {
+    'announced': [true, (at) => { write(at, 'out/new.ts', 'mine'); git(at, 'add', '-f', '-N', 'out/new.ts'); }],
+    'edited': [true, (at) => write(at, 'README.md', 'mine')],
+    'output only': [false, (at) => write(at, 'out/new.ts', 'mine')],
+  };
+  for (const [what, [keeps, make]] of Object.entries(works)) for (const where of ['sub', 'vendor/dep/in']) for (const how of ['clear', 'lost']) {
+    const w = withIgnored(), at = path.join(w.dir, where), told = `${what}, ${where}, ${how}`;
+    try {
+      if (where !== 'sub') w.cloneWithSub('vendor/dep');
+      const project = path.dirname(at);
+      git(project, 'rm', '-q', '--cached', path.basename(at)); fs.appendFileSync(path.join(project, '.gitignore'), `/${path.basename(at)}/\n`);
+      git(project, 'add', '.gitignore'); git(project, 'commit', '-qm', 'untrack');
+      if (where !== 'sub') { git(project, 'push', '-q', 'origin', 'HEAD:untracked'); asCloned(project); }
+      fs.mkdirSync(path.join(at, 'out'), { recursive: true }); make(at);
+      assert.equal(git(w.dir, 'status', '--porcelain'), '', told);
+      const lost = how === 'lost' ? await keepLocal(w.repo, w.dir, 'box') : '', note = `${lost} ${await w.clear()}`;
+      assert.deepEqual([kept(w).length, fs.existsSync(w.dir)], [keeps ? 1 : 0, false], `${told}: ${note}`);
+      if (keeps) assert.equal(fs.readFileSync(path.join(kept(w)[0], where, what === 'edited' ? 'README.md' : 'out/new.ts'), 'utf8'), 'mine', told);
+    } finally { w.done(); }
+  }
+});
+
 // Real case: the disk of a repo is locked for a while, and a checkout of it is in an ignored folder.
 test('a .git file whose repo cannot be reached keeps everything in place; one whose repo is gone does not', async () => {
   for (const how of ['clear', 'keep', 'save', 'spec', 'spec, no repo'] as const) {
@@ -1220,38 +1292,54 @@ test('a worktree or view whose own repo cannot be reached is left as it is', asy
   } finally { fs.chmodSync(all, 0o755); w.done(); }
 });
 
+// Real case: a script cloned a local copy of a dependency, then named the public address as its remote.
+test('a clone made from a repo that goes too is kept, though its remote has another address now', async () => {
+  const w = withIgnored(), up = path.join(w.dir, 'vendor/up'), at = path.join(w.dir, 'vendor/dep');
+  try {
+    w.clone('vendor/up'); const sha = commitIn(up);
+    git(w.tmp, 'clone', '-q', up, at); git(at, 'remote', 'set-url', 'origin', 'https://example.invalid/dep.git'); fs.rmSync(up, { recursive: true });
+    const note = await w.clear();
+    assert.equal(kept(w).length, 1, note);
+    assert.equal(git(path.join(kept(w)[0], 'vendor/dep'), 'rev-parse', 'HEAD'), sha);
+  } finally { w.done(); }
+});
+
 // Real case: `git remote add local . && git fetch local`: every branch is then a remote branch too, and nothing left this Mac.
-test('a remote branch counts only when its remote is outside of what goes', async () => {
+test('a remote branch written after the clone is no proof that a commit is elsewhere, whatever address its remote has', async () => {
   const push = (at: string, url: string, ...more: string[]) => { git(at, 'remote', 'add', 'x', url); for (const [k, v] of more.map((m) => m.split('='))) git(at, 'config', `remote.x.${k}`, v); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); };
-  const cases: Record<string, [keeps: boolean, (w: IgnoredWorld, at: string, inside: string) => void]> = {
-    'itself, as .': [true, (_w, at) => { git(at, 'remote', 'add', 'x', '.'); git(at, 'fetch', '-q', 'x'); }],
-    'itself, by its path': [true, (_w, at) => { git(at, 'remote', 'add', 'x', at); git(at, 'fetch', '-q', 'x'); }],
-    'itself, as file://': [true, (_w, at) => { git(at, 'remote', 'add', 'x', `file://${at}`); git(at, 'fetch', '-q', 'x'); }],
-    'itself, by a link outside': [true, (w, at) => { const l = path.join(w.tmp, 'l'); fs.symlinkSync(at, l); git(at, 'remote', 'add', 'x', l); git(at, 'fetch', '-q', 'x'); }],
-    'itself, by a short name of git': [true, (_w, at) => { git(at, 'config', `url.${at}.insteadOf`, 'https://example.invalid/dep'); git(at, 'remote', 'add', 'x', 'https://example.invalid/dep'); git(at, 'fetch', '-q', 'x'); }],
-    'itself, in the names of origin': [true, (_w, at) => { git(at, 'remote', 'add', 'x', '.'); git(at, 'config', 'remote.x.fetch', '+refs/heads/*:refs/remotes/origin/*'); git(at, 'fetch', '-q', 'x'); }],
-    'a repo beside it': [true, (_w, at, inside) => push(at, inside)],
-    'the same with a space, as file://': [true, (_w, at, inside) => { fs.renameSync(inside, `${inside} b`); push(at, `file://${inside}%20b`); }],
-    'pushed beside it, fetched from outside': [true, (w, at, inside) => { git(at, 'remote', 'add', 'x', w.bare); git(at, 'config', 'remote.x.pushurl', inside); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); }],
-    'a repo that is gone': [true, (w, at) => { const g = path.join(w.tmp, 'g.git'); git(w.tmp, 'init', '-q', '--bare', g); push(at, g); fs.rmSync(g, { recursive: true }); }],
-    'a repo outside': [false, (w, at) => push(at, w.bare)],
-    'a repo outside, as file://': [false, (w, at) => push(at, `file://${w.bare}`)],
-    'a repo outside, one branch': [false, (w, at) => { git(at, 'remote', 'add', 'x', w.bare); git(at, 'config', 'remote.x.fetch', '+refs/heads/fix:refs/remotes/x/fix'); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); }],
+  const cases: Record<string, (w: IgnoredWorld, at: string, inside: string) => void> = {
+    'itself, as .': (_w, at) => { git(at, 'remote', 'add', 'x', '.'); git(at, 'fetch', '-q', 'x'); },
+    'itself, by its path': (_w, at) => { git(at, 'remote', 'add', 'x', at); git(at, 'fetch', '-q', 'x'); },
+    'itself, as file://': (_w, at) => { git(at, 'remote', 'add', 'x', `file://${at}`); git(at, 'fetch', '-q', 'x'); },
+    'itself, by a link outside': (w, at) => { const l = path.join(w.tmp, 'l'); fs.symlinkSync(at, l); git(at, 'remote', 'add', 'x', l); git(at, 'fetch', '-q', 'x'); },
+    'itself, by a short name of git': (_w, at) => { git(at, 'config', `url.${at}.insteadOf`, 'https://example.invalid/dep'); git(at, 'remote', 'add', 'x', 'https://example.invalid/dep'); git(at, 'fetch', '-q', 'x'); },
+    'itself, in the names of origin': (_w, at) => { git(at, 'remote', 'add', 'x', '.'); git(at, 'config', 'remote.x.fetch', '+refs/heads/*:refs/remotes/origin/*'); git(at, 'fetch', '-q', 'x'); },
+    'a repo beside it': (_w, at, inside) => push(at, inside),
+    'the same with a space, as file://': (_w, at, inside) => { fs.renameSync(inside, `${inside} b`); push(at, `file://${inside}%20b`); },
+    'pushed beside it, fetched from outside': (w, at, inside) => { git(at, 'remote', 'add', 'x', w.bare); git(at, 'config', 'remote.x.pushurl', inside); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); },
+    'a repo that is gone': (w, at) => { const g = path.join(w.tmp, 'g.git'); git(w.tmp, 'init', '-q', '--bare', g); push(at, g); fs.rmSync(g, { recursive: true }); },
+    'a repo outside': (w, at) => push(at, w.bare),
+    'a repo outside, as file://': (w, at) => push(at, `file://${w.bare}`),
+    'a repo outside, one branch': (w, at) => { git(at, 'remote', 'add', 'x', w.bare); git(at, 'config', 'remote.x.fetch', '+refs/heads/fix:refs/remotes/x/fix'); git(at, 'push', '-q', 'x', 'HEAD:refs/heads/fix'); },
     // Its address changes after the push: nothing is asked of the new one, and none of these exist.
-    'another machine': [false, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'https://example.invalid/dep.git'); }],
-    'another machine, by ssh': [false, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'git@example.invalid:me/dep.git'); }],
-    'this machine, by ssh': [true, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'ssh://me@localhost/dep.git'); }],
-    'a helper': [true, (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'ext::sh -c x'); }],
+    'another machine': (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'https://example.invalid/dep.git'); },
+    'another machine, by ssh': (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'git@example.invalid:me/dep.git'); },
+    'this machine, by ssh': (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'ssh://me@localhost/dep.git'); },
+    // Real case: an address given for one push or fetch only; the settings name the real remote, before and after.
+    'origin, pushed to itself once': (_w, at) => { git(at, '-c', 'remote.origin.pushurl=.', 'push', '-q', 'origin', 'HEAD:refs/heads/backup'); },
+    'the same, its log emptied': (_w, at) => { git(at, '-c', 'remote.origin.pushurl=.', 'push', '-q', 'origin', 'HEAD:refs/heads/backup'); git(at, 'reflog', 'expire', '--expire=now', '--all'); git(at, 'pack-refs', '--all'); },
+    'origin, fetched from itself once': (_w, at) => { git(at, 'remote', 'set-url', 'origin', '.'); git(at, 'fetch', '-q', 'origin'); git(at, 'remote', 'set-url', 'origin', 'https://example.invalid/dep.git'); },
+    'a helper': (w, at) => { push(at, w.bare); git(at, 'remote', 'set-url', 'x', 'ext::sh -c x'); },
   };
-  for (const [what, [keeps, make]] of Object.entries(cases)) {
+  for (const [what, make] of Object.entries(cases)) {
     const w = withIgnored(), inside = path.join(w.dir, 'vendor/up');
     try {
       const at = w.clone('vendor/dep'), sha = commitIn(at);
       if (what.includes('beside') || what.includes('space')) git(w.tmp, 'init', '-q', '--bare', inside);
       make(w, at, inside);
       const note = await w.clear();
-      assert.deepEqual([kept(w).length, fs.existsSync(w.dir)], [keeps ? 1 : 0, false], `${what}: ${note}`);
-      if (keeps) assert.equal(git(path.join(kept(w)[0], 'vendor/dep'), 'rev-parse', 'HEAD'), sha, what);
+      assert.deepEqual([kept(w).length, fs.existsSync(w.dir)], [1, false], `${what}: ${note}`);
+      assert.equal(git(path.join(kept(w)[0], 'vendor/dep'), 'rev-parse', 'HEAD'), sha, what);
     } finally { w.done(); }
   }
 });
