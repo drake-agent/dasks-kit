@@ -75,7 +75,7 @@ test('taking the board\'s values drops the edits; a change outside the form is s
   await field(page, 'task', 'title').fill('My title');
   await board.agentEdits('beta.t-login', { note: 'a note only' });
   await save(page, 'task').click();
-  await expect(conflict(page)).toContainText('something else about this changed');
+  await expect(conflict(page)).toContainText('Another part of this item changed');
   await panel(page).locator('[data-action="conflict-theirs"]').click();
   await expect(field(page, 'task', 'title')).toHaveValue('Build the login page');
   await expect(conflict(page)).toHaveCount(0);
@@ -93,7 +93,7 @@ test('a refusal that comes late leaves another card alone; the refused edits are
   await openFull(page, 'beta.t-search');
   await field(page, 'note', 'note').fill('For the search card');
   release();
-  await expect(toast(page)).toHaveText(/^Their title: not saved/);
+  await expect(toast(page)).toHaveText(/^Changes to “Their title” prevented the save/);
   await expect(field(page, 'note', 'note')).toHaveValue('For the search card');
   await expect(field(page, 'note', 'note')).toBeFocused();
   await expect(conflict(page)).toHaveCount(0);
@@ -127,7 +127,7 @@ for (const [kind, id, key, mine, theirs] of [['goal', 'beta', 'why', 'My reason'
   await select(page, 'alpha');
   await field(page, 'node', 'why').fill('For alpha');
   release();
-  await expect(toast(page)).toHaveText(/not saved, it changed meanwhile/);
+  await expect(toast(page)).toHaveText(/prevented the save\. Reopen it to review your edits/);
   await expect(field(page, 'node', 'why')).toHaveValue('For alpha');
   await select(page, id);
   await expect(field(page, 'node', key)).toHaveValue(`${mine} 2`);
