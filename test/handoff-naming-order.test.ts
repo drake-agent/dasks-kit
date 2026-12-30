@@ -601,6 +601,19 @@ test('while the history cannot be read, a file list found after PR 1 was unlinke
   }
 });
 
+test('while the history cannot be read, a file list found after PR 1 was replaced by hand is not taken for PR 2', () => {
+  // Real case: a person edits the card file by hand, and git times out on a busy Mac while an agent adds a note and links the PR
+  for (const how of [{ same: false }, same]) for (const notes of [0, 1]) {
+    const b = board({}, 0), what = `version kept ${how.same}, ${notes} notes`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); b.link(PR(1)); b.outside(files(A), how); b.outside({ pr: PR(2) }, how);
+      unreadable(() => { for (let i = 0; i < notes; i++) note(b); assert.equal(here(b), B, `${what}: read`); });
+      assert.equal(cold(b), B, `${what}: readable again`);
+      b.link(PR(1)); assert.equal(cold(b), A, `${what}: PR 1`);
+    } finally { b.cleanup(); }
+  }
+});
+
 test('while the history cannot be read, work stored after PR 1 was unlinked by hand goes to PR 2, without the list left behind', () => {
   // Real case: a person edits the card file by hand, and git times out on a busy Mac while an agent adds a note and links the PR
   for (const how of [{ same: false }, same]) for (const by of ['list', 'checks'] as const) for (const noted of [false, true]) {
