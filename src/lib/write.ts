@@ -27,7 +27,8 @@ import { assertRunCurrent } from './run-fence.ts';
 import { cardPr, samePr } from './pr-status.ts';
 import { cleanProfileInput } from './profile.ts';
 import { summaryAnchorFile } from './card-handoff.ts';
-import { prLogFile } from './pr-links.ts';
+import { sameSha } from './handoff-values.ts';
+import { latestHead, prLogFile } from './pr-links.ts';
 import { gateCard, versionRows, versionStatus, versionTarget, type VersionStatus } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor, isTeamMode } from './team.ts';
@@ -248,19 +249,22 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       const ce = contextErrors(next);
       if (ce.length) throw new HttpError(400, ce.join('; '), { rule: 'context' });
     }
-    const changes = describeChanges(cur, next, fields, opts) || (beatOnly && next.claim_seen !== cur.claim_seen ? 'alive' : '');
+    // The commit this write names for the PR it leaves the card on. Naming it again is news when something else named another since.
+    const head = fields.touches_sha ?? '', last = head && !otherPr ? latestHead(root, id) : null;
+    const renamed = !!last && samePr(last.pr, cur.pr) && !sameSha(last.sha, head);
+    const changes = describeChanges(cur, next, fields, opts) || (beatOnly && next.claim_seen !== cur.claim_seen ? 'alive' : '') || (renamed ? 'edit touches_sha' : '');
     if (!changes && !opts.extraFiles && !opts.resetAttempts) return cur;
     next.version = String(curVersion + 1);
     const action = opts.housekeeping ? 'rename' : opts.action ?? (next.status !== cur.status ? 'status' : opts.appendNote?.trim() && Object.keys(fields).length === 0 ? 'note' : i18nOnly ? 'i18n' : changes === 'edit now' ? 'now' : 'edit');
     const entry: Activity = { at: isoLocal(opts.now), actor, action, note: opts.appendNote?.trim() || (action === 'edit' ? changes.replace(/^edit /, '') : action === 'now' ? next.now || 'now cleared' : '') };
     if (next.status !== cur.status) { entry.from = cur.status; entry.to = next.status; }
-    if ((next.touches_sha ?? '') !== (cur.touches_sha ?? '')) entry.touches_sha = next.touches_sha ?? '';
+    if (head || (next.touches_sha ?? '') !== (cur.touches_sha ?? '')) entry.touches_sha = head;
     const serialized = serializeTask(next);
     const prepared = taskFromParsed(parseFrontmatter(serialized), cur.file, Buffer.byteLength(serialized));
     const extraFiles = typeof opts.extraFiles === 'function' ? opts.extraFiles(prepared) : opts.extraFiles ?? [];
     const activity = beatOnly ? '' : activityContent(root, id, entry);
     // Whose the reviews and evidence so far are, and the commit the PR is at (src/lib/pr-links.ts).
-    const prLog = otherPr || entry.touches_sha ? prLogFile(root, cur, { next, head: entry.touches_sha }) : [];
+    const prLog = otherPr || head ? prLogFile(root, cur, { next, head }) : [];
     // A write that carries the handoff summary also records what the card stood on then (src/lib/card-handoff.ts).
     const anchor = fields.summary !== undefined && (next.summary || cur.summary) ? summaryAnchorFile(root, next, activity, actor, entry.at, opts.decisionSnapshot, prLog[0]?.content) : null;
     commitFiles(root, [

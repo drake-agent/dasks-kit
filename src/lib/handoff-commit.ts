@@ -2,8 +2,9 @@
 import { type Activity } from './collab.ts';
 import { ofCardPr, reviewRef, sinceAnchor } from './handoff-facts.ts';
 import { movedHead, rowAfterReview, rowVersions, summaryRow, versionBounds } from './handoff-log.ts';
-import { type CommitRef, type EvidenceFacts, type LatestHead, type ReviewFacts, type SummaryAnchor } from './handoff-types.ts';
+import { type CommitRef, type EvidenceFacts, type LatestHead, type ReviewFacts, type SummaryAnchor, type WorkSummaryInput } from './handoff-types.ts';
 import { parseOptionalVersion, sameSha, secOf, versionOf } from './handoff-values.ts';
+import { samePr } from './pr-status.ts';
 import { type Task } from './schema.ts';
 
 /** A pass before the last one read this commit: the one proof that the last, on another commit, read a newer one. */
@@ -33,11 +34,12 @@ interface Standing { at: CommitRef | null; reviewLater: boolean; left: CommitRef
 interface Records { t: Task; reviews: ReviewFacts[]; checks: EvidenceFacts | null; named: CommitRef | null; checked: CommitRef | null }
 
 /** By the PR's own log of commits: exact, whatever the activity log and the summaries still hold. */
-function standingByLog({ reviews, checks, named, checked }: Records, head: LatestHead): Standing {
+function standingByLog({ reviews, named, checked }: Records, head: LatestHead): Standing {
   const row = reviews.at(-1), v = parseOptionalVersion(row?.card_version);
   const at = [named, checked].find((c) => !!c && sameSha(c.sha, head.sha)) ?? { sha: head.sha, source: head.source };
-  // A file list makes the version it names; checks leave the card at theirs, where only the time can tell them from a review.
-  const reviewLater = v !== null && (v === head.version ? head.source === 'touches_sha' || reviewAfterEvidence(row, checks) : v > head.version);
+  // A file list makes the version it names; checks leave the card at theirs, where only the time can tell a review from them.
+  const checkedAt = secOf(head.at), readAt = secOf(row?.ts ?? row?.at);
+  const reviewLater = v !== null && (v !== head.version ? v > head.version : head.source === 'touches_sha' || (checkedAt !== null && readAt !== null && readAt > checkedAt));
   return { at, reviewLater, left: null };
 }
 
@@ -65,12 +67,15 @@ function standingByTime({ t, reviews, checks, named, checked }: Records, log: Ac
  *  earlier pass read the one named so far, nothing named that one again since, and the PR was not at the other before: a
  *  late review of an old commit moves nothing.
  *  Evidence and reviews not known to be of the card's PR say nothing here; as blockers they still count. */
-export function latestCommit(t: Task, log: Activity[], evidence: EvidenceFacts | null, reviewRuns: ReviewFacts[], anchor: SummaryAnchor | null): CommitRef | null {
+export function latestCommit({ task: t, activity: log, evidence, reviewRuns, pr_head, anchor }: Omit<WorkSummaryInput, 'decisions'>): CommitRef | null {
   const reviews = reviewRuns.filter((x) => ofCardPr(t, x)), checks = evidence && ofCardPr(t, evidence) ? evidence : null;
   const records: Records = {
     t, reviews, checks, named: t.touches_sha ? { sha: t.touches_sha, source: 'touches_sha' } : null, checked: checks?.ci_sha ? { sha: checks.ci_sha, source: 'evidence' } : null,
   };
-  const row = reviews.at(-1), head = checks?.pr_head ?? row?.pr_head;
+  const row = reviews.at(-1);
+  // The log speaks for the PR the card links (one linked by hand is not in it). Without a PR it only orders what the card still names.
+  const stands = (h: LatestHead) => samePr(h.pr, t.pr) && (!!t.pr?.trim() || [records.named, records.checked].some((c) => !!c && sameSha(c.sha, h.sha)));
+  const head = pr_head && stands(pr_head) ? pr_head : null;
   const { at, reviewLater, left } = head ? standingByLog(records, head) : standingByTime(records, log, anchor?.cleared ? null : anchor);
   if (!row?.head) return at;
   const read: CommitRef = { sha: row.head, source: 'review_run' };

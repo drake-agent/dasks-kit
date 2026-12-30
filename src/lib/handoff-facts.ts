@@ -7,7 +7,7 @@ import path from 'node:path';
 import * as boardFiles from './board-files.ts';
 import { type AskFacts, type CardFacts, type DecisionRef, type EvidenceFacts, type ReviewFacts, type ReviewRef, type SummaryAnchor } from './handoff-types.ts';
 import { cardFile, parseOptionalVersion, sha256, versionOf } from './handoff-values.ts';
-import { prResolver } from './pr-links.ts';
+import { latestHead, prResolver } from './pr-links.ts';
 import { samePr } from './pr-status.ts';
 import { type Task } from './schema.ts';
 
@@ -37,10 +37,10 @@ export function readCardFacts(root: string, id: string, prLog?: string): CardFac
   const reviews = readText(root, cardFile('review-runs', id, 'jsonl')).split('\n').map(parseObject).filter(isReview);
   const answered = parseObject(readText(root, cardFile('asks', id, 'json')))?.answered;
   const originOf = prResolver(root, id, prLog);
-  const evidenceOf = (e: EvidenceFacts): EvidenceFacts => { const { made_for, pr_head } = originOf(e); return { ...e, made_for, ...(pr_head ? { pr_head } : {}) }; };
   return {
-    evidence: isEvidence(evidence, id) ? evidenceOf(evidence) : null,
+    evidence: isEvidence(evidence, id) ? { ...evidence, made_for: originOf(evidence).made_for } : null,
     reviewRuns: reviews.map((r) => ({ ...r, ...originOf(r) })),
+    pr_head: latestHead(root, id, prLog),
     answeredAsks: Array.isArray(answered) ? answered.filter(isAnswered) : [],
   };
 }
@@ -72,7 +72,7 @@ export const failedChecks = (e: EvidenceFacts | null) => (Array.isArray(e?.check
 /** The bundle by its stored bytes; the PR it was made for is worked out on every read. */
 export function evidenceHash(e: EvidenceFacts | null): string | null {
   if (!e) return null;
-  const { made_for: _pr, pr_head: _head, ...stored } = e;
+  const { made_for: _resolved, ...stored } = e;
   return sha256(JSON.stringify(stored));
 }
 

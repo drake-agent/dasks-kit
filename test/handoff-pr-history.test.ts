@@ -64,7 +64,7 @@ function board(first: Partial<Task> = {}, step = 60_000) {
     evidence: (sha = A) => writeEvidence(root, ID, { ci_sha: sha, checks: [{ name: 'unit', status: 'fail' }] }, AGENT, { now: now() }),
     read: () => {
       const t = readTask(root, ID), f = readCardFacts(root, ID);
-      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, decisions: { state: 'verified' as const, entries: [] } };
+      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, decisions: { state: 'verified' as const, entries: [] } };
       const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: DEFAULT_TEAM });
       return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base), last: d.last_agent, own: d.last_agent_changes, since: d.changes_since_last_agent };
     },
@@ -245,6 +245,52 @@ for (const [name, on] of STORES) {
       const { commit, review } = b.read().summary.coverage, name = `${via || 'unlinked'}, ${had}`;
       assert.deepEqual([commit.current, commit.status, review.status], [{ sha: B, source: 'touches_sha' }, 'current', had === 'checks' ? 'absent' : 'stale'], name);
       assert.deepEqual(b.read().blockers, had === 'review' ? [] : ['evidence_failed'], name);
+    });
+  });
+
+  test(`${name}: each PR keeps its own latest commit through switches, whatever records are left`, () => {
+    const C = 'c'.repeat(40), clean = { verdict: 'clean', open: 0 };
+    const list = (b: Board, sha: string, more: Record<string, string> = {}) => updateTask(b.root, ID, { touches_actual: `${sha[0]}.ts`, touches_sha: sha, ...more }, AGENT, { now: b.now() });
+    const at = (b: Board) => b.read().summary.coverage.commit.current?.sha[0];
+    const sums = (b: Board, want: string | undefined, review: string, what: string) => {
+      for (const summary of ['Once.', 'Twice.']) {
+        b.link(readTask(b.root, ID).pr!, { summary });
+        const { commit, review: r } = b.read().summary.coverage;
+        assert.deepEqual([commit.current?.sha[0], commit.covered?.sha[0], r.status], [want, want, review], `${what}, ${summary}`);
+      }
+    };
+    for (const reviewed of [false, true]) on((b) => {
+      b.finish(PR(1)); list(b, A); if (reviewed) b.review(1, clean); list(b, B);
+      b.link(PR(2)); assert.equal(at(b), undefined, 'a PR nothing is known of');
+      const old = reviewed ? 'stale' : 'absent';
+      b.link(PR(1)); assert.deepEqual([at(b), readTask(b.root, ID).touches_sha], ['b', undefined], 'its latest commit, not its file list'); sums(b, 'b', old, 'back without a commit');
+      b.link(PR(2), { touches_actual: 'b.ts', touches_sha: B }); sums(b, 'b', old, 'the same commit on another PR');
+      b.link(PR(1), { touches_actual: 'c.ts', touches_sha: C }); sums(b, 'c', old, 'back with a new commit');
+      b.link(PR(2)); sums(b, 'b', old, 'the second PR again'); b.link(''); b.link(PR(1)); sums(b, 'c', old, 'unlinked in between');
+    });
+    // a card from before the log: what it stood on when it left the PR is taken in by the switch itself
+    on((b) => {
+      b.old.finish(PR(1)); b.old.edit({ touches_actual: 'a.ts', touches_sha: A }); b.old.evidence();
+      b.link(PR(2)); assert.equal(at(b), undefined); b.evidence(B); b.link(PR(1)); sums(b, 'a', 'absent', 'an old card back');
+    });
+    // the commit both PRs name, given with the switch and the summary in one write
+    on((b) => {
+      b.finish(PR(1)); list(b, A); b.review(1, clean); b.link(PR(2), { touches_actual: 'b.ts', touches_sha: B });
+      b.link(PR(1), { touches_actual: 'b.ts', touches_sha: B, summary: 'Now at B.' });
+      const { commit, review } = b.read().summary.coverage;
+      assert.deepEqual([commit.current!.sha, commit.covered!.sha, review.status], [B, B, 'stale']);
+    });
+    // the file list says B again after checks of another commit, with nothing else to write; saying it once more writes nothing
+    on((b) => {
+      b.finish(PR(1)); list(b, B); b.evidence(A); assert.equal(at(b), 'a');
+      const said = list(b, B); assert.equal(at(b), 'b'); assert.equal(readActivity(b.root, ID).at(-1)!.touches_sha, B);
+      assert.equal(list(b, B).version, said.version);
+    });
+    // checks that came after the last review, replaced by another PR's: their order is still known
+    on((b) => {
+      b.finish(PR(1)); list(b, B); b.review(1, { head: B, ...clean }); b.review(2, { head: C, ...clean }); assert.equal(at(b), 'c');
+      b.evidence(B); assert.equal(at(b), 'b');
+      b.link(PR(2)); b.evidence(A); b.link(PR(1)); sums(b, 'b', 'stale', 'checks replaced since');
     });
   });
 

@@ -17,7 +17,8 @@ export const prStamp = (t: Pick<Task, 'pr'>): PrStamp => ({ card_pr: t.pr?.trim(
 
 /** A commit the PR was at, as a write named it: the head of its file list, or the commit its checks ran on, and the card's
  *  version after that write. One taken over from before the board logged them has only its sha. */
-interface PrHead extends Partial<LatestHead> { pr: string; sha: string }
+type PrHead = LatestHead | { pr: string; sha: string };
+const isPlaced = (h: PrHead | undefined): h is LatestHead => !!h && 'source' in h && 'version' in h;
 /** links: the card's PRs in order. heads: the commits each was at, the latest named last; one named again moves to the end. */
 interface PrLog { links: PrLink[]; heads: PrHead[] }
 /** The newest heads kept per card. */
@@ -39,24 +40,35 @@ const isHead = (h: PrHead, pr: string, sha: string) => samePr(h.pr, pr) && sameS
 /** The commits the card's PR was at before a write names another, as far as its file list and last checks tell. */
 function headsBefore(root: string, card: Task, heads: PrHead[]): PrHead[] {
   const pr = prName(card), out: PrHead[] = [];
-  const add = (sha: unknown, ofPr: () => boolean) => { if (typeof sha === 'string' && sha && !heads.some((h) => isHead(h, pr, sha)) && ofPr()) out.push({ pr, sha }); };
-  let checks: { ci_sha?: unknown; card_pr?: unknown; card_version?: unknown } | null = null;
+  const add = (sha: unknown, ofPr: () => boolean) => { if (typeof sha === 'string' && sha && ![...heads, ...out].some((h) => isHead(h, pr, sha)) && ofPr()) out.push({ pr, sha }); };
+  let checks: { ci_sha?: unknown; card_pr?: unknown; card_version?: unknown; recorded_at?: string } | null = null;
   try { checks = JSON.parse(boardFiles.readFileSync(path.join(root, cardFile('evidence', card.id, 'json')), 'utf8')); } catch { /* none yet */ }
   add(checks?.ci_sha, () => { const of = prResolver(root, card.id)(checks!).made_for; return of !== null && samePr(of, pr); });
   add(card.touches_sha, () => true);
-  return out;
+  // One alone is where the PR stands now; two have no known order.
+  if (out.length !== 1) return out;
+  const version = versionOf(card);
+  return [out[0].sha === card.touches_sha ? { ...out[0], source: 'touches_sha', version } : { ...out[0], source: 'evidence', version, at: checks?.recorded_at }];
+}
+
+/** The latest commit of the card's last logged PR, or null: none was named, or an older record does not tell when. */
+export function latestHead(root: string, id: string, pending?: string): LatestHead | null {
+  const { links, heads } = readLog(root, id, pending), pr = links.at(-1)?.pr;
+  const head = pr === undefined ? undefined : heads.findLast((h) => samePr(h.pr, pr));
+  return isPlaced(head) ? head : null;
 }
 
 /** The PR log to commit with a write: `next`, the card after it when the write changes the card; `head`, the commit it names
- *  for the PR. None when the log already says so. The card before counts too: it starts the log, and catches a link that
- *  was edited by hand. */
-export function prLogFile(root: string, card: Task, { next = card, head = '' }: { next?: Task; head?: string } = {}): { rel: string; content: string }[] {
+ *  for the PR, and `at`, when its checks ran. None when the log already says so. The card before counts too: it starts the
+ *  log, and catches a link that was edited by hand. */
+export function prLogFile(root: string, card: Task, { next = card, head = '', at }: { next?: Task; head?: string; at?: string } = {}): { rel: string; content: string }[] {
   const old = readLog(root, card.id), pr = prName(next);
   // Entries past the card's own version are from a file that was put back since.
   const links = distinctLinks([...old.links.filter((l) => l.version <= versionOf(card)), ...[card, next].map((t) => ({ version: versionOf(t), pr: prName(t) }))]);
-  let heads = head ? [...old.heads, ...headsBefore(root, card, old.heads)] : old.heads;
+  let heads = head || !samePr(card.pr, next.pr) ? [...old.heads, ...headsBefore(root, card, old.heads)] : old.heads;
   if (!prName(card) && pr) heads = heads.map((h) => (h.pr ? h : { ...h, pr })); // work without a PR goes with the next one
-  if (head) heads = [...heads.filter((h) => !isHead(h, pr, head)), { pr, sha: head, source: next === card ? 'evidence' as const : 'touches_sha' as const, version: versionOf(next) }].slice(-MAX_HEADS);
+  if (head) heads = [...heads.filter((h) => !isHead(h, pr, head)), { pr, sha: head, source: next === card ? 'evidence' : 'touches_sha', version: versionOf(next), ...(at ? { at } : {}) }];
+  heads = heads.slice(-MAX_HEADS);
   if (JSON.stringify({ links, heads }) === JSON.stringify(old)) return [];
   return [{ rel: logPath(card.id), content: JSON.stringify({ v: 1, card: card.id, links, heads }, null, 1) + '\n' }];
 }
@@ -68,9 +80,8 @@ function prAt(links: PrLink[], version: number): string | null {
 }
 
 /** made_for: the PR a record was made for, '' for the next one to be linked, null when unknown. made_before: for a review that
- *  names no card version, the version of the PR change known to come after it. left_head: it read a commit that PR has left. pr_head:
- *  the latest commit that PR was at. */
-export interface RecordOrigin { made_for: string | null; made_before?: number; left_head?: true; pr_head?: LatestHead }
+ *  names no card version, the version of the PR change known to come after it. left_head: it read a commit that PR has left. */
+export interface RecordOrigin { made_for: string | null; made_before?: number; left_head?: true }
 
 /** Tells the origin of each of the card's records. pending: the PR log a write is about to store (prLogFile). */
 export function prResolver(root: string, id: string, pending?: string): (record: { card_pr?: unknown; card_version?: unknown; pass?: number; head?: string }) => RecordOrigin {
@@ -92,8 +103,6 @@ export function prResolver(root: string, id: string, pending?: string): (record:
   return (record) => {
     const origin = originOf(record), { head } = record;
     const own = origin.made_for === null ? [] : heads.filter((h) => samePr(h.pr, origin.made_for));
-    if (!own.length) return origin;
-    const { sha, source, version } = own.at(-1)!;
-    return { ...origin, ...(source && version !== undefined ? { pr_head: { sha, source, version } } : {}), ...(head && own.slice(0, -1).some((h) => sameSha(h.sha, head)) ? { left_head: true } : {}) };
+    return head && own.slice(0, -1).some((h) => sameSha(h.sha, head)) ? { ...origin, left_head: true } : origin;
   };
 }

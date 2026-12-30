@@ -18,7 +18,7 @@ import { displayActor } from './team.ts';
 /** When something was recorded, seen from the summary. `unknown`: the same second, or a time is missing. */
 type When = 'before' | 'after' | 'unknown';
 /** What the three coverage checks share. `a`: the anchor, unless it only records that the summary was cleared. */
-interface Facts extends Pick<WorkSummaryInput, 'evidence' | 'reviewRuns' | 'decisions'> {
+interface Facts extends Pick<WorkSummaryInput, 'evidence' | 'reviewRuns' | 'pr_head' | 'decisions'> {
   /** The review pass to show (shownReview). */
   review: ReviewRef | null;
   t: Task; log: Activity[]; a: SummaryAnchor | null; row: number | null;
@@ -27,8 +27,8 @@ interface Facts extends Pick<WorkSummaryInput, 'evidence' | 'reviewRuns' | 'deci
   flag: (kind: StaleReason['kind'], code: string, detail: string) => string;
 }
 
-function commitCoverage({ t, log, a, row, evidence, reviewRuns, evidenceWhen, reviewWhen, flag }: Facts): Coverage<CommitRef> {
-  const current = latestCommit(t, log, evidence, reviewRuns, a);
+function commitCoverage({ t, log, a, row, evidence, reviewRuns, pr_head, evidenceWhen, reviewWhen, flag }: Facts): Coverage<CommitRef> {
+  const current = latestCommit({ task: t, activity: log, evidence, reviewRuns, pr_head, anchor: a });
   const touchedAt = log.findLastIndex(movedHead);
   const touched: When = touchedAt < 0 || row === null ? 'unknown' : touchedAt > row ? 'after' : 'before';
   const when = current?.source === 'evidence' ? evidenceWhen : current?.source === 'review_run' ? reviewWhen : touched;
@@ -77,13 +77,14 @@ function decisionStatus({ t, log, a, row, decisions, when, flag }: Facts): Cover
 const ofAnotherPr = (r: ReviewRef) => `review pass ${r.pass} was for another PR`;
 
 /** No summary: nothing is covered, but what is on the card still shows. */
-function uncovered({ task: t, anchor, activity, evidence, reviewRuns, decisions }: WorkSummaryInput): WorkSummary['coverage'] {
+function uncovered(i: WorkSummaryInput): WorkSummary['coverage'] {
+  const { task: t, reviewRuns, decisions } = i;
   const row = <T>(x: T | null): Coverage<T> => ({ status: x ? 'unlinked' : 'absent', covered: null, current: x });
   const decision = row(decisions.state === 'verified' ? bareDecision(decisions.entries.at(-1) ?? null) : null);
   if (decisions.state === 'unverified' || decision.current?.verified === false) decision.status = 'unverified';
   const review = row(reviewRef(shownReview(t, reviewRuns)));
   if (review.current && !liveReview(t, reviewRuns)) { review.status = 'stale'; review.reason = ofAnotherPr(review.current); }
-  return { commit: row(latestCommit(t, activity, evidence, reviewRuns, anchor)), review, decision };
+  return { commit: row(latestCommit(i)), review, decision };
 }
 
 export function buildWorkSummary(i: WorkSummaryInput): WorkSummary {
@@ -105,7 +106,7 @@ export function buildWorkSummary(i: WorkSummaryInput): WorkSummary {
   };
   const review = reviewRef(shownReview(t, reviewRuns)), since = a && sinceAnchor(a, evidence, review);
   const f: Facts = {
-    evidence, reviewRuns, review, decisions, t, log, a, row, when, flag,
+    evidence, reviewRuns, pr_head: i.pr_head, review, decisions, t, log, a, row, when, flag,
     evidenceWhen: !evidence ? 'before' : !since ? when(evidence.recorded_at) : since.evidence ? 'after' : 'before',
     reviewWhen: !review ? 'before' : !since ? when(review.at) : since.review ? 'after' : 'before',
   };

@@ -22,7 +22,7 @@ export function summaryAnchorFile(root: string, next: Task, activityText: string
     const f = readCardFacts(root, next.id, prLog);
     const d = decisions?.() ?? { state: 'verified' as const, entries: f.answeredAsks.map(askDecision) };
     anchor = { ...base, summary_sha256: sha256(next.summary), covered: {
-      commit: latestCommit(next, rows.map((l) => JSON.parse(l)), f.evidence, f.reviewRuns, null), review: reviewRef(shownReview(next, f.reviewRuns)), decision: bareDecision(d.entries.at(-1) ?? null), decision_state: d.state,
+      commit: latestCommit({ ...f, task: next, activity: rows.map((l) => JSON.parse(l)), anchor: null }), review: reviewRef(shownReview(next, f.reviewRuns)), decision: bareDecision(d.entries.at(-1) ?? null), decision_state: d.state,
       evidence_version: parseOptionalVersion(f.evidence?.card_version), evidence_at: f.evidence?.recorded_at ?? null, evidence_sha256: evidenceHash(f.evidence),
     } };
   }
