@@ -259,13 +259,15 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
     const prepared = taskFromParsed(parseFrontmatter(serialized), cur.file, Buffer.byteLength(serialized));
     const extraFiles = typeof opts.extraFiles === 'function' ? opts.extraFiles(prepared) : opts.extraFiles ?? [];
     const activity = beatOnly ? '' : activityContent(root, id, entry);
+    // Whose the reviews and evidence so far are, and the commit the PR is at (src/lib/pr-links.ts).
+    const prLog = otherPr || entry.touches_sha ? prLogFile(root, cur, { next, head: entry.touches_sha }) : [];
     // A write that carries the handoff summary also records what the card stood on then (src/lib/card-handoff.ts).
-    const anchor = fields.summary !== undefined && (next.summary || cur.summary) ? summaryAnchorFile(root, next, activity, actor, entry.at, opts.decisionSnapshot) : null;
+    const anchor = fields.summary !== undefined && (next.summary || cur.summary) ? summaryAnchorFile(root, next, activity, actor, entry.at, opts.decisionSnapshot, prLog[0]?.content) : null;
     commitFiles(root, [
       { rel: cur.file, content: serialized },
       ...(beatOnly ? [] : [{ rel: activityRelPath(id), content: activity }]),
       ...(anchor ? [anchor] : []),
-      ...(otherPr || entry.touches_sha ? prLogFile(root, cur, { next, head: entry.touches_sha }) : []), // whose the reviews and evidence so far are
+      ...prLog,
       ...(archive ? [archive] : []),
       ...(claimHistory ? [claimHistory] : []),
       ...extraFiles,

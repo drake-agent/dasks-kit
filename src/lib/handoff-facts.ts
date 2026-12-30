@@ -30,14 +30,16 @@ const isReview = (v: Json | null): v is Json & ReviewFacts => Number.isInteger(v
 const isAnswered = (v: unknown): v is AskFacts => isObject(v) && isObject(v.answer) && !!v.answer.choice && v.answer.effect !== 'superseded';
 const isAnchor = (v: Json | null, id: string): v is Json & SummaryAnchor => v?.v === 1 && v.card === id && isObject(v.covered);
 
-/** The card's evidence bundle, review rows and answered asks as on the board now; what is missing or unreadable is left out. */
-export function readCardFacts(root: string, id: string): CardFacts {
+/** The card's evidence bundle, review rows and answered asks as on the board now; what is missing or unreadable is left out.
+ *  prLog: the PR log as the write in progress stores it. */
+export function readCardFacts(root: string, id: string, prLog?: string): CardFacts {
   const evidence = parseObject(readText(root, cardFile('evidence', id, 'json')));
   const reviews = readText(root, cardFile('review-runs', id, 'jsonl')).split('\n').map(parseObject).filter(isReview);
   const answered = parseObject(readText(root, cardFile('asks', id, 'json')))?.answered;
-  const originOf = prResolver(root, id);
+  const originOf = prResolver(root, id, prLog);
+  const evidenceOf = (e: EvidenceFacts): EvidenceFacts => { const { made_for, pr_head } = originOf(e); return { ...e, made_for, ...(pr_head ? { pr_head } : {}) }; };
   return {
-    evidence: isEvidence(evidence, id) ? { ...evidence, made_for: originOf(evidence).made_for } : null,
+    evidence: isEvidence(evidence, id) ? evidenceOf(evidence) : null,
     reviewRuns: reviews.map((r) => ({ ...r, ...originOf(r) })),
     answeredAsks: Array.isArray(answered) ? answered.filter(isAnswered) : [],
   };
@@ -70,7 +72,7 @@ export const failedChecks = (e: EvidenceFacts | null) => (Array.isArray(e?.check
 /** The bundle by its stored bytes; the PR it was made for is worked out on every read. */
 export function evidenceHash(e: EvidenceFacts | null): string | null {
   if (!e) return null;
-  const { made_for: _resolved, ...stored } = e;
+  const { made_for: _pr, pr_head: _head, ...stored } = e;
   return sha256(JSON.stringify(stored));
 }
 

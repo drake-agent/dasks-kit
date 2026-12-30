@@ -193,6 +193,61 @@ for (const [name, on] of STORES) {
     });
   });
 
+  test(`${name}: a review moves the PR on only when it came after both the file list and the checks of the same commit`, () => {
+    const C = 'c'.repeat(40), clean = { verdict: 'clean', open: 0 };
+    const told = (b: Board) => { const { commit, review } = b.read().summary.coverage; return [commit.current!.sha.slice(0, 7), commit.status, review.status]; };
+    const at = { b: B.slice(0, 7), c: C.slice(0, 7) };
+    for (const step of [0, 60_000]) for (const listed of [true, false]) on((b) => {
+      const sha = step ? B.slice(0, 8) : B; // checks may carry a short sha
+      b.created(); b.finish(PR(1)); b.evidence(sha);
+      if (listed) updateTask(b.root, ID, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { now: b.now() });
+      const next = (n: string) => updateTask(b.root, ID, {}, AGENT, { now: b.now(), appendNote: n }); // a version between two records orders them within one second
+      next('built'); b.review(1, { head: B, ...clean }); b.review(2, { head: C, ...clean });
+      b.link(PR(1), { summary: 'At C.' });
+      assert.deepEqual(told(b), [at.c, 'current', 'current'], `step ${step}, listed ${listed}: the review came last`);
+      b.evidence(sha);
+      assert.deepEqual(told(b), [at.b, 'stale', 'stale'], `step ${step}, listed ${listed}: B was checked again`);
+      b.link(PR(1), { summary: 'Back at B.' });
+      assert.deepEqual(told(b), [at.b, 'current', 'stale'], `step ${step}, listed ${listed}: rewritten`);
+    }, step);
+  });
+
+  test(`${name}: the PR's own log orders its commits across alive beats and a log that forgot`, () => {
+    const C = 'c'.repeat(40), clean = { verdict: 'clean', open: 0 };
+    const beat = (b: Board) => updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }); // a version without a row
+    const list = (b: Board) => updateTask(b.root, ID, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { now: b.now(), appendNote: 'B is ready.' });
+    const forget = (b: Board) => commitFiles(b.root, [{ rel: activityRelPath(ID), content: Array(MAX_ACTIVITY).fill(JSON.stringify({ at: isoLocal(b.now()), actor: AGENT, action: 'now', note: 'x' }) + '\n').join('') }], `${AGENT}: ${ID} now`);
+    const cases: [string, boolean, string, string, string][] = [
+      ['A checked, B listed, A read late', true, A, B, 'stale'], ['A checked, B listed, C read', true, C, C, 'current'], ['B listed, A checked, B read', false, B, A, 'stale'],
+    ];
+    for (const lost of [false, true]) for (const [what, listedLast, last, want, status] of cases) on((b) => {
+      b.finish(PR(1)); updateTask(b.root, ID, {}, 'user', { now: b.now(), claim: { op: 'claim', who: AGENT, force: true }, reopen: true });
+      if (listedLast) { beat(b); b.evidence(A); beat(b); list(b); } else { beat(b); list(b); beat(b); b.evidence(A); }
+      beat(b); b.review(1, { head: B, ...clean }); if (last !== B) b.review(2, { head: last, ...clean });
+      if (lost) forget(b);
+      for (const summary of ['Once.', 'Twice.']) {
+        b.link(PR(1), { summary });
+        const { commit, review } = b.read().summary.coverage;
+        assert.deepEqual([commit.current!.sha[0], commit.covered!.sha[0], review.status], [want[0], want[0], status], `${what}, forgot ${lost}, ${summary}`);
+      }
+    }, 0);
+  });
+
+  test(`${name}: going back to a PR goes back to its latest commit, not to an old review or check`, () => {
+    for (const via of ['', PR(2)]) for (const had of ['review', 'checks', 'both']) on((b) => {
+      b.finish(PR(1)); updateTask(b.root, ID, { touches_actual: 'a.ts', touches_sha: A }, AGENT, { now: b.now() });
+      if (had !== 'checks') b.review(1, { verdict: 'clean', open: 0 });
+      if (had !== 'review') b.evidence(A);
+      updateTask(b.root, ID, { touches_actual: 'b.ts', touches_sha: B, summary: 'At B.' }, AGENT, { now: b.now() });
+      const at = b.read().summary.coverage.commit;
+      assert.deepEqual([at.covered!.sha, at.status], [B, 'current'], 'a summary covers the commit its own write names');
+      b.link(via); b.link(PR(1), { summary: 'Back.' });
+      const { commit, review } = b.read().summary.coverage, name = `${via || 'unlinked'}, ${had}`;
+      assert.deepEqual([commit.current, commit.status, review.status], [{ sha: B, source: 'touches_sha' }, 'current', had === 'checks' ? 'absent' : 'stale'], name);
+      assert.deepEqual(b.read().blockers, had === 'review' ? [] : ['evidence_failed'], name);
+    });
+  });
+
   test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
     b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(1)); exportNow();
     b.old.finish('https://github.com/Acme/App/pull/1/files');
@@ -418,7 +473,7 @@ test('the commits a PR left are its own: another PR may move to one, and going b
     many.evidence(A); many.evidence(B); many.evidence(A);
     const log = JSON.parse(fs.readFileSync(path.join(many.root, 'data/pr-links/beta/t-old.json'), 'utf8'));
     assert.deepEqual([log.heads.length, log.heads.slice(-2).map((h: { sha: string }) => h.sha)], [50, [B, A]]);
-    assert.doesNotMatch(JSON.stringify(many.read()), /left_head/);
+    assert.doesNotMatch(JSON.stringify(many.read()), /left_head|pr_head/);
   } finally { many.cleanup(); }
 });
 

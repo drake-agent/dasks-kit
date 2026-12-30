@@ -8,8 +8,8 @@ import { type Task } from './schema.ts';
 
 /** The anchor file to commit with the write that leaves the card as `next`. activityText: the activity log as that write
  *  stores it, its own row last. decisions: the card's human decisions now; without it (a library caller) the answered
- *  asks stand in, unverified. */
-export function summaryAnchorFile(root: string, next: Task, activityText: string, actor: string, at: string, decisions?: () => HumanDecisions): { rel: string; content: string } {
+ *  asks stand in, unverified. prLog: the PR log that write stores too, when it changes it. */
+export function summaryAnchorFile(root: string, next: Task, activityText: string, actor: string, at: string, decisions?: () => HumanDecisions, prLog?: string): { rel: string; content: string } {
   const rows = activityText.split('\n').filter(Boolean);
   const base = {
     v: 1 as const, card: next.id, card_version: versionOf(next), summary_by: next.summary_by || '', summary_at: next.summary_at || '',
@@ -19,7 +19,7 @@ export function summaryAnchorFile(root: string, next: Task, activityText: string
   if (!next.summary?.trim()) {
     anchor = { ...base, cleared: true, summary_sha256: null, covered: { commit: null, review: null, decision: null, decision_state: 'verified', evidence_version: null, evidence_at: null, evidence_sha256: null } };
   } else {
-    const f = readCardFacts(root, next.id);
+    const f = readCardFacts(root, next.id, prLog);
     const d = decisions?.() ?? { state: 'verified' as const, entries: f.answeredAsks.map(askDecision) };
     anchor = { ...base, summary_sha256: sha256(next.summary), covered: {
       commit: latestCommit(next, rows.map((l) => JSON.parse(l)), f.evidence, f.reviewRuns, null), review: reviewRef(shownReview(next, f.reviewRuns)), decision: bareDecision(d.entries.at(-1) ?? null), decision_state: d.state,

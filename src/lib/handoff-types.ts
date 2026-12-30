@@ -4,6 +4,8 @@ import { type Task } from './schema.ts';
 import { type TeamConfig } from './team.ts';
 
 export interface CommitRef { sha: string; source: 'touches_sha' | 'evidence' | 'review_run' }
+/** The latest commit the board logged a PR at (pr-links.ts): what named it, and the card's version then. */
+export interface LatestHead extends CommitRef { source: 'touches_sha' | 'evidence'; version: number }
 export interface ReviewRef { pass: number; verdict: string; head: string; reviewer: string; actor: string; open: number; noted: number; at: string }
 /** One human decision. verified: its signature was checked against a ledger that verifies as a whole. scope: the text that
  *  was signed, to compare the card with; it stays in here, never in an anchor or a reply (bareDecision). */
@@ -13,11 +15,11 @@ export interface DecisionRef { id: string; source: 'approval' | 'ask'; choice: s
 export interface HumanDecisions { state: 'verified' | 'unverified'; entries: DecisionRef[] }
 
 /** The parts of an evidence bundle (evidence.ts) read here. card_pr: the PR linked when it was recorded, as stored; made_for:
- *  the PR it belongs to, worked out on read (pr-links.ts). */
-export interface EvidenceFacts { card?: string; card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string; card_pr?: unknown; made_for?: string | null }
+ *  the PR it belongs to, and pr_head: the latest commit of that PR, worked out on read (pr-links.ts). */
+export interface EvidenceFacts { card?: string; card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string; card_pr?: unknown; made_for?: string | null; pr_head?: LatestHead }
 /** The parts of a stored review row (review-runs.ts) read here; its PR as in EvidenceFacts. made_before: for a row that
  *  names no card version, a later one it surely came before. left_head: it read a commit its PR has left since. */
-export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number; left_head?: true }
+export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number; left_head?: true; pr_head?: LatestHead }
 /** The parts of an ask (asks.ts) read here. */
 export interface AskFacts { id: string; kind?: string; wants?: string; asked_by?: string; asked_at?: string; options?: { key: string; text: string }[]; answer?: { choice: string; effect: string; at: string; entry: string } }
 /** The parts of a card message read here (the routes pass messages in; no module under src/lib/ reads them itself). */

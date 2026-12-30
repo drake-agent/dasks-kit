@@ -8,14 +8,16 @@ import * as boardFiles from './board-files.ts';
 import { cardFile, parseOptionalVersion, sameSha, versionOf } from './handoff-values.ts';
 import { distinctLinks, prHistory, type PrLink } from './pr-history.ts';
 import { cardPr, samePr } from './pr-status.ts';
+import { type LatestHead } from './handoff-types.ts';
 import { type Task } from './schema.ts';
 
 /** The PR a record was made on, stamped by the board: the card's link then, '' when it had none. */
 export interface PrStamp { card_pr: string }
 export const prStamp = (t: Pick<Task, 'pr'>): PrStamp => ({ card_pr: t.pr?.trim() ?? '' });
 
-/** A commit the PR was at, as a write named it: the head of its file list, or the commit its checks ran on. */
-interface PrHead { pr: string; sha: string }
+/** A commit the PR was at, as a write named it: the head of its file list, or the commit its checks ran on, and the card's
+ *  version after that write. One taken over from before the board logged them has only its sha. */
+interface PrHead extends Partial<LatestHead> { pr: string; sha: string }
 /** links: the card's PRs in order. heads: the commits each was at, the latest named last; one named again moves to the end. */
 interface PrLog { links: PrLink[]; heads: PrHead[] }
 /** The newest heads kept per card. */
@@ -23,9 +25,9 @@ const MAX_HEADS = 50;
 
 const logPath = (id: string) => cardFile('pr-links', id, 'json');
 
-function readLog(root: string, id: string): PrLog {
+function readLog(root: string, id: string, pending?: string): PrLog {
   try {
-    const log = JSON.parse(boardFiles.readFileSync(path.join(root, logPath(id)), 'utf8'));
+    const log = JSON.parse(pending ?? boardFiles.readFileSync(path.join(root, logPath(id)), 'utf8'));
     if (log?.v === 1 && log.card === id && Array.isArray(log.links)) return { links: log.links, heads: Array.isArray(log.heads) ? log.heads : [] };
   } catch { /* none yet */ }
   return { links: [], heads: [] };
@@ -54,7 +56,7 @@ export function prLogFile(root: string, card: Task, { next = card, head = '' }: 
   const links = distinctLinks([...old.links.filter((l) => l.version <= versionOf(card)), ...[card, next].map((t) => ({ version: versionOf(t), pr: prName(t) }))]);
   let heads = head ? [...old.heads, ...headsBefore(root, card, old.heads)] : old.heads;
   if (!prName(card) && pr) heads = heads.map((h) => (h.pr ? h : { ...h, pr })); // work without a PR goes with the next one
-  if (head) heads = [...heads.filter((h) => !isHead(h, pr, head)), { pr, sha: head }].slice(-MAX_HEADS);
+  if (head) heads = [...heads.filter((h) => !isHead(h, pr, head)), { pr, sha: head, source: next === card ? 'evidence' as const : 'touches_sha' as const, version: versionOf(next) }].slice(-MAX_HEADS);
   if (JSON.stringify({ links, heads }) === JSON.stringify(old)) return [];
   return [{ rel: logPath(card.id), content: JSON.stringify({ v: 1, card: card.id, links, heads }, null, 1) + '\n' }];
 }
@@ -66,12 +68,13 @@ function prAt(links: PrLink[], version: number): string | null {
 }
 
 /** made_for: the PR a record was made for, '' for the next one to be linked, null when unknown. made_before: for a review that
- *  names no card version, the version of the PR change known to come after it. left_head: it read a commit that PR has left. */
-export interface RecordOrigin { made_for: string | null; made_before?: number; left_head?: true }
+ *  names no card version, the version of the PR change known to come after it. left_head: it read a commit that PR has left. pr_head:
+ *  the latest commit that PR was at. */
+export interface RecordOrigin { made_for: string | null; made_before?: number; left_head?: true; pr_head?: LatestHead }
 
-/** Tells the origin of each of the card's records. */
-export function prResolver(root: string, id: string): (record: { card_pr?: unknown; card_version?: unknown; pass?: number; head?: string }) => RecordOrigin {
-  const { links: log, heads } = readLog(root, id);
+/** Tells the origin of each of the card's records. pending: the PR log a write is about to store (prLogFile). */
+export function prResolver(root: string, id: string, pending?: string): (record: { card_pr?: unknown; card_version?: unknown; pass?: number; head?: string }) => RecordOrigin {
+  const { links: log, heads } = readLog(root, id, pending);
   const originOf = (record: { card_pr?: unknown; card_version?: unknown; pass?: number }): RecordOrigin => {
     if (typeof record.card_pr === 'string' && record.card_pr.trim()) return { made_for: record.card_pr };
     const version = parseOptionalVersion(record.card_version);
@@ -89,6 +92,8 @@ export function prResolver(root: string, id: string): (record: { card_pr?: unkno
   return (record) => {
     const origin = originOf(record), { head } = record;
     const own = origin.made_for === null ? [] : heads.filter((h) => samePr(h.pr, origin.made_for));
-    return head && own.slice(0, -1).some((h) => sameSha(h.sha, head)) ? { ...origin, left_head: true } : origin;
+    if (!own.length) return origin;
+    const { sha, source, version } = own.at(-1)!;
+    return { ...origin, ...(source && version !== undefined ? { pr_head: { sha, source, version } } : {}), ...(head && own.slice(0, -1).some((h) => sameSha(h.sha, head)) ? { left_head: true } : {}) };
   };
 }
