@@ -18,7 +18,7 @@ import { cardPr, samePr } from '../src/lib/pr-status.ts';
 import { appendReviewRun, readReviewRuns } from '../src/lib/review-runs.ts';
 import { type Task } from '../src/lib/schema.ts';
 import { DEFAULT_TEAM } from '../src/lib/team.ts';
-import { commitFiles, isoLocal, readTask, serializeTask, updateTask } from '../src/lib/write.ts';
+import { commitFiles, createTask, isoLocal, readTask, serializeTask, updateTask } from '../src/lib/write.ts';
 
 const ID = 'beta.t-old', AGENT = 'claude-code@laptop';
 const A = 'a'.repeat(40), B = 'b'.repeat(40);
@@ -53,8 +53,8 @@ function board(first: Partial<Task> = {}, step = 60_000) {
         const before = readReviewRuns(root, ID).map((r) => JSON.stringify(r) + '\n').join('');
         commitFiles(root, [{ rel: 'data/review-runs/beta/t-old.jsonl', content: before + JSON.stringify(row) + '\n' }], `codex@laptop: review-run ${ID} pass ${pass}`);
       },
-      evidence: () => {
-        const bundle = { card: ID, card_version: Number(readTask(root, ID).version), ci_sha: A, checks: [{ name: 'unit', status: 'fail' }], artifacts: [], summary: '', recorded_by: AGENT, recorded_at: isoLocal(now()) };
+      evidence: (sha = A) => {
+        const bundle = { card: ID, card_version: Number(readTask(root, ID).version), ci_sha: sha, checks: [{ name: 'unit', status: 'fail' }], artifacts: [], summary: '', recorded_by: AGENT, recorded_at: isoLocal(now()) };
         commitFiles(root, [{ rel: 'data/evidence/beta/t-old.json', content: JSON.stringify(bundle) }], `${AGENT}: ${ID} evidence recorded`);
       },
     },
@@ -64,7 +64,7 @@ function board(first: Partial<Task> = {}, step = 60_000) {
     evidence: (sha = A) => writeEvidence(root, ID, { ci_sha: sha, checks: [{ name: 'unit', status: 'fail' }] }, AGENT, { now: now() }),
     read: () => {
       const t = readTask(root, ID), f = readCardFacts(root, ID);
-      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, listed: f.listed, decisions: { state: 'verified' as const, entries: [] } };
+      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, unsure: f.unsure, decisions: { state: 'verified' as const, entries: [] } };
       const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: DEFAULT_TEAM });
       return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base), last: d.last_agent, own: d.last_agent_changes, since: d.changes_since_last_agent };
     },
@@ -355,6 +355,37 @@ for (const [name, on] of STORES) {
     }, step);
   });
 
+  test(`${name}: PRs an old board had already left come back at their own latest commit`, () => {
+    const C = 'c'.repeat(40), D = 'd'.repeat(40);
+    const files = (sha: string) => ({ touches_actual: `${sha[0]}.ts`, touches_sha: sha }), none = { touches_actual: '', touches_sha: '' };
+    const read = (b: Board, n: number, head: string) => b.old.review(n, { head, verdict: 'clean', open: 0, card_version: Number(readTask(b.root, ID).version), activity_count: readActivity(b.root, ID).length });
+    const told = (b: Board) => { const { commit, review } = b.read().summary.coverage; return [commit.current?.sha[0], review.status]; };
+    for (const last of ['file list', 'checks']) for (const via of ['', PR(2)]) for (const upgrade of ['before the other checks', 'after them', 'after going back']) on((b, exportNow) => {
+      const what = `${last} last, left for ${via || 'none'}, upgraded ${upgrade}`, want = last === 'checks' ? 'a' : 'b';
+      b.old.finish(PR(1));
+      if (last === 'checks') { b.old.edit(files(B), 'Ready.'); b.old.evidence(); } else { b.old.evidence(); b.old.edit(files(B), 'Ready.'); }
+      read(b, 1, last === 'checks' ? B : A); exportNow();
+      b.old.edit({ pr: via, ...none });
+      if (upgrade === 'before the other checks') b.evidence(C); else b.old.evidence(C);
+      if (upgrade === 'after going back') b.old.edit({ pr: PR(1), ...none });
+      else { assert.notEqual(told(b)[1], 'current', `${what}: away`); b.link(PR(1)); }
+      b.link(PR(1), { summary: 'Back.' });
+      // checks made without a PR go with the next one linked: they are its latest
+      assert.deepEqual(told(b), [via ? want : 'c', 'stale'], what);
+      b.link(PR(2)); b.link(PR(1), { summary: 'And again.' });
+      assert.deepEqual(told(b), [via ? want : 'c', 'stale'], `${what}: again`);
+      assert.deepEqual(readCardFacts(b.root, ID).evidence!.ci_sha, C, 'the checks replaced since stay replaced');
+    }, 0);
+    // a commit the PR had left before the upgrade is known too, on it and after coming back
+    for (const head of [D, C]) on((b) => {
+      b.old.finish(PR(1)); b.old.edit(files(D)); b.old.evidence(); b.old.edit(files(B), 'Ready.'); read(b, 1, B);
+      b.review(2, { head, verdict: 'clean', open: 0 });
+      const want = head === C ? ['c', 'current'] : ['b', 'stale'];
+      assert.deepEqual(told(b)[0], want[0]); b.link(PR(2)); b.link(PR(1), { summary: 'Back.' });
+      assert.deepEqual(told(b), want, `then ${head[0]} read`);
+    });
+  });
+
   test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
     b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(1)); exportNow();
     b.old.finish('https://github.com/Acme/App/pull/1/files');
@@ -426,15 +457,19 @@ test('without proof the blockers stay: a past that is cut off or unreadable', ()
 });
 
 test('an old card is looked up in git once, however often it is read, and a card of today never', () => {
+  const today = board(), C = 'c'.repeat(40);
   const lookups = (b: Board, write: () => void) => {
     const trace = path.join(b.root, 'trace.log'); process.env.GIT_TRACE = trace;
-    try { write(); for (let i = 0; i < 3; i++) b.read(); return (fs.readFileSync(trace, { encoding: 'utf8', flag: 'a+' }).match(/built-in: git log/g) ?? []).length; } finally { delete process.env.GIT_TRACE; }
+    try { write(); if (b !== today) for (let i = 0; i < 3; i++) b.read(); return (fs.readFileSync(trace, { encoding: 'utf8', flag: 'a+' }).match(/built-in: git log/g) ?? []).length; } finally { delete process.env.GIT_TRACE; }
   };
-  const today = board();
   try {
     assert.equal(lookups(today, () => {
-      today.finish(PR(1)); updateTask(today.root, ID, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { now: today.now(), appendNote: 'Ready.' });
-      today.evidence(A); today.review(1, { head: B }); today.link(PR(2)); today.link(PR(1), { summary: 'Back.' });
+      const id = createTask(today.root, { goal: 'beta', title: 'Today' }, 'user', today.now()).id, opts = () => ({ now: today.now(), context: CTX });
+      const facts = () => readCardFacts(today.root, id);
+      writeEvidence(today.root, id, { ci_sha: C }, AGENT, { now: today.now() }); facts(); // before any PR
+      for (const pr of [PR(1), PR(2), PR(1)]) { updateTask(today.root, id, { pr, pr_summary: 'A PR' }, AGENT, opts()); facts(); }
+      updateTask(today.root, id, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { ...opts(), appendNote: 'Ready.' });
+      updateTask(today.root, id, { summary: 'Done.' }, AGENT, opts()); assert.equal(facts().pr_head!.sha, B);
     }), 0);
   } finally { today.cleanup(); }
   const noted = board();

@@ -4,8 +4,6 @@ import { type Task } from './schema.ts';
 import { type TeamConfig } from './team.ts';
 
 export interface CommitRef { sha: string; source: 'touches_sha' | 'evidence' | 'review_run' }
-/** The head of a card's file list, and the card version whose write set it. */
-export interface ListedHead { sha: string; version: number }
 /** The latest commit the board logged a PR at (pr-links.ts): what named it, the card's version then, and for checks the time. */
 export interface LatestHead extends CommitRef { version: number; at?: string; pr: string }
 export interface ReviewRef { pass: number; verdict: string; head: string; reviewer: string; actor: string; open: number; noted: number; at: string }
@@ -20,9 +18,9 @@ export interface HumanDecisions { state: 'verified' | 'unverified'; entries: Dec
  *  the PR it belongs to, worked out on read (pr-links.ts). */
 export interface EvidenceFacts { card?: string; card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string; card_pr?: unknown; made_for?: string | null }
 /** The parts of a stored review row (review-runs.ts) read here; its PR as in EvidenceFacts. made_before: for a row that
- *  names no card version, a later one it surely came before. left_head: it read a commit its PR has left since,
+ *  names no card version, a later one it surely came before; made_since: one it surely came after. left_head: it read a commit its PR has left since,
  *  or one of several whose order is unknown. */
-export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number; left_head?: true }
+export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number; made_since?: number; left_head?: true }
 /** The parts of an ask (asks.ts) read here. */
 export interface AskFacts { id: string; kind?: string; wants?: string; asked_by?: string; asked_at?: string; options?: { key: string; text: string }[]; answer?: { choice: string; effect: string; at: string; entry: string } }
 /** The parts of a card message read here (the routes pass messages in; no module under src/lib/ reads them itself). */
@@ -87,11 +85,11 @@ export interface HandoffDelta {
   blockers: HandoffBlocker[]; questions: HandoffQuestion[]; next_responsible: NextResponsible;
 }
 
-/** pr_head: of the PR the card links, null when no write named one. listed: only for a card without one, as its stored versions
- *  tell (pr-history.ts); null when they do not. */
-export interface CardFacts { evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head: LatestHead | null; listed?: ListedHead | null; answeredAsks: AskFacts[] }
+/** pr_head: of the PR the card links, null when no write named one. unsure: the card's file list is from
+ *  before the board logged commits, and its stored versions do not place it (pr-history.ts). */
+export interface CardFacts { evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head: LatestHead | null; unsure: boolean; answeredAsks: AskFacts[] }
 
-export interface WorkSummaryInput { task: Task; anchor: SummaryAnchor | null; activity: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head?: LatestHead | null; listed?: ListedHead | null; decisions: HumanDecisions }
+export interface WorkSummaryInput { task: Task; anchor: SummaryAnchor | null; activity: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head?: LatestHead | null; unsure?: boolean; decisions: HumanDecisions }
 
 export interface HandoffDeltaInput extends WorkSummaryInput {
   messages: MessageFacts[];

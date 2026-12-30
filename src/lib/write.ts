@@ -29,7 +29,7 @@ import { cleanProfileInput } from './profile.ts';
 import { summaryAnchorFile } from './card-handoff.ts';
 import { sameSha } from './handoff-values.ts';
 import { commitNow, provenCommit } from './handoff-commit.ts';
-import { prLogFile } from './pr-links.ts';
+import { newPrLog, prLogFile } from './pr-links.ts';
 import { gateCard, versionRows, versionStatus, versionTarget, type VersionStatus } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor, isTeamMode } from './team.ts';
@@ -517,6 +517,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
       { rel: t.file, content: serializeTask(t) },
       { rel: activityRelPath(id), content: activityContent(root, id, entry) },
       ...(copts.extraFiles ? copts.extraFiles(t) : []),
+      newPrLog(t),
       newClaimHistory(id), // a complete, empty claim history (lib/spec-state.ts)
       ...unblockedFiles(root, null, t, actor, now),
     ], `${actor}: create ${id} (${t.status})${copts.note ? ` ${copts.note}` : ''}`);

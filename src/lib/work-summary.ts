@@ -18,7 +18,7 @@ import { displayActor } from './team.ts';
 /** When something was recorded, seen from the summary. `unknown`: the same second, or a time is missing. */
 type When = 'before' | 'after' | 'unknown';
 /** What the three coverage checks share. `a`: the anchor, unless it only records that the summary was cleared. */
-interface Facts extends Pick<WorkSummaryInput, 'evidence' | 'reviewRuns' | 'pr_head' | 'listed' | 'decisions'> {
+interface Facts extends Pick<WorkSummaryInput, 'evidence' | 'reviewRuns' | 'pr_head' | 'unsure' | 'decisions'> {
   /** The review pass to show (shownReview). */
   review: ReviewRef | null;
   t: Task; log: Activity[]; a: SummaryAnchor | null; row: number | null;
@@ -27,8 +27,8 @@ interface Facts extends Pick<WorkSummaryInput, 'evidence' | 'reviewRuns' | 'pr_h
   flag: (kind: StaleReason['kind'], code: string, detail: string) => string;
 }
 
-function commitCoverage({ t, log, a, row, evidence, reviewRuns, pr_head, listed, evidenceWhen, reviewWhen, flag }: Facts): Coverage<CommitRef> {
-  const current = latestCommit({ task: t, activity: log, evidence, reviewRuns, pr_head, listed, anchor: a });
+function commitCoverage({ t, log, a, row, evidence, reviewRuns, pr_head, unsure, evidenceWhen, reviewWhen, flag }: Facts): Coverage<CommitRef> {
+  const current = latestCommit({ task: t, activity: log, evidence, reviewRuns, pr_head, unsure, anchor: a });
   const touchedAt = log.findLastIndex(movedHead);
   const touched: When = touchedAt < 0 || row === null ? 'unknown' : touchedAt > row ? 'after' : 'before';
   const when = current?.source === 'evidence' ? evidenceWhen : current?.source === 'review_run' ? reviewWhen : touched;
@@ -108,7 +108,7 @@ export function buildWorkSummary(i: WorkSummaryInput): WorkSummary {
   };
   const review = reviewRef(shownReview(t, reviewRuns)), since = a && sinceAnchor(a, evidence, review);
   const f: Facts = {
-    evidence, reviewRuns, pr_head: i.pr_head, listed: i.listed, review, decisions, t, log, a, row, when, flag,
+    evidence, reviewRuns, pr_head: i.pr_head, unsure: i.unsure, review, decisions, t, log, a, row, when, flag,
     evidenceWhen: !evidence ? 'before' : !since ? when(evidence.recorded_at) : since.evidence ? 'after' : 'before',
     reviewWhen: !review ? 'before' : !since ? when(review.at) : since.review ? 'after' : 'before',
   };

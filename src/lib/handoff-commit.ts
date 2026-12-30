@@ -2,7 +2,7 @@
 import { type Activity, readActivity } from './collab.ts';
 import { ofCardPr, readAnchor, readCardFacts, reviewRef, sinceAnchor } from './handoff-facts.ts';
 import { mayHideHead, movedHead, rowAfterReview, rowVersions, summaryRow, versionBounds } from './handoff-log.ts';
-import { type CommitRef, type EvidenceFacts, type LatestHead, type ListedHead, type ReviewFacts, type SummaryAnchor, type WorkSummaryInput } from './handoff-types.ts';
+import { type CommitRef, type EvidenceFacts, type LatestHead, type ReviewFacts, type SummaryAnchor, type WorkSummaryInput } from './handoff-types.ts';
 import { parseOptionalVersion, sameSha, secOf, versionOf } from './handoff-values.ts';
 import { samePr } from './pr-status.ts';
 import { type Task } from './schema.ts';
@@ -31,11 +31,11 @@ function reviewAfterEvidence(r: ReviewFacts | undefined, e: EvidenceFacts | null
  *  named, and a commit it left. proven: false when the file list and the checks name two commits in no known order. */
 interface Standing { at: CommitRef | null; reviewLater: boolean; left: CommitRef | null; proven: boolean }
 /** The records one reading works on: those of the card's PR only. */
-interface Records { t: Task; reviews: ReviewFacts[]; checks: EvidenceFacts | null; named: CommitRef | null; checked: CommitRef | null; listed?: ListedHead | null }
+interface Records { t: Task; reviews: ReviewFacts[]; checks: EvidenceFacts | null; named: CommitRef | null; checked: CommitRef | null; unsure?: boolean }
 
 /** By the PR's own log of commits: exact, whatever the activity log and the summaries still hold. */
 function standingByLog({ reviews, named, checked }: Records, head: LatestHead): Standing {
-  const row = reviews.at(-1), v = parseOptionalVersion(row?.card_version);
+  const row = reviews.at(-1), v = parseOptionalVersion(row?.card_version) ?? row?.made_since ?? null;
   const at = [named, checked].find((c) => !!c && sameSha(c.sha, head.sha)) ?? { sha: head.sha, source: head.source };
   // A file list makes the version it names; checks leave the card at theirs, where only the time can tell a review from them.
   const checkedAt = secOf(head.at), readAt = secOf(row?.ts ?? row?.at);
@@ -44,20 +44,16 @@ function standingByLog({ reviews, named, checked }: Records, head: LatestHead): 
 }
 
 /** For a card whose commits were named before the board logged them: the later of its touches_sha and the evidence's commit,
- *  by the version that set the file list where the card's stored versions tell it, else by time, or because the summary or an
- *  older review already knew the card at touches_sha. */
-function standingByTime({ t, reviews, checks, named, checked, listed }: Records, log: Activity[], a: SummaryAnchor | null): Standing {
+ *  by time, or because the summary or an older review already knew the card at touches_sha. For a card whose stored versions
+ *  do not tell (unsure), a row that hides what it changed may have named the head later than its own rows say. */
+function standingByTime({ t, reviews, checks, named, checked, unsure }: Records, log: Activity[], a: SummaryAnchor | null): Standing {
   const row = reviews.at(-1), r = reviewRef(row);
   const news = a ? sinceAnchor(a, checks, r) : { evidence: false, review: false };
   const reviewIsLater = news.review !== news.evidence ? news.review : reviewAfterEvidence(row, checks);
   const namedRow = log.findLastIndex(movedHead);
-  const listedAt = listed && named && sameSha(listed.sha, named.sha) ? listed.version : null;
-  const checksAt = parseOptionalVersion(checks?.card_version), rowAt = parseOptionalVersion(row?.card_version);
-  // The stored versions could not tell: a row that hides what it changed may have named the head after what `seen` says came last.
-  const hidden = (seen: (k: number) => boolean) => listed !== undefined && listedAt === null && log.some((x, k) => mayHideHead(x) && !seen(k));
+  const hidden = (seen: (k: number) => boolean) => !!unsure && log.some((x, k) => mayHideHead(x) && !seen(k));
   const afterRow = (k: number) => !!checks && evidenceAfterRow(t, log, k, checks, a) === true;
-  const checkedLater = !checks ? null : listedAt !== null && checksAt !== null ? checksAt >= listedAt
-    : afterRow(namedRow) && hidden(afterRow) ? null : evidenceAfterRow(t, log, namedRow, checks, a);
+  const checkedLater = !checks || (afterRow(namedRow) && hidden(afterRow)) ? null : evidenceAfterRow(t, log, namedRow, checks, a);
   let at = named ?? checked, proven = true;
   if (named && checked && !sameSha(named.sha, checked.sha)) {
     const known = (!!r?.head && sameSha(r.head, named.sha) && !reviewIsLater) || readBefore(reviews, named.sha)
@@ -65,8 +61,7 @@ function standingByTime({ t, reviews, checks, named, checked, listed }: Records,
     if (checkedLater ?? known) at = checked;
     proven = checkedLater !== null || known;
   }
-  const readLater = !row || (listedAt !== null && rowAt !== null ? rowAt >= listedAt
-    : (namedRow < 0 || !rowAfterReview(log, namedRow, row)) && !hidden((k) => !rowAfterReview(log, k, row)));
+  const readLater = !row || ((namedRow < 0 || !rowAfterReview(log, namedRow, row)) && !hidden((k) => !rowAfterReview(log, k, row)));
   // The file list and the checks may both name this commit: the review must have come after each that does.
   const names = (c: CommitRef | null) => !!c && !!at && sameSha(c.sha, at.sha);
   const reviewLater = (!names(checked) || reviewIsLater) && (!names(named) || readLater);
@@ -80,10 +75,10 @@ function standingByTime({ t, reviews, checks, named, checked, listed }: Records,
 export const latestCommit = (i: CommitInput): CommitRef | null => commitOf(i).commit;
 type CommitInput = Omit<WorkSummaryInput, 'decisions'>;
 
-function commitOf({ task: t, activity: log, evidence, reviewRuns, pr_head, listed, anchor }: CommitInput): { commit: CommitRef | null; proven: boolean } {
+function commitOf({ task: t, activity: log, evidence, reviewRuns, pr_head, unsure, anchor }: CommitInput): { commit: CommitRef | null; proven: boolean } {
   const reviews = reviewRuns.filter((x) => ofCardPr(t, x)), checks = evidence && ofCardPr(t, evidence) ? evidence : null;
   const records: Records = {
-    t, reviews, checks, listed, named: t.touches_sha ? { sha: t.touches_sha, source: 'touches_sha' } : null, checked: checks?.ci_sha ? { sha: checks.ci_sha, source: 'evidence' } : null,
+    t, reviews, checks, unsure, named: t.touches_sha ? { sha: t.touches_sha, source: 'touches_sha' } : null, checked: checks?.ci_sha ? { sha: checks.ci_sha, source: 'evidence' } : null,
   };
   const row = reviews.at(-1);
   // The log speaks for the PR the card links (one linked by hand is not in it). Without a PR it only orders what the card still names.
