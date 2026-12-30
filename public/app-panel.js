@@ -1,6 +1,6 @@
 // The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
 import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
-import { era, formChanges, formDirty, giveBack, holdForm, isOver, keepForms, norm, putBack, redraw, waitsInFull } from './app-drafts.js';
+import { era, formChanges, formDirty, formOf, giveBack, keepForms, norm, putBack, redraw, waitsInFull } from './app-drafts.js';
 import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
@@ -446,11 +446,12 @@ async function currentOf(form, id) {
   return id === 'north' ? b.northstar : b.goals.flatMap((g) => [g, ...g.milestones]).find((x) => x.id === id);
 }
 /** A save of `f` got a 409: nothing was written. The form keeps every edit, later ones too, and shows what the board says
- *  now; nothing else on the page is touched. A form that left the screen meanwhile waits until its panel is drawn again. */
+ *  now; nothing else on the page is touched. A form that left the screen meanwhile waits until its panel is drawn again (it is
+ *  kept already). The refusal of a draft that ended changes nothing. */
 export async function saveRefused(f, draft, err) {
   const { id, form, version } = f.dataset, { base } = formChanges(f);
   const o = await currentOf(form, id);
-  if (isOver(draft)) return;
+  if (!formOf(draft)) return; // discarded meanwhile, or its person left: the card may hold newer text by now
   const now = o && Object.fromEntries(Object.keys(base).map((k) => [k, valueOf(o, k)]));
   const moved = now ? Object.keys(base).filter((k) => norm(k, now[k]) !== norm(k, base[k])) : [];
   if (!moved.length && (!o || String(o.version ?? 0) === String(version ?? 0))) { toast(err.message, true); return; } // refused for another reason
@@ -465,7 +466,6 @@ export async function saveRefused(f, draft, err) {
     f.querySelector('.form-conflict').scrollIntoView({ block: 'nearest' });
     return;
   }
-  holdForm(f, draft);
   toast(t('conflict.waiting', { title: tt(o) }), true);
 }
 /** The reader chose, having seen the board's values. `mine`: their edits stay and every other field takes the board's value;
