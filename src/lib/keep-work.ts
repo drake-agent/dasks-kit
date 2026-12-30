@@ -111,17 +111,18 @@ async function onlyInRepo(ask: Ask, at: string): Promise<string> {
   return fs.existsSync(trees) && fs.readdirSync(trees).length ? 'worktrees of a submodule' : '';
 }
 /** The same for a repo in an ignored folder, which goes with the worktree unless somebody worked in it. Build tools clone at a
- *  tag, a bare commit, or from a mirror, and what they fetched is no work: only a commit on a branch or HEAD that neither a remote
- *  branch, a tag nor the last fetch has, or one the log of HEAD says was made here (tagged, or left again), and staged files. */
+ *  tag, a bare commit, or from a mirror, and what they fetched is no work: only a commit on a branch or HEAD that no remote branch
+ *  or tag has, nor the list of commits that came without their parents (`fetch --depth 1 <url> <commit>`), or one the log of HEAD
+ *  says was made here (tagged, or left again), and staged files. FETCH_HEAD proves nothing: `git pull . fix` writes it too. */
 async function madeInRepo(ask: Ask, at: string): Promise<string> {
   const its: Ask = (args, _cwd, env) => ask(['--git-dir', at, '--work-tree', at, ...args], undefined, env);
   const any = async (tips: string[], known: string[]) => (await its(['rev-list', '--max-count=1', '--ignore-missing', ...tips, '--not', '--remotes', ...known])).trim() !== '';
-  const last = path.join(at, 'FETCH_HEAD'), fetched = fs.existsSync(last) ? fs.readFileSync(last, 'utf8').match(/^[0-9a-f]{40,64}/gm) ?? [] : [];
   const others = ['--exclude=refs/remotes/*', '--exclude=refs/tags/*', '--all'];
   if ((await git(at, ['--git-dir', at, 'rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code !== 0) // no commit yet
-    return await any(others, ['--tags', ...fetched]) ? 'local commits' : (await its(['ls-files', '-z'])) ? 'staged files' : '';
+    return await any(others, ['--tags']) ? 'local commits' : (await its(['ls-files', '-z'])) ? 'staged files' : '';
+  const cut = path.join(at, 'shallow'), known = ['--tags', ...(fs.existsSync(cut) ? names(fs.readFileSync(cut, 'utf8').replaceAll('\n', '\0')) : [])];
   const made = (await its(['log', '-g', '--format=%H %gs', 'HEAD', '--'])).split('\n').filter((l) => l && !/^\S+ (?:clone|checkout|fetch|reset|pull\b[^:]*: Fast-forward)/.test(l)).map((l) => l.split(' ')[0]);
-  if (await any(['HEAD', ...others], ['--tags', ...fetched]) || (made.length && await any([...new Set(made)], fetched))) return 'local commits';
+  if (await any(['HEAD', ...others], known) || (made.length && await any([...new Set(made)], []))) return 'local commits';
   return await stagedBeside(its, 'HEAD') ? 'staged files' : '';
 }
 /** The first repo under `modules` of a git folder with such a thing, and what; '' = none. A submodule that was removed or
@@ -190,10 +191,22 @@ export function checkoutFrom(side: string): string {
 const madeFrom = (id: string) => { try { return folderOf(id); } catch { return id; } };
 
 /** `find` arguments for every checkout under `dir`, and what ties two folders by their paths: the `.git` file of one whose index
- *  is elsewhere, the `.git` folder of a clone, and the registration of a checkout made from a repo in here (bare or not). Asked of the disk, as no
+ *  is elsewhere, the `.git` folder of a clone, the HEAD of every repo, and the registration of a checkout made from one (bare or not). Asked of the disk, as no
  *  ignore rule or index says what git needs; it follows no link: what one leads to does not move. */
-export const tieSearch = (dir: string) => ['-P', dir, '(', '-name', '.git', '(', '-type', 'f', '-o', '-type', 'd', ')', '-o', '-path', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'];
+export const tieSearch = (dir: string) => ['-P', dir, '(', '-name', '.git', '(', '-type', 'f', '-o', '-type', 'd', ')', '-o', '-name', 'HEAD', '-type', 'f', '-o', '-path', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'];
 const search = (dir: string) => runBounded('find', tieSearch(dir), { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+/** The repos tieSearch found that belong to a checkout, and nothing in their place says to which: neither bare, nor the `.git` folder
+ *  next to its files, nor a submodule's under its parent (`git clone --separate-git-dir`, by any name). The checkout has the path of the repo
+ *  and not the other way round, so it can be anywhere. */
+export function looseRepos(ties: string): string[] {
+  const repos = names(ties).filter((f) => path.basename(f) === 'HEAD').map((f) => path.dirname(f)).filter((r) => ['objects', 'refs'].every((n) => fs.existsSync(path.join(r, n))));
+  const isBare = (r: string) => { try { return /^\s*bare\s*=\s*true\s*$/im.test(fs.readFileSync(path.join(r, 'config'), 'utf8')); } catch { return false; } };
+  const besideFiles = (r: string) => path.basename(r) === '.git' && (fs.readdirSync(path.dirname(r)).length > 1 || !fs.existsSync(path.join(r, 'index')));
+  return repos.filter((r) => !besideFiles(r) && !repos.some((q) => r.startsWith(path.join(q, 'modules') + path.sep)) && !isBare(r));
+}
+/** Asks git whether such a repo is only files of the project around it (a test's data): it exits 0 then. */
+export const trackedArgs = (repo: string) => ['-C', path.dirname(repo), 'ls-files', '--error-unmatch', '--', path.join(path.basename(repo), 'HEAD')];
+const looseNote = (dir: string, repo: string) => `the repo at ${path.relative(dir, repo)} has its checkout in another folder, which would lose it; delete both, or move the repo out, first`;
 /** Why the worktree at `dir` must stay where it is and as it is, '' = it need not. `side`: its git folder ('' = none), `ties`: what
  *  tieSearch found. A checkout elsewhere has its index in here, or one in here has it elsewhere. */
 export function boundBy(dir: string, side: string, ties: string): string {
@@ -203,6 +216,7 @@ export function boundBy(dir: string, side: string, ties: string): string {
   const ours = [fs.realpathSync(dir), ...(side ? [path.join(side, 'modules')] : [])];
   for (const file of names(ties)) {
     const folder = path.dirname(file);
+    if (path.basename(file) === 'HEAD') continue; // looseRepos
     if (path.basename(file) === 'gitdir') {
       if (fs.existsSync(path.join(folder, '../../HEAD'))) return made(madeFrom(folder));
     } else if (folder !== dir && fs.lstatSync(file).isFile()) {
@@ -217,7 +231,8 @@ export function boundBy(dir: string, side: string, ties: string): string {
  *  nobody could read may need its path. */
 async function mustStay(dir: string, side = gitSide(dir), searched?: ProcResult): Promise<string> {
   const found = searched ?? await search(dir);
-  const bound = found.code !== 0 || found.truncated ? `part of it cannot be read (${said(why(found, 120))})` : boundBy(dir, side, found.out);
+  let bound = found.code !== 0 || found.truncated ? `part of it cannot be read (${said(why(found, 120))})` : boundBy(dir, side, found.out);
+  if (!bound) for (const repo of looseRepos(found.out)) if ((await git(dir, trackedArgs(repo))).code !== 0) { bound = looseNote(dir, repo); break; }
   return bound && `The worktree was not moved or removed: ${bound}. It stays at ${dir}.`;
 }
 /** Is `at` a folder under `top` itself, by no link on the way? */

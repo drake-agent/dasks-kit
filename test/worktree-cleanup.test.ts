@@ -969,6 +969,9 @@ test('work in a clone in an ignored folder keeps the worktree: staged, edited, o
     'a commit on another branch': (at) => { git(at, 'checkout', '-q', '-b', 'fix'); const sha = commitIn(at); git(at, 'checkout', '-q', '-'); return (now) => assert.equal(git(now, 'rev-parse', 'fix'), sha); },
     'a commit made detached and left': (at) => { const back = git(at, 'rev-parse', 'HEAD'); git(at, 'checkout', '-q', '--detach'); const sha = commitIn(at); git(at, 'checkout', '-q', back); return (now) => assert.equal(git(now, 'cat-file', '-t', sha), 'commit'); },
     'a commit only a local tag has': (at) => { const back = git(at, 'rev-parse', 'HEAD'); git(at, 'checkout', '-q', '--detach'); const sha = commitIn(at); git(at, 'tag', 'mine'); git(at, 'checkout', '-q', back); return (now) => assert.equal(git(now, 'rev-parse', 'mine'), sha); },
+    // Real case: `git pull --ff-only . fix` writes FETCH_HEAD as any fetch does, and the commit is still only here.
+    'a commit pulled from a branch of the clone itself': (at) => { const main = git(at, 'branch', '--show-current'); git(at, 'checkout', '-q', '-b', 'fix'); const sha = commitIn(at); git(at, 'checkout', '-q', main); git(at, 'pull', '-q', '--ff-only', '.', 'fix'); git(at, 'branch', '-q', '-D', 'fix'); return (now) => assert.equal(git(now, 'rev-parse', 'HEAD'), sha); },
+    'the same, detached, with no log left': (at) => { git(at, 'checkout', '-q', '-b', 'fix'); const sha = commitIn(at); git(at, 'fetch', '-q', '.', 'fix'); git(at, 'checkout', '-q', '--detach'); git(at, 'branch', '-q', '-D', 'fix'); git(at, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all'); return (now) => assert.equal(git(now, 'rev-parse', 'HEAD'), sha); },
     'a stash': (at) => { write(at, 'README.md', 'mine'); git(at, 'stash', '-q'); return (now) => assert.equal(git(now, 'show', 'stash@{0}:README.md'), 'mine'); },
   };
   for (const [what, make] of Object.entries(works)) for (const where of what.startsWith('staged') || what === 'a commit made detached and left' ? ['vendor/dep', 'vendor/dep/in', 'sub/vendor/dep'] : ['vendor/dep']) {
@@ -1017,6 +1020,50 @@ test('clones as build tools make them go with the worktree, with what a build le
     git(v, 'init', '-q', 'never-used');
     fs.mkdirSync(path.join(v, 'fixture/.git'), { recursive: true }); write(path.join(v, 'fixture/.git'), 'HEAD', 'no repo');
     for (const name of ['full', 'at-tag', 'from-mirror']) { fs.mkdirSync(path.join(v, name, 'build')); write(path.join(v, name, 'build'), 'a.o', 'output'); }
+    const note = await w.clear();
+    assert.deepEqual([note, kept(w), fs.existsSync(w.dir)], ['', [], false]);
+  } finally { w.done(); }
+});
+
+// Real case: a tool kept the git folder of a dependency apart (`git clone --separate-git-dir`), and a fix was staged in its files.
+test('a repo in an ignored folder whose checkout is elsewhere stays in place, wherever that is, through every cleanup', async () => {
+  for (const [inside, name] of [[true, 'meta'], [false, 'meta'], [false, 'meta/.git']] as const) for (const how of ['clear', 'keep', 'save', 'spec', 'spec, unregistered'] as const) {
+    const w = withIgnored(), spec = how.startsWith('spec'), top = spec ? path.join(w.tmp, 'views', 'view-1') : w.dir, told = `${how}, ${name}, checkout ${inside ? 'inside' : 'outside'}`;
+    try {
+      if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
+      const meta = path.join(top, 'vendor', name), at = inside ? path.join(top, 'vendor/dep') : path.join(w.tmp, 'outside');
+      fs.mkdirSync(path.dirname(meta), { recursive: true });
+      git(w.tmp, 'clone', '-q', `--separate-git-dir=${meta}`, w.bare, at);
+      w.stage(at);
+      const before = pointer(at), side = git(top, 'rev-parse', '--absolute-git-dir');
+      if (how === 'keep' || how === 'save') { git(top, 'checkout', '-q', ...(how === 'save' ? ['--detach'] : [])); write(top, 'work.txt', 'other work'); }
+      if (how === 'spec, unregistered') fs.rmSync(side, { recursive: true });
+      const run = async () => spec ? (closeRepoView(w.repo, top), '') : how === 'clear' ? w.clear() : how === 'keep' ? keepLocal(w.repo, top, 'box')
+        : saveWork({ repo: w.repo, dir: top, branch: BRANCH, base: 'origin/main', card: CARD, machine: 'box', reason: 'timeout', gitleaks: null });
+      for (let i = 0; i < 2; i++) {
+        const note = await run();
+        git(w.repo, 'worktree', 'prune', '--expire', 'now');
+        assert.deepEqual([kept(w), pointer(at), git(at, 'show', ':README.md'), fs.readFileSync(path.join(at, 'README.md'), 'utf8')], [[], before, 'staged', 'on disk'], `${told}: ${note}`);
+        if (!spec) assert.match(note, /the repo at vendor\/meta\S* has its checkout in another folder.*It stays at /, told);
+      }
+      fs.rmSync(at, { recursive: true }); fs.rmSync(meta, { recursive: true });
+      if (spec) closeRepoView(w.repo, top); else await w.clear();
+      assert.equal(fs.existsSync(top), false, told);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: projects about git keep whole repos as test data, under names git does not take for one.
+test('a repo that is only test data of the project, or of a clone, pins nothing', async () => {
+  const w = withIgnored();
+  try {
+    for (const at of [w.dir, w.clone('vendor/dep')]) {
+      const data = path.join(at, 'data/empty.gitted');
+      git(w.tmp, 'init', '-q', path.join(w.tmp, 'template')); fs.cpSync(path.join(w.tmp, 'template/.git'), data, { recursive: true });
+      for (const d of ['objects', 'refs']) write(path.join(data, d), '.keep', '');
+      git(at, 'add', '-f', 'data'); git(at, 'commit', '-qm', 'test data');
+    }
+    const dep = path.join(w.dir, 'vendor/dep'); git(dep, 'push', '-q', 'origin', 'HEAD:data'); git(dep, 'fetch', '-q');
     const note = await w.clear();
     assert.deepEqual([note, kept(w), fs.existsSync(w.dir)], ['', [], false]);
   } finally { w.done(); }

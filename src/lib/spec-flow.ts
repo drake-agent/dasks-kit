@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
-import { boundBy, checkoutFrom, registeredSide, tieSearch } from './keep-work.ts';
+import { boundBy, checkoutFrom, looseRepos, registeredSide, tieSearch, trackedArgs } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
 import { messageOf, statusOf } from './unknown.ts';
@@ -96,7 +96,7 @@ export function repoFacts(dir: string): string {
 const isBound = (dir: string, side: string): boolean => {
   if (!fs.existsSync(dir)) return !!side && !!checkoutFrom(side);
   const found = spawnSync('find', tieSearch(dir), { encoding: 'utf8', timeout: 120_000, maxBuffer: 16 << 20 });
-  try { return found.status !== 0 || !!boundBy(dir, side, found.stdout); } catch { return true; }
+  try { return found.status !== 0 || !!boundBy(dir, side, found.stdout) || looseRepos(found.stdout).some((r) => !git(dir, ...trackedArgs(r)).ok); } catch { return true; }
 };
 /** Remove a view (also one a crashed run left behind, or whose folder is gone), and only it: never `git worktree prune`, which
  *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). It stays while a
