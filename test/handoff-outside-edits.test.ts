@@ -267,6 +267,13 @@ for (const [name, on] of STORES) {
       on((b, exportNow) => { list(b, A); exportNow(); b.outside({ pr: PR(1) }, { same }); assert.equal(at(b), 'a', 'before any PR'); both(b, { head: A }, 'before any PR'); });
     }
   });
+
+  test(`${REAL} (${name}): the first PR takes work done before any PR in the order it was done, also when linked only for a moment`, () => {
+    for (const same of [false, true]) {
+      on((b, exportNow) => { list(b, B); b.evidence(); exportNow(); b.outside({ pr: PR(1) }, { same }); assert.equal(at(b), 'a', 'checks newer than the list'); note(b); assert.equal(at(b), 'a', 'noted'); });
+      on((b, exportNow) => { list(b, A); b.outside({ pr: PR(3) }, { same }); exportNow(); b.outside({ pr: '' }, { same }); b.link(PR(2)); assert.equal(at(b), undefined, 'the list went to PR 3'); });
+    }
+  });
 }
 
 test('old work committed together with a link is placed only when its version tells on which side', () => {

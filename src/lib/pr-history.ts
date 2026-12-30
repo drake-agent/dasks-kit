@@ -31,8 +31,11 @@ export interface Place { pr: string; since: number; before: number | null; next:
 /** A card's review passes by number, and its evidence bundle, of which it has one at a time, by when and of what it was made. */
 export type RecordKey = number | string;
 export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorded_at?: unknown }): string => JSON.stringify([e.recorded_at, e.card_version, e.ci_sha]);
-/** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. */
-export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean }
+/** The PR a card's file list was listed for ('' = none yet: the next one linked), and the card's version then. */
+export interface ListedFor { pr: string; version: number }
+/** places: null for a record the history does not order against the card. whole: it goes back to the card's creation.
+ *  last: the card as it ends. listed: whose its file list is, null without one. */
+export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; last: StoredCard | null; listed: ListedFor | null }
 
 const GIT_MS = 2000;
 const RETRY_MS = 60_000;
@@ -109,6 +112,7 @@ class CardPast {
   places: PrHistory['places'] = new Map();
   whole = false;
   last: StoredCard | null = null;
+  listed: ListedFor | null = null;
 
   private name(head: PrHead): void {
     this.heads = headNamed(this.heads, head);
@@ -118,7 +122,7 @@ class CardPast {
   /** alone: the same write stored nothing else of the card. */
   card(c: Change, alone: boolean): void {
     const now = cardIn(c.text), was = this.last;
-    if (c.text === null) { this.links = [NEVER_LINKED]; this.heads = []; this.last = null; this.whole = true; return; } // a card made again under this id starts anew
+    if (c.text === null) { this.links = [NEVER_LINKED]; this.heads = []; this.last = this.listed = null; this.whole = true; return; } // a card made again under this id starts anew
     if (!now) return;
     // A file that first appears at a later version has a past nobody kept, whether or not it holds a PR then.
     if (c.added) { this.whole = now.version <= 1; this.links = this.whole ? [NEVER_LINKED] : []; this.heads = []; }
@@ -132,8 +136,15 @@ class CardPast {
     }
     // In a history cut off before this version the head may be older than checks it no longer shows.
     const placed = alone && (c.added || !!was);
-    if (now.sha && !(was && was.sha === now.sha && samePr(was.pr, now.pr)))
-      this.name({ pr: now.pr, sha: now.sha, ...(placed ? { source: 'touches_sha', version: now.version } : {}) });
+    // A file list left as it was when the PR changed is still of the PR it was listed for: it names nothing for the new one.
+    const before = was ?? (c.added ? null : cardIn(c.was ?? null)), kept = !!now.sha && before?.sha === now.sha;
+    const of = (kept && (was ? this.listed?.pr : before?.pr)) || now.pr;
+    if (now.sha && (!was || !kept || (!this.listed?.pr && now.pr))) {
+      // One listed before any PR went to this one with its place among the commits, which may be before newer checks.
+      if (samePr(of, now.pr) && (!was || !kept)) this.name({ pr: now.pr, sha: now.sha, ...(placed ? { source: 'touches_sha', version: now.version } : {}) });
+      this.listed = { pr: of, version: now.version };
+    }
+    if (!now.sha) this.listed = null;
     this.last = now;
   }
 
