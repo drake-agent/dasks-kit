@@ -101,6 +101,21 @@ for (const [name, on] of STORES) test(`${name}: checks sent again after a PR was
   }, 0);
 });
 
+for (const [name, on] of STORES) test(`${name}: checks without a commit sent twice in one second on a linked PR are taken both times, and leave it at its commit`, () => {
+  for (const [head, by] of [['', 'none'], [A, 'list'], [B, 'checks']] as const) on((b, exportNow) => {
+    const what = `head by ${by}`, counted = () => JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8')).checked ?? 0;
+    b.finish(PR(1)); if (by === 'list') b.link(PR(1), files(A)); if (by === 'checks') b.evidence(B);
+    const before = counted(), first = b.evidence(''); exportNow();
+    assert.deepEqual(b.evidence(''), first, `${what}: the same reply`); assert.equal('ci_sha' in first, false, what);
+    assert.equal(counted(), before + 2, `${what}: both counted`);
+    const told = (when: string) => {
+      assert.deepEqual([here(b), readCardFacts(b.root, ID).evidence?.made_for, b.read().blockers], [head || undefined, PR(1), ['evidence_failed']], `${what}: ${when}`);
+      if (boardBackend() === 'git') assert.equal(cold(b), head || undefined, `${what}: ${when}, cold`);
+    };
+    told('at once'); b.link(PR(2)); assert.deepEqual(b.read().blockers, [], `${what}: another PR`); b.link(PR(1)); told('linked again');
+  }, 0);
+});
+
 test('the same checks sent twice in one second are taken both times', () => {
   const b = board({}, 0);
   try { b.finish(PR(1)); b.evidence(B); b.evidence(B); assert.equal(here(b), B); } finally { b.cleanup(); }
