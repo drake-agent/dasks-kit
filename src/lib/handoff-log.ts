@@ -6,7 +6,7 @@
 import { type Activity, MAX_ACTIVITY } from './collab.ts';
 import { type ReviewFacts, type SummaryAnchor } from './handoff-types.ts';
 import { parseOptionalVersion, secOf, sha256 } from './handoff-values.ts';
-import { type Task } from './schema.ts';
+import { type Task, TASK_ALL_FIELDS } from './schema.ts';
 
 /** Rows other cards or the board's timer add: they carry no version bump and are nobody's turn on this card. */
 export const NO_VERSION = new Set(['unblocked', 'alarm', 'hidden']);
@@ -64,6 +64,10 @@ export function rowVersions(log: Activity[], current: number, anchor: SummaryAnc
 /** Did this write change the head commit of the card's PR? Rows from before they said so only list the field, and only when
  *  they carry no note of their own. */
 export const movedHead = (a: Activity) => a.touches_sha !== undefined || (a.action !== 'note' && (a.note ?? '').split(/,\s*/).includes('touches_sha'));
+const NO_HEAD_ACTIONS = new Set([...NO_VERSION, 'note', 'now', 'i18n', 'rename', 'create', 'claim']);
+const LISTED_NAMES = new Set<string>([...TASK_ALL_FIELDS, 'context', 'note', 'body']);
+/** May this row have changed that head without a word? One with a note of its own, or a finish, does not list its fields. */
+export const mayHideHead = (a: Activity) => !movedHead(a) && !NO_HEAD_ACTIONS.has(a.action) && !(a.action === 'edit' && !!a.note && a.note.split(', ').every((k) => LISTED_NAMES.has(k)));
 /** Was row k written after review r? By the row count the review recorded, while the capped log still counts from the
  *  start; else by time. The same second is unknown and counts as after: a review is never credited with what it may not
  *  have seen. */

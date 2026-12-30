@@ -4,6 +4,8 @@ import { type Task } from './schema.ts';
 import { type TeamConfig } from './team.ts';
 
 export interface CommitRef { sha: string; source: 'touches_sha' | 'evidence' | 'review_run' }
+/** The head of a card's file list, and the card version whose write set it. */
+export interface ListedHead { sha: string; version: number }
 /** The latest commit the board logged a PR at (pr-links.ts): what named it, the card's version then, and for checks the time. */
 export interface LatestHead extends CommitRef { version: number; at?: string; pr: string }
 export interface ReviewRef { pass: number; verdict: string; head: string; reviewer: string; actor: string; open: number; noted: number; at: string }
@@ -85,10 +87,11 @@ export interface HandoffDelta {
   blockers: HandoffBlocker[]; questions: HandoffQuestion[]; next_responsible: NextResponsible;
 }
 
-/** pr_head: of the PR the card links, null when no write named one. */
-export interface CardFacts { evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head: LatestHead | null; answeredAsks: AskFacts[] }
+/** pr_head: of the PR the card links, null when no write named one. listed: only for a card without one, as its stored versions
+ *  tell (pr-history.ts); null when they do not. */
+export interface CardFacts { evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head: LatestHead | null; listed?: ListedHead | null; answeredAsks: AskFacts[] }
 
-export interface WorkSummaryInput { task: Task; anchor: SummaryAnchor | null; activity: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head?: LatestHead | null; decisions: HumanDecisions }
+export interface WorkSummaryInput { task: Task; anchor: SummaryAnchor | null; activity: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; pr_head?: LatestHead | null; listed?: ListedHead | null; decisions: HumanDecisions }
 
 export interface HandoffDeltaInput extends WorkSummaryInput {
   messages: MessageFacts[];

@@ -680,7 +680,7 @@ test('review rows: the board stamps the card version and row count itself; a cli
     assert.equal(out.card_version, Number(readTask(root, t.id).version)); assert.equal(out.activity_count, readActivity(root, t.id).length);
     updateTask(root, t.id, {}, 'user', { appendNote: 'use v2', now });
     const x = readTask(root, t.id), f = readCardFacts(root, t.id);
-    const d = buildHandoffDelta({ task: x, anchor: null, activity: readActivity(root, t.id), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, decisions: VERIFIED(), messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: SOLO });
+    const d = buildHandoffDelta({ task: x, anchor: null, activity: readActivity(root, t.id), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, listed: f.listed, decisions: VERIFIED(), messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: SOLO });
     assert.equal(d.from_version, out.card_version); assert.deepEqual(d.changes_since_last_agent.map((c) => c.note), ['use v2']);
     for (const k of ['card_version', 'activity_count']) assert.throws(() => parseReviewRun(pass(2, A, { [k]: 1 })), /unknown field/);
   } finally { cleanup(); }
@@ -914,7 +914,7 @@ function written(create: Record<string, unknown> = {}) {
     review: (n: number, sha = A, more: Record<string, unknown> = { verdict: 'open', open: 1 }) => appendReviewRun(root, id, parseReviewRun(pass(n, sha, more)), 'codex@laptop', now),
     read: () => {
       const t = readTask(root, id), f = readCardFacts(root, id);
-      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, id), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, decisions: VERIFIED() };
+      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, id), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, listed: f.listed, decisions: VERIFIED() };
       const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: SOLO });
       return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base) };
     },

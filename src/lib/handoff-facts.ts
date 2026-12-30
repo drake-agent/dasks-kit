@@ -7,6 +7,7 @@ import path from 'node:path';
 import * as boardFiles from './board-files.ts';
 import { type AskFacts, type CardFacts, type DecisionRef, type EvidenceFacts, type ReviewFacts, type ReviewRef, type SummaryAnchor } from './handoff-types.ts';
 import { cardFile, parseOptionalVersion, sha256, versionOf } from './handoff-values.ts';
+import { prHistory } from './pr-history.ts';
 import { latestHead, prResolver } from './pr-links.ts';
 import { samePr } from './pr-status.ts';
 import { type Task } from './schema.ts';
@@ -36,11 +37,13 @@ export function readCardFacts(root: string, id: string, prLog?: string): CardFac
   const evidence = parseObject(readText(root, cardFile('evidence', id, 'json')));
   const reviews = readText(root, cardFile('review-runs', id, 'jsonl')).split('\n').map(parseObject).filter(isReview);
   const answered = parseObject(readText(root, cardFile('asks', id, 'json')))?.answered;
-  const originOf = prResolver(root, id, prLog);
+  const originOf = prResolver(root, id, prLog), pr_head = latestHead(root, id, prLog);
+  // Every head named since the log began is in it: only a file list from before needs the stored versions.
+  const old = !pr_head && /^touches_sha:/m.test(readText(root, cardFile('tasks', id, 'md')));
   return {
     evidence: isEvidence(evidence, id) ? { ...evidence, made_for: originOf(evidence).made_for } : null,
     reviewRuns: reviews.map((r) => ({ ...r, ...originOf(r) })),
-    pr_head: latestHead(root, id, prLog),
+    pr_head, ...(old ? { listed: prHistory(root, id)?.listed ?? null } : {}),
     answeredAsks: Array.isArray(answered) ? answered.filter(isAnswered) : [],
   };
 }

@@ -35,10 +35,10 @@ function board(first: Partial<Task> = {}, step = 60_000) {
   const { root, cleanup } = tempRepo([task({ id: ID, status: 'doing', version: '1', ...first })]);
   let clock = Date.parse('2026-12-01T01:00:00Z');
   const now = () => new Date(clock += step);
-  const oldWrite = (action: string, patch: Partial<Task>) => {
+  const oldWrite = (action: string, patch: Partial<Task>, said?: string) => {
     const at = isoLocal(now()), cur = readTask(root, ID);
     const next = { ...cur, ...patch, version: String(Number(cur.version) + 1), updated: at };
-    const note = action === 'edit' ? Object.keys(patch).join(', ') : '';
+    const note = said ?? (action === 'edit' ? Object.keys(patch).join(', ') : '');
     commitFiles(root, [{ rel: cur.file, content: serializeTask(next) }, { rel: activityRelPath(ID), content: activityContent(root, ID, { at, actor: AGENT, action, note }) }], `${AGENT}: ${ID} ${action}`);
   };
   return {
@@ -47,7 +47,7 @@ function board(first: Partial<Task> = {}, step = 60_000) {
     created: () => commitFiles(root, [{ rel: activityRelPath(ID), content: activityContent(root, ID, { at: isoLocal(now()), actor: AGENT, action: 'create', to: 'doing' }) }], `${AGENT}: create ${ID} (doing)`),
     old: {
       finish: (pr = '') => oldWrite('finish', { status: 'review', body: BODY, pr, pr_summary: pr && 'A PR' }),
-      edit: (patch: Partial<Task>) => oldWrite('edit', patch),
+      edit: (patch: Partial<Task>, note?: string) => oldWrite('edit', patch, note),
       review: (pass = 1, more: Record<string, unknown> = {}) => {
         const row = { pass, head: A, verdict: 'open', open: 1, noted: 0, reviewer: 'gpt', actor: 'codex@laptop', ts: now().toISOString(), ...more };
         const before = readReviewRuns(root, ID).map((r) => JSON.stringify(r) + '\n').join('');
@@ -64,7 +64,7 @@ function board(first: Partial<Task> = {}, step = 60_000) {
     evidence: (sha = A) => writeEvidence(root, ID, { ci_sha: sha, checks: [{ name: 'unit', status: 'fail' }] }, AGENT, { now: now() }),
     read: () => {
       const t = readTask(root, ID), f = readCardFacts(root, ID);
-      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, decisions: { state: 'verified' as const, entries: [] } };
+      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, pr_head: f.pr_head, listed: f.listed, decisions: { state: 'verified' as const, entries: [] } };
       const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: DEFAULT_TEAM });
       return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base), last: d.last_agent, own: d.last_agent_changes, since: d.changes_since_last_agent };
     },
@@ -313,27 +313,46 @@ for (const [name, on] of STORES) {
     const C = 'c'.repeat(40), listed = { touches_actual: 'b.ts', touches_sha: B };
     const seen = (n: number, head: string) => (b: Board) => b.old.review(n, { head, verdict: 'clean', open: 0, card_version: Number(readTask(b.root, ID).version), activity_count: readActivity(b.root, ID).length });
     const checked = (b: Board) => b.old.evidence(), list = (b: Board) => b.old.edit(listed);
-    // [what the old board stored, what a read shows, whether anything proves it, milliseconds between writes]
-    const cases: [string, ((b: Board) => void)[], string, string, boolean, number][] = [
-      ['A checked, B listed, A read', [checked, list, seen(1, A)], 'b', 'stale', true, 60_000],
-      ['B listed, A checked, B read', [list, checked, seen(1, B)], 'a', 'stale', true, 60_000],
-      ['A checked, B listed, B and then C read', [checked, list, seen(1, B), seen(2, C)], 'c', 'current', true, 60_000],
-      ['only B listed, B and then C read', [list, seen(1, B), seen(2, C)], 'c', 'current', true, 60_000],
-      ['A checked and B listed in one second, A read', [checked, list, seen(1, A)], '', 'unlinked', false, 0],
+    // [what the old board stored, what a read shows, milliseconds between writes]
+    const cases: [string, ((b: Board) => void)[], string, string, number][] = [
+      ['A checked, B listed, A read', [checked, list, seen(1, A)], 'b', 'stale', 60_000],
+      ['B listed, A checked, B read', [list, checked, seen(1, B)], 'a', 'stale', 60_000],
+      ['A checked, B listed, B and then C read', [checked, list, seen(1, B), seen(2, C)], 'c', 'current', 60_000],
+      ['only B listed, B and then C read', [list, seen(1, B), seen(2, C)], 'c', 'current', 60_000],
+      ['A checked and B listed in one second, A read', [checked, list, seen(1, A)], 'b', 'stale', 0],
     ];
-    for (const [what, past, want, review, proven, step] of cases) for (const replaced of [false, true]) {
-      if (!proven && !replaced) continue; // its own checks are still there to go by
+    for (const [what, past, want, review, step] of cases) for (const replaced of [false, true]) {
       on((b) => {
         b.old.finish(PR(1)); for (const write of past) write(b);
         const told = () => { const { commit, review: r } = b.read().summary.coverage; return [commit.current?.sha[0] ?? '', r.status]; };
-        if (proven) { b.old.edit({ summary: 'Before the upgrade.' }); assert.equal(told()[0], want, `${what}: before`); }
+        b.old.edit({ summary: 'Before the upgrade.' }); assert.equal(told()[0], want, `${what}: before`);
         b.link(PR(2)); if (replaced) b.evidence(A);
         b.link(PR(1), { summary: 'Back.' });
         assert.deepEqual(told(), [want, review], `${what}, checks replaced ${replaced}`);
         b.link(PR(1), { summary: 'Still back.' }); assert.deepEqual(told(), [want, review], `${what}: again`);
-        if (proven) { b.evidence(B); assert.equal(told()[0], 'b', `${what}: new checks still count`); }
+        b.evidence(B); assert.equal(told()[0], 'b', `${what}: new checks still count`);
       }, step);
     }
+  });
+
+  test(`${name}: an old file list whose write said something else is placed by the stored versions`, () => {
+    const D = 'd'.repeat(40), files = (sha: string) => ({ touches_actual: `${sha[0]}.ts`, touches_sha: sha });
+    const list = (b: Board) => b.old.edit(files(B), 'Ready.');
+    const mixed = (b: Board) => b.old.edit({ ...files(B), priority: 'p1' }, 'Ready, and more urgent.');
+    const read = (n: number, head: string) => (b: Board) => b.old.review(n, { head, verdict: 'clean', open: 0, card_version: Number(readTask(b.root, ID).version), activity_count: readActivity(b.root, ID).length });
+    const checked = (b: Board) => b.old.evidence(), listedD = (b: Board) => b.old.edit(files(D));
+    const cases: [string, ((b: Board) => void)[], string][] = [
+      ['A checked, B listed, A read', [checked, list, read(1, A)], 'b'], ['B listed, A checked, B read', [list, checked, read(1, B)], 'a'],
+      ['D listed, A checked, B listed among more, A read', [listedD, checked, mixed, read(1, A)], 'b'], ['D listed, B listed, A checked, B read', [listedD, list, checked, read(1, B)], 'a'],
+      ['D listed, B and A read, B listed', [listedD, read(1, B), read(2, A), list], 'b'],
+    ];
+    for (const step of [0, 60_000]) for (const [what, past, want] of cases) on((b, exportNow) => {
+      b.old.finish(PR(1)); past.forEach((write, k) => { write(b); if (k === 1) exportNow(); });
+      const told = () => { const { commit, review } = b.read().summary.coverage; return [commit.current?.sha[0], review.status]; };
+      assert.equal(told()[0], want, `${what}, step ${step}: before`);
+      b.link(PR(2)); b.evidence(A); b.link(PR(1), { summary: 'Back.' });
+      assert.deepEqual(told(), [want, 'stale'], `${what}, step ${step}: back`);
+    }, step);
   });
 
   test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
@@ -369,6 +388,27 @@ test('a review stamped "no PR yet" by the kit that counted swaps comes back with
   } finally { b.cleanup(); }
 });
 
+test('an old file list with a note, or of the second of its checks, and no whole history proves no order: an old review is never taken for current', () => {
+  const D = 'd'.repeat(40);
+  for (const said of ['Ready.', undefined]) for (const earlier of [false, true]) for (const lose of ['squashed', 'unreadable'] as const) {
+    const b = board({}, said ? 60_000 : 0);
+    try {
+      b.old.finish(PR(1)); if (earlier) b.old.edit({ touches_actual: 'd.ts', touches_sha: D });
+      b.old.evidence(); b.old.edit({ touches_actual: 'b.ts', touches_sha: B }, said);
+      b.old.review(1, { head: A, verdict: 'clean', open: 0, card_pr: PR(1), card_version: Number(readTask(b.root, ID).version), activity_count: readActivity(b.root, ID).length });
+      const ev = path.join(b.root, 'data/evidence/beta/t-old.json');
+      fs.writeFileSync(ev, JSON.stringify({ ...JSON.parse(fs.readFileSync(ev, 'utf8')), card_pr: PR(1) })); git(b.root, 'commit', '-qam', 'stamped');
+      if (lose === 'squashed') squash(b.root); else fs.renameSync(path.join(b.root, '.git'), path.join(b.root, 'not-git'));
+      const told = () => { const { commit, review } = b.read().summary.coverage; return [commit.current?.sha[0], review.status]; };
+      assert.notEqual(told()[1], 'current', `${lose}, note ${said}, listed before ${earlier}`);
+      assert.notEqual(told()[0], 'a', `${lose}, note ${said}, listed before ${earlier}`);
+      if (lose === 'unreadable') continue;
+      b.link(PR(2)); b.evidence(A); b.link(PR(1), { summary: 'Back.' });
+      assert.deepEqual(told(), [undefined, 'unlinked'], `${lose}, note ${said}, listed before ${earlier}: back`);
+    } finally { b.cleanup(); }
+  }
+});
+
 test('without proof the blockers stay: a past that is cut off or unreadable', () => {
   // the history was squashed: what the card linked before its first commit is unknown
   const cut = board();
@@ -385,7 +425,23 @@ test('without proof the blockers stay: a past that is cut off or unreadable', ()
   } finally { gone.cleanup(); }
 });
 
-test('an old card is looked up in git once, however often it is read', () => {
+test('an old card is looked up in git once, however often it is read, and a card of today never', () => {
+  const lookups = (b: Board, write: () => void) => {
+    const trace = path.join(b.root, 'trace.log'); process.env.GIT_TRACE = trace;
+    try { write(); for (let i = 0; i < 3; i++) b.read(); return (fs.readFileSync(trace, { encoding: 'utf8', flag: 'a+' }).match(/built-in: git log/g) ?? []).length; } finally { delete process.env.GIT_TRACE; }
+  };
+  const today = board();
+  try {
+    assert.equal(lookups(today, () => {
+      today.finish(PR(1)); updateTask(today.root, ID, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { now: today.now(), appendNote: 'Ready.' });
+      today.evidence(A); today.review(1, { head: B }); today.link(PR(2)); today.link(PR(1), { summary: 'Back.' });
+    }), 0);
+  } finally { today.cleanup(); }
+  const noted = board();
+  try {
+    noted.old.finish(PR(1)); noted.old.evidence(); noted.old.edit({ touches_actual: 'b.ts', touches_sha: B }, 'Ready.'); noted.old.review();
+    assert.equal(lookups(noted, () => {}), 1);
+  } finally { noted.cleanup(); }
   const b = board(), trace = path.join(b.root, 'trace.log');
   try {
     b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(2));
