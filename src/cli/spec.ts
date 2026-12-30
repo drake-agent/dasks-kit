@@ -13,7 +13,7 @@ import { agentCommand, otherTool, TOOL_NAME, type Tool } from '../lib/agent-comm
 import { agentText } from '../lib/agent-output.ts';
 import { runnerConfig } from '../lib/runner-settings.ts';
 import { supervise, type Supervised } from '../lib/supervise.ts';
-import { cleanStaleCliViews, closeRepoView, openRepoView, repoSource, specCacheDir, specLoop, specViewsDir } from '../lib/spec-flow.ts';
+import { cleanStaleCliViews, closeCliView, noteCliView, openRepoView, repoSource, specCacheDir, specLoop, specViewsDir } from '../lib/spec-flow.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { codeOf, fieldsOf, listOf, messageOf, parseJson } from '../lib/unknown.ts';
 import { answerOf, cardReply } from '../lib/board-replies.ts';
@@ -94,10 +94,10 @@ async function main(): Promise<void> {
   const stale = await cleanStaleCliViews(viewsDir, alive);
   for (const d of stale.gone) console.log(`dask spec: removed a view a stopped run left: ${d}`);
   for (const note of stale.kept) console.error(`dask spec: ${note}`);
-  const view = openRepoView(src!, viewsDir, specCacheDir(dasksHome()), card, which('gh'), `cli-${process.pid}-`);
+  const view = openRepoView(src!, viewsDir, specCacheDir(dasksHome()), card, which('gh'), `cli-${process.pid}-`, (repo, dir) => noteCliView(viewsDir, repo, dir));
   // Once, for a stop and the end of the run alike: both can come at the same time.
   let closing: Promise<void> | null = null;
-  const close = () => closing ??= closeRepoView(view.repo, view.dir).then((note) => { if (note) console.error(`dask spec: ${note}`); });
+  const close = () => closing ??= closeCliView(viewsDir, view.repo, view.dir).then((note) => { if (note) console.error(`dask spec: ${note}`); });
   // A stop (Ctrl-C, SIGTERM) ends the running agent's whole process group, waits for it, then removes the view.
   let agent: Supervised | null = null, stopping = false;
   const onSignal = (sig: NodeJS.Signals) => {

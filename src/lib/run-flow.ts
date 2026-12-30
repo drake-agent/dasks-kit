@@ -729,8 +729,8 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
   let view;
   try {
     if (!src) throw new Error(`project ${p.goal} has no repo`);
-    view = openRepoView(src, env.viewsDir, env.cacheDir, card, env.which('gh'));
-    save({ repo: view.repo, dir: view.dir, base: view.base, start_sha: view.sha });
+    view = openRepoView(src, env.viewsDir, env.cacheDir, card, env.which('gh'), '', (repo, dir) => save({ repo, dir }));
+    save({ base: view.base, start_sha: view.sha });
     fs.appendFileSync(logFile, `# ${card} spec run: read-only view of ${view.label} at ${view.base} (${view.sha}) in ${view.dir}${view.note ? `; ${view.note}` : ''}\n`);
   } catch (e) {
     fs.appendFileSync(logFile, `view: ${messageOf(e)}\n`);

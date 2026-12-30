@@ -607,6 +607,51 @@ test('dask spec: a view that must stay is told with its place, when the run is s
   } finally { await w.stop(); }
 });
 
+/** A hook of the project that sets up the submodule in every spec view, stages work there, and waits: a slow install. */
+function stagingHook(w: Awaited<ReturnType<typeof world>>) {
+  w.g(w.proj, 'pull', '-q', '--ff-only');
+  w.g(w.proj, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', w.bare, 'sub'); w.g(w.proj, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'sub'); w.g(w.proj, 'push', '-q', 'origin', 'HEAD');
+  const pid = path.join(w.fake, 'hook.pid');
+  fs.writeFileSync(path.join(w.proj, '.git/hooks/post-checkout'), `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncase "$PWD" in *spec-views*/sub) ;; *spec-views*) git -c protocol.file.allow=always submodule --quiet update --init && echo mine > sub/staged.ts && git -C sub add staged.ts && rm sub/staged.ts && echo $$ > "${pid}" && exec sleep 60 ;; esac\n`, { mode: 0o755 });
+  /** Ends the hook, and the process that waits for it, at once. */
+  return async (p: ReturnType<typeof spawn>) => {
+    const ended = new Promise((r) => p.once('exit', r));
+    await until(() => fs.existsSync(pid) && !!fs.readFileSync(pid, 'utf8').trim(), 30000);
+    process.kill(-p.pid!, 'SIGKILL');
+    await ended;
+    fs.rmSync(path.join(w.proj, '.git/hooks/post-checkout'));
+  };
+}
+/** What is staged in the submodule of the one view git still has, after a prune, and that the text says where it is. */
+function stagedStays(w: Awaited<ReturnType<typeof world>>, text: string) {
+  w.g(w.proj, 'worktree', 'prune', '--expire', 'now');
+  const all = path.join(w.proj, '.git/worktrees'), [side] = fs.existsSync(all) ? fs.readdirSync(all) : [];
+  assert.ok(side, `git's part of the view is there: ${text}`);
+  assert.equal(w.g(w.proj, '--git-dir', path.join(all, side, 'modules/sub'), '--work-tree', w.proj, 'show', ':staged.ts').trim(), 'mine', text);
+  assert.ok(text.includes(`Git keeps its part of it, locked, at ${fs.realpathSync(path.join(all, side))}.`), text);
+}
+// Real case: the Mac lost power in a slow hook of the project, and a cleaner then deleted the view, or the folder of all views.
+test('a spec run killed while its view is set up, whose folder is then deleted: the next start locks what git has of it and says where', async () => {
+  for (const by of ['cli', 'runner'] as const) for (const lost of ['the view', 'all views'] as const) {
+    const w = await world(), views = path.join(w.home, '.dasks/spec-views');
+    try {
+      const kill = stagingHook(w);
+      await kill(by === 'cli' ? spawn('python3', [path.join(ROOT, 'bin/dask'), 'spec', w.card, '--tool', 'claude'], { env: { ...w.env }, stdio: 'ignore', detached: true })
+        : spawn(process.execPath, [path.join(ROOT, 'src/cli/runner.ts'), '--once'], { cwd: ROOT, env: { ...w.env }, stdio: 'ignore', detached: true }));
+      for (const n of fs.readdirSync(views)) { spawnSync('chmod', ['-R', 'u+w', path.join(views, n)]); fs.rmSync(path.join(views, n), { recursive: true }); }
+      if (lost === 'all views') fs.rmSync(views, { recursive: true });
+      const again = by === 'cli' ? await w.dask(['spec', w.card, '--tool', 'claude'], { FAKE_DRAFT: 'empty' }) : await w.runner('--once');
+      stagedStays(w, again.out);
+      if (by === 'runner') continue;
+      stagedStays(w, (await w.dask(['spec', w.card, '--tool', 'claude'], { FAKE_DRAFT: 'empty' })).out); // told until somebody took it
+      const dir = w.g(w.proj, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree '))[1].slice(9);
+      w.g(w.proj, 'worktree', 'remove', '--force', '--force', dir);
+      assert.doesNotMatch((await w.dask(['spec', w.card, '--tool', 'claude'], { FAKE_DRAFT: 'empty' })).out, /was not removed/);
+      assert.deepEqual(fs.readdirSync(`${views}-open`), [], 'and no note is left');
+    } finally { await w.stop(); }
+  }
+});
+
 // Real case: the same hook, and the runner writes the spec: its history is what a person reads later.
 test('e2e spec pass: the runner history says where a view that must stay is', async () => {
   const w = await world();

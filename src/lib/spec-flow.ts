@@ -13,7 +13,7 @@ import { blocking, reviewFindings } from './review-findings.ts';
 import { folderOf, lockOf, realFolder, registeredSide, sideNamedBy, viewHolds } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
-import { messageOf, statusOf } from './unknown.ts';
+import { fieldsOf, messageOf, parseJson, statusOf } from './unknown.ts';
 import { type BoardCall, readSpec, refusalOf, specHead } from './board-replies.ts';
 import { BoardError } from './flow-env.ts';
 
@@ -54,8 +54,9 @@ const setWritable = (dir: string, on: boolean) => { if (fs.existsSync(dir)) spaw
 
 /** A read-only view of the project at its default branch: `git fetch`, then a detached worktree of origin/<default> under
  *  viewsDir with every file read-only. Never the user's working tree (which may be dirty or on another branch). A GitHub
- *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). */
-export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = ''): RepoView {
+ *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). `opening` is told the repo and the
+ *  place before git makes anything there: a run killed later, in a hook too, is found by what the caller wrote down. */
+export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = '', opening: (repo: string, dir: string) => void = () => {}): RepoView {
   let repo: string, note = '';
   if (src.kind === 'github') {
     repo = path.join(cacheDir, ...src.name.split('/'));
@@ -80,6 +81,7 @@ export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string
   // Without links in them: these paths are what is left to find git's part of the view by when a link on the way is gone or leads elsewhere.
   repo = fs.realpathSync(repo);
   const dir = path.join(fs.realpathSync(viewsDir), `${prefix}${card}-${randomUUID().slice(0, 8)}`);
+  opening(repo, dir);
   // Marked as ours before its files come, which can take a while: a run killed meanwhile leaves one that the next can remove.
   let w = git(repo, 'worktree', 'add', '-q', '--no-checkout', '--detach', dir, sha);
   if (w.ok) {
@@ -157,18 +159,41 @@ async function close(repo: string, dir: string): Promise<string> {
   return '';
 }
 
-/** Views a `dask spec` process left when it was killed hard (named cli-<pid>-…): removed when that pid is gone. The
- *  runner's own views are recovered from its state file, never here. `kept`: why others stay, and where. */
+/** Where `dask spec` notes the views it has open, one file each with the repo and the place: beside the folder of the views, as one
+ *  whose folder is deleted is found by nothing else, and what git still has of it can be the only copy of staged work. */
+const notesDir = (viewsDir: string) => `${path.resolve(viewsDir)}-open`;
+const noteOf = (viewsDir: string, dir: string) => path.join(notesDir(viewsDir), path.basename(dir));
+export function noteCliView(viewsDir: string, repo: string, dir: string): void {
+  const file = noteOf(viewsDir, dir), tmp = path.join(path.dirname(file), `.${path.basename(file)}`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(tmp, JSON.stringify({ repo, dir }));
+  fs.renameSync(tmp, file); // whole or not there
+}
+/** Close a view of `dask spec`; its note goes with it, and stays while the view does. */
+export async function closeCliView(viewsDir: string, repo: string, dir: string): Promise<string> {
+  const why = await closeRepoView(repo, dir);
+  if (!why) fs.rmSync(noteOf(viewsDir, dir), { force: true });
+  return why;
+}
+
+/** Views a `dask spec` process left when it was killed hard (named cli-<pid>-…): removed when that pid is gone. Found by
+ *  their folder and by their note, as either can be gone. The runner's own views are recovered from its state file, never here.
+ *  `kept`: why others stay, and where. */
 export async function cleanStaleCliViews(viewsDir: string, alive: (pid: number) => boolean): Promise<{ gone: string[]; kept: string[] }> {
   const gone: string[] = [], kept: string[] = [];
-  let names: string[] = [];
-  try { names = fs.readdirSync(viewsDir); } catch { return { gone, kept }; }
-  for (const n of names) {
-    const m = /^cli-(\d+)-/.exec(n);
-    if (!m || alive(Number(m[1]))) continue;
-    const dir = realFolder(path.join(viewsDir, n));
-    const note = await closeRepoView('', dir);
-    if (note) kept.push(note); else gone.push(dir);
+  const left = (at: string) => { try { return fs.readdirSync(at).filter((n) => { const m = /^cli-(\d+)-/.exec(n); return m && !alive(Number(m[1])); }); } catch { return []; } };
+  const views = new Map(left(viewsDir).map((n) => [realFolder(path.join(viewsDir, n)), '']));
+  for (const n of left(notesDir(viewsDir))) {
+    const file = path.join(notesDir(viewsDir), n);
+    try {
+      const { repo, dir } = fieldsOf(parseJson(fs.readFileSync(file, 'utf8')));
+      if (typeof repo !== 'string' || typeof dir !== 'string' || !repo || path.basename(dir) !== n) throw new Error('it names no view');
+      views.set(dir, repo);
+    } catch (e) { kept.push(`The note of an open view at ${file} could not be read: ${oneLine(messageOf(e), 160)}.`); }
+  }
+  for (const [dir, repo] of views) {
+    const note = await closeCliView(viewsDir, repo, dir);
+    if (note) kept.push(repo && !fs.existsSync(repo) ? `${note} If that repo is gone for good, delete ${noteOf(viewsDir, dir)}.` : note); else gone.push(dir);
   }
   return { gone, kept };
 }
