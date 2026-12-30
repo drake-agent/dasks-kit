@@ -598,7 +598,138 @@ test('a worktree made from a submodule keeps the submodule repo, with what is st
     git(w.sub, 'worktree', 'add', '-q', '--detach', beside);
     fs.writeFileSync(path.join(beside, 'README.md'), 'staged beside'); git(beside, 'add', 'README.md');
     const blob = git(beside, 'rev-parse', ':README.md');
-    assert.match(await w.clear(), /worktrees of a submodule in modules\/sub/);
-    assert.equal(git(path.join(kept(w)[0], 'sub'), 'cat-file', 'blob', blob), 'staged beside');
+    assert.match(await w.clear(), /the checkout at .* was made from a submodule/);
+    assert.equal(git(w.sub, 'cat-file', 'blob', blob), 'staged beside');
+    assert.deepEqual([kept(w), git(beside, 'show', ':README.md')], [[], 'staged beside'], 'nothing moved, and that checkout still works');
+  } finally { w.done(); }
+});
+
+// ---------- other people's checkouts ----------
+
+const pointer = (at: string) => fs.readFileSync(path.join(at, '.git'), 'utf8');
+// Real case: a developer worked on a submodule in a checkout of their own, and put it (or a link to it) in place of the runner's.
+test('a checkout of somebody else in place of a submodule keeps its .git file, by a link or itself', async () => {
+  for (const how of ['link', 'link above it', 'their worktree there'] as const) for (const theirs of ['a linked worktree', 'a submodule of another worktree'] as const) {
+    if (how === 'their worktree there' && theirs !== 'a linked worktree') continue;
+    const w = world(), sub = path.join(w.dir, 'libs/sub'), told = `${how}, ${theirs}`;
+    try {
+      w.add(w.dir, BRANCH);
+      git(w.dir, 'submodule', '--quiet', 'add', w.bare, 'libs/sub'); git(w.dir, 'commit', '-qm', 'submodule');
+      const clone = path.join(w.tmp, 'clone'), second = path.join(w.tmp, 'second');
+      let other = path.join(w.tmp, 'mine', 'sub');
+      if (theirs === 'a linked worktree') { git(w.tmp, 'clone', '-q', w.bare, clone); git(clone, 'worktree', 'add', '-q', '-b', 'mine', how === 'their worktree there' ? path.join(w.tmp, 'x') : other); }
+      else { git(w.repo, 'worktree', 'add', '-q', '-b', 'second', second, BRANCH); git(second, 'submodule', '--quiet', 'update', '--init'); other = path.join(second, 'libs/sub'); }
+      if (how === 'their worktree there') { fs.rmSync(sub, { recursive: true }); git(clone, 'worktree', 'move', path.join(w.tmp, 'x'), sub); other = sub; }
+      if (how === 'link') { fs.rmSync(sub, { recursive: true }); fs.symlinkSync(other, sub); }
+      if (how === 'link above it') { fs.rmSync(path.dirname(sub), { recursive: true }); fs.symlinkSync(path.dirname(other), path.dirname(sub)); }
+      fs.writeFileSync(path.join(other, 'README.md'), 'theirs'); git(other, 'add', 'README.md');
+      const before = pointer(other), index = git(other, 'rev-parse', '--absolute-git-dir');
+      w.stage(w.dir);
+      const note = await w.clear();
+      assert.equal(pointer(other), before, `${told}: ${note}`);
+      assert.deepEqual([git(other, 'rev-parse', '--absolute-git-dir'), git(other, 'show', ':README.md')], [index, 'theirs'], told);
+      if (how === 'their worktree there') {
+        assert.match(note, /another checkout is at libs\/sub.* It stays at /, told);
+        git(clone, 'worktree', 'prune');
+        assert.deepEqual([kept(w), git(other, 'show', ':README.md'), git(w.dir, 'show', ':README.md')], [[], 'theirs', 'staged'], told);
+      } else assert.equal(git(kept(w)[0], 'show', ':README.md'), 'staged', told);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: the runner ended mid-move, and a second worktree with the same submodules took the free id before the restart.
+test('a submodule is linked again though its old place is another worktree\'s now, and that one is left alone', async () => {
+  const w = withSub(), sides = path.join(w.repo, '.git/worktrees'), other = path.join(w.tmp, 'other', CARD);
+  try {
+    w.commit(); const mine = git(w.sub, 'rev-parse', 'HEAD');
+    git(w.repo, 'worktree', 'lock', '--reason', 'dasks runner: setting this worktree aside', w.dir);
+    fs.renameSync(path.join(sides, CARD), path.join(sides, `${CARD}.kept-1`));
+    git(w.repo, 'worktree', 'add', '-q', '-b', 'other', other, BRANCH);
+    git(other, 'submodule', '--quiet', 'update', '--init');
+    const theirs = path.join(other, 'sub'), before = pointer(theirs);
+    const note = await w.clear();
+    assert.equal(git(path.join(kept(w)[0], 'sub'), 'rev-parse', 'HEAD'), mine, note);
+    assert.deepEqual([pointer(theirs), git(theirs, 'rev-parse', 'HEAD'), git(theirs, 'status', '--porcelain')], [before, w.pushed, '']);
+  } finally { w.done(); }
+});
+
+/** A checkout a developer made from a repo in the runner's worktree, with work staged in it. */
+function extraFrom(w: World, at: string) {
+  const extra = path.join(w.tmp, 'extra');
+  git(at, 'worktree', 'add', '-q', '-b', 'mine', extra);
+  fs.writeFileSync(path.join(extra, 'README.md'), 'theirs'); git(extra, 'add', 'README.md');
+  const index = git(extra, 'rev-parse', '--absolute-git-dir'), before = pointer(extra);
+  return { extra, intact: (told: string) => assert.deepEqual([pointer(extra), git(extra, 'rev-parse', '--absolute-git-dir'), git(extra, 'show', ':README.md'), git(extra, 'branch', '--show-current')], [before, index, 'theirs', 'mine'], told),
+    /** They are done with it: what they pushed is on the remote, and its branch goes. */
+    remove: () => { git(at, 'worktree', 'remove', '--force', extra); git(at, 'branch', '-q', '-D', 'mine'); } };
+}
+// Real case: a developer ran `git worktree add` in a submodule of the runner's checkout to try something beside it.
+test('a checkout made from a submodule or clone in the worktree: nothing is moved, renamed or removed until it is gone', async () => {
+  const where: Record<string, (w: DeepWorld) => string> = {
+    'a submodule': (w) => w.sub, 'a submodule of a submodule': (w) => w.inner,
+    'a clone the card tracks': (w) => { const dep = path.join(w.dir, 'dep'); git(w.dir, 'clone', '-q', w.bare, 'dep'); git(w.dir, 'add', 'dep'); git(w.dir, 'commit', '-qm', 'dep'); return dep; },
+    'an untracked clone': (w) => { const dep = path.join(w.dir, 'dep'); git(w.dir, 'clone', '-q', w.bare, 'dep'); return dep; },
+  };
+  for (const [what, make] of Object.entries(where)) for (const staged of what === 'a submodule' ? [false, true] : [false]) {
+    const w = withDeepSub(), told = `${what}, ${staged ? 'with' : 'without'} staged work`;
+    try {
+      const at = make(w), x = extraFrom(w, at), id = git(w.dir, 'rev-parse', '--absolute-git-dir');
+      if (staged) w.stage(w.dir);
+      for (const run of [() => w.clear(), ...(staged ? [() => keepLocal(w.repo, w.dir, 'box')] : []), () => w.clear()]) {
+        const note = await run();
+        assert.ok(note.includes(`the checkout at ${x.extra} was made from`) && note.includes('worktree remove'), `${told}: ${note}`);
+        x.intact(told);
+        assert.deepEqual([kept(w), git(w.dir, 'rev-parse', '--absolute-git-dir'), git(w.dir, 'symbolic-ref', '--short', 'HEAD')], [[], id, BRANCH], told);
+        assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /^locked/m);
+      }
+      assert.match(await w.clear(), new RegExp(`It stays at ${w.dir}`));
+      await assert.rejects(addWorktree(w.repo, w.dir, [w.dir, BRANCH]), /git still has an earlier worktree/, 'no new one is made over it');
+      if (staged) assert.equal(git(w.dir, 'show', ':README.md'), 'staged');
+      x.remove();
+      await w.clear();
+      assert.deepEqual([kept(w).length, fs.existsSync(w.dir)], [staged || what === 'an untracked clone' ? 1 : 0, false], told);
+    } finally { w.done(); }
+  }
+});
+
+test('the same when the runner\'s folder is gone: git keeps it, no new worktree is made, the branch stays as it is', async () => {
+  const w = withSub();
+  try {
+    const x = extraFrom(w, w.sub), tip = git(w.repo, 'rev-parse', BRANCH), before = known(w);
+    fs.rmSync(w.dir, { recursive: true });
+    const note = await w.clear();
+    assert.ok(note.includes(x.extra), note);
+    x.intact(note);
+    assert.deepEqual([known(w), kept(w)], [before, []]);
+    await assert.rejects(addWorktree(w.repo, w.dir, ['-B', BRANCH, w.dir, 'origin/main']), /git still has an earlier worktree/);
+    assert.equal(git(w.repo, 'rev-parse', BRANCH), tip);
+    x.intact('after a build was tried');
+  } finally { w.done(); }
+});
+
+test('a hook that makes a checkout from a submodule of the new worktree: the setup fails and breaks neither', async () => {
+  const w = withSub(), hooks = path.join(w.tmp, 'hooks'), extra = path.join(w.tmp, 'extra');
+  try {
+    git(w.repo, 'worktree', 'remove', '--force', w.dir);
+    fs.mkdirSync(hooks); git(w.repo, 'config', 'core.hooksPath', hooks);
+    fs.writeFileSync(path.join(hooks, 'post-checkout'), `#!/bin/sh\n[ -e sub/.git ] || [ ! -e .gitmodules ] || { git -c protocol.file.allow=always submodule --quiet update --init && git -C sub -c core.hooksPath=/dev/null worktree add -q --detach "${extra}"; }\n`, { mode: 0o755 });
+    await assert.rejects(addWorktree(w.repo, w.dir, [w.dir, BRANCH]), new RegExp(`the checkout at ${extra} was made from a submodule`));
+    assert.deepEqual([git(extra, 'status', '--porcelain'), git(w.sub, 'status', '--porcelain'), git(w.dir, 'status', '--porcelain')], ['', '', '']);
+    assert.match(await w.clear(), /It stays at /);
+    git(w.sub, 'worktree', 'remove', extra);
+    assert.equal(await w.clear(), '');
+  } finally { w.done(); }
+});
+
+test('a spec view stays while a checkout was made from a submodule in it', () => {
+  const w = withSub(), view = path.join(w.tmp, 'views', 'view-1');
+  try {
+    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH); git(view, 'submodule', '--quiet', 'update', '--init');
+    const x = extraFrom(w, path.join(view, 'sub'));
+    closeRepoView(w.repo, view);
+    x.intact('view'); assert.ok(fs.existsSync(view));
+    x.remove();
+    closeRepoView(w.repo, view);
+    assert.equal(fs.existsSync(view), false);
   } finally { w.done(); }
 });
