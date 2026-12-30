@@ -575,7 +575,7 @@ test('card panel: summary, evidence rows and the delta, in the quick and the ful
 test('card panel: every handoff string exists in both languages, for every code the server sends', () => {
   const { DICT } = loadApp();
   assert.deepEqual(Object.keys(DICT.en).sort(), Object.keys(DICT.ko).sort());
-  const src = fs.readFileSync(path.join(ROOT, 'src/lib/card-handoff.ts'), 'utf8');
+  const src = ['work-summary', 'handoff-delta', 'handoff-next'].map((f) => fs.readFileSync(path.join(ROOT, `src/lib/${f}.ts`), 'utf8')).join('\n');
   const need = [
     ...[...src.matchAll(/'((?:commit|review|decision|card|evidence|summary)_[a-z]+)'/g)].map((m) => m[1]).filter((c) => !/^(review_run|review_open|decision_state|evidence_failed|card_updated_)$/.test(c)).map((c) => `ho.why.${c}`),
     ...[...src.matchAll(/(?:to|open)\((?:'[a-z]+'|[a-zA-Z]+), '([a-z_]+)'|back\('([a-z_]+)'/g)].map((m) => `ho.n.${m[1] ?? m[2]}`), ...['missing', 'cancelled', 'restricted'].map((k) => `ho.dep.${k}`),
@@ -838,11 +838,13 @@ test('work_summary: a late review of an old commit never rewinds commit coverage
   assert.deepEqual(codes(ws), ['review_pr']);
   assert.equal(ws.state, 'stale');
   assert.equal(nextCode(swapped), 'review');
-  // even without card_pr (older review row), a pr edit row after the review marks it stale
-  const legacySwap: World = { ...swapped, reviewRuns: [review(1, A, '10:05:00')] };
-  const lws = summary(legacySwap, anchorOf(legacySwap));
+  // an older review row stores no PR: once the card's history tells it was the first one, the same holds
+  const legacySwap: World = { ...swapped, reviewRuns: [review(1, A, '10:05:00', { made_for: 'https://x/pull/1' })] };
+  const lws = summary(legacySwap, anchorOf(swapped));
   assert.equal(lws.coverage.commit.status, 'absent');
   assert.deepEqual(codes(lws), ['review_pr']);
+  // the log alone cannot tell a replaced PR from a first one, so an unknown PR keeps the findings
+  for (const made_for of [null, undefined]) assert.equal(nextCode({ ...swapped, reviewRuns: [review(1, A, '10:05:00', { verdict: 'open', open: 1, made_for })] }), 'fix_findings');
   // first PR creation after review (normal runner flow: card_pr === '') keeps review and commit current
   const firstPr: World = {
     ...base,
@@ -860,7 +862,7 @@ test('work_summary: a late review of an old commit never rewinds commit coverage
   // replaced PR with old PR #1 failing CI and open review ignores old PR #1 evidence/findings on PR #2
   const oldPrRed: World = {
     ...swapped,
-    evidence: failing(A, '09:50:00'),
+    evidence: { ...failing(A, '09:50:00'), card_pr: 'https://x/pull/1' },
     reviewRuns: [review(1, A, '10:05:00', { verdict: 'open', open: 2, card_pr: 'https://x/pull/1', card_version: 3, activity_count: 3 })],
   };
   const ows = summary(oldPrRed, anchorOf(oldPrRed));
@@ -873,11 +875,11 @@ test('work_summary: a late review of an old commit never rewinds commit coverage
   const runnerReplaced: World = {
     task: card({ status: 'review', pr: 'https://x/pull/2', touches_sha: '', version: '4', summary: 'Replaced PR.', summary_by: 'claude--alex', summary_at: at('10:10:00') }),
     log: [row('09:00:00', 'alex', 'create', { to: 'todo' }), row('09:10:00', 'claude--alex', 'claim', { from: 'todo', to: 'doing' }), row('09:45:00', 'claude--alex', 'finish', { from: 'doing', to: 'review' }), row('10:10:00', 'claude--alex', 'edit', { note: 'pr, summary' })],
-    evidence: failing(A, '09:50:00'),
-    reviewRuns: [review(1, A, '09:40:00', { verdict: 'open', open: 1, card_pr: '', card_version: 2, activity_count: 2 })],
+    evidence: { ...failing(A, '09:50:00'), card_pr: 'https://x/pull/1' },
+    reviewRuns: [review(1, A, '09:40:00', { verdict: 'open', open: 1, card_pr: '', made_for: 'https://x/pull/1', card_version: 2, activity_count: 2 })],
     decisions: VERIFIED(),
   };
-  const rws = summary(runnerReplaced, anchorOf(runnerReplaced));
+  const rws = summary(runnerReplaced, anchorOf({ ...runnerReplaced, reviewRuns: runnerReplaced.reviewRuns.map((r) => ({ ...r, card_pr: 'https://x/pull/1' })) }));
   assert.equal(rws.coverage.commit.status, 'absent'); assert.deepEqual(codes(rws), ['review_pr']);
   assert.deepEqual(delta(runnerReplaced).blockers, []); assert.equal(delta(runnerReplaced).next_responsible.code, 'review');
   // same-second CI failure recorded on the replacement PR at v4 stays active after a later `now` bump to v5
@@ -975,8 +977,8 @@ test('real writes: a PR given at creation, one unlinked first, and a log that fo
   } finally { c.cleanup(); }
 });
 
-test('real writes: records from before the board counted PR swaps still belong to the PR they were made on', () => {
-  const strip = (r: any) => { delete r.card_pr; delete r.pr_replaced; delete r.card_version; delete r.activity_count; return r; };
+test('real writes: records stored without their PR still belong to the one they were made on', () => {
+  const strip = (r: any) => { delete r.card_pr; return r; };
   const c = written();
   try {
     c.finish(PR(1)); c.review(1); c.evidence();
@@ -991,12 +993,12 @@ test('real writes: records from before the board counted PR swaps still belong t
   for (const more of [{}, { card_pr: '' }]) assert.deepEqual(delta({ ...first, reviewRuns: [review(1, A, '09:40:00', { verdict: 'open', open: 1, ...more })] }).blockers.map((b) => b.kind), BOTH);
 });
 
-test('the PR a record was made on stays on the board: clients cannot set the swap count, and evidence replies leave the link out', () => {
+test('the PR a record was made on stays on the board: clients cannot set it, and evidence replies leave the link out', () => {
   const c = written();
   try {
     c.finish(PR(1));
     assert.throws(() => c.edit({ pr_replaced: '9' }), /not editable/);
-    assert.throws(() => parseReviewRun(pass(1, A, { pr_replaced: 0 })), /unknown field/);
+    for (const k of ['card_pr', 'made_for', 'pr_replaced']) assert.throws(() => parseReviewRun(pass(1, A, { [k]: '' })), /unknown field/);
     for (const e of [c.evidence(), readEvidence(c.root, c.id)]) assert.doesNotMatch(JSON.stringify(e), /pull|pr_replaced|card_pr/);
     c.finish(PR(2));
     assert.doesNotMatch(JSON.stringify([readActivity(c.root, c.id), c.read()]), /pull\/1/, 'the old link is told nowhere');

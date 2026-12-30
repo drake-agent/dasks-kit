@@ -1,0 +1,54 @@
+// Which PR a review or an evidence bundle was made for: the one linked when it was recorded, or the first one linked after.
+// A record made with a PR linked is stamped with it. For one made without, the board logs the card's PR links from then on
+// in data/pr-links/<goal>/<slug>.json, committed with the write that changes them. A record older than both is looked up in
+// the card's stored versions (pr-history.ts). What none of them proves stays unknown (null); nobody guesses.
+import path from 'node:path';
+import * as boardFiles from './board-files.ts';
+import { cardFile, parseOptionalVersion, versionOf } from './handoff-values.ts';
+import { distinctLinks, prHistory, type PrLink } from './pr-history.ts';
+import { cardPr } from './pr-status.ts';
+import { type Task } from './schema.ts';
+
+/** The PR a record was made on, stamped by the board: the card's link then, '' when it had none. */
+export interface PrStamp { card_pr: string }
+export const prStamp = (t: Pick<Task, 'pr'>): PrStamp => ({ card_pr: t.pr?.trim() ?? '' });
+
+const logPath = (id: string) => cardFile('pr-links', id, 'json');
+
+function readLog(root: string, id: string): PrLink[] {
+  try {
+    const log = JSON.parse(boardFiles.readFileSync(path.join(root, logPath(id)), 'utf8'));
+    return log?.v === 1 && log.card === id && Array.isArray(log.links) ? log.links : [];
+  } catch { return []; }
+}
+
+/** The PR log to commit with a write, given the card before it and, when the write changes the link, after it: none when the
+ *  log already says so. The card before counts too: it starts the log, and catches a link that was edited by hand. */
+export function prLogFile(root: string, ...cards: Task[]): { rel: string; content: string }[] {
+  const { id } = cards[0], old = readLog(root, id);
+  // Entries past the card's own version are from a file that was put back since.
+  const links = distinctLinks([...old.filter((l) => l.version <= versionOf(cards[0])),
+    ...cards.map((t) => ({ version: versionOf(t), pr: cardPr(t.pr) ?? t.pr?.trim() ?? '' }))]);
+  if (JSON.stringify(links) === JSON.stringify(old)) return [];
+  return [{ rel: logPath(id), content: JSON.stringify({ v: 1, card: id, links }, null, 1) + '\n' }];
+}
+
+/** The PR for a record made at this card version: '' when none was linked yet, null when `links` begin later. */
+function prAt(links: PrLink[], version: number): string | null {
+  const k = links.findLastIndex((l) => l.version <= version);
+  return k < 0 ? null : links.slice(k).find((l) => l.pr)?.pr ?? '';
+}
+
+/** Tells for each of the card's records the PR it was made for: '' for the next one to be linked, null when unknown. */
+export function prResolver(root: string, id: string): (record: { card_pr?: unknown; card_version?: unknown; pass?: number }) => string | null {
+  const log = readLog(root, id);
+  return (record) => {
+    if (typeof record.card_pr === 'string' && record.card_pr.trim()) return record.card_pr;
+    const version = parseOptionalVersion(record.card_version);
+    if (version !== null && log.length && log[0].version <= version) return prAt(log, version);
+    const past = prHistory(root, id), madeAt = version ?? past?.passes.get(record.pass ?? 0) ?? null;
+    if (!past || madeAt === null) return null;
+    // The log goes on where the stored versions were read, and may begin before their end.
+    return prAt(distinctLinks([...past.links.filter((l) => !log.length || l.version < log[0].version), ...log]), madeAt);
+  };
+}

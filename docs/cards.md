@@ -186,7 +186,10 @@ failed check items, a failed last run, and every failed CI check of the evidence
 decision carries its `id`, so two answers of one person at one version can be told apart. A card in review points back to
 the builder when findings are open, a check failed, or a human rejected/retried it, and otherwise waits for review (merge
 eligibility stays owned by the board's merge gates). Reviews and evidence belong to the PR linked when they were recorded,
-or to the first one linked after them: replacing or unlinking that PR sets them aside, whichever write did it. A
+or to the first one linked after them: replacing or unlinking that PR sets them aside, whichever write did it, and linking
+it again brings them back. One GitHub PR counts as the same under any letter case or sub page. The board logs a card's PR
+links in `data/pr-links/<project>/t-<slug>.json`; for reviews and evidence from before that log it reads the card's own
+stored versions once. When those cannot tell either, open findings and failed checks keep counting. A
 dependency your token may not read is `restricted`, whatever its state, and the `unblocked` entry that would tell it is
 done is left out of the activity too. Both are information only: no gate reads them.
 

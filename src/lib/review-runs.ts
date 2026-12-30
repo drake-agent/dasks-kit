@@ -9,14 +9,14 @@
 // every actor that ever claimed the card with theirs (builders, builder_families, from the claim history), and the
 // machine whose token sent it (reviewer_machine; '' = not a fleet machine token, i.e. the board's own Mac), and where the
 // card stood (card_version, activity_count; `ts` has whole seconds, too coarse to order a review and a write) and its PR
-// (card_pr, pr_replaced: a review of a PR since replaced says nothing about the new one). Older rows lack those. Declared
+// (card_pr: a review of a PR since replaced says nothing about the new one). Older rows lack those. Declared
 // `reviewer` and `impl` are the reviewer's own words; `dask captain-merge` trusts only the board's fields.
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HttpError, commitFiles, readTask, withRepoLock } from './write.ts';
 import { readActivity } from './collab.ts';
-import { type PrStamp, prStamp } from './card-handoff.ts';
-import { TASK_ID_RE, isTaskId } from './schema.ts';
+import { prLogFile, type PrStamp, prStamp } from './pr-links.ts';
+import { type Task, TASK_ID_RE, isTaskId } from './schema.ts';
 import { isoNow } from './specs.ts';
 import { familyOf, readClaimHistory } from './spec-state.ts';
 import * as boardFiles from './board-files.ts';
@@ -143,11 +143,14 @@ function readLines(root: string, id: string): { rows: ReviewRow[]; lines: string
   return { rows, lines };
 }
 
-/** The card's version, activity rows and PR right now (under the repo lock). A card file that cannot be read is no reason to
- *  lose a review: its row then goes without, which readers take as unknown. */
-function cardPosition(root: string, id: string): { card_version?: number; activity_count?: number } & Partial<PrStamp> {
-  try { const t = readTask(root, id); return { card_version: Number(t.version || 0), activity_count: readActivity(root, id).length, ...prStamp(t) }; } catch { return {}; }
+/** The card right now (under the repo lock), or null: a card file that cannot be read is no reason to lose a review. Its row
+ *  then goes without the card's position, which readers take as unknown. */
+function cardNow(root: string, id: string): Task | null {
+  try { return readTask(root, id); } catch { return null; }
 }
+/** Where the card stands: its version, activity rows and PR. */
+const cardPosition = (root: string, t: Task): { card_version: number; activity_count: number } & PrStamp =>
+  ({ card_version: Number(t.version || 0), activity_count: readActivity(root, t.id).length, ...prStamp(t) });
 
 const withoutAnswer = (r: ReviewRow) => { const { answer, ...rest } = r; return rest; };
 
@@ -174,9 +177,10 @@ export function appendReviewRun(root: string, id: string, input: ReviewRow, acto
       throw conflict(`${id}: this row repeats the last stored row (same pass, head, base, merge_base and tier)`);
     const fam = (a: string) => familyOf(a, board.families) ?? '';
     const builders = [...new Set([...(readClaimHistory(root, id)?.who ?? []), ...(board.claimedBy ? [board.claimedBy] : [])])];
-    const row: ReviewRow = { ...input, actor, ts: isoNow(now), reviewer_family: fam(actor), reviewer_machine: board.machine ?? '', builders, builder_families: builders.map(fam), ...cardPosition(root, id) };
+    const card = cardNow(root, id);
+    const row: ReviewRow = { ...input, actor, ts: isoNow(now), reviewer_family: fam(actor), reviewer_machine: board.machine ?? '', builders, builder_families: builders.map(fam), ...(card ? cardPosition(root, card) : {}) };
     const content = [...lines, JSON.stringify(row)].join('\n') + '\n';
-    commitFiles(root, [{ rel: reviewRunPath(id), content }], `${actor}: review-run ${id} pass ${n}`);
+    commitFiles(root, [{ rel: reviewRunPath(id), content }, ...(card && !card.pr ? prLogFile(root, card) : [])], `${actor}: review-run ${id} pass ${n}`);
     return withoutAnswer(row);
   });
 }

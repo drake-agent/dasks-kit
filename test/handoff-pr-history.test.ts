@@ -1,0 +1,238 @@
+// Which PR a review or an evidence bundle belongs to (src/lib/pr-links.ts, src/lib/pr-history.ts), through the board's own
+// writers and readers: cards whose past was written by a board that kept no PR with its records (its commits are replayed
+// here in that format, into git and into the SQLite store), the PR log kept since, and one PR under several addresses.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { task, tempRepo } from './helpers.ts';
+import { setBoardBackend } from '../src/lib/board-files.ts';
+import { closeSqliteBoard } from '../src/lib/board-sqlite.ts';
+import { useBoardStore } from '../src/lib/board-store-open.ts';
+import { buildHandoffDelta, buildWorkSummary, readAnchor, readCardFacts } from '../src/lib/card-handoff.ts';
+import { activityContent, activityRelPath, MAX_ACTIVITY, readActivity } from '../src/lib/collab.ts';
+import { readEvidence, writeEvidence } from '../src/lib/evidence.ts';
+import { cardPr, samePr } from '../src/lib/pr-status.ts';
+import { appendReviewRun, readReviewRuns } from '../src/lib/review-runs.ts';
+import { type Task } from '../src/lib/schema.ts';
+import { DEFAULT_TEAM } from '../src/lib/team.ts';
+import { commitFiles, isoLocal, readTask, serializeTask, updateTask } from '../src/lib/write.ts';
+
+const ID = 'beta.t-old', AGENT = 'claude-code@laptop';
+const A = 'a'.repeat(40), B = 'b'.repeat(40);
+const PR = (n: number) => `https://github.com/acme/app/pull/${n}`;
+const CTX = { what: 'a', why: 'b', do: 'c', rec: 'd', after: 'e' };
+const BODY = '\n## Context\nWhat: a\nWhy: b\nDo: c\nRecommend: d\nAfter: e\n';
+const BOTH = ['review_open', 'evidence_failed'];
+const CLI = path.resolve(import.meta.dirname, '../bin/board-store.ts');
+const git = (root: string, ...a: string[]) => execFileSync('git', ['-C', root, ...a], { encoding: 'utf8', stdio: 'pipe' }).trim();
+
+/** One card on a real board. `old.*` commits what a board from before PR links were kept wrote; the rest is today's code.
+ *  step: the milliseconds between two writes. */
+function board(first: Partial<Task> = {}, step = 60_000) {
+  const { root, cleanup } = tempRepo([task({ id: ID, status: 'doing', version: '1', ...first })]);
+  let clock = Date.parse('2026-12-01T01:00:00Z');
+  const now = () => new Date(clock += step);
+  const oldWrite = (action: string, patch: Partial<Task>) => {
+    const at = isoLocal(now()), cur = readTask(root, ID);
+    const next = { ...cur, ...patch, version: String(Number(cur.version) + 1), updated: at };
+    const note = action === 'edit' ? Object.keys(patch).join(', ') : '';
+    commitFiles(root, [{ rel: cur.file, content: serializeTask(next) }, { rel: activityRelPath(ID), content: activityContent(root, ID, { at, actor: AGENT, action, note }) }], `${AGENT}: ${ID} ${action}`);
+  };
+  return {
+    root, cleanup,
+    old: {
+      finish: (pr = '') => oldWrite('finish', { status: 'review', body: BODY, pr, pr_summary: pr && 'A PR' }),
+      edit: (patch: Partial<Task>) => oldWrite('edit', patch),
+      review: (pass = 1, more: Record<string, unknown> = {}) => {
+        const row = { pass, head: A, verdict: 'open', open: 1, noted: 0, reviewer: 'gpt', actor: 'codex@laptop', ts: now().toISOString(), ...more };
+        const before = readReviewRuns(root, ID).map((r) => JSON.stringify(r) + '\n').join('');
+        commitFiles(root, [{ rel: 'data/review-runs/beta/t-old.jsonl', content: before + JSON.stringify(row) + '\n' }], `codex@laptop: review-run ${ID} pass ${pass}`);
+      },
+      evidence: () => {
+        const bundle = { card: ID, card_version: Number(readTask(root, ID).version), ci_sha: A, checks: [{ name: 'unit', status: 'fail' }], artifacts: [], summary: '', recorded_by: AGENT, recorded_at: isoLocal(now()) };
+        commitFiles(root, [{ rel: 'data/evidence/beta/t-old.json', content: JSON.stringify(bundle) }], `${AGENT}: ${ID} evidence recorded`);
+      },
+    },
+    finish: (pr: string) => updateTask(root, ID, { status: 'review', result: 'see logs/run.log', pr, pr_summary: 'A PR' }, AGENT, { now: now(), context: CTX, action: 'finish' }),
+    link: (pr: string, more: Record<string, string> = {}) => updateTask(root, ID, { pr, pr_summary: pr && 'A PR', ...more }, AGENT, { now: now(), context: CTX }),
+    review: (pass = 1, more: Record<string, unknown> = {}) => appendReviewRun(root, ID, { pass, head: A, base: 'main', merge_base: '', tier: 'normal', verdict: 'open', open: 1, noted: 0, ...more }, 'codex@laptop', now()),
+    evidence: () => writeEvidence(root, ID, { ci_sha: A, checks: [{ name: 'unit', status: 'fail' }] }, AGENT, { now: now() }),
+    read: () => {
+      const t = readTask(root, ID), f = readCardFacts(root, ID);
+      const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, decisions: { state: 'verified' as const, entries: [] } };
+      const d = buildHandoffDelta({ ...base, messages: [], ask: null, items: [], lastOutcome: null, card: () => null, team: DEFAULT_TEAM });
+      return { blockers: d.blockers.map((b) => b.kind), next: d.next_responsible.code, summary: buildWorkSummary(base) };
+    },
+  };
+}
+type Board = ReturnType<typeof board>;
+
+/** The places a card's past can be: git, the store before its export, the store around one. */
+type Scenario = (b: Board, exportNow: () => void) => void;
+const STORES: [string, (run: Scenario, step?: number) => void][] = [
+  ['git', (run, step) => { const b = board({}, step); try { run(b, () => {}); } finally { b.cleanup(); } }],
+  ['sqlite, not exported', (run, step) => inStore((b) => run(b, () => {}), step)],
+  ['sqlite, partly exported', (run, step) => inStore(run, step)],
+];
+function inStore(run: Scenario, step?: number): void {
+  const b = board({}, step), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-pr-')), cfg = path.join(dir, 'config.json');
+  const store = { mode: 'sqlite' as const, sqlite_path: path.join(dir, 'board.db') };
+  fs.writeFileSync(cfg, JSON.stringify({ store }));
+  const cli = (cmd: string) => {
+    const r = spawnSync(process.execPath, [CLI, cmd, '--root', b.root], { encoding: 'utf8', env: { ...process.env, DASKS_CONFIG: cfg } });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  };
+  try {
+    cli('import'); useBoardStore(b.root, { store });
+    run(b, () => cli('export'));
+  } finally { closeSqliteBoard(); setBoardBackend('git'); b.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+for (const [name, on] of STORES) {
+  test(`${name}: a card finished without a PR, then reviewed and tested, keeps both when its first PR is linked`, () => on((b, exportNow) => {
+    b.old.finish(); b.old.review(); b.old.evidence(); exportNow();
+    b.link(PR(1), { summary: 'Opened the PR.' });
+    const x = b.read();
+    assert.deepEqual([x.blockers, x.next, x.summary.coverage.review.status], [BOTH, 'fix_findings', 'current']);
+  }));
+
+  test(`${name}: a card whose two finishes replaced its PR leaves the old PR's review and evidence behind`, () => on((b, exportNow) => {
+    b.old.finish(PR(1)); b.old.review(); b.old.evidence(); exportNow(); b.old.finish(PR(2));
+    const x = b.read();
+    assert.deepEqual([x.blockers, x.next], [[], 'review']);
+    b.link(PR(2), { summary: 'On the second PR.' });
+    const s = b.read().summary;
+    assert.deepEqual([s.coverage.review.status, s.coverage.commit.status, s.stale_reasons.map((r) => r.code)], ['stale', 'absent', ['review_pr']]);
+    b.link(PR(1)); assert.deepEqual(b.read().blockers, BOTH, 'back on the PR they were made on');
+  }));
+
+  test(`${name}: writes of one second are told apart by the order they were stored in`, () => {
+    on((b, exportNow) => {
+      b.old.finish(PR(1)); b.old.review(); exportNow(); b.old.finish(PR(2)); b.old.review(2);
+      assert.deepEqual(b.read().blockers, ['review_open'], 'the second review is of the second PR');
+      b.link(PR(3)); assert.deepEqual(b.read().blockers, []);
+      b.link(PR(1)); assert.equal(b.read().summary.coverage.review.current!.pass, 1);
+    }, 0);
+    on((b, exportNow) => {
+      b.old.finish(PR(1)); b.old.review(); b.old.evidence(); exportNow(); b.old.finish(PR(2));
+      assert.deepEqual(b.read().blockers, []);
+    }, 0);
+  });
+
+  test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
+    b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(1)); exportNow();
+    b.old.finish('https://github.com/Acme/App/pull/1/files');
+    assert.deepEqual(b.read().blockers, BOTH);
+  }));
+
+  test(`${name}: work from before the first PR went with that PR when it was replaced before the upgrade`, () => on((b, exportNow) => {
+    b.old.review(); b.old.evidence(); b.old.finish(PR(1)); exportNow(); b.old.finish(PR(2));
+    assert.deepEqual(b.read().blockers, []);
+    b.link(''); assert.deepEqual(b.read().blockers, []);
+    b.link(PR(1)); assert.deepEqual(b.read().blockers, BOTH);
+  }));
+}
+
+test('a card that came with a PR, and an old link that was removed, are read from the commits', () => {
+  const b = board({ pr: PR(1), pr_summary: 'A PR' });
+  try {
+    b.old.finish(PR(1)); b.old.review(); b.old.evidence(); assert.deepEqual(b.read().blockers, BOTH);
+    b.old.edit({ pr: '', pr_summary: '' }); b.link(PR(2)); assert.deepEqual(b.read().blockers, []);
+  } finally { b.cleanup(); }
+});
+
+test('a review stamped "no PR yet" by the kit that counted swaps comes back with its PR', () => {
+  const b = board();
+  try {
+    b.old.review(1, { card_pr: '', pr_replaced: 0, card_version: 1, activity_count: 0 });
+    b.old.finish(PR(1)); b.old.edit({ pr: '', pr_summary: '', pr_replaced: '1' });
+    assert.deepEqual(b.read().blockers, []);
+    b.link(PR(1)); assert.deepEqual(b.read().blockers, ['review_open']);
+    b.link(PR(2)); assert.deepEqual(b.read().blockers, []);
+  } finally { b.cleanup(); }
+});
+
+test('without proof the blockers stay: a past that is cut off or unreadable', () => {
+  // the history was squashed: what the card linked before its first commit is unknown
+  const cut = board();
+  try {
+    cut.old.review(); cut.old.evidence(); cut.old.finish(PR(1)); cut.old.finish(PR(2));
+    git(cut.root, 'reset', '-q', git(cut.root, 'commit-tree', git(cut.root, 'rev-parse', 'HEAD^{tree}'), '-m', 'squashed'));
+    assert.deepEqual(cut.read().blockers, BOTH);
+  } finally { cut.cleanup(); }
+  const gone = board();
+  try {
+    gone.old.finish(PR(1)); gone.old.review(); gone.old.evidence(); gone.old.finish(PR(2));
+    fs.renameSync(path.join(gone.root, '.git'), path.join(gone.root, 'not-git'));
+    assert.deepEqual(gone.read().blockers, BOTH);
+  } finally { gone.cleanup(); }
+});
+
+test('an old card is looked up in git once, however often it is read', () => {
+  const b = board(), trace = path.join(b.root, 'trace.log');
+  try {
+    b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(2));
+    process.env.GIT_TRACE = trace;
+    for (let i = 0; i < 5; i++) assert.deepEqual(b.read().blockers, []);
+    assert.equal((fs.readFileSync(trace, 'utf8').match(/built-in: git log/g) ?? []).length, 1);
+  } finally { delete process.env.GIT_TRACE; b.cleanup(); }
+});
+
+test('work from before the first link stays with that PR through unlinking and relinking, also when the log forgot', () => {
+  for (const forget of [false, true]) {
+    const b = board();
+    // a full log of later rows, as MAX_ACTIVITY now lines leave it
+    const steps = Array.from({ length: MAX_ACTIVITY }, (_, i) => JSON.stringify({ at: '2026-12-01T12:00:00Z', actor: AGENT, action: 'now', note: `step ${i}` }) + '\n').join('');
+    const spin = () => { if (forget) commitFiles(b.root, [{ rel: activityRelPath(ID), content: steps }], `${AGENT}: ${ID} now`); };
+    try {
+      b.review(); b.evidence(); b.finish(PR(1)); spin(); assert.deepEqual(b.read().blockers, BOTH, 'first link');
+      b.link(''); assert.deepEqual(b.read().blockers, [], 'unlinked');
+      b.link(PR(1)); spin(); assert.deepEqual(b.read().blockers, BOTH, 'the same PR again');
+      b.link(PR(2)); assert.deepEqual(b.read().blockers, [], 'another PR');
+      b.link(''); b.link(PR(2)); assert.deepEqual(b.read().blockers, []);
+      b.link(`${PR(1)}/files`); assert.deepEqual(b.read().blockers, BOTH, 'back on the first');
+    } finally { b.cleanup(); }
+  }
+});
+
+test('back on a PR, its own open review counts, not the clean one of the PR in between', () => {
+  const b = board();
+  try {
+    b.review(); b.finish(PR(1)); b.link(PR(2)); b.review(2, { head: B, verdict: 'clean', open: 0 });
+    b.link(PR(2), { summary: 'Reviewed on the second PR.' });
+    assert.deepEqual([b.read().blockers, b.read().summary.coverage.review.status], [[], 'current']);
+    b.link(PR(1));
+    const x = b.read();
+    assert.deepEqual([x.blockers, x.next, x.summary.coverage.review.status, x.summary.coverage.review.current!.pass], [['review_open'], 'fix_findings', 'stale', 1]);
+    assert.ok(x.summary.stale_reasons.some((r) => r.code === 'review_pr'));
+  } finally { b.cleanup(); }
+});
+
+test('one GitHub PR under any letter case or sub page is one PR; another number, repo or owner is not', () => {
+  const same = ['https://github.com/acme/app/pull/1', 'https://github.com/Acme/App/pull/1', 'https://github.com/ACME/app/pull/1/files', ' https://github.com/acme/APP/pull/1?w=1#x '];
+  for (const a of same) for (const b of same) assert.ok(samePr(a, b), `${a} ${b}`);
+  for (const other of [PR(2), PR(11), 'https://github.com/acme/app2/pull/1', 'https://github.com/other/app/pull/1', '', 'RESULT.md']) assert.ok(!samePr(same[1], other), other);
+  assert.ok(!samePr('RESULT.md', 'result.md'), 'only GitHub ignores case');
+  assert.equal(cardPr(same[2]), PR(1));
+
+  const b = board();
+  try {
+    b.finish(PR(1)); b.review(); b.evidence();
+    updateTask(b.root, ID, { touches_actual: 'src/a.ts', touches_sha: A }, AGENT);
+    b.link('https://github.com/Acme/App/pull/1/files');
+    assert.deepEqual([b.read().blockers, readTask(b.root, ID).touches_sha], [BOTH, A], 'the same PR keeps its file list too');
+    b.link('https://github.com/Acme/App/pull/2'); assert.deepEqual(b.read().blockers, []);
+  } finally { b.cleanup(); }
+});
+
+test('what the board keeps about dropped PRs is in no evidence reply, handoff or activity row', () => {
+  const b = board();
+  try {
+    b.review(); b.evidence(); b.finish(PR(1)); b.link(PR(2), { summary: 'Moved.' });
+    assert.deepEqual(b.read().blockers, []);
+    assert.doesNotMatch(JSON.stringify([readEvidence(b.root, ID), b.evidence(), b.read(), readActivity(b.root, ID)]), /pull\/1|card_pr|made_for/);
+  } finally { b.cleanup(); }
+});

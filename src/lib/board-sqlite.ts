@@ -299,6 +299,16 @@ export function pendingChanges(limit = 500): Change[] {
   const files = db.prepare('SELECT rel, content FROM change_files WHERE seq = ? ORDER BY rel');
   return rows.map((r) => ({ seq: Number(r.seq), at: r.at, message: r.message, files: (files.all(r.seq) as { rel: string; content: Uint8Array }[]).map((f) => ({ rel: f.rel, content: Buffer.from(f.content) })) }));
 }
+/** The changes of some files not yet exported, oldest first, and the commit the export stands at: one snapshot, so an
+ *  export running meanwhile neither hides a change nor shows it twice. */
+export function unexportedChanges(rels: string[]): { exportHead: string; changes: { seq: number; rel: string; content: Buffer }[] } {
+  const db = open!.db;
+  db.exec('BEGIN');
+  try {
+    const rows = db.prepare(`SELECT seq, rel, content FROM change_files WHERE rel IN (${rels.map(() => '?').join(', ')}) ORDER BY seq`).all(...rels) as { seq: number; rel: string; content: Uint8Array }[];
+    return { exportHead: meta('export_head')!, changes: rows.map((r) => ({ seq: Number(r.seq), rel: r.rel, content: Buffer.from(r.content) })) };
+  } finally { db.exec('COMMIT'); }
+}
 /** Change `seq` (and any before it) is in the export repo, whose branch is now at `exportHead`: marked exported, its
  *  kept bytes dropped (files keeps the current bytes) and export_head moved, in one transaction. */
 export function markExported(seq: number, exportHead: string): void {

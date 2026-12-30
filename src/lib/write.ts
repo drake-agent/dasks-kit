@@ -27,6 +27,7 @@ import { assertRunCurrent } from './run-fence.ts';
 import { cardPr, samePr } from './pr-status.ts';
 import { cleanProfileInput } from './profile.ts';
 import { summaryAnchorFile } from './card-handoff.ts';
+import { prLogFile } from './pr-links.ts';
 import { gateCard, versionRows, versionStatus, versionTarget, type VersionStatus } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor, isTeamMode } from './team.ts';
@@ -167,11 +168,6 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       (next as any)[k] = v;
       (next as any).__present = v === undefined ? (next as any).__present.filter((x: string) => x !== k) : [...new Set([...(next as any).__present, k])];
     }
-    // Reviews and evidence so far were for the PR this write drops (src/lib/card-handoff.ts). A first PR drops none.
-    if (otherPr && cur.pr?.trim()) {
-      next.pr_replaced = String(Number(cur.pr_replaced || 0) + 1);
-      (next as any).__present = [...new Set([...(next as any).__present, 'pr_replaced'])];
-    }
     // The handoff summary carries who wrote it and when; only the server sets these. Same text again keeps the stamp.
     if (fields.summary !== undefined && fields.summary !== (cur.summary || '')) {
       next.summary_by = fields.summary ? actor : '';
@@ -275,6 +271,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       { rel: cur.file, content: serialized },
       ...(beatOnly ? [] : [{ rel: activityRelPath(id), content: activity }]),
       ...(anchor ? [anchor] : []),
+      ...(otherPr ? prLogFile(root, cur, next) : []), // whose the reviews and evidence so far are
       ...(archive ? [archive] : []),
       ...(claimHistory ? [claimHistory] : []),
       ...extraFiles,
