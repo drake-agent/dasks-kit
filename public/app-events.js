@@ -2,7 +2,7 @@
 import { setStatus, writeTask } from './app-actions.js';
 import { noteAnswered } from './app-board.js';
 import { isTurn } from './app-cards.js';
-import { draftOf, formChanges, formDirty, resetForms, settle, whileSending } from './app-drafts.js';
+import { draftOf, formChanges, formDirty, holds, resetForms, settle, whileSending } from './app-drafts.js';
 import { $, safeUrl, toast } from './app-html.js';
 import { enumLabel, t } from './app-lang.js';
 import { dismissSummary, tickSeen, toggleDoneTicker, toggleSummary } from './app-notices.js';
@@ -170,6 +170,12 @@ function onSubmit(e) {
   const draft = draftOf(e.target);
   return whileSending(draft, () => sendForm(e.target, draft)).catch((err) => toast(err.message, true));
 }
+/** The board took a save of `f`: measure later edits against it, and let the panel refresh. */
+function taken(f, draft, sent, version) {
+  if (!holds(f, draft)) return;
+  rebase(f, sent, version); draft.sending = false;
+  if (f.contains(document.activeElement)) document.activeElement.blur();
+}
 async function sendForm(f, draft) {
   const fd = new FormData(f); const id = f.dataset.id;
   if (f.dataset.form === 'task') {
@@ -188,8 +194,8 @@ async function sendForm(f, draft) {
       if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; }
       throw err;
     }
-    rebase(f, sent, saved.version); draft.sending = false;
-    toast(t('saved')); if (f.contains(document.activeElement)) document.activeElement.blur(); await load();
+    taken(f, draft, sent, saved.version);
+    toast(t('saved')); await load();
   } else if (f.dataset.form === 'node') {
     // Only what changed, with what it was: the server refuses (409) if an agent changed one of these fields meanwhile.
     const { base, changed } = formChanges(f);
@@ -198,8 +204,8 @@ async function sendForm(f, draft) {
     for (const [k, v] of Object.entries(changed)) { body[k] = k === 'done_criteria' ? v.split('\n').map((x) => x.trim()).filter(Boolean) : v; body.expected[k] = base[k]; }
     try { await write(`/api/nodes/${encodeURIComponent(id)}`, body, (r) => r.ok === true); }
     catch (err) { if (err.status === 409) { await saveRefused(f, draft, err); await load(); return; } throw err; }
-    rebase(f, changed); draft.sending = false;
-    toast(t('saved')); if (f.contains(document.activeElement)) document.activeElement.blur(); await load();
+    taken(f, draft, changed);
+    toast(t('saved')); await load();
   } else if (f.dataset.form === 'note' || f.dataset.form === 'comment') {
     const note = String(fd.get('note') || '').trim(); if (!note) return;
     const was = D.task(id)?.version;

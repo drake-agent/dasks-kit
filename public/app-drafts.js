@@ -72,8 +72,6 @@ export function redraw(root, html) {
   }
   if (at) focusAgain(root, at);
 }
-/** Keep form `f` (off the screen) until its place is drawn again; not when its person is gone. */
-export function holdForm(f, draft) { if (draft.era === era) kept.set(nameOf(f), f); }
 /** Put kept forms back, themselves (base, version, conflict note), in place of the fresh ones just drawn in `root`. */
 export function giveBack(root) {
   for (const fresh of formsIn(root)) {
@@ -87,7 +85,8 @@ export function putBack(parent, form, id) {
   const f = kept.get(`${form}|${id}`); if (!f) return;
   kept.delete(nameOf(f)); parent.append(f); showSending(f);
 }
-export const isOver = (draft) => draft.era !== era;
+/** Whether `f` still holds `draft`: a late answer to one that was discarded, or whose person left, changes no form. */
+export const holds = (f, draft) => formOf(draft) === f;
 /** End the drafts of the forms `sel` names: emptied, and answers still on their way reach nothing. In one region (`root`) only
  *  what it shows; on the whole page, what is kept off the screen too. */
 export function resetForms(sel, root = document) {
