@@ -147,6 +147,21 @@ for (const [name, on] of STORES) test(`${name}: a file list left behind by anoth
   }, 0);
 });
 
+for (const [name, on] of STORES) test(`${name}: a commit named without a PR goes to the first PR linked after it only, also when that was linked by hand for a moment`, () => {
+  const same = { same: true };
+  for (const by of ['checks', 'list', 'checks replaced since'] as const) for (const warm of [true, false]) on((b, exportNow) => {
+    const what = `${by}, read before ${warm}`, read = () => { if (warm) b.read(); };
+    b.finish(PR(2)); b.link(PR(2), files(B)); b.link('');
+    if (by === 'list') updateTask(b.root, ID, files(A), AGENT, { now: b.now() }); else b.evidence(A);
+    read(); b.outside({ pr: PR(1), ...files(A) }, same); exportNow(); read(); b.outside({ pr: '', ...files('') }, same); read();
+    const last = by === 'checks replaced since' ? D : B; // named after PR 1 was unlinked again, so of PR 2
+    if (last === D) b.evidence(D);
+    b.link(PR(2)); stays(b, PR(2), last, what);
+    if (by === 'checks') checksAreOf(b, 1, what);
+    b.link(PR(1)); assert.equal(here(b), A, `${what}: the first PR`);
+  }, 0);
+});
+
 test('the same checks sent twice in one second are taken both times', () => {
   const b = board({}, 0);
   try { b.finish(PR(1)); b.evidence(B); b.evidence(B); assert.equal(here(b), B); } finally { b.cleanup(); }
