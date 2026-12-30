@@ -33,14 +33,14 @@ export interface Place { pr: string; since: number; before: number | null; next:
 export type RecordKey = number | string;
 export const bundleKey = (e: { card_version?: unknown; ci_sha?: unknown; recorded_at?: unknown }): string => JSON.stringify([e.recorded_at, e.card_version, e.ci_sha]);
 /** The PR of a file list listed without one, when another PR may have taken it since: it is no PR's own, now or later. */
-const UNKNOWN_PR = 'unknown';
+export const UNKNOWN_PR = 'unknown';
 /** The PR a card's file list was listed for ('' = none yet: the next one linked; or UNKNOWN_PR), and the card's version then. */
 export interface ListedFor { pr: string; version: number }
 /** places: null for a record the history does not order against the card. whole: it goes back to the card's creation. begins:
  *  the head it begins at when it does not, unless named again since: all that is known of that one is that it was named by then.
- *  snapshot: it begins with a card file and the board's log together (CardPast.begin). last: the card as it ends. listed: whose
+ *  waited: the commits it holds that were named without a PR (headKey): with the PR they went to, or in none when that is unknown. last: the card as it ends. listed: whose
  *  its file list is, null without one. */
-export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; begins: PrHead | null; snapshot: boolean; last: StoredCard | null; listed: ListedFor | null }
+export interface PrHistory { links: PrLink[]; heads: PrHead[]; places: Map<RecordKey, Place | null>; whole: boolean; begins: PrHead | null; waited: Set<string>; last: StoredCard | null; listed: ListedFor | null }
 
 const GIT_MS = 2000;
 const RETRY_MS = 60_000;
@@ -58,6 +58,8 @@ export function distinctLinks(links: PrLink[]): PrLink[] {
 }
 
 export const isHead = (h: PrHead, pr: string, sha: string) => samePr(h.pr, pr) && sameSha(h.sha, sha);
+/** One naming of a commit, whichever PR it went to since. */
+export const headKey = (h: LatestHead) => [h.version, h.source, h.sha].join(' ');
 /** `heads` once a write names this one: the latest of its PR, also when it was named before. */
 export const headNamed = (heads: PrHead[], head: PrHead): PrHead[] => [...heads.filter((h) => !isHead(h, head.pr, head.sha)), head];
 /** Work without a PR goes with the next one linked. */
@@ -89,13 +91,13 @@ function recordsIn(file: 'reviews' | 'evidence', text: string | null): { key: Re
 
 /** What a stored log says (PrLog in pr-links.ts). named, checked: how many writes named a commit, each then the last of `heads`,
  *  and recorded checks; 0 for none told. end: the card's last link. listed: undefined in format 1. */
-interface StoredLog { named: number; checked: number; heads: PrHead[]; end?: PrLink; listed?: string; listedFor?: string }
+interface StoredLog { named: number; checked: number; heads: PrHead[]; end?: PrLink; listed?: string; listedFor?: string; seen?: number }
 function logIn(text: string | null): StoredLog {
   try {
     const log = JSON.parse(text ?? '{}');
     return {
       named: parseOptionalVersion(log.named) ?? 0, checked: parseOptionalVersion(log.checked) ?? 0, heads: Array.isArray(log.heads) ? log.heads : [],
-      end: Array.isArray(log.links) ? log.links.at(-1) : undefined, listed: log.v === 2 ? String(log.listed ?? '') : undefined, listedFor: log.listed_for,
+      end: Array.isArray(log.links) ? log.links.at(-1) : undefined, listed: log.v === 2 ? String(log.listed ?? '') : undefined, listedFor: log.listed_for, seen: parseOptionalVersion(log.seen) ?? undefined,
     };
   } catch { return { named: 0, checked: 0, heads: [] }; }
 }
@@ -130,13 +132,14 @@ class CardPast {
   places: PrHistory['places'] = new Map();
   whole = false;
   begins: PrHistory['begins'] = null;
-  snapshot = false;
+  waited: PrHistory['waited'] = new Set();
   last: StoredCard | null = null;
   listed: ListedFor | null = null;
   counts = logIn(null);
   private checkedAgain = false;
 
   private name(head: PrHead): void {
+    if (!head.pr && isPlaced(head)) this.waited.add(headKey(head));
     if (this.begins && isHead(this.begins, head.pr, head.sha)) this.begins = null;
     this.heads = headNamed(this.heads, head);
     for (const place of this.places.values()) if (place && samePr(place.pr || place.next?.pr, head.pr)) place.named = head.sha;
@@ -183,18 +186,18 @@ class CardPast {
   }
 
   /** A history cut off before a write that stored the card, its log and its checks at once: no order among the files. The log
-   *  is the facts up to the last card version it names; only what the card file shows beyond it is news. Commits the log holds
-   *  without a PR go to the one the card has now, or still wait, when the card is at that very version; when versions came
-   *  between, another PR may have taken them, so they are left out here, and nothing later brings them back:
-   *  neither the file list nor the checks that name one say whose it is. */
+   *  is the facts up to the last card version it names or has seen; only what the card file shows beyond it is news. Commits and the file
+   *  list the log holds without a PR go to the one the card has now, or still wait, when the card is at that very version; when
+   *  versions came between, another PR may have taken them, so they are no known PR's, and nothing later brings them back. */
   begin(c: Change): void {
     const log = logIn(c.text), { pr, version, sha } = this.last!, { end } = log;
-    const known = Math.max(end?.version ?? -1, ...log.heads.filter(isPlaced).map((h) => h.version));
-    const waiting = !!end && !end.pr && !end.gap && known === version;
+    const known = Math.max(end?.version ?? -1, log.seen ?? -1, ...log.heads.filter(isPlaced).map((h) => h.version));
+    // A gap from an earlier cut says nothing of what was seen to wait since.
+    const waiting = !!end && !end.pr && (!end.gap || log.seen === version) && known === version;
     const heads = waiting ? (pr ? headsLinked(log.heads, pr) : log.heads) : log.heads.filter((h) => h.pr);
     const leftOut = (sha: string) => !waiting && log.heads.some((h) => !h.pr && sameSha(h.sha, sha));
-    // The card's file list is of the PR the log says; one the log does not know is the latest word.
-    const listedFor = (sha && log.listed === sha && (log.listedFor || end?.pr)) || (sha && leftOut(sha) ? UNKNOWN_PR : pr);
+    // A file list and checks for the same unplaced commit cannot establish each other's owner.
+    const listedFor = log.listed === sha ? log.listedFor || end?.pr || (waiting ? pr : UNKNOWN_PR) : leftOut(sha) ? UNKNOWN_PR : pr;
     if (sha) this.listed = { pr: listedFor, version };
     const inLog = (h: PrHead) => heads.some((x) => isHead(x, h.pr, h.sha));
     const news = sha && samePr(listedFor, pr) && ((log.listed ?? sha) !== sha || !inLog({ pr, sha }));
@@ -202,7 +205,8 @@ class CardPast {
     const others = this.heads.filter((h) => !isHead(h, pr, sha) && !inLog(h) && !leftOut(h.sha));
     this.heads = [...others, ...heads, ...(news ? [{ pr, sha, source: 'touches_sha' as const, version }] : [])].reduce(headNamed, []);
     this.links = [{ version, pr }];
-    this.begins = null; this.whole = false; this.snapshot = true; this.counts = log;
+    this.begins = null; this.whole = false; this.counts = log;
+    for (const h of log.heads) if (!h.pr && isPlaced(h)) this.waited.add(headKey(h));
   }
 
   /** The board's own word that a write named a commit or recorded checks, also where they were the same again and no other

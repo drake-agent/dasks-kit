@@ -5,8 +5,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { A, AGENT, B, board, type Board, ID, inStore, PR, squash, STORES } from './handoff-board.ts';
+import cp, { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { A, AGENT, B, board, type Board, git, ID, inStore, PR, squash, STORES } from './handoff-board.ts';
 import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
 import { readCardFacts } from '../src/lib/card-handoff.ts';
 import { prLogFile } from '../src/lib/pr-links.ts';
@@ -288,7 +289,92 @@ for (const [what, work, listed, want] of BEFORE) test(`a PR linked by hand after
   }
 });
 
+for (const cut of ['after the link', 'before the link', 'before the link, and again after it', 'no'] as const)
+  test(`a file list made without a PR and kept while PR 1 was linked for a moment is not taken for PR 2, history cut off: ${cut}`, () => {
+    // Real case: a person edits only the pr line of a card file, commits it each time, and then squashes the board's history
+    for (const legacy of [false, true]) for (const noted of [false, true]) {
+      const name = `legacy ${legacy}, noted ${noted}`;
+      const setup = (b: Board) => {
+        b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, A); if (legacy) legacyLog(b);
+        b.outside({ pr: PR(1) }); b.outside({ pr: '' });
+        if (cut.startsWith('before')) squash(b.root);
+        if (noted) { note(b); b.read(); }
+        b.outside({ pr: PR(2) }, same); if (cut.includes('after')) squash(b.root);
+      };
+      const told = (b: Board) => {
+        const at = (want: string | undefined, what: string) => { assert.equal(here(b), want, `${name}: ${what}`); if (boardBackend() === 'git') assert.equal(cold(b), want, `${name}: ${what}, cold`); };
+        at(B, 'linked'); note(b); b.link(PR(2), { summary: 'As it is.' }); at(B, 'written since');
+        b.outside({ pr: PR(3) }, same); at(undefined, 'nor of a PR linked by hand later'); b.outside({ pr: PR(2) }, same); at(B, 'and back');
+        b.link(PR(3)); at(undefined, 'nor by the board'); b.link(PR(2)); at(B, 'linked again');
+      };
+      const b = board({}, 0); try { setup(b); told(b); } finally { b.cleanup(); }
+      if (cut.includes('after')) inStore((x) => told(x), 0, setup);
+    }
+  });
+
+test('a file list of unknown origin becomes the PR\'s own once it is written for it, by hand or by the board', () => {
+  // Real case: after such a squash the runner stores the list of the PR's head again, or a person commits a new one
+  for (const [what, write, want] of [
+    ['the same by the board', (b: Board) => list(b, A), A], ['another by the board', (b: Board) => list(b, C), C], ['another by hand', (b: Board) => b.outside(files(C), same), C],
+  ] as const) {
+    const b = board({}, 0);
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, A); b.outside({ pr: PR(1) }); b.outside({ pr: '' }); b.outside({ pr: PR(2) }, same); squash(b.root);
+      assert.equal(here(b), B, what); write(b); assert.deepEqual([here(b), cold(b)], [want, want], what);
+      note(b); b.link(PR(1)); b.link(PR(2)); assert.equal(here(b), want, `${what}: linked again`);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('in a history too long to be read whole, a commit named without a PR still goes to the first PR linked after it only', () => {
+  // Real case: a card whose file list was committed by hand more than 500 times, all but the newest of them out of reach
+  for (const n of [2, 502]) {
+    const b = board({}, 0);
+    try {
+      b.finish(PR(3)); b.link(PR(3), files(C));
+      const cur = readTask(b.root, ID), ref = git(b.root, 'symbolic-ref', 'HEAD'), file = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+      const commits = Array.from({ length: n }, (_, i) => `commit ${ref}\ncommitter T <t@example.com> ${1_800_000_000 + i} +0000\n${file('by hand')}${i ? '' : `from ${ref}^0\n`}M 100644 inline ${cur.file}\n${file(serializeTask({ ...cur, ...files(i % 2 ? C : D), version: String(Number(cur.version) + i + 1) }))}`);
+      execFileSync('git', ['-C', b.root, 'fast-import', '--quiet'], { input: commits.join('') }); git(b.root, 'reset', '-q', '--hard');
+      assert.equal(Number(git(b.root, 'rev-list', '--count', 'HEAD', '--', cur.file)) > 500, n > 500); assert.equal(here(b), C, `${n} changes`);
+      b.link(PR(2), files(B)); b.link('', files('')); b.evidence(A); b.outside({ pr: PR(1), ...files(A) }, same); b.outside({ pr: '', ...files('') }, same);
+      b.link(PR(2)); assert.deepEqual([here(b), cold(b), readCardFacts(b.root, ID).evidence?.made_for], [B, B, PR(1)], `${n} changes: PR 2`);
+      b.link(PR(1)); assert.equal(here(b), A, `${n} changes: PR 1`);
+      b.link('', files('')); note(b); b.evidence(D); b.outside({ pr: PR(2) }, same); assert.deepEqual([here(b), cold(b)], [D, D], `${n} changes: checked at a later version`);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('work without a PR still waits for the next one after board notes and a squash, unless a PR was linked by hand in between', () => {
+  // Real case: checks or a file list stored before the PR is opened, some notes on the card, and a squash of the board's history
+  for (const by of ['list', 'checks'] as const) for (const legacy of [false, true]) for (const hidden of ['no', 'at another version', 'at one version', 'at one version, between notes'] as const) {
+    const what = `${by}, legacy ${legacy}, PR 1 ${hidden}`, how = { same: hidden !== 'at another version' }, b = board({}, 0);
+    const away = () => { b.outside({ pr: PR(1), ...(by === 'list' ? files(A) : {}) }, how); b.outside({ pr: '' }, how); };
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); if (by === 'list') list(b, A); else b.evidence(A);
+      if (legacy) legacyLog(b);
+      if (hidden === 'at one version, between notes') note(b);
+      if (hidden !== 'no') away();
+      note(b); updateTask(b.root, ID, {}, AGENT, { now: b.now(), beat: true }); note(b); squash(b.root);
+      const want = hidden === 'no' ? A : B;
+      note(b); b.link(PR(2)); assert.deepEqual([here(b), cold(b)], [want, want], what);
+      squash(b.root); assert.deepEqual([here(b), cold(b)], [want, want], `${what}: squashed again`);
+      b.link(PR(3)); assert.equal(here(b), undefined, `${what}: another PR`); b.link(PR(2)); assert.equal(here(b), want, `${what}: linked again`);
+    } finally { b.cleanup(); }
+  }
+  // checked again between two squashes
+  const twice = board({}, 0);
+  try {
+    twice.finish(PR(2)); twice.link(PR(2), files(B)); twice.link('', files('')); twice.evidence(C); squash(twice.root); twice.evidence(A); note(twice); squash(twice.root);
+    twice.link(PR(2)); assert.deepEqual([here(twice), cold(twice)], [A, A], 'checked and squashed twice');
+  } finally { twice.cleanup(); }
+  // kept in the SQLite store after such a squash
+  for (const by of ['list', 'checks'] as const) inStore((b, exportNow) => { note(b); exportNow(); b.link(PR(2)); assert.equal(here(b), A, `store, ${by}`); }, 0, (b) => {
+    b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); if (by === 'list') list(b, A); else b.evidence(A); note(b); squash(b.root);
+  });
+});
+
 test('a commit another PR may have taken goes to no PR, also when the history is cut off again', () => {
+  // Real case: a board is squashed again after a manual link and a note.
   for (const by of ['list', 'checks'] as const) {
     const b = board({}, 0), told = (want: string | undefined, what: string) => assert.deepEqual([here(b), cold(b)], [want, want], `${by}: ${what}`);
     try {
@@ -300,6 +386,93 @@ test('a commit another PR may have taken goes to no PR, also when the history is
       b.link(PR(2), files(A)); told(A, 'listed for it');
     } finally { b.cleanup(); }
   }
+});
+
+test('new work without a PR waits as of its own write, also after older work of unknown origin was cut off', () => {
+  // Real case: a listed commit is cleared by hand, the history squashed and a note added; then the next commit is checked or listed
+  for (const by of ['list', 'checks'] as const) for (const cut of ['before the link', 'after the link'] as const) for (const hand of [true, false]) {
+    const b = board({}, 0), what = `${by}, cut ${cut}, linked by hand ${hand}`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C); b.outside(files('')); squash(b.root); note(b);
+      if (by === 'list') list(b, A); else b.evidence(A);
+      if (cut === 'before the link') squash(b.root);
+      if (hand) b.outside({ pr: PR(2) }, same); else b.link(PR(2));
+      if (cut === 'after the link') squash(b.root);
+      assert.deepEqual([here(b), cold(b)], [A, A], what);
+      const heads = (JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8')) as { heads: { pr: string; sha: string }[] }).heads;
+      assert.ok(!heads.some((h) => h.pr === PR(2) && h.sha === C), `${what}: the older one stays out`);
+    } finally { b.cleanup(); }
+  }
+});
+
+/** Runs a board write while the card's history cannot be read; the write itself is committed. */
+function unreadable(run: () => void): void {
+  const real = cp.execFileSync;
+  let asked = 0;
+  cp.execFileSync = ((cmd: string, args: string[], ...rest: []) => { if (cmd === 'git' && args.includes('log')) { asked++; throw new Error('no history now'); } return real(cmd, args, ...rest); }) as typeof cp.execFileSync;
+  syncBuiltinESMExports();
+  try { run(); } finally { cp.execFileSync = real; syncBuiltinESMExports(); }
+  assert.ok(asked, 'the history was asked');
+}
+
+test('a commit stored without a PR while the history could not be read still waits, and does not vouch for an older one', () => {
+  // Real case: git times out on a busy Mac just when new checks or a file list are stored, and the history is squashed before the next write
+  for (const by of ['list', 'checks'] as const) for (const cut of ['no', 'before the link', 'after the link'] as const) for (const taken of [true, false]) {
+    const b = board({}, 0), what = `${by}, cut ${cut}, the older one taken by PR 1 ${taken}`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C);
+      if (taken) { b.outside({ pr: PR(1) }); b.outside({ pr: '' }); }
+      unreadable(() => { if (by === 'list') list(b, A); else b.evidence(A); });
+      if (cut === 'before the link') squash(b.root);
+      b.outside({ pr: PR(2) }, same); if (cut === 'after the link') squash(b.root);
+      assert.equal(cold(b), A, what);
+      if (cut === 'no') { b.outside({ pr: PR(1) }); assert.equal(cold(b), taken ? C : undefined, `${what}: PR 1`); }
+      else { b.outside({ pr: '' }); b.outside({ pr: PR(1) }); assert.equal(cold(b), undefined, `${what}: PR 1, which nothing tells of`); }
+      b.outside({ pr: PR(2) }); assert.equal(cold(b), A, `${what}: linked again`);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('checks that wait for a PR name their commit after a squash, before and after the link, but not whose they are', () => {
+  // Real case: checks are stored before the PR is opened, the history is squashed, and an agent reads the handoff
+  const evidence = (b: Board) => readCardFacts(b.root, ID).evidence?.made_for;
+  for (const read of [true, false]) for (const hidden of ['no', 'at another version', 'at one version'] as const) {
+    const b = board({}, 0), what = `history read ${read}, PR 1 after them ${hidden}`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C);
+      if (read) b.evidence(A); else unreadable(() => b.evidence(A));
+      if (hidden !== 'no') { const how = { same: hidden === 'at one version' }; b.outside({ pr: PR(1) }, how); b.outside({ pr: '' }, how); }
+      assert.equal(cold(b), hidden === 'no' ? A : undefined, `${what}: before`); squash(b.root);
+      // a PR linked and unlinked at one version leaves the very same files: only its owner is told to be unknown
+      const waits = hidden !== 'at another version';
+      // this process waits before it asks a history it could not read again
+      const told = (want: string | undefined, when: string) => { assert.equal(cold(b), want, `${what}: ${when}, cold`); if (read) assert.equal(here(b), want, `${what}: ${when}`); };
+      const blocks = (when: string) => assert.deepEqual([evidence(b), b.read().blockers], [null, ['evidence_failed']], `${what}: ${when}`);
+      told(waits ? A : undefined, 'squashed'); blocks('squashed');
+      b.outside({ pr: PR(2) }, same); told(waits ? A : B, 'linked'); blocks('linked');
+      if (read) { b.link(PR(3)); told(undefined, 'another PR'); blocks('failed checks of an unknown PR go on blocking'); }
+    } finally { b.cleanup(); }
+  }
+});
+
+test('work seen to wait is kept through board notes while the history cannot be read, unless the card changed by hand', () => {
+  // Real case: git times out for a minute on a busy Mac while an agent stores work and adds notes; then the history is squashed
+  for (const by of ['list', 'checks'] as const) for (const cut of ['no', 'before the link', 'after the link'] as const) for (const hidden of ['no', 'before the work', 'between the notes'] as const) {
+    const b = board({}, 0), what = `${by}, cut ${cut}, PR 1 ${hidden}`, away = () => { b.outside({ pr: PR(1) }); b.outside({ pr: '' }); };
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C); if (hidden === 'before the work') away();
+      unreadable(() => { if (by === 'list') list(b, A); else b.evidence(A); note(b); if (hidden === 'between the notes') away(); note(b); });
+      if (cut === 'before the link') squash(b.root);
+      b.outside({ pr: PR(2) }, same); if (cut === 'after the link') squash(b.root);
+      assert.equal(cold(b), hidden === 'between the notes' ? B : A, what);
+    } finally { b.cleanup(); }
+  }
+  // two commits seen to wait at one version keep their order
+  const b = board({}, 0);
+  try {
+    b.finish(PR(2)); b.link(''); b.evidence(C); unreadable(() => { b.evidence(A); note(b); }); squash(b.root); b.outside({ pr: PR(2) }, same);
+    b.review(1, { head: A, verdict: 'clean', open: 0 }); b.review(2, { head: C, verdict: 'clean', open: 0 }); assert.equal(cold(b), A, 'a late review of the earlier');
+  } finally { b.cleanup(); }
 });
 
 test('a PR change written while git could not tell is completed once it can', () => {

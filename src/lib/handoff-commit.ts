@@ -81,8 +81,11 @@ function commitOf({ task: t, activity: log, evidence, reviewRuns, pr_head, unsur
     t, reviews, checks, unsure, named: t.touches_sha && !other_list ? { sha: t.touches_sha, source: 'touches_sha' } : null, checked: checks?.ci_sha ? { sha: checks.ci_sha, source: 'evidence' } : null,
   };
   const row = reviews.at(-1);
-  // The log speaks for the PR the card links (one linked by hand is not in it). Without a PR it only orders what the card still names.
-  const stands = (h: LatestHead) => samePr(h.pr, t.pr) && (!!t.pr?.trim() || [records.named, records.checked].some((c) => !!c && sameSha(c.sha, h.sha)));
+  // The log speaks for the PR the card links (one linked by hand is not in it). Without a PR it only orders what the card still
+  // names. Checks name their commit also when a cut-off history leaves their PR unknown: the log tells that the commit waits,
+  // but not that no PR had them for a moment at that very version, so for blockers they stay of an unknown PR.
+  const checkedSha = evidence && (checks || evidence.made_for === null) ? evidence.ci_sha : undefined;
+  const stands = (h: LatestHead) => samePr(h.pr, t.pr) && (!!t.pr?.trim() || [records.named?.sha, checkedSha].some((sha) => !!sha && sameSha(sha, h.sha)));
   const head = pr_head && stands(pr_head) ? pr_head : null;
   const { at, reviewLater, left, proven } = head ? standingByLog(records, head) : standingByTime(records, log, anchor?.cleared ? null : anchor);
   if (!row?.head || row.left_head || (left && sameSha(left.sha, row.head))) return { commit: at, proven };
