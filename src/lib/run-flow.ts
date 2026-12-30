@@ -16,7 +16,7 @@ import { REVIEW_PASSES } from './review-runs.ts';
 import { supervise, worktreeStamp } from './supervise.ts';
 import { humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { closeRepoView, openRepoView, repoSource, specLoop, type AgentRun } from './spec-flow.ts';
-import { clearWorktree, keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
+import { addWorktree, clearWorktree, keepLocal, originRef, pickStart, pushableBranch, saveWork } from './keep-work.ts';
 import { SPEC_RETRIES, type SpecPicked } from './runner-schedule.ts';
 import { fileRethink, limitNote } from './rethink.ts';
 import { lockTouches, prFilesRoute, SHA_RE } from './touches-actual.ts';
@@ -569,8 +569,7 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
     // An earlier attempt's saved branch, here or on origin, is the start; docs/runner.md "Stopped builds keep their work".
     const start = await pickStart(repo, branch, base, card);
     if (start.aside) env.log(`${card}: an earlier local tip of ${branch} is not part of this run's start; kept at ${start.aside}`);
-    if (start.from === 'local') git(repo, 'worktree', 'add', dir, branch);
-    else git(repo, 'worktree', 'add', '-B', branch, dir, start.from === 'origin' ? originRef(branch) : base);
+    await addWorktree(repo, dir, branch, start.from === 'local' ? undefined : start.from === 'origin' ? originRef(branch) : base);
     if (start.from !== 'base') {
       resume = resumeLine(branch, start.from, start.sha, base);
       env.log(`${card}: continuing from ${start.from === 'origin' ? 'origin\'s' : 'the local'} ${branch} @ ${start.sha.slice(0, 7)}`);
