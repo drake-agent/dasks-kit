@@ -129,7 +129,7 @@ test('an ignored file somebody announced in a view, or in a submodule of it, kee
       const note = await close();
       git(w.repo, 'worktree', 'prune', '--expire', 'now');
       assert.ok(fs.existsSync(file), `${told}: ${note}`);
-      assert.match(note, where ? /not removed: sub is in no commit/ : /not removed: out\/new\.ts is in no commit/, told); // git tells of a submodule as a whole
+      assert.ok(note.includes(`not removed: ${path.relative(dir, file)} was added with git add -N, and its text is in no commit.`), `${told}: ${note}`);
       assert.deepEqual([fs.readFileSync(file, 'utf8'), git(at, 'ls-files', 'out')], ['mine', 'out/new.ts'], told);
       git(at, 'reset', '-q'); // only ignored now, as build output is
       assert.equal(await close(), '', told);
