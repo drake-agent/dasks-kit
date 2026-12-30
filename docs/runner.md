@@ -39,8 +39,10 @@ flowchart LR
   start no review, and a card whose spec cannot be read is not started.
 - **Your edits during a hand-back stay.** Before the first try the runner stores what the card says (PR, PR summary,
   result, summary and the context lines), and it writes with `expected_version`, so an edit in between is never overwritten
-  unseen. A later try moves the card to review but keeps every field edited since; its note names the runner's own draft
-  PR. A card that already moved on (another status, or another PR in review) is left as it is and only the claim is given
+  unseen. A later try moves the card to review but keeps every field edited since, and a PR or summary you cleared stays
+  cleared; its note names the runner's own draft PR. (The result, the context and the summary of a linked PR are filled again:
+  a card in review must have them.) A reply without the card's version or fields is no read: the runner writes nothing and
+  looks again. A card that already moved on (another status, or another PR in review) is left as it is and only the claim is given
   back. A record from an older runner has no stored values: there every filled field counts as an edit.
 - **Success** means: the agent exited 0, was not stopped, ended with `RESULT: built …` and made commits after the
   branch tip it started from. Anything else is a failed attempt, and its work is saved for the next one (below).

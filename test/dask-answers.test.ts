@@ -104,6 +104,20 @@ test('dask: only the board\'s own 404 means that there is no card or no spec; a 
       assert.doesNotMatch(spec.err + card.err, /no card|Traceback|<html|Sign in/);
       cardRead = null;
     }
+    // A 200 that is no card or no spec is not "none" either.
+    for (const odd of [json(null), { body: '' }, json({}), json([]), json({ text: 'x' }), json({ text: null, metadata: { version: 1 } })]) {
+      specRead = odd;
+      const spec = await dask(PAGE_200, 'card', CARD);
+      assert.deepEqual([spec.code, spec.out], [1, ''], `spec ${odd.body}`);
+      specRead = none; cardRead = odd;
+      const card = await dask(PAGE_200, 'status', CARD);
+      assert.equal(card.code, 1, `card ${odd.body}`);
+      for (const r of [spec, card]) { assert.match(r.err, /-> 200, but the answer is not a reply of the Dasks board/); assert.doesNotMatch(r.err, /no card|Traceback/); }
+      cardRead = null;
+    }
+    specRead = json({ text: 'the spec text', metadata: { version: 1, by: 'codex@box' } });
+    assert.match((await dask(PAGE_200, 'card', CARD)).out, /board spec v1[\s\S]*the spec text/);
+    specRead = none;
     cardRead = json({ error: 'not found', close: [], hint: 'list ids with GET /api/tasks?fields=id' }, 404);
     const gone = await dask(PAGE_200, 'status', CARD);
     assert.equal(gone.code, 1);

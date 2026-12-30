@@ -84,11 +84,11 @@ test('skipped: the park key is the spec version; a write by anyone but a runner 
     return { version: '9', activity };
   };
   const runners = [{ at: '2026-11-02T12:00:00Z', actor: 'runner@mac-1', action: 'claim' }, { at: '2026-11-02T12:05:00Z', actor: 'claude@mac-2', action: 'release' }, { at: '2026-11-02T11:00:00Z', actor: 'web-lead', action: 'note' }];
-  assert.equal(await readParkKey(world(runners, { metadata: { version: 2, at: '2026-11-02T10:00:00Z' } }), 'web.t-a', since), 'v2',
+  assert.equal(await readParkKey(world(runners, { text: 'x', metadata: { version: 2, at: '2026-11-02T10:00:00Z' } }), 'web.t-a', since), 'v2',
     "another runner's claim and release (it skipped the card too) are no change, nor a note from before the run");
   assert.equal(await readParkKey(world([{ at: '2026-11-02T12:00:00Z', actor: 'web-lead', action: 'note' }]), 'web.t-a', since), 'changed',
     'a note in the same second the run started counts');
-  assert.equal(await readParkKey(world([], { metadata: { version: 3, at: '2026-11-02T12:01:00Z' } }), 'web.t-a', since), 'changed', 'a spec written since');
+  assert.equal(await readParkKey(world([], { text: 'x', metadata: { version: 3, at: '2026-11-02T12:01:00Z' } }), 'web.t-a', since), 'changed', 'a spec written since');
   assert.equal(await readParkKey(async () => { throw new BoardError(503, 'down'); }, 'web.t-a', since), null);
 });
 

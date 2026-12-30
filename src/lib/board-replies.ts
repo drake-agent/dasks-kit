@@ -38,12 +38,17 @@ export function saysNone(e: unknown, what: 'card' | 'spec', card: string): boole
 }
 /** Did the board refuse a write because the card is not at the expected_version sent with it? */
 export const isVersionConflict = (e: unknown): boolean => e instanceof BoardError && e.status === 409 && refusalOf(e.body).error.startsWith('version conflict:');
-/** GET a card's spec: the reply, or null when the board says that there is none. A 404 that does not say so is no answer. */
-export async function readSpec(api: BoardCall, card: string): Promise<unknown> {
-  try { return await api('GET', `/api/tasks/${card}/spec`); } catch (e) {
+/** GET a card's spec, or null when the board says that there is none: only its own 404 does. Another 404, or a reply that is no
+ *  spec (JSON null, no text, no version), is no answer and throws. */
+export async function readSpec(api: BoardCall, card: string): Promise<SpecReply | null> {
+  let reply: unknown;
+  try { reply = await api('GET', `/api/tasks/${card}/spec`); } catch (e) {
     if (saysNone(e, 'spec', card)) return null;
     throw e instanceof BoardError && e.status === 404 ? new Error(`${e.message}: this does not say that ${card} has no spec`) : e;
   }
+  const spec = specReply(reply), version = fieldsOf(fieldsOf(reply).metadata).version;
+  if (!spec || !Number.isInteger(version) || Number(version) < 1) throw new Error(`the board's reply is not the spec of ${card}`);
+  return spec;
 }
 const oneLine = (s: string, n: number) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 

@@ -13,7 +13,7 @@ import { blocking, reviewFindings } from './review-findings.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
 import { messageOf, statusOf } from './unknown.ts';
-import { type BoardCall, readSpec, refusalOf, specHead, specReply } from './board-replies.ts';
+import { type BoardCall, readSpec, refusalOf, specHead } from './board-replies.ts';
 import { BoardError } from './flow-env.ts';
 
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
@@ -261,7 +261,7 @@ export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
   const lines: string[] = [];
   let progressed = false;
   let current: { text: string; version: number; authors: string[] } | null = null;
-  const stored = specReply(await readSpec(x.api, x.card));
+  const stored = await readSpec(x.api, x.card);
   if (stored) current = { text: stored.text, version: stored.version, authors: stored.keyAuthors };
   const done = (state: SpecOutcome['state'], rounds: number, why: string): SpecOutcome => {
     const note = oneLine([`spec ${state === 'ready' ? 'ready' : state === 'draft' ? 'left as draft' : 'not changed'}: ${why}`, ...lines].join(' | '), 1800);

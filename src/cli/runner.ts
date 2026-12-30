@@ -35,7 +35,7 @@ import { ensureNoIndex } from '../lib/worktree-hygiene.ts';
 import type { ResolvedRunnerPolicy } from '../lib/runner-config.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { codeOf, fieldsOf, messageOf, parseJson } from '../lib/unknown.ts';
-import { answerOf, cardReply, readSpec, readyReply, refusalOf, specHead, specReply } from '../lib/board-replies.ts';
+import { answerOf, cardReply, readSpec, readyReply, refusalOf } from '../lib/board-replies.ts';
 import { policyReply } from '../lib/runner-config.ts';
 
 const KIT = path.resolve(import.meta.dirname, '../..');
@@ -263,10 +263,10 @@ function parkerFor(cfg: RunnerConfig) {
  *  tests, Oracle). Null when the board cannot say: without them its paths and the answer key's rule would be a guess. */
 async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; authors: string[]; hasSpec: boolean } | null> {
   try {
-    const stored = await readSpec(env.api, id), sp = specReply(stored);
+    const sp = await readSpec(env.api, id);
     if (sp) return { text: sp.text, authors: sp.keyAuthors, hasSpec: true };
-    const t = stored === null ? cardReply(await env.api('GET', `/api/tasks/${id}?log=0`)) : null;
-    return t?.id === id ? { text: t.body, authors: [], hasSpec: false } : null;
+    const { id: of, body } = fieldsOf(await env.api('GET', `/api/tasks/${id}?log=0`));
+    return of === id && typeof body === 'string' ? { text: body, authors: [], hasSpec: false } : null;
   } catch { return null; }
 }
 
@@ -422,7 +422,8 @@ async function look(): Promise<void> {
     let reviewed = false, authorFamily: string | null = null, hash = '';
     try {
       const t = cardReply(await env.api('GET', `/api/tasks/${r.id}?log=0`));
-      const sp = r.spec_state === 'draft' ? specHead(await env.api('GET', `/api/tasks/${r.id}/spec`)) : null;
+      const sp = r.spec_state === 'draft' ? await readSpec(env.api, r.id) : null;
+      if (r.spec_state === 'draft' && !sp) continue; // gone since the queue was read
       if (sp) {
         reviewed = !!t?.spec_review && t.spec_review.spec_version === sp.version;
         const by = sp.testsBy || sp.by;

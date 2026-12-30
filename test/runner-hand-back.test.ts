@@ -109,30 +109,36 @@ for (const verb of ['finish', 'release'] as const)
     } finally { close(); await w.stop(); }
   });
 
-for (const edit of [{ pr: 'https://github.com/example/proj/pull/8', summary: 'The team handed over PR 8 instead.' }, { summary: 'The team wrote this summary.' }] as { pr?: string; summary: string }[])
-  test(`e2e: the finish never landed and the team edits ${Object.keys(edit).join(' and ')} of the card in work: the retry hands back and keeps the edit`, async () => {
+for (const edit of [{ pr: 'https://github.com/example/proj/pull/8', summary: 'The team handed over PR 8 instead.' }, { summary: 'The team wrote this summary.' }, { summary: '' }, { pr: '', pr_summary: '' }] as { pr?: string; pr_summary?: string; summary?: string }[])
+  test(`e2e: the finish never landed and the team sets ${JSON.stringify(edit)} on the card in work: a retry that reads half the card writes nothing, the next hands back and keeps the edit`, async () => {
     const w = await world();
-    let on = true;
+    let on = true, half = '';
     const post = (body: unknown) => fetch(`${w.url}/api/tasks/${w.card}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${w.token}`, 'X-Dasks-Actor': 'codex@testbox' }, body: JSON.stringify(body) });
     assert.equal((await post({ pr: 'https://github.com/example/proj/pull/3', summary: 'From an earlier attempt.' })).status, 200);
-    const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 } : null));
+    const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 } : half && method === 'GET' && url.startsWith(`/api/tasks/${w.card}?`) ? { body: half } : null));
     try {
       const first = await w.runner('--once'), held = await w.get();
       assert.equal(held.status, 'doing', first.out);
       assert.equal((await post({ ...edit, expected_version: held.version })).status, 200);
       on = false;
+      const { id, status, claimed_by, run_id, body, version } = await w.get();
+      half = JSON.stringify({ id, status, claimed_by, run_id, body });
+      await w.runner('--once');
+      assert.deepEqual([(await w.get()).version, !!w.state().running[w.card]?.handback], [version, true], 'nothing is written on half a read');
+      half = '';
       const next = await w.runner('--once'), card = await w.get();
-      assert.deepEqual([card.status, card.pr, card.summary, card.claimed_by], ['review', edit.pr ?? 'https://github.com/example/proj/pull/7', edit.summary, ''], next.out);
+      assert.deepEqual([card.status, card.pr ?? '', card.claimed_by], ['review', edit.pr ?? 'https://github.com/example/proj/pull/7', ''], next.out);
+      if (edit.summary !== undefined) assert.equal(card.summary ?? '', edit.summary); else assert.match(card.summary, /^Runner build by /);
       assert.match(card.body, /The runner's draft PR is https:\/\/github\.com\/example\/proj\/pull\/7\. Kept as edited meanwhile: /);
       assert.deepEqual([count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1], 'each once');
       assert.deepEqual([w.state().running, w.state().history.map((h: { outcome: string }) => h.outcome)], [{}, ['review']]);
     } finally { close(); await w.stop(); }
   });
 
-test('e2e: a ready card whose spec cannot be read is not started; once the board answers it is', async () => {
+for (const answer of [{ body: '{"error":"not found"}', status: 404 }, { body: 'null' }]) test(`e2e: a ready card whose spec is answered with ${answer.body} is not started; once the board answers it is`, async () => {
   const w = await world();
   let on = true;
-  const close = await proxied(w, (method, url) => (on && method === 'GET' && url.endsWith('/spec') ? { body: '{"error":"not found"}', status: 404 } : null));
+  const close = await proxied(w, (method, url) => (on && method === 'GET' && url.endsWith('/spec') ? answer : null));
   try {
     const first = await w.runner('--once');
     assert.match(first.out, /skipped: the card or its spec could not be read/);
