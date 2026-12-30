@@ -220,7 +220,8 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   if (next !== card && !head && !leaves && now.sha === after.sha && (!stored.links.length || (endsAt(stored, now) && (!!was || (!stored.listedFor && stored.heads.every((h) => h.pr)))))) return [];
   const old = reconciled(root, id, stored, now, { leaves });
   const links = distinctLinks([...old.links, { version: now.version, pr: was }, { version: after.version, pr }]);
-  let heads = head || leaves ? [...headsBefore(root, card, old), ...old.heads] : old.heads;
+  // A log that starts on a card without a PR, or goes on from format 1, also notes what waits for one.
+  let heads = head || leaves || (!was && stored.listed === undefined) ? [...headsBefore(root, card, old), ...old.heads] : old.heads;
   const own = heads.filter((h) => samePr(h.pr, was)), stood = leaves && own.length && !own.some(isPlaced) ? standing() : null;
   if (stood) heads = headNamed(heads, { pr: was, ...stood, version: now.version });
   // Work without a PR goes with this one: only what is proven to wait is left.
@@ -229,7 +230,7 @@ export function prLogFile(root: string, card: Task, { next = card, head = '', at
   const kept = after.sha === now.sha && !(head && next !== card) ? old.listedFor ?? was : pr; // whose the file list is after this write
   // A commit named now, with none waiting before it, waits as of this write, whatever is unknown of the time before.
   // What was seen to wait at the card's version still does after the board's own write, also when the history cannot be read now.
-  const first = !!head && !pr && old.heads.every((h) => h.pr), seen = first || old.seen === now.version ? after.version : old.seen;
+  const first = !pr && heads.some((h) => !h.pr) && old.heads.every((h) => h.pr), seen = first || old.seen === now.version ? after.version : old.seen;
   const elsewhere = !!after.sha && !!kept && !samePr(kept, pr);
   const file = logFile(id, { links, heads: heads.slice(-MAX_HEADS), whole: old.whole, listed: after.sha, named: (stored.named ?? 0) + (head ? 1 : 0), checked: (stored.checked ?? 0) + (at ? 1 : 0),
     ...(elsewhere ? { listedFor: kept } : {}), ...(elsewhere || (!pr && heads.some((h) => !h.pr)) ? { seen } : {}) });

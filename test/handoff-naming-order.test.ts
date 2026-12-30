@@ -534,6 +534,54 @@ test('a file list made by hand without a PR waits through board writes while the
   } finally { b.cleanup(); }
 });
 
+/** How a card without a PR got its file list by hand: with a log of the board, before it had one, or with one of format 1. */
+const LISTED_BY_HAND: [string, (b: Board) => void][] = [
+  ['logged', (b) => { b.finish(PR(1)); b.link('', files('')); b.outside(files(A)); }],
+  ['logged, after older work', (b) => { b.finish(PR(1)); b.link('', files('')); list(b, C); b.outside(files(A)); }],
+  ['no log yet', (b) => { b.outside(files(A)); }],
+  ['format 1', (b) => {
+    commitFiles(b.root, [{ rel: LOG, content: JSON.stringify({ v: 1, card: ID, links: [{ version: 1, pr: '' }], heads: [] }) + '\n' }], 'as an older board left it');
+    b.outside(files(A));
+  }],
+];
+
+test('while the history cannot be read, a file list made by hand waits for a PR through board writes that change neither', () => {
+  // Real case: git times out on a busy Mac after an agent wrote the file list into the card file; the board then adds a note or a review
+  for (const [how, start] of LISTED_BY_HAND) for (const by of ['note', 'review'] as const) for (const squashed of [false, true]) {
+    const b = board({}, 0), what = `${how}, ${by}, squashed ${squashed}`;
+    try {
+      start(b);
+      unreadable(() => {
+        assert.equal(here(b), A, `${what}: read`);
+        if (by === 'note') note(b); else b.review();
+        assert.equal(here(b), A, `${what}: written`);
+        note(b); note(b); assert.equal(here(b), A, `${what}: noted`);
+        b.link(PR(2)); assert.equal(here(b), A, `${what}: linked`);
+      });
+      if (squashed) squash(b.root);
+      assert.equal(cold(b), A, `${what}: readable again`);
+    } finally { b.cleanup(); }
+  }
+});
+
+test('while the history cannot be read, work the board stores after a file list made by hand goes to the next PR', () => {
+  // Real case: the same, and the agent then stores newer work on the board and opens the PR
+  for (const [how, start] of LISTED_BY_HAND) for (const by of ['list', 'checks'] as const) for (const noted of [false, true]) for (const squashed of [false, true]) {
+    const b = board({}, 0), what = `${how}, ${by}, noted ${noted}, squashed ${squashed}`;
+    try {
+      start(b);
+      unreadable(() => {
+        if (noted) note(b);
+        if (by === 'list') list(b, B); else b.evidence(B);
+        if (noted) note(b);
+        b.link(PR(2)); assert.equal(here(b), B, `${what}: linked`);
+      });
+      if (squashed) squash(b.root);
+      assert.equal(cold(b), B, `${what}: readable again`);
+    } finally { b.cleanup(); }
+  }
+});
+
 test('a PR change written while git could not tell is completed once it can', () => {
   const b = board({}, 0);
   try {
