@@ -2,6 +2,7 @@
 """ui-guard: fail a change that adds a UI mistake a rule can name, in CSS, HTML, JS/TS markup, Tailwind, SwiftUI and GPUI.
 
   ui-guard.py --base REF|auto   compare the working tree with REF; exit 1 when a rule has more hits than before
+  ui-guard.py --edited FILE     the same check, told about one file only: for a hook that runs after each edit
   ui-guard.py --list [RULE ...] every hit in the working tree (for a cleanup); exit 0
   ui-guard.py --rules           the rules and what to write instead; exit 0
 
@@ -14,8 +15,8 @@ An exception goes on the hit's line, or on the comment line right above it: `ui-
 `.ui-guard.json` in the repo root may hold {"skip": ["glob", ...], "off": {"rule": "why", ...}}: files that are not
 product UI, and rules the repo checks another way.
 
-This file and ui_guard_readers.py (the rules and how each language is read) run in every app: change them in the
-design system repo, then copy both. Python 3.9 stdlib.
+This file, ui_guard_readers.py (the rules and the web) and ui_guard_native.py (SwiftUI, GPUI) run in every app: change
+them in the design system repo, then copy all three. Python 3.9 stdlib.
 """
 import fnmatch
 import json
@@ -25,11 +26,35 @@ import subprocess
 import sys
 from collections import Counter
 
-from ui_guard_readers import EXTENSIONS, RULES, scan
+from ui_guard_native import rust_hits, swift_hits
+from ui_guard_readers import CSS_EXT, EXTENSIONS, RULES, RUST_EXT, SWIFT_EXT, WAIVER, css_hits, markup_hits, package_hits
 
+PACKAGE = "package.json"
 # Never product UI: dependencies, build output, generated or minified files, tests and their fixtures.
 SKIP_DIR = re.compile(r"(^|/)(node_modules|dist|build|vendor|\.build|\.dask|fixtures?|[Tt]ests?|__tests__|evidence|Evidence)/")
 SKIP_FILE = re.compile(r"\.min\.|\.(test|spec|e2e|config)\.[a-z]+$|\.d\.ts$|\.generated\.|Tests?\.swift$")
+
+
+def scan(path, text):
+    """[(rule, line number, line text)] for one file, without the lines that carry a waiver."""
+    if path.endswith(CSS_EXT):
+        found = css_hits(text)
+    elif path.endswith(SWIFT_EXT):
+        found = swift_hits(text)
+    elif path.endswith(RUST_EXT):
+        found = rust_hits(text)
+    elif path.endswith(PACKAGE):
+        found = package_hits(text)
+    else:
+        found = markup_hits(text, path)
+    lines, out = text.split("\n"), []
+    for rule, at in found:
+        n = text.count("\n", 0, at)
+        above = lines[n - 1].strip() if n else ""
+        if WAIVER.search(lines[n]) or (WAIVER.search(above) and re.match(r"//|/\*|<!--|\{/\*|\*", above)):
+            continue
+        out.append((rule, n + 1, lines[n].strip()))
+    return sorted(out, key=lambda hit: hit[1])
 
 
 def git(root, *args):
@@ -57,7 +82,7 @@ def load_config(root):
 
 
 def scanned(path, skip):
-    return (path.endswith(EXTENSIONS) and not SKIP_DIR.search(path) and not SKIP_FILE.search(path)
+    return (path.endswith(EXTENSIONS + (PACKAGE,)) and not SKIP_DIR.search(path) and not SKIP_FILE.search(path)
             and not any(fnmatch.fnmatch(path, glob) for glob in skip))
 
 
@@ -105,27 +130,49 @@ def read(root, path):
         return f.read()
 
 
-def compare(root, base, skip, off):
-    """[(rule, before, after, [(path, line, text)])] for every rule with more hits after the change."""
-    before, after, old_lines = Counter(), Counter(), Counter()
+def compare(root, base, skip, off, asked=None):
+    """[(rule, before, after, [(path, line, text)])] for every rule with more hits after the change.
+    A line its own file already had is old; only a line that left another file counts as moved. When a line was both
+    moved and copied, the copy in the asked file is the one to report."""
+    before, after, gone = Counter(), Counter(), Counter()
     new = []
     for old_path, path in changed(root, base):
+        own = Counter()
         if old_path and scanned(old_path, skip):
             for rule, _, line in scan(old_path, must(root, "show", "%s:%s" % (base, old_path))):
                 before[rule] += 1
-                old_lines[rule, line] += 1
+                own[rule, line] += 1
         if path and scanned(path, skip):
             for rule, number, line in scan(path, read(root, path)):
                 after[rule] += 1
-                new.append((rule, path, number, line))
+                if own[rule, line]:
+                    own[rule, line] -= 1
+                else:
+                    new.append((rule, path, number, line))
+        gone += own
     fresh = {}
-    for rule, path, number, line in new:
-        if old_lines[rule, line]:
-            old_lines[rule, line] -= 1
+    for rule, path, number, line in sorted(new, key=lambda hit: hit[1] == asked):
+        if gone[rule, line]:
+            gone[rule, line] -= 1
         else:
             fresh.setdefault(rule, []).append((path, number, line))
     return [(rule, before[rule], after[rule], fresh.get(rule, [])) for rule in RULES
             if after[rule] > before[rule] and rule not in off]
+
+
+def edited(root, path, skip, off):
+    """The lines to fix in one file: [(rule, line, text)]. Same verdict as the comparison, so a line that only moved here
+    from another changed file is not reported."""
+    path = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+    base = find_base(root, "auto")
+    if base is None or path.startswith("..") or not scanned(path, skip) or not os.path.isfile(os.path.join(root, path)):
+        return []
+    was = Counter((rule, line) for rule, _, line in scan(path, git(root, "show", "%s:%s" % (base, path))[1]))
+    now = Counter((rule, line) for rule, _, line in scan(path, read(root, path)))
+    if not any(rule not in off for rule, _ in now - was):
+        return []  # no line this file did not have before: no need to read the rest of the change
+    return [(rule, number, line) for rule, _, _, lines in compare(root, base, skip, off, path)
+            for name, number, line in lines if name == path]
 
 
 def main(argv):
@@ -148,8 +195,13 @@ def main(argv):
                         print("%s:%d: %s: %s" % (path, number, rule, line[:140]))
         print("ui-guard: %d hits (%s)" % (sum(total.values()), ", ".join("%s %d" % t for t in total.most_common())))
         return 0
+    if len(argv) == 2 and argv[0] == "--edited":
+        found = edited(root, argv[1], skip, off)
+        for rule, number, line in found:
+            print("%s:%d: %s: %s\n    %s" % (argv[1], number, rule, RULES[rule], line[:140]))
+        return 1 if found else 0
     if len(argv) != 2 or argv[0] != "--base":
-        print("usage: ui-guard.py --base REF|auto | --list [RULE ...] | --rules", file=sys.stderr)
+        print("usage: ui-guard.py --base REF|auto | --edited FILE | --list [RULE ...] | --rules", file=sys.stderr)
         return 2
     base = find_base(root, argv[1])
     if base is None:
