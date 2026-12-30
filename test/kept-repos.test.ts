@@ -82,6 +82,40 @@ for (const kind of KINDS) {
     } finally { w.done(); }
   });
 
+  // Real case: a tool wrote the name `.git` in capitals. A disk that does not tell them apart, as a Mac's, opens it for git all the
+  // same; on any other git sees no checkout there, only files the project ignores.
+  test(`${kind}: a checkout, repo or submodule whose .git is spelled in capitals stays where git can open it`, async () => {
+    const w = world(kind), other = w.at('other'), at = path.join(w.vendor, 'theirs'), meta = path.join(w.vendor, 'meta'), outside = w.at('outside'), sub = path.join(w.dir, 'sub');
+    const capitals = (folder: string) => { fs.renameSync(path.join(folder, '.git'), path.join(folder, '.git-')); fs.renameSync(path.join(folder, '.git-'), path.join(folder, '.GIT')); };
+    try {
+      git(w.repo, 'submodule', '--quiet', 'add', w.bare, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+      w.add(); git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at);
+      stage(at); capitals(at);
+      if (!fs.existsSync(w.at('REPO'))) { await goes(w, kind); return; }
+      let note = await w.clean();
+      git(other, 'worktree', 'prune', '--expire', 'now');
+      assert.deepEqual([git(at, 'show', ':README.md'), read(path.join(at, 'README.md'))], ['staged', 'on disk'], note);
+      assert.ok(note.includes('another checkout is at vendor/theirs'), note);
+      fs.rmSync(at, { recursive: true });
+      fs.mkdirSync(meta); git(w.tmp, 'clone', '-q', `--separate-git-dir=${path.join(meta, '.git')}`, w.bare, outside); git(meta, 'reset', '-q', '--hard', 'HEAD');
+      capitals(meta);
+      note = await w.clean();
+      assert.equal(git(outside, 'status', '--porcelain'), '', note);
+      assert.ok(note.includes('the repo at vendor/meta/.GIT can hold'), note);
+      fs.rmSync(meta, { recursive: true });
+      // Of this one only the pointer tells: the project has none to it, and its repo does not say where it is.
+      git(w.dir, 'submodule', '--quiet', 'update', '--init');
+      git(w.dir, 'rm', '-q', '--cached', 'sub'); fs.appendFileSync(path.join(w.dir, '.gitignore'), 'sub/\n'); git(w.dir, 'add', '.gitignore'); git(w.dir, 'commit', '-qm', 'without it');
+      if (kind === 'spec') git(w.repo, 'branch', 'hold', git(w.dir, 'rev-parse', 'HEAD'));
+      git(w.tmp, 'config', '--file', path.join(w.side(), 'modules/sub/config'), '--unset', 'core.worktree');
+      fs.writeFileSync(path.join(sub, 'README.md'), 'mine'); capitals(sub);
+      note = await w.clean();
+      const around = path.dirname(w.dir);
+      assert.deepEqual(fs.readdirSync(around).map((n) => read(path.join(around, n, 'sub/README.md'))), ['mine'], note);
+      assert.ok(note.includes('sub/README.md is in no commit'), note);
+    } finally { w.done(); }
+  });
+
   // Real case: a bare cache's objects are temporarily offline. Its branch names are still needed on recovery.
   test(`${kind}: a bare repo without its objects keeps its local refs`, async () => {
     const w = world(kind), cache = path.join(w.dir, 'vendor/cache.git'), objects = path.join(cache, 'objects');

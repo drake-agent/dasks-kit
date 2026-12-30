@@ -218,8 +218,16 @@ const madeFrom = (id: string) => { try { return folderOf(id); } catch { return i
 
 /** Finds what ties two folders by their paths, under `dir`: every `.git` (the file of a checkout whose index is elsewhere, a repo,
  *  or a link to either), the objects or HEAD of a repo by any other name, and the registration of a checkout made from one. Asked of the
- *  disk, as no ignore rule or index says what git needs; it follows no link: what one leads to does not move. */
-const search = (dir: string) => runBounded('find', ['-P', dir, '(', '-name', '.git', '-o', '-name', 'objects', '-o', '-name', 'HEAD', '-o', '-path', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'], { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+ *  disk, as no ignore rule or index says what git needs; it follows no link: what one leads to does not move. In capitals too: isNamed. */
+const search = (dir: string) => runBounded('find', ['-P', dir, '(', '-iname', '.git', '-o', '-iname', 'objects', '-o', '-iname', 'HEAD', '-o', '-ipath', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'], { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+/** Does git find `p` when it opens `name` in that folder? A disk that does not tell capitals apart, as a Mac's, gives it a `.GIT` for
+ *  `.git`; on any other that is just a file of that name. */
+function isNamed(p: string, name: string): boolean {
+  if (path.basename(p) === name) return true;
+  if (path.basename(p).toLowerCase() !== name) return false;
+  const [it, opened] = [p, path.join(path.dirname(p), name)].map((f) => fs.lstatSync(f, { throwIfNoEntry: false }));
+  return !!it && !!opened && it.dev === opened.dev && it.ino === opened.ino;
+}
 const isFile = (p: string) => { const st = fs.lstatSync(p, { throwIfNoEntry: false }); return !!st && !st.isDirectory(); };
 /** Is `at` the folder of a git repo, whole or with parts of it lost? A lost HEAD, refs or config leaves the staged files and
  *  commits there, and somebody can still get them back. */
@@ -236,10 +244,10 @@ const isWholeRepo = (at: string) => ['HEAD', 'config', 'objects', 'refs'].every(
  *  or next to the repo tells it from a clone of its own. Test data of the project is none: git has every file of it as it is. */
 async function repoIn(dir: string, ties: string): Promise<string> {
   const ask = asker(dir);
-  const found = new Set(names(ties).filter((f) => path.basename(f) !== 'gitdir').map((f) => (path.basename(f) === '.git' ? f : path.dirname(f))));
+  const found = new Set(names(ties).filter((f) => !isNamed(f, 'gitdir')).map((f) => (isNamed(f, '.git') ? f : path.dirname(f))));
   for (const at of found) {
     if (!fs.lstatSync(at).isDirectory() || !isRepo(at)) continue;
-    if (path.basename(at) === '.git') return at; // git never tracks one
+    if (isNamed(at, '.git')) return at; // git never tracks one
     const [top, name] = at === dir ? [dir, '.'] : [path.dirname(at), path.basename(at)];
     const beside = await ask(['--literal-pathspecs', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored', '--ignore-submodules=none', '--', name], top).catch((e: unknown) => messageOf(e) || 'unknown');
     if (beside) return at;
@@ -258,10 +266,10 @@ function boundBy(dir: string, side: string, ties: string): string {
   for (const at of side ? moduleRepos(side) : []) if (!isWholeRepo(at)) return `the submodule repo at ${at} has lost a part of it; repair or delete that one first`;
   const ours = [fs.realpathSync(dir), ...(side ? [path.join(side, 'modules')] : [])];
   for (const file of names(ties)) {
-    const folder = path.dirname(file), name = path.basename(file);
-    if (name === 'gitdir') {
+    const folder = path.dirname(file);
+    if (isNamed(file, 'gitdir')) {
       if (isThere(path.join(folder, '../../HEAD'))) return madeFromIt(madeFrom(folder));
-    } else if (name === '.git' && folder !== dir) {
+    } else if (isNamed(file, '.git') && folder !== dir) {
       const st = fs.lstatSync(file), linked = st.isSymbolicLink(), another = `another checkout is at ${path.relative(dir, folder)}; move that one with git worktree move first`;
       // Git makes no such link: what it leads to can be a repo that has its files here, or a pointer that is away for now.
       if (linked && !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return `${path.relative(dir, file)} is a link, and what it leads to may need this place; delete that link once nothing needs it, first`;
@@ -313,7 +321,7 @@ async function checkoutsIn(ask: Ask, dir: string, side: string, ties: string): P
   };
   const stray: string[] = []; // with files, and a .git file that leads nowhere: moved, or its repo is gone
   for (const file of names(ties)) {
-    const top = path.dirname(file), at = path.basename(file) === '.git' && top !== dir && isFile(file) ? repoNamedIn(file) : '';
+    const top = path.dirname(file), at = isNamed(file, '.git') && top !== dir && isFile(file) ? repoNamedIn(file) : '';
     if (at && isThere(at)) await add(repos.find((r) => fs.realpathSync(r) === fs.realpathSync(at)) ?? at, top);
     else if (at && fs.readdirSync(top).length > 1) stray.push(path.relative(dir, top));
   }
