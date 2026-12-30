@@ -193,9 +193,10 @@ links, and the latest commits each PR was at, in `data/pr-links/<project>/t-<slu
 (reviews and evidence from before it, and a `pr` or `touches_sha` changed by committing the card file yourself) it reads the
 card's own stored versions, once per such change, and the next write of the card adds what it found to the log. Where such a
 change would matter even when it was undone since, it reads them once per commit of the board: for a card without a PR whose
-reviews or evidence wait for one, and for a PR that checks or a review moved past its file list. A file-list commit
-belongs to the PR it was listed for: a commit that changes `pr` and leaves `touches_sha` as it was says nothing about the
-new PR, which shows the latest commit already known for it, or none. When those
+reviews or evidence wait for one, and for a PR without a file list of its own or that checks or a review moved past it. So
+does a write that changes the PR: the card may have linked the new one by hand before. A file-list commit belongs to the PR
+it was listed for: a commit that changes `pr` and leaves `touches_sha` as it was says nothing about the new PR, which shows
+the latest commit already known for it, or none. When those
 cannot tell either, open findings and failed checks keep counting, but say nothing about which commit the PR is at. A
 dependency your token may not read is `restricted`, whatever its state, and the `unblocked` entry that would tell it is
 done is left out of the activity too. Both are information only: no gate reads them.

@@ -370,9 +370,9 @@ test('git is asked nothing for ordinary cards and writes, once for a change by h
     assert.equal(lookups(b, reads), 1, 'reads, while it waits');
     assert.equal(lookups(b, () => { other(); reads(); other(); reads(); }), 2, 'once per commit');
     assert.equal(lookups(b, () => { other(); b.link(PR(1), { summary: 'Linked.' }); }), 1, 'the first link');
+    assert.equal(lookups(b, () => { list(b, A); }), 1, 'its first file list');
     assert.equal(lookups(b, () => {
-      list(b, A); for (let i = 0; i < 3; i++) { note(b); b.read(); beat(); b.read(); other(); b.read(); }
-      for (const pr of ['', PR(1), PR(3), '', PR(1)]) { b.link(pr); b.read(); } // nothing waits any more
+      for (let i = 0; i < 3; i++) { note(b); b.read(); beat(); b.read(); other(); b.read(); }
       list(b, A); b.review(2, { head: A }); b.evidence(A); reads();
       list(b, B); reads(); // the last review and checks are of a commit the PR left
     }), 0, 'a linked card, at its file list');
@@ -381,7 +381,10 @@ test('git is asked nothing for ordinary cards and writes, once for a change by h
     assert.equal(lookups(b, () => { reads(); other(); reads(); }), 2, 'reads, once per commit');
     assert.equal(lookups(b, () => { list(b, C); }), 0, 'the file list follows, read before at this commit');
     assert.equal(lookups(b, () => { reads(); other(); reads(); }), 0, 'and closes it');
-    b.outside({ pr: PR(2) });
+    for (const pr of ['', PR(1), PR(3), PR(1)]) assert.equal(lookups(b, () => { other(); b.link(pr); }), 1, `a write that changes the PR, to ${pr}`);
+    assert.equal(lookups(b, () => { for (let i = 0; i < 3; i++) { note(b); beat(); } }), 0, 'writes, without a file list');
+    assert.equal(lookups(b, () => { reads(); other(); reads(); }), 2, 'reads without one, once per commit');
+    b.outside({ pr: PR(2), ...files(A) });
     assert.equal(lookups(b, reads), 1, 'one change by hand');
     assert.equal(lookups(b, () => { note(b); for (let i = 0; i < 3; i++) { note(b); b.read(); } }), 0, 'taken in by the next write');
     assert.deepEqual(links(b).at(-1), [Number(readTask(b.root, ID).version) - 4, PR(2)]);
