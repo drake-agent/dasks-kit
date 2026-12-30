@@ -464,7 +464,12 @@ export async function saveRefused(f, draft, err) {
   f.querySelector('.actions').insertAdjacentHTML('beforebegin', `<div class="ds-banner form-conflict" data-tone="warning" role="alert" data-now="${esc(JSON.stringify({ now, version: o.version }))}"><div class="ds-banner-body"><div class="ds-banner-title">${esc(t(moved.length ? 'conflict.fields' : 'conflict.other'))}</div>
     <dl>${moved.map((k) => `<dt>${esc(t(`f.${{ needs_user: 'needs', done_criteria: 'criteria' }[k] ?? k}`))}</dt><dd>${esc(shown(k))}</dd>`).join('')}</dl>
     <div class="actions"><button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="conflict-mine">${esc(t('conflict.mine'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="conflict-theirs">${esc(t('conflict.theirs'))}</button></div></div></div>`);
-  if (f.isConnected) { f.querySelector('.form-conflict').scrollIntoView({ block: 'nearest' }); return; } // no toast: on a phone it would cover the choice
+  if (f.isConnected) {
+    // A previous sign-in or save notice can still cover the choice on a phone.
+    $('#toast').hidden = true;
+    f.querySelector('.form-conflict').scrollIntoView({ block: 'nearest' });
+    return;
+  }
   holdForm(f, draft);
   toast(t('conflict.waiting', { title: tt(o) }), true);
 }

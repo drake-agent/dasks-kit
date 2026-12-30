@@ -46,7 +46,7 @@ test('a card that changed meanwhile: every edit stays, the board\'s values show,
   await expect(field(page, 'task', 'title')).toHaveValue('My later title');
   await expect(field(page, 'note', 'note')).toHaveValue('Half a note');
   await expect(panel(page).locator('[data-action="conflict-theirs"]')).toBeInViewport();
-  await expect(toast(page)).toBeHidden(); // it would cover the choice on a phone
+  expect(await toast(page).isHidden()).toBe(true); // immediately, before the sign-in notice would time out
   const again = page.waitForResponse((r) => r.status() === 409);
   await save(page, 'task').click(); // no choice made: refused again
   await again;
