@@ -73,6 +73,7 @@ function ago(iso) {
 
 
 function item(it) {
+  const mine = left; // a control taken off the page can still report a click or what was typed into it
   // The recommendation starts picked (its mark filled, like a radio group's default), so the selection and the send
   // label ("Send the recommended A") always agree; a tap picks another option.
   const chosen = S.pick.get(keyOf(it)) ?? '';
@@ -92,16 +93,15 @@ function item(it) {
     const b = h('button', { type: 'button', class: `ds-button ask-choice${fixed ? ' quiet' : ''}`, 'data-variant': fixed ? 'ghost' : 'secondary', // picked = filled mark + accent edge (asks.css); the send button is the one primary
       'aria-pressed': on ? 'true' : 'false', disabled: sending, 'data-choice': o.key },
       h('span', { class: 'ask-opt', text: fixed ? tr('asks.none') : `${o.key} · ${o.text}` }), rec || eff ? h('span', { class: 'ask-side' }, rec, eff) : null);
-    b.addEventListener('click', () => { S.pick.set(keyOf(it), o.key); S.err.delete(keyOf(it)); render(); });
+    b.addEventListener('click', () => { if (mine !== left) return; S.pick.set(keyOf(it), o.key); S.err.delete(keyOf(it)); render(); });
     return b;
   });
   const memo = h('input', { class: 'ds-input ask-memo', type: 'text', maxlength: 200, placeholder: tr('asks.memo.ph'), 'aria-label': tr('asks.memo'), disabled: sending });
   memo.value = S.memo.get(keyOf(it)) ?? '';
-  const mine = left; // a field taken off the page can still report what was typed into it
   memo.addEventListener('input', () => { if (mine === left) S.memo.set(keyOf(it), memo.value); });
   // The send button is filled only once there is something to send.
   const send = h('button', { type: 'button', class: 'ds-button ask-send', 'data-variant': pick ? 'primary' : 'secondary', disabled: !pick || sending, text: sending ? tr('asks.sending') : chosen ? (chosen === FIXED_CHOICE.key ? tr('asks.send.none') : tr('asks.send', { c: chosen })) : pick ? tr('asks.send.rec', { c: pick }) : tr('asks.pick') });
-  send.addEventListener('click', () => answer(it, pick, memo.value.trim()));
+  send.addEventListener('click', () => { if (mine === left) answer(it, pick, memo.value.trim()); });
   const err = S.err.get(keyOf(it));
   const bg = lines.filter((l) => !FRONT.has(l.dataset.label));
   const card = h('article', { class: 'ask-item', id: it.card, 'aria-label': tr('asks.item', { card: it.card }) },

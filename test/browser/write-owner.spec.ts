@@ -230,6 +230,7 @@ test.describe('quick picks', () => {
   test('a logout in another tab empties the page at once, also while the list is read again and an answer is on its way', async ({ page }) => {
     let answer = () => {}, list = () => {};
     const s = await asks(page, 401, new Promise<void>((done) => { answer = done; }));
+    const oldSend = await page.locator('.ask-send').elementHandle(), oldChoice = await page.locator('[data-choice="B"]').elementHandle();
     await send(page);
     await expect(page.locator('.ask-send')).toHaveText('Sending…');
     const old = await page.locator('.ask-memo').elementHandle();
@@ -242,6 +243,11 @@ test.describe('quick picks', () => {
     await expect(page.locator('.ask-memo')).toBeEnabled();
     await expect(page.locator('.ask-send')).toBeDisabled();
     await old!.evaluate((el) => { if (el instanceof HTMLInputElement) { el.value = 'Alex thinks so'; el.dispatchEvent(new Event('input')); } }); // the end of a composition
+    for (const button of [oldChoice, oldSend]) await button!.evaluate((el) => { if (el instanceof HTMLElement) el.click(); });
+    await nothingOfAlex(page);
+    await expect(page.locator('.ask-send')).toBeDisabled();
+    await expect(page.locator('.ask-send')).not.toHaveText('Sending…');
+    expect(s.sent).toHaveLength(1);
     await page.locator('.ask-memo').fill('The next person');
     answer(); list();
     await expect.poll(() => s.sent.length).toBe(1);
