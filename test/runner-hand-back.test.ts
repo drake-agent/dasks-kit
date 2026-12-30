@@ -72,6 +72,73 @@ test('e2e: 429 for the finish of a run with skipped steps: the retry does not no
   } finally { close(); await w.stop(); }
 });
 
+test('e2e: 429 for the finish, then a proxy without a route to the board: the record stays, and the hand-back ends once the board answers', async () => {
+  const w = await world();
+  let step = 0;
+  const close = await proxied(w, (method, url) => (step === 0 && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 }
+    : step === 1 && url.startsWith(`/api/tasks/${w.card}`) ? { body: '{"error":"no route matches the requested URL"}', status: 404 } : null));
+  try {
+    const first = await w.runner('--once');
+    assert.ok(w.state().running[w.card]?.handback, first.out);
+    step = 1;
+    const lost = await w.runner('--once');
+    assert.ok(w.state().running[w.card]?.handback, lost.out);
+    assert.equal((await w.get()).status, 'doing');
+    step = 2;
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.claimed_by, w.state().running], ['review', '', {}], next.out);
+    assert.deepEqual([count(card.activity, 'claim'), count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1, 1], 'each once');
+  } finally { close(); await w.stop(); }
+});
+
+for (const verb of ['finish', 'release'] as const)
+  test(`e2e: the ${verb} landed or not behind a 429, then the team corrects the card in review: the retry keeps the correction and gives back its claim`, async () => {
+    const w = await world();
+    let on = true;
+    const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith(`/${verb}`) ? { body: SLOW, status: 429, lost: verb === 'finish' } : null));
+    try {
+      const first = await w.runner('--once'), moved = await w.get(), pr = 'https://github.com/example/proj/pull/8', summary = 'The team handed over PR 8 instead.';
+      assert.deepEqual([moved.status, moved.claimed_by], ['review', 'runner@testbox'], first.out);
+      const r = await fetch(`${w.url}/api/tasks/${w.card}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${w.token}`, 'X-Dasks-Actor': 'codex@testbox' }, body: JSON.stringify({ pr, summary, expected_version: moved.version }) });
+      assert.equal(r.status, 200, await r.text());
+      on = false;
+      const next = await w.runner('--once'), card = await w.get();
+      assert.deepEqual([card.status, card.pr, card.summary, card.claimed_by], ['review', pr, summary, ''], next.out);
+      assert.deepEqual([count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1], 'each once');
+      assert.deepEqual([w.state().running, w.state().history.map((h: { outcome: string }) => h.outcome)], [{}, ['review']]);
+    } finally { close(); await w.stop(); }
+  });
+
+test('e2e: the card changes between the read of a retry and its finish: the board refuses that finish, and the next look tries again', async () => {
+  const w = await world();
+  let step = 0;
+  const edit = () => fetch(`${w.url}/api/tasks/${w.card}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${w.token}`, 'X-Dasks-Actor': 'codex@testbox' }, body: JSON.stringify({ note: 'a note in between' }) });
+  const proxy = http.createServer((req, res) => {
+    const finish = req.method === 'POST' && req.url!.endsWith('/finish'), chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => { chunks.push(c); });
+    req.on('end', async () => {
+      if (finish && step === 0) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(SLOW); return; }
+      if (finish && step === 1) assert.equal((await edit()).status, 200);
+      const up = http.request(w.url + req.url, { method: req.method, headers: { ...req.headers, host: new URL(w.url).host } }, (r) => { res.writeHead(r.statusCode!, r.headers); r.pipe(res); });
+      up.end(Buffer.concat(chunks));
+    });
+  }).listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  const client = path.join(w.home, '.dasks/client.json');
+  fs.writeFileSync(client, JSON.stringify({ ...JSON.parse(fs.readFileSync(client, 'utf8')), url: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}` }), { mode: 0o600 });
+  try {
+    await w.runner('--once');
+    step = 1;
+    const raced = await w.runner('--once');
+    assert.match(raced.out, /version conflict/);
+    assert.ok(w.state().running[w.card]?.handback, raced.out);
+    assert.equal((await w.get()).status, 'doing');
+    step = 2;
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.claimed_by, count(card.activity, 'finish'), w.state().running], ['review', '', 1, {}], next.out);
+  } finally { proxy.closeAllConnections(); proxy.close(); await w.stop(); }
+});
+
 test('e2e: a proxy\'s HTML 404 for the passes of a card that used both: no reviewer runs and the card goes back; the board\'s own list then blocks it', async () => {
   const w = await world();
   let on = true;

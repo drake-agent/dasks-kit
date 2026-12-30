@@ -80,7 +80,7 @@ test('skipped: the park key is the spec version; a write by anyone but a runner 
   assert.equal(parkStatus(undefined, 'v2'), 'none');
   const since = '2026-11-02T12:00:00.700Z';
   const world = (activity: any[], spec: any = null) => async (_m: string, r: string) => {
-    if (r.endsWith('/spec')) { if (!spec) throw new BoardError(404, 'no spec'); return spec; }
+    if (r.endsWith('/spec')) { if (!spec) throw new BoardError(404, 'no spec', { error: `${r.split('/')[3]} has no spec yet`, current_spec_version: 0 }); return spec; }
     return { version: '9', activity };
   };
   const runners = [{ at: '2026-11-02T12:00:00Z', actor: 'runner@mac-1', action: 'claim' }, { at: '2026-11-02T12:05:00Z', actor: 'claude@mac-2', action: 'release' }, { at: '2026-11-02T11:00:00Z', actor: 'web-lead', action: 'note' }];
@@ -165,7 +165,7 @@ test('fileRethink: reads the stored review rows; an unreadable list files the ca
     let made: any = null;
     const api = async (m: string, r: string, b?: any) => {
       if (m === 'GET' && r.endsWith('/review-runs')) return runs();
-      if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec');
+      if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec', { error: `${r.split('/')[3]} has no spec yet`, current_spec_version: 0 });
       if (m === 'GET') return old;
       if (m === 'POST' && r === '/api/tasks') { made = b; return b; }
       return {};

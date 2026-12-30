@@ -10,7 +10,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { readParked } from '../src/lib/alarm-park.ts';
-import { answerOf, type BoardCall, claimReply, isRefusal, runOnCard, showsReleased } from '../src/lib/board-replies.ts';
+import { answerOf, type BoardCall, claimReply, isRefusal, readSpec, runOnCard, saysNone, showsReleased } from '../src/lib/board-replies.ts';
 import { BoardError } from '../src/lib/flow-env.ts';
 import { handBack, runCard, runSpecCard, settle, type SpecRunEnv, storedPasses } from '../src/lib/run-flow.ts';
 import { runnerConfig } from '../src/lib/runner-settings.ts';
@@ -160,13 +160,14 @@ test('a refusal is the board\'s last word; "not now", a server error and no answ
 
 const PR = 'https://github.com/example/proj/pull/7', HELD = { id: CARD, status: 'doing', claimed_by: ME, run_id: 'run-1', body: '' }, IN_REVIEW = { ...HELD, status: 'review', pr: PR };
 const STALE = { error: 'stale', rule: 'stale-run' }, OTHER_RUN = { error: 'on another run', rule: 'run' };
+const NO_ROUTE = { error: 'no route matches the requested URL' }; // a proxy's 404, as JSON
 /** Ends RECORD on a board that refuses `verb` with `status` and shows the card as `now`: is the record given up, and what was sent. */
 async function ended(verb: 'finish' | 'release' | 'outcome', status: number, body: object, now: unknown, times = 1) {
   const run = runnerOn(null), record: RunRecord = { ...RECORD, repo: '', dir: '' };
   run.env.update((s) => { s.running[CARD] = record; });
-  const sent: string[] = [], dead = { error: 'not found' };
+  const sent: string[] = [];
   run.env.api = async (method, route) => {
-    if (method === 'GET') return now === 404 ? answerOf(method, 404, JSON.stringify(dead)) : now;
+    if (method === 'GET') return now === 404 || now === NO_ROUTE ? answerOf(method, 404, JSON.stringify(now === 404 ? { error: 'not found' } : now)) : now;
     const did = route.split('/').at(-1)!;
     sent.push(did);
     if (did === verb) return answerOf(`${method} ${route}`, status, JSON.stringify(body));
@@ -196,6 +197,19 @@ test('handBack and settle: "not now" as JSON ends nothing; the next look reads t
       assert.deepEqual(await ended(verb, 429, { error: 'Too Many Requests' }, now, 2), { done: [false, false], sent: [verb], kept: true, history: [] }, `${verb} 429, card read as ${JSON.stringify(now)}`);
       assert.deepEqual(await ended(verb, 404, { error: 'proxy' }, now), { done: [false], sent: [verb], kept: true, history: [] }, `${verb} 404, card read as ${JSON.stringify(now)}`);
     }
+  // Neither is a 404 in a proxy's words, for the card alone or for every call.
+  for (const verb of ['finish', 'release'] as const) for (const [status, body] of [[429, { error: 'Too Many Requests' }], [404, NO_ROUTE]] as const)
+    assert.deepEqual(await ended(verb, status, body, NO_ROUTE, 2), { done: [false, false], sent: [verb], kept: true, history: [] }, `${verb} ${status}, no route to the card`);
+  // In review without a word of its PR or its run: the finish may have landed, so it waits for a whole read.
+  const { pr: _pr, ...noPr } = IN_REVIEW, { run_id: _inReview, ...noRun } = IN_REVIEW;
+  for (const now of [noPr, { ...IN_REVIEW, pr: null }, noRun])
+    assert.deepEqual(await ended('finish', 429, { error: 'Too Many Requests' }, now, 2), { done: [false, false], sent: ['finish'], kept: true, history: [] }, `in review, read as ${JSON.stringify(now)}`);
+  // A card changed since is not finished again; the run gives back only a claim it still has.
+  for (const now of [{ ...IN_REVIEW, pr: PR.replace('/7', '/8') }, { ...IN_REVIEW, pr: '' }])
+    assert.deepEqual(await ended('finish', 429, { error: 'Too Many Requests' }, now, 2), { done: [false, true], sent: ['finish', 'release'], kept: false, history: ['review'] }, `corrected to ${now.pr}`);
+  assert.deepEqual(await ended('finish', 429, { error: 'Too Many Requests' }, { ...HELD, status: 'blocked-on-user' }, 2), { done: [false, true], sent: ['finish', 'release'], kept: false, history: ['error'] });
+  for (const now of [{ ...HELD, status: 'todo', claimed_by: '' }, { ...HELD, claimed_by: 'codex@mini' }, { ...HELD, run_id: 'run-2' }])
+    assert.deepEqual(await ended('finish', 429, { error: 'Too Many Requests' }, now, 2), { done: [false, true], sent: ['finish'], kept: false, history: ['error'] }, `no longer its own: ${JSON.stringify(now)}`);
   // A card that is read is tried again, also from a board that sends no run_id.
   const { run_id: _run, ...older } = HELD;
   for (const now of [HELD, older]) for (const verb of ['finish', 'release'] as const)
@@ -218,10 +232,24 @@ test('handBack and settle: a refusal ends the run when the board means this card
   assert.deepEqual(await ended('finish', 409, { error: 'version conflict' }, IN_REVIEW), { done: [true], sent: ['finish', 'release'], kept: false, history: ['review'] }, 'the card shows the move all the same');
 });
 
+test('readSpec: only the board\'s own words mean that a card has no spec; the words are those of a real board', async () => {
+  const { root, cleanup } = tempRepo([task({ id: REAL })]), srv = await serve(root);
+  try {
+    const real = async (method: string, route: string) => { const r = await fetch(srv.url + route); return answerOf(`${method} ${route}`, r.status, await r.text()); };
+    assert.equal(await readSpec(real, REAL), null);
+    const lost = 'beta.t-lost', gone = await real('GET', `/api/tasks/${lost}?log=0`).catch((e: unknown) => e);
+    assert.equal(saysNone(gone, 'card', lost), true, String(gone));
+    assert.deepEqual(await storedPasses({ api: real, log: () => {} }, lost), []);
+    assert.deepEqual(await storedPasses({ api: real, log: () => {} }, REAL), []);
+  } finally { await srv.stop(); cleanup(); }
+  for (const body of [NO_ROUTE, { error: 'Not Found' }, { error: 'beta.t-other has no spec yet' }])
+    await assert.rejects(readSpec(async (m, r) => answerOf(`${m} ${r}`, 404, JSON.stringify(body)), REAL), (e: unknown) => e instanceof Error && !(e instanceof BoardError), JSON.stringify(body));
+});
+
 test('storedPasses: only the board\'s own 404 says there are none; a page with that status is unknown', async () => {
   const passes = (status: number, body: string) => storedPasses({ api: async (m, r) => answerOf(`${m} ${r}`, status, body), log: () => {} }, CARD);
   assert.deepEqual(await passes(404, '{"error":"not found"}'), []);
-  for (const [status, body] of [[404, HTML], [404, ''], [404, '{}'], [429, HTML], [429, '{"error":"too many"}'], [409, '{"error":"busy"}']] as const) assert.equal(await passes(status, body), null, `${status} ${body}`);
+  for (const [status, body] of [[404, HTML], [404, ''], [404, '{}'], [404, JSON.stringify(NO_ROUTE)], [404, '{"error":"Not Found"}'], [429, HTML], [429, '{"error":"too many"}'], [409, '{"error":"busy"}']] as const) assert.equal(await passes(status, body), null, `${status} ${body}`);
 });
 
 test('storedPasses: a list the board could not have stored is unknown, so no review pass starts on a wrong count', async () => {

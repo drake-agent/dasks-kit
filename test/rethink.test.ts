@@ -27,7 +27,7 @@ function fakeApi(tasks: Record<string, any>, over: (m: string, r: string, b: any
     calls.push([m, r, b]);
     const o = over(m, r, b); if (o !== undefined) { if (o instanceof Error) throw o; return o; }
     const id = /^\/api\/tasks\/([^/?]+)/.exec(r)?.[1];
-    if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec');
+    if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec', { error: `${r.split('/')[3]} has no spec yet`, current_spec_version: 0 });
     if (m === 'GET' && id) { if (!tasks[id]) throw new BoardError(404, 'not found'); return tasks[id]; }
     if (m === 'POST' && r === '/api/tasks') { if (tasks[b.id]) throw new BoardError(409, `task "${b.id}" already exists`); tasks[b.id] = b; return b; }
     return {};

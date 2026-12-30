@@ -35,7 +35,7 @@ flowchart LR
 - **An answer that is not the board's** (a login page or a proxy, whatever its HTTP status, or a lost connection) is
   neither a success nor a refusal, and neither is "not now" (`408`, `425`, `429`), also as JSON. After a claim the runner starts no work: it reads the card, and gives the claim back only
   while the card's log shows it as the newest entry. A finish or a release counts once the card shows it. Until then the
-  record stays, also after a `401`, `403` or `404` while the card is still the run's own; the next look reads the card first and sends only what is still missing. Review passes that cannot be read
+  record stays, also after a `401`, `403` or `404` while the card is still the run's own; the next look reads the card first and sends only what is still missing; a card corrected in the meantime stays as it is. Review passes that cannot be read
   start no review.
 - **Success** means: the agent exited 0, was not stopped, ended with `RESULT: built …` and made commits after the
   branch tip it started from. Anything else is a failed attempt, and its work is saved for the next one (below).

@@ -239,8 +239,14 @@ def not_the_board(method, path, status):
     """Exit on an answer that is not the board's. It is not repeated, and a write is never sent again on it."""
     die("%s %s -> %s, but the answer is not a reply of the Dasks board (a login page or a proxy?)%s" % (method, path, status, "" if method == "GET" else "; " + UNKNOWN_WRITE))
 
+def says_none(path, j):
+    """Is this body of a GET 404 the board's own "there is none"? The words of every kit version, as saysNone in
+    src/lib/board-replies.ts; other words may be a proxy's."""
+    m = re.match(r"^/api/tasks/([^/?#]+)/spec$", path)
+    return isinstance(j, dict) and j.get("error") == (urllib.parse.unquote(m.group(1)) + " has no spec yet" if m else "not found")
+
 def call(method, path, body=None, who="dask", timeout=20, missing_ok=True):
-    """Board call: None for a GET 404 of the board itself (JSON with its `error`), exit 1 on a refusal (with the board's reason) or an answer that is not the board's,
+    """Board call: None for a GET 404 in the board's own words (says_none), exit 1 on a refusal (with the board's reason) or an answer that is not the board's,
     69 when the board is unreachable."""
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     req = urllib.request.Request(BOARD + path, data=data, method=method, headers=headers(who, data, method, path))
@@ -249,7 +255,7 @@ def call(method, path, body=None, who="dask", timeout=20, missing_ok=True):
     except urllib.error.HTTPError as e:
         raw = hide_token(e.read())
         j = parsed(raw or b"{}")
-        if method == "GET" and e.code == 404 and missing_ok and isinstance(j, dict) and isinstance(j.get("error"), str) and j["error"]: return None
+        if method == "GET" and e.code == 404 and missing_ok and says_none(path, j): return None
         if not isinstance(j, dict):
             if e.code >= 500: not_the_board(method, path, e.code)   # a gateway error: the write may have reached the board
             if raw.lstrip()[:1] == b"<": die("%s %s -> %s with a page, not a reply of the Dasks board (a login page or a proxy?)" % (method, path, e.code))

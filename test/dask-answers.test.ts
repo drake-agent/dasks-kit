@@ -17,7 +17,7 @@ const json = (v: unknown, status = 200): Answer => ({ status, body: JSON.stringi
 const PAGE_200: Answer = { type: 'text/html', body: PAGE };
 
 /** What the board answers to the claim or release itself; every other call works. 'drop' ends the connection instead. */
-let cardRead: Answer | null = null, specRead = json({ error: 'no spec' }, 404), answer: Answer | 'drop' = PAGE_200, writes: string[] = [], url = '', home = '';
+let cardRead: Answer | null = null, specRead = json({ error: `${CARD} has no spec yet`, current_spec_version: 0 }, 404), answer: Answer | 'drop' = PAGE_200, writes: string[] = [], url = '', home = '';
 const board = http.createServer((req, res) => {
   const p = req.url ?? '', target = /\/(claim|release)$/.test(p);
   req.resume();
@@ -89,7 +89,7 @@ for (const verb of ['claim', 'release']) {
 }
 
 test('dask: only the board\'s own 404 means that there is no card or no spec; a page with that status ends the command', async () => {
-  const none = json({ error: 'no spec' }, 404), pages: Answer[] = [{ ...PAGE_200, status: 404 }, { status: 404, body: 'Not Found' }, { status: 404, body: '' }, json({ message: 'no route' }, 404), json({ error: { code: 404 } }, 404)];
+  const none = specRead, pages: Answer[] = [{ ...PAGE_200, status: 404 }, { status: 404, body: 'Not Found' }, { status: 404, body: '' }, json({ message: 'no route' }, 404), json({ error: { code: 404 } }, 404), json({ error: 'no route matches the requested URL' }, 404), json({ error: 'Not Found' }, 404)];
   try {
     assert.match((await dask(PAGE_200, 'card', CARD)).out, /board body \(no spec yet\)/);
     for (const page of pages) {
@@ -104,7 +104,7 @@ test('dask: only the board\'s own 404 means that there is no card or no spec; a 
       assert.doesNotMatch(spec.err + card.err, /no card|Traceback|<html|Sign in/);
       cardRead = null;
     }
-    cardRead = json({ error: 'not found' }, 404);
+    cardRead = json({ error: 'not found', close: [], hint: 'list ids with GET /api/tasks?fields=id' }, 404);
     const gone = await dask(PAGE_200, 'status', CARD);
     assert.equal(gone.code, 1);
     assert.match(gone.err, /no card beta\.t-test on the board/);

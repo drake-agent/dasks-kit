@@ -14,7 +14,7 @@ import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
 import { readCodeReview } from './review-findings.ts';
 import { redact } from './redact.ts';
 import { fieldsOf, listOf, messageOf, parseJson } from './unknown.ts';
-import { type CardReply, cardReply, cardsReply, isRefusal, rowsIn, specReply } from './board-replies.ts';
+import { type CardReply, cardReply, cardsReply, isRefusal, readSpec, rowsIn, specReply } from './board-replies.ts';
 
 // A line of its own; markdown around the key (`**rethink:**`, `**rethink**:`, a `- ` bullet) or a code span around the id
 // is the same link, so an edited body never hides a card's line from the walk.
@@ -179,7 +179,7 @@ export async function fileRethink(env: Pick<FlowEnv, 'api'>, card: string, pr: s
   const gen = rethinkGen(card, old.body) + 1;
   if (gen > max) return { id: '', why: `this line of cards already had ${max} rethink(s)`, fresh: false };
   let text = '';
-  try { text = specReply(await env.api('GET', `/api/tasks/${card}/spec`))?.text ?? ''; } catch (e) { if (!isRefusal(e)) throw e; }
+  try { text = specReply(await readSpec(env.api, card))?.text ?? ''; } catch (e) { if (!isRefusal(e)) throw e; }
   const body = old.body.replace(/(^|\n)## Notes[ \t]*(\n[\s\S]*?)?(?=\n## |$)/, '$1');   // its notes are the old run's log
   // The stored review rows: an unreadable list files the card without the section (the old card still names them).
   let prior = '';

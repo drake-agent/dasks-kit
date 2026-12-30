@@ -1,6 +1,5 @@
 // Skip parks (docs/runner.md): a card whose run ended `RESULT: skipped` waits until somebody but a runner changes it.
-import { type BoardCall, rowsIn, specHead, type SpecReply } from './board-replies.ts';
-import { statusOf } from './unknown.ts';
+import { type BoardCall, rowsIn, readSpec, specHead, type SpecReply } from './board-replies.ts';
 
 /** key: the card's parkKey when it was parked, '' when not read yet; why: the run's reason; at: when that run started. */
 export interface Park { key: string; why: string; at: string }
@@ -27,7 +26,7 @@ export function parkStatus(p: Park | undefined, key: string | null): 'none' | 'p
 export async function readParkKey(api: BoardCall, card: string, since: string): Promise<string | null> {
   let activity: Record<string, unknown>[], spec: Omit<SpecReply, 'text'> | null = null;
   try { activity = rowsIn(await api('GET', `/api/tasks/${card}?log=50`), 'activity'); } catch { return null; }
-  try { spec = specHead(await api('GET', `/api/tasks/${card}/spec`)); } catch (e) { if (statusOf(e) !== 404) return null; }
+  try { const stored = await readSpec(api, card); spec = stored === null ? null : specHead(stored); } catch { return null; }
   const t0 = Math.floor(Date.parse(since) / 1000) * 1000;
   const after = (at: unknown) => !Number.isFinite(t0) || Date.parse(String(at ?? '')) >= t0;
   if (activity.some((a) => after(a.at) && !RUNNER_ACTOR.test(String(a.actor ?? '')))) return 'changed';
