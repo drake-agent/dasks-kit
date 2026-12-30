@@ -61,7 +61,7 @@ function board(first: Partial<Task> = {}, step = 60_000) {
     finish: (pr: string) => updateTask(root, ID, { status: 'review', result: 'see logs/run.log', pr, pr_summary: 'A PR' }, AGENT, { now: now(), context: CTX, action: 'finish' }),
     link: (pr: string, more: Record<string, string> = {}) => updateTask(root, ID, { pr, pr_summary: pr && 'A PR', ...more }, AGENT, { now: now(), context: CTX }),
     review: (pass = 1, more: Record<string, unknown> = {}) => appendReviewRun(root, ID, { pass, head: A, base: 'main', merge_base: '', tier: 'normal', verdict: 'open', open: 1, noted: 0, ...more }, 'codex@laptop', now()),
-    evidence: () => writeEvidence(root, ID, { ci_sha: A, checks: [{ name: 'unit', status: 'fail' }] }, AGENT, { now: now() }),
+    evidence: (sha = A) => writeEvidence(root, ID, { ci_sha: sha, checks: [{ name: 'unit', status: 'fail' }] }, AGENT, { now: now() }),
     read: () => {
       const t = readTask(root, ID), f = readCardFacts(root, ID);
       const base = { task: t, anchor: readAnchor(root, t), activity: readActivity(root, ID), evidence: f.evidence, reviewRuns: f.reviewRuns, decisions: { state: 'verified' as const, entries: [] } };
@@ -173,6 +173,24 @@ for (const [name, on] of STORES) {
       assert.deepEqual([commit.current!.sha, review.status], last === 'head' ? [B, 'current'] : [A, 'stale'], `${action}, ${last} last`);
       assert.ok(b.read().blockers.includes('evidence_failed'));
     }, 0);
+  });
+
+  test(`${name}: a commit the PR left stays left across newer checks and every rewrite of the summary`, () => {
+    const C = 'c'.repeat(40), clean = { verdict: 'clean', open: 0 };
+    const head = (b: Board) => b.read().summary.coverage.commit.current!.sha;
+    for (const summed of [true, false]) for (const named of [true, false]) for (const last of [A, C]) on((b) => {
+      b.finish(PR(1)); b.evidence(A);
+      if (summed) b.link(PR(1), { summary: 'A checked.' });
+      if (named) updateTask(b.root, ID, { touches_actual: 'b.ts', touches_sha: B }, AGENT, { now: b.now() });
+      b.evidence(B); b.review(1, { head: B, ...clean }); b.review(2, { head: last, ...clean });
+      const want = last === A ? B : C, name = `summary ${summed}, named ${named}, then ${last[0]}`;
+      assert.equal(head(b), want, name);
+      for (const summary of ['Once.', 'Twice.', 'Again.']) {
+        b.link(PR(1), { summary });
+        const { commit, review } = b.read().summary.coverage;
+        assert.deepEqual([commit.covered!.sha, commit.current!.sha, review.status], [want, want, last === A ? 'stale' : 'current'], `${name}, ${summary}`);
+      }
+    });
   });
 
   test(`${name}: finishing twice on one PR, by any of its addresses, replaces nothing`, () => on((b, exportNow) => {
@@ -369,6 +387,39 @@ test('a late review of a commit the PR had left never moves it back; one of a ne
       assert.equal(b.read().summary.coverage.commit.current!.sha, last === C && !untold ? C : now, `${name}, reviewed ${last[0]} last, step ${step}`);
     } finally { b.cleanup(); }
   }
+});
+
+test('the commits a PR left are its own: another PR may move to one, and going back remembers', () => {
+  const clean = { verdict: 'clean', open: 0 };
+  const head = (b: Board) => b.read().summary.coverage.commit.current!.sha;
+  const next = board();
+  try {
+    next.finish(PR(1)); next.evidence(A); next.evidence(B);
+    next.link(PR(2), { summary: 'Replaced.' }); next.evidence(B); next.review(1, { head: B, ...clean }); next.review(2, { head: A, ...clean });
+    assert.equal(head(next), A, 'the second PR was never at A before');
+  } finally { next.cleanup(); }
+  const back = board();
+  try {
+    back.evidence(A); back.finish(PR(1)); back.evidence(B); back.link(PR(2)); back.link(PR(1)); // A was checked before the first link
+    back.review(1, { head: B, ...clean }); back.review(2, { head: A, ...clean });
+    assert.equal(head(back), B);
+  } finally { back.cleanup(); }
+  // checks from before the board kept this are taken in by the write that replaces them
+  const old = board();
+  try {
+    old.old.finish(PR(1)); old.old.evidence(); old.evidence(B); old.review(1, { head: B, ...clean }); old.review(2, { head: A, ...clean });
+    assert.equal(head(old), B);
+  } finally { old.cleanup(); }
+  // a commit named again is the latest again, and the log keeps only so many
+  const many = board();
+  try {
+    many.finish(PR(1));
+    for (let i = 0; i < 55; i++) many.evidence(String(i).padStart(40, '0'));
+    many.evidence(A); many.evidence(B); many.evidence(A);
+    const log = JSON.parse(fs.readFileSync(path.join(many.root, 'data/pr-links/beta/t-old.json'), 'utf8'));
+    assert.deepEqual([log.heads.length, log.heads.slice(-2).map((h: { sha: string }) => h.sha)], [50, [B, A]]);
+    assert.doesNotMatch(JSON.stringify(many.read()), /left_head/);
+  } finally { many.cleanup(); }
 });
 
 test('a write that changes the PR keeps no half of the file list of the old one', () => {

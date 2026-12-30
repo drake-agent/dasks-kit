@@ -49,9 +49,9 @@ export function latestCommit(t: Task, log: Activity[], evidence: EvidenceFacts |
   }
   if (!r?.head) return at;
   if (!at) return { sha: r.head, source: 'review_run' };
-  // The commits the card is known to have left for `at`.
-  const left = [...log.slice(0, Math.max(namedRow, 0)).map((x) => x.touches_sha), at === checked ? named?.sha : checkedLater === false ? checked?.sha : ''];
-  if (left.some((sha) => !!sha && sameSha(sha, r.head))) return at;
+  // A commit the PR is known to have left: by its log, or, for a card from before that, by what it names now.
+  const left = at === checked ? named : checkedLater === false ? checked : null;
+  if (row!.left_head || (left && sameSha(left.sha, r.head))) return at;
   const later = at === checked ? reviewIsLater : namedRow < 0 || !rowAfterReview(log, namedRow, row!);
   return !sameSha(at.sha, r.head) && later && readBefore(reviews, at.sha) ? { sha: r.head, source: 'review_run' } : at;
 }

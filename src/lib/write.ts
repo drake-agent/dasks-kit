@@ -265,7 +265,7 @@ export function updateTask(root: string, id: string, patch: TaskPatch, actor: st
       { rel: cur.file, content: serialized },
       ...(beatOnly ? [] : [{ rel: activityRelPath(id), content: activity }]),
       ...(anchor ? [anchor] : []),
-      ...(otherPr ? prLogFile(root, cur, next) : []), // whose the reviews and evidence so far are
+      ...(otherPr || entry.touches_sha ? prLogFile(root, cur, { next, head: entry.touches_sha }) : []), // whose the reviews and evidence so far are
       ...(archive ? [archive] : []),
       ...(claimHistory ? [claimHistory] : []),
       ...extraFiles,

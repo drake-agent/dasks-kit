@@ -160,7 +160,7 @@ export function writeEvidence(
       recorded_at: isoLocal(opts.now),
       ...prStamp(cur),
     };
-    commitFiles(root, [{ rel, content: JSON.stringify(bundle, null, 2) + '\n' }, ...(cur.pr ? [] : prLogFile(root, cur))], `${actor}: ${cardId} evidence recorded`);
+    commitFiles(root, [{ rel, content: JSON.stringify(bundle, null, 2) + '\n' }, ...(cur.pr && !bundle.ci_sha ? [] : prLogFile(root, cur, { head: bundle.ci_sha }))], `${actor}: ${cardId} evidence recorded`);
     return withoutPrStamp(bundle);
   });
 }
