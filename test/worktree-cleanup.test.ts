@@ -958,6 +958,10 @@ test('a spec view git no longer knows stays for a checkout made from an ignored 
 // ---------- work in a clone git ignores ----------
 
 const write = (at: string, name: string, text: string) => fs.writeFileSync(path.join(at, name), text);
+/** A commit made in a checkout of the repo at `at` that is removed again, as `git worktree remove` does. */
+const besideCommit = (at: string, ...how: string[]) => { const x = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-beside-')), to = path.join(x, 'x'); git(at, 'worktree', 'add', '-q', ...how, to); const sha = commitIn(to); git(at, 'worktree', 'remove', to); fs.rmSync(x, { recursive: true }); return sha; };
+/** Give the remote a branch `two` with a second version of the README. */
+const pushTwo = (w: IgnoredWorld) => { const at = path.join(w.tmp, 'two'); git(w.tmp, 'clone', '-q', w.bare, at); write(at, 'README.md', 'two'); write(at, 'more.txt', 'two'); git(at, 'add', '-A'); git(at, 'commit', '-qm', 'two'); git(at, 'push', '-q', 'origin', 'HEAD:two'); };
 const commitIn = (at: string, text = 'mine') => { write(at, 'mine.txt', text); git(at, 'add', 'mine.txt'); git(at, 'commit', '-qm', 'mine'); return git(at, 'rev-parse', 'HEAD'); };
 // Real case: an agent fixed a dependency in its clone under vendor/, staged or committed the fix there, and the run was stopped.
 test('work in a clone in an ignored folder keeps the worktree: staged, edited, or a commit no remote has', async () => {
@@ -972,11 +976,16 @@ test('work in a clone in an ignored folder keeps the worktree: staged, edited, o
     // Real case: `git pull --ff-only . fix` writes FETCH_HEAD as any fetch does, and the commit is still only here.
     'a commit pulled from a branch of the clone itself': (at) => { const main = git(at, 'branch', '--show-current'); git(at, 'checkout', '-q', '-b', 'fix'); const sha = commitIn(at); git(at, 'checkout', '-q', main); git(at, 'pull', '-q', '--ff-only', '.', 'fix'); git(at, 'branch', '-q', '-D', 'fix'); return (now) => assert.equal(git(now, 'rev-parse', 'HEAD'), sha); },
     'the same, detached, with no log left': (at) => { git(at, 'checkout', '-q', '-b', 'fix'); const sha = commitIn(at); git(at, 'fetch', '-q', '.', 'fix'); git(at, 'checkout', '-q', '--detach'); git(at, 'branch', '-q', '-D', 'fix'); git(at, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all'); return (now) => assert.equal(git(now, 'rev-parse', 'HEAD'), sha); },
+    // Real case: a fix was made in a checkout beside the clone, tagged or not, and that checkout was removed: no log of the clone has it.
+    'a commit of a removed checkout, with a tag': (at) => { const sha = besideCommit(at, '--detach'); git(at, 'tag', 'mine', sha); return (now) => assert.equal(git(now, 'rev-parse', 'mine'), sha); },
+    'a commit of a removed checkout, on nothing': (at) => { const sha = besideCommit(at, '--detach'); return (now) => assert.equal(git(now, 'cat-file', '-t', sha), 'commit'); },
+    'the version before staged': (at) => { git(at, 'pull', '-q', 'origin', 'two'); git(at, 'restore', '--source=HEAD^', '--staged', '--', 'README.md'); const old = git(at, 'show', 'HEAD^:README.md'); return (now) => assert.equal(git(now, 'show', ':README.md'), old); },
     'a stash': (at) => { write(at, 'README.md', 'mine'); git(at, 'stash', '-q'); return (now) => assert.equal(git(now, 'show', 'stash@{0}:README.md'), 'mine'); },
   };
   for (const [what, make] of Object.entries(works)) for (const where of what.startsWith('staged') || what === 'a commit made detached and left' ? ['vendor/dep', 'vendor/dep/in', 'sub/vendor/dep'] : ['vendor/dep']) {
     const w = withIgnored(), told = `${what}, in ${where}`;
     try {
+      if (what === 'the version before staged') pushTwo(w);
       if (where === 'vendor/dep/in') w.cloneWithSub('vendor/dep'); else w.clone(where);
       const check = make(path.join(w.dir, where));
       assert.equal(git(w.dir, 'status', '--porcelain'), '', told);
@@ -1027,7 +1036,7 @@ test('clones as build tools make them go with the worktree, with what a build le
 
 // Real case: a tool kept the git folder of a dependency apart (`git clone --separate-git-dir`), and a fix was staged in its files.
 test('a repo in an ignored folder whose checkout is elsewhere stays in place, wherever that is, through every cleanup', async () => {
-  for (const [inside, name] of [[true, 'meta'], [false, 'meta'], [false, 'meta/.git']] as const) for (const how of ['clear', 'keep', 'save', 'spec', 'spec, unregistered'] as const) {
+  for (const [inside, name] of [[true, 'meta'], [false, 'meta'], [false, 'meta/.git'], [false, 'meta-built/.git']] as const) for (const how of ['clear', 'keep', 'save', 'spec', 'spec, unregistered'] as const) {
     const w = withIgnored(), spec = how.startsWith('spec'), top = spec ? path.join(w.tmp, 'views', 'view-1') : w.dir, told = `${how}, ${name}, checkout ${inside ? 'inside' : 'outside'}`;
     try {
       if (spec) git(w.repo, 'worktree', 'add', '-q', '--detach', top, BRANCH);
@@ -1035,6 +1044,7 @@ test('a repo in an ignored folder whose checkout is elsewhere stays in place, wh
       fs.mkdirSync(path.dirname(meta), { recursive: true });
       git(w.tmp, 'clone', '-q', `--separate-git-dir=${meta}`, w.bare, at);
       w.stage(at);
+      if (name === 'meta-built/.git') for (const f of ['a.o', 'README.md']) write(path.dirname(meta), f, 'output'); // a build's, next to it
       const before = pointer(at), side = git(top, 'rev-parse', '--absolute-git-dir');
       if (how === 'keep' || how === 'save') { git(top, 'checkout', '-q', ...(how === 'save' ? ['--detach'] : [])); write(top, 'work.txt', 'other work'); }
       if (how === 'spec, unregistered') fs.rmSync(side, { recursive: true });
@@ -1067,4 +1077,42 @@ test('a repo that is only test data of the project, or of a clone, pins nothing'
     const note = await w.clear();
     assert.deepEqual([note, kept(w), fs.existsSync(w.dir)], ['', [], false]);
   } finally { w.done(); }
+});
+
+// Real case: a developer merged or pushed a fix from one clone to another under vendor/. Git writes that down as a fetch, or as a branch
+// of a remote, though the commit never left the folder that is cleaned up.
+test('a commit that only repos in the same folder have is not taken for one that is saved elsewhere', async () => {
+  const cases: Record<string, (w: IgnoredWorld, at: string) => string> = {
+    'pulled from a clone beside it that is gone': (w, at) => { const other = w.clone('vendor/other'); git(other, 'checkout', '-q', '-b', 'topic'); const sha = commitIn(other); git(at, 'pull', '-q', '--ff-only', other, 'topic'); fs.rmSync(other, { recursive: true }); return sha; },
+    'pushed to a mirror beside it': (w, at) => { const sha = commitIn(at); git(at, 'remote', 'add', 'near', w.clone('vendor/near.git', '--bare')); git(at, 'push', '-q', 'near', 'HEAD:topic'); return sha; },
+    'pushed there by the push address of its remote': (w, at) => { const sha = commitIn(at); git(at, 'remote', 'set-url', '--push', 'origin', w.clone('vendor/near.git', '--bare')); git(at, 'push', '-q', 'origin', 'HEAD:topic'); return sha; },
+    'shared by two clones that fetch from each other': (w, at) => { const sha = commitIn(at), other = w.clone('vendor/other'); git(other, 'remote', 'set-url', 'origin', at); git(other, 'fetch', '-q'); git(at, 'remote', 'set-url', 'origin', other); git(at, 'fetch', '-q'); return sha; },
+  };
+  for (const [what, make] of Object.entries(cases)) for (const where of what.startsWith('pushed to') ? ['vendor/dep', 'sub'] : ['vendor/dep']) {
+    const w = withIgnored(), told = `${what}, in ${where}`;
+    try {
+      const sha = make(w, where === 'sub' ? w.sub : w.clone(where));
+      if (where === 'sub') { git(w.dir, 'add', 'sub'); git(w.dir, 'commit', '-qm', 'pin'); }
+      const note = await w.clear();
+      assert.equal(kept(w).length, 1, `${told}: ${note}`);
+      assert.equal(git(path.join(kept(w)[0], where), 'cat-file', '-t', sha), 'commit', told);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: a build keeps bare copies of its dependencies in a cache, and a developer made a fix on a branch of one.
+test('a bare clone keeps the worktree for a commit only it has, or when its remote cannot say, and else goes, also when it is behind', async () => {
+  for (const [what, keeps] of [['a branch', true], ['a branch, packed', true], ['a tag', true], ['no remote answers', true], ['behind its remote', false]] as const) {
+    const w = withIgnored();
+    try {
+      const at = w.clone('vendor/cache/dep.git', '--bare'), sha = what.startsWith('a ') ? besideCommit(at, ...(what === 'a tag' ? ['--detach'] : ['-b', 'fix'])) : git(at, 'rev-parse', 'HEAD');
+      if (what === 'a tag') git(at, 'tag', 'mine', sha);
+      if (what === 'a branch, packed') git(at, 'gc', '-q');
+      if (what === 'no remote answers') git(at, 'remote', 'set-url', 'origin', path.join(w.tmp, 'offline.git'));
+      if (what === 'behind its remote') { pushTwo(w); git(w.bare, 'update-ref', 'refs/heads/main', 'refs/heads/two'); }
+      const note = await w.clear();
+      assert.deepEqual([kept(w).length, fs.existsSync(w.dir)], [keeps ? 1 : 0, false], `${what}: ${note}`);
+      if (keeps) { assert.match(note, /local commits of the clone at vendor\/cache\/dep\.git/, what); assert.equal(git(path.join(kept(w)[0], 'vendor/cache/dep.git'), 'cat-file', '-t', sha), 'commit', what); }
+    } finally { w.done(); }
+  }
 });
