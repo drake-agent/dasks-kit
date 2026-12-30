@@ -1,5 +1,5 @@
 // A card whose PR or file list was changed outside the board, by a plain commit of its file: whose its reviews and checks are
-// then, and which commit it is at (src/lib/pr-links.ts reconciled). In git and in the SQLite store, in the process that read
+// then, and which commit it is at (src/lib/pr-recovery.ts). In git and in the SQLite store, in the process that read
 // the card before and in a new one, and across the board's own later writes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
