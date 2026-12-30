@@ -210,11 +210,11 @@ const stampOf = (r: RecordStamp) => (typeof r.card_pr === 'string' ? r.card_pr.t
 const keyOf = (r: RecordStamp) => r.pass ?? bundleKey(r);
 
 /** Tells the origin of each of the card's records, by its reconciled log. */
-function originIn(root: string, id: string, { links, heads }: PrLog, card: StoredCard): (record: RecordStamp) => RecordOrigin {
+function originIn(root: string, id: string, { links, heads, checked }: PrLog, card: StoredCard): (record: RecordStamp) => RecordOrigin {
   const originOf = (record: RecordStamp): RecordOrigin => {
     const version = parseOptionalVersion(record.card_version);
     if (stampOf(record) || (version !== null && !sameVersion(links, version, stampOf(record) === ''))) return { made_for: linkedAt(links, record) };
-    const key = keyOf(record), place = prHistory(root, id, card, { record: key })?.places.get(key);
+    const key = keyOf(record), place = prHistory(root, id, card, { record: key, checked: record.pass === undefined ? checked ?? 0 : undefined })?.places.get(key);
     if (!place) return { made_for: null };
     // The stored versions end at the card's last link, or just before one not committed yet.
     const made_for = place.pr || (place.next ?? links.at(-1))?.pr || '';

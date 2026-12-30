@@ -120,7 +120,7 @@ class CardPast {
   whole = false;
   begins: PrHistory['begins'] = null;
   last: StoredCard | null = null;
-  private counts = countsIn(null);
+  counts = countsIn(null);
   private checkedAgain = false;
 
   private name(head: PrHead): void {
@@ -171,8 +171,9 @@ class CardPast {
     this.counts = now;
   }
 
-  /** Places the records one write brought, once its card change, if any, is followed. A write of both is one card version on
-   *  the old link or on the new: the version a record names tells which, unless the card kept its own. */
+  /** Places the records one write brought, once its card change, if any, is followed: also checks it recorded
+   *  again, which are now of the time they were sent last. A write of both is one card version on the old link or on
+   *  the new: the version a record names tells which, unless the card kept its own. */
   place(write: Change[]): void {
     const changes = write.filter((c) => c.file !== 'log');
     const changed = changes.find((c) => c.file === 'card'), was = changed ? cardIn(changed.was ?? null) : null, now = this.last;
@@ -188,7 +189,6 @@ class CardPast {
     };
     // The board creates a card before it has records: one that came with them has a past nobody kept, at any version.
     if (changed?.added && now && changes.length > 1) { this.whole = false; this.links = [{ version: now.version, pr: now.pr }]; }
-    // Checks recorded again are of this write, whatever they were of before.
     if (this.checkedAgain) for (const key of this.places.keys()) if (typeof key === 'string') this.places.set(key, placeOf(null));
     this.checkedAgain = false;
     for (const c of changes) if (c.file === 'reviews' || c.file === 'evidence') {
@@ -228,12 +228,13 @@ const known = new Map<string, Known>();
 /** Board -> when its history may be asked again after a failed read. */
 const retryAt = new Map<string, number>();
 
-/** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold. latest: it
- *  must hold every change up to the board's last commit; else one that ends at the card's PR and file list will do.
+/** The PR history of a card that now reads `card`, or null when it cannot be read (now). record: one it should hold;
+ *  checked: with the checks recorded that often. latest: it must hold every change up to the board's last commit; else one that
+ *  ends at the card's PR and file list will do.
  *  A change not committed yet is in no history: that is asked again once per commit, not on every read. */
-export function prHistory(root: string, id: string, card: StoredCard, { record, latest = false }: { record?: RecordKey; latest?: boolean } = {}): PrHistory | null {
+export function prHistory(root: string, id: string, card: StoredCard, { record, checked, latest = false }: { record?: RecordKey; checked?: number; latest?: boolean } = {}): PrHistory | null {
   const key = `${path.resolve(root)}\n${id}`, hit = known.get(key), last = hit?.past.last;
-  if (hit && !latest && samePr(last?.pr, card.pr) && (!card.sha || last?.sha === card.sha) && (record === undefined || hit.past.places.has(record))) return hit.past;
+  if (hit && !latest && samePr(last?.pr, card.pr) && (!card.sha || last?.sha === card.sha) && (record === undefined || hit.past.places.has(record)) && (checked === undefined || hit.past.counts.checked === checked)) return hit.past;
   const asked = [card.version, card.pr, card.sha, headSha(root)].join('\n');
   if (hit?.asked === asked) return hit.past;
   if (Date.now() < (retryAt.get(root) ?? 0)) return null;
