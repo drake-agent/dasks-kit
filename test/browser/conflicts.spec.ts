@@ -142,6 +142,63 @@ for (const [kind, id, key, mine, theirs] of [['goal', 'beta', 'why', 'My reason'
   await expect(field(page, 'node', key)).toHaveValue(`${mine} 2`);
 });
 
+/** Let requests of `method` to `url` reach the board, and hold its answers until released. */
+async function holdAnswers(page: Page, url: string, method: string) {
+  let release = () => {}, waiting = 0;
+  const held = new Promise<void>((done) => { release = done; });
+  await page.route(url, async (route) => {
+    if (route.request().method() !== method) return route.fallback();
+    const response = await route.fetch(); waiting++;
+    await held; await route.fulfill({ response });
+  });
+  return { release, reached: () => expect.poll(() => waiting).toBeGreaterThan(0) };
+}
+for (const late of ['refusal', 'reading of the card after a refusal', 'success']) test(`edits typed after a discard stay when the discarded save gets its answer: a late ${late}`, async ({ page, board }) => {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-login');
+  await field(page, 'task', 'title').fill('Discarded title');
+  if (late !== 'success') await board.agentEdits('beta.t-login', { title: 'Their title' });
+  const answer = await holdAnswers(page, '**/api/tasks/beta.t-login', late.startsWith('reading') ? 'GET' : 'POST');
+  await save(page, 'task').click();
+  await answer.reached();
+  page.once('dialog', (d) => d.accept());
+  await panel(page).locator('[data-action="qv-back"]').click();
+  await panel(page).locator('[data-action="qv-full"]').click();
+  await field(page, 'task', 'title').fill('My new title');
+  await openFull(page, 'beta.t-search');
+  await field(page, 'note', 'note').fill('For the search card');
+  const redrawn = page.waitForResponse((r) => r.url().endsWith('/api/summary')); // the load after the answer was dealt with
+  answer.release();
+  await redrawn;
+  await expect(field(page, 'note', 'note')).toHaveValue('For the search card');
+  await openFull(page, 'beta.t-login');
+  await expect(field(page, 'task', 'title')).toHaveValue('My new title');
+  await expect(conflict(page)).toHaveCount(0);
+  await save(page, 'task').click(); // drawn from an older version, so it is still checked against the board
+  await expect(conflict(page)).toContainText(late === 'success' ? 'Discarded title' : 'Their title');
+  await expect(field(page, 'task', 'title')).toHaveValue('My new title');
+});
+for (const [kind, id, name, key] of [['card', 'beta.t-login', 'task', 'title'], ['goal', 'beta', 'node', 'why']]) test(`a ${kind} saved before a logout in another tab leaves the form of the next person alone`, async ({ page, context }) => {
+  await page.goto(name === 'task' ? '/#/board' : '/#/goals');
+  await logInFromMenu(page);
+  await (name === 'task' ? openFull(page, id) : select(page, id));
+  const before = await field(page, name, key).inputValue();
+  await field(page, name, key).fill('Of the first person');
+  const answer = await holdAnswers(page, `**/api/${name === 'task' ? 'tasks' : 'nodes'}/${id}`, 'POST');
+  await form(page, name).evaluate((f) => { if (f instanceof HTMLFormElement) f.requestSubmit(); }); // as Enter does: the focus stays
+  await answer.reached();
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+  await other.close();
+  await expect(field(page, name, key)).toHaveValue(before);
+  answer.release();
+  await expect(toast(page)).toHaveText('Saved');
+  await expect(field(page, name, key)).toBeFocused();
+  await expect(form(page, name)).not.toHaveAttribute('data-base', /Of the first person/);
+});
+
 test('a refusal after the logout brings nothing back for the next login', async ({ page, board }) => {
   await page.goto('/#/board');
   await logInFromMenu(page);
