@@ -263,6 +263,36 @@ test('a review of an unknown PR keeps its findings but proves nothing about the 
   } finally { one.cleanup(); }
 });
 
+test('checks and reviews of an unknown PR block the card, but never name or confirm the commit of its PR', () => {
+  // the first PR's red work, then the second PR; the squash loses which PR that work was for
+  const lost = () => { const b = board({}, 0); b.old.finish(PR(1)); b.old.review(); b.old.evidence(); b.old.finish(PR(2)); squash(b.root); return b; };
+  const told = (b: Board) => { const { commit, review } = b.read().summary.coverage; return [commit.current?.sha, commit.status, review.status]; };
+  for (const reviewed of [true, false]) {
+    const b = lost();
+    try {
+      b.link(PR(2), { touches_actual: 'new.ts', touches_sha: B });
+      if (reviewed) b.review(2, { head: B, verdict: 'clean', open: 0 });
+      b.link(PR(2), { summary: 'On the second PR.' });
+      assert.deepEqual(told(b), [B, 'current', reviewed ? 'current' : 'stale'], `second PR reviewed: ${reviewed}`);
+      assert.deepEqual(b.read().blockers, reviewed ? ['evidence_failed'] : BOTH);
+    } finally { b.cleanup(); }
+  }
+  // nothing known names a commit: none is told, and the review is neither current nor gone
+  const bare = lost();
+  try {
+    bare.link(PR(2), { summary: 'On the second PR.' });
+    assert.deepEqual([told(bare), bare.read().blockers], [[undefined, 'absent', 'unlinked'], BOTH]);
+    bare.link(PR(2), { touches_actual: 'a.ts', touches_sha: A, summary: 'On the commit that review read.' });
+    assert.deepEqual(told(bare), [A, 'current', 'current']);
+  } finally { bare.cleanup(); }
+  // checks known to be of the card's PR still move it to their commit
+  const known = board({}, 0);
+  try {
+    known.finish(PR(2)); known.link(PR(2), { touches_actual: 'new.ts', touches_sha: B }); known.review(1, { head: B }); known.evidence();
+    assert.deepEqual(known.read().summary.coverage.commit.current, { sha: A, source: 'evidence' });
+  } finally { known.cleanup(); }
+});
+
 test('a write that changes the PR keeps no half of the file list of the old one', () => {
   const cases: [string, Record<string, string>, [string | undefined, string | undefined]][] = [
     [PR(2), {}, [undefined, undefined]],

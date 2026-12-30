@@ -5,7 +5,7 @@
 // covered only when a timestamp proves it came first.
 import { type Activity, decisionLines } from './collab.ts';
 import { latestCommit } from './handoff-commit.ts';
-import { bareDecision, liveReview, reviewRef, shownReview, sinceAnchor } from './handoff-facts.ts';
+import { bareDecision, liveReview, ofCardPr, reviewRef, shownReview, sinceAnchor } from './handoff-facts.ts';
 import { isQuiet, NO_VERSION, QUIET_FIELDS, rowsAfterSummary, summaryRow, wrote } from './handoff-log.ts';
 import {
   type CommitRef, type Coverage, type DecisionRef, type ReviewRef, type StaleReason, type SummaryAnchor, type WorkSummary,
@@ -50,6 +50,8 @@ function reviewCoverage({ t, a, reviewRuns, review: current, reviewWhen, when, f
   if (reviewWhen === 'after') return { status: 'stale', covered, current, reason: flag('review', covered ? 'review_newer' : 'review_added', `review pass ${current.pass} (${current.verdict}) was recorded after the summary`) };
   if (head && current.head && !sameSha(current.head, head.sha)) return { status: 'stale', covered, current, reason: flag('review', 'review_head', `review pass ${current.pass} read ${short(current.head)}; the card is at ${short(head.sha)}`) };
   if (reviewWhen === 'unknown') return { status: 'unlinked', covered: null, current, reason: 'no record of whether the summary was written after this review' };
+  // Having read the very commit the card is at, it holds whichever PR it was for.
+  if (!(head && current.head) && !ofCardPr(t, liveReview(t, reviewRuns)!)) return { status: 'unlinked', covered: null, current, reason: 'no record of which PR this review was for' };
   return { status: 'current', covered, current };
 }
 

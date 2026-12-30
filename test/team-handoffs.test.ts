@@ -37,9 +37,9 @@ const at = (hms: string) => `2026-12-01T${hms}+09:00`;
 
 // ---------- pure fixtures ----------
 const row = (hms: string, actor: string, action: string, more: Partial<Activity> = {}): Activity => ({ at: at(hms), actor, action, ...more });
-const review = (pass: number, head: string, hms: string, more: Partial<ReviewFacts> = {}): ReviewFacts => ({ pass, head, verdict: 'clean', open: 0, noted: 0, reviewer: 'gpt', actor: 'codex--mina', ts: at(hms), ...more });
+const review = (pass: number, head: string, hms: string, more: Partial<ReviewFacts> = {}): ReviewFacts => ({ pass, head, verdict: 'clean', open: 0, noted: 0, reviewer: 'gpt', actor: 'codex--mina', ts: at(hms), card_pr: '', ...more });
 const approval = (revision: number, hms: string, more: Partial<DecisionRef> = {}): DecisionRef => ({ id: `A-${revision}`, source: 'approval', choice: 'approve', who: 'mina', at: at(hms), revision, verified: true, ...more });
-const evidence = (sha: string, hms: string, version = 1): EvidenceFacts => ({ card_version: version, ci_sha: sha, checks: [], recorded_by: 'claude--alex', recorded_at: at(hms), card: 'atlas.t-auth' } as EvidenceFacts);
+const evidence = (sha: string, hms: string, version = 1): EvidenceFacts => ({ card_version: version, ci_sha: sha, checks: [], recorded_by: 'claude--alex', recorded_at: at(hms), card: 'atlas.t-auth', card_pr: '' });
 const card = (over: Partial<Task> = {}): Task => task({ id: 'atlas.t-auth', owner: 'alex', version: '2', summary: 'Parser done.\nNext: wire the UI.', summary_by: 'claude--alex', summary_at: at('10:00:00'), ...over });
 
 interface World { task: Task; log: Activity[]; evidence: EvidenceFacts | null; reviewRuns: ReviewFacts[]; decisions: HumanDecisions }

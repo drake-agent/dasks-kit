@@ -76,10 +76,10 @@ export function evidenceHash(e: EvidenceFacts | null): string | null {
 
 /** The PR a record was made for: as worked out on read, else as stored. '' for none yet, null when unknown. */
 const prOf = (r: EvidenceFacts | ReviewFacts): string | null => (r.made_for !== undefined ? r.made_for : typeof r.card_pr === 'string' ? r.card_pr.trim() : null);
-/** Are these two known to be of one PR? */
-export const ofOnePr = (a: ReviewFacts, b: ReviewFacts) => prOf(a) !== null && prOf(b) !== null && samePr(prOf(a), prOf(b));
-/** Was this record made for a PR the card has since dropped? Only a known PR says so: an unknown one keeps counting, so
- *  open findings and failed checks never vanish on a guess. */
+/** Is this record known to be of the card's PR (or of the next one)? Only such a record tells which commit the PR is at. */
+export const ofCardPr = (t: Pick<Task, 'pr'>, r: EvidenceFacts | ReviewFacts) => prOf(r) !== null && !forDroppedPr(t, r);
+/** Was this record made for a PR the card has since dropped? Only a known PR says so: an unknown one keeps counting as a
+ *  blocker, so open findings and failed checks never vanish on a guess. */
 const forDroppedPr = (t: Pick<Task, 'pr'>, r: EvidenceFacts | ReviewFacts) => !!prOf(r) && !samePr(prOf(r), t.pr);
 /** The evidence bundle, unless it was made for a PR the card has since dropped. */
 export const liveEvidence = (t: Pick<Task, 'pr'>, e: EvidenceFacts | null) => (e && !forDroppedPr(t, e) ? e : null);
