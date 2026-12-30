@@ -119,3 +119,93 @@ test.describe('alone', () => {
     expect(moves).toBe(0);
   });
 });
+
+test.describe('quick picks', () => {
+  test.use({ expectedFailures: [/^40[13] \S+\/api\/(asks\/beta\.t-ship\/answer|session)$/] });
+  const item = { card: 'beta.t-ship', title: 'Launch day', app: 'beta', kind: 'taste', asked_at: new Date().toISOString(), lines: [], options: [{ key: 'A', text: 'Friday', effect: 'proceed' }, { key: 'B', text: 'Monday', effect: 'respec' }], rec: null, request: { ask: 'k1', revision: 1, scope: 'x', choices: ['A', 'B', 'none'] } };
+  /** The page with made-up answers: `who` has the session, `next` logs in; the first answer is refused with `status` after `until`. */
+  async function asks(page: Page, status: 401 | 403, until: Promise<void> = Promise.resolve()) {
+    const s = { who: 'alex', next: 'alex', sent: [] as Record<string, unknown>[] };
+    await page.route('**/api/session', (r) => {
+      if (r.request().method() === 'POST') s.who = s.next;
+      return s.who ? r.fulfill({ json: { ok: true, logged_in: true, member: s.who, role: 'member', team_mode: true, csrf: `c-${s.who}`, expires_at: '2030-01-01T00:00:00Z' } }) : r.fulfill({ status: 401, json: REFUSED[401] });
+    });
+    await page.route('**/api/asks', (r) => r.fulfill({ json: { items: [item] } }));
+    await page.route('**/api/asks/beta.t-ship/answer', async (r) => {
+      s.sent.push(r.request().postDataJSON());
+      if (s.sent.length > 1) return r.fulfill({ json: { effect: 'respec', task: { id: item.card } } });
+      await until; return r.fulfill({ status, json: REFUSED[status] });
+    });
+    const known = page.waitForResponse((r) => r.url().endsWith('/api/session'));
+    await page.goto('/asks');
+    await known;
+    await page.locator('.ask-memo').fill('Alex thinks so');
+    await page.locator('[data-choice="B"]').click();
+    return s;
+  }
+  const send = (page: Page) => page.locator('.ask-send').click();
+  const logInHere = async (page: Page) => { await dialog(page).locator('input').fill(HUMAN_PASS); await dialog(page).locator('[type="submit"]').click(); };
+  async function logOutElsewhere(page: Page) {
+    const other = await page.context().newPage();
+    await other.goto('/fleet');
+    await other.evaluate(() => localStorage.setItem('dasks.loggedOut', String(Date.now())));
+    await other.close();
+  }
+  async function nothingOfAlex(page: Page) {
+    await expect(page.locator('.ask-memo')).toHaveValue('');
+    await expect(page.locator('[data-choice="B"]')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#asks')).not.toContainText('Launch day: B');
+  }
+
+  for (const status of [401, 403] as const) {
+    test(`an answer refused with ${status} goes out once more for the same person`, async ({ page }) => {
+      const s = await asks(page, status);
+      await send(page);
+      if (status === 401) await logInHere(page);
+      await expect(page.locator('.ask-done')).toContainText('Launch day: B');
+      expect(s.sent).toHaveLength(2);
+      expect(s.sent[1]).toMatchObject({ choice: 'B', comment: 'Alex thinks so' });
+    });
+    test(`an answer refused with ${status} is neither sent nor shown for another person`, async ({ page }) => {
+      const s = await asks(page, status);
+      s.next = 'mina'; if (status === 403) s.who = 'mina';
+      await send(page);
+      if (status === 401) await logInHere(page);
+      await expect(page.locator('.ask-err')).toHaveText(LEFT);
+      await nothingOfAlex(page);
+      expect(s.sent).toHaveLength(1);
+    });
+    test(`an answer refused with ${status} after a logout in another tab asks nobody to log in for it`, async ({ page }) => {
+      let release = () => {};
+      const s = await asks(page, status, new Promise<void>((done) => { release = done; }));
+      await send(page);
+      await expect.poll(() => s.sent.length).toBe(1);
+      s.who = '';
+      await logOutElsewhere(page);
+      await nothingOfAlex(page);
+      release();
+      await expect(page.locator('.ask-err')).toHaveText(LEFT);
+      await expect(dialog(page)).toHaveCount(0);
+      expect(s.sent).toHaveLength(1);
+    });
+  }
+  test('a logout in another tab while the login is asked for ends the answer; a first login sends it', async ({ page }) => {
+    const s = await asks(page, 401);
+    await send(page);
+    await expect(dialog(page)).toBeVisible();
+    await logOutElsewhere(page);
+    await logInHere(page);
+    await expect(page.locator('.ask-err')).toHaveText(LEFT);
+    await nothingOfAlex(page);
+    expect(s.sent).toHaveLength(1);
+
+    s.who = ''; s.sent.length = 0; // nobody is logged in yet
+    await page.reload();
+    await page.locator('.ask-memo').fill('Typed before the login');
+    await page.locator('[data-choice="B"]').click();
+    await send(page);
+    await logInHere(page);
+    await expect(page.locator('.ask-done')).toContainText('Launch day: B');
+    expect(s.sent[1]).toMatchObject({ comment: 'Typed before the login' });
+  });
+});

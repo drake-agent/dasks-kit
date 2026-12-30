@@ -141,9 +141,27 @@ function render() {
 
 // ---------- answering ----------
 let CSRF = '';
+let USER = ''; // the last person seen logged in; a lapsed session leaves it, so the same person logs in again and goes on
+let left = 0; // how often the person at this page logged out or gave way to another: an answer begun before is not sent
+/** That person is gone: their picks, memos and answers go from the page, whatever was on its way. */
+function forget() {
+  left++; CSRF = ''; USER = '';
+  for (const m of [S.pick, S.memo, S.err, S.done]) m.clear();
+  load();
+}
+function loggedIn({ member, csrf: token }) {
+  const name = member || 'user';
+  if (USER && USER !== name) forget();
+  USER = name; CSRF = token;
+}
+window.addEventListener('storage', (e) => { if (e.key === 'dasks.loggedOut') forget(); }); // the board page, in another tab
 async function csrf() {
   if (CSRF) return CSRF;
-  try { const r = await fetch('/api/session', { credentials: 'same-origin' }); if (r.ok) CSRF = (await r.json())?.csrf || ''; } catch { /* asked again on 401 */ }
+  const mine = left;
+  try {
+    const r = await fetch('/api/session', { credentials: 'same-origin' }), d = r.ok ? await r.json() : null;
+    if (d?.csrf && mine === left) loggedIn(d);
+  } catch { /* asked again on 401 */ }
   return CSRF;
 }
 function login() {
@@ -164,14 +182,16 @@ function login() {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: input.value }) });
         data = (await r.json().catch(() => null)) ?? {};
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok && data.ok === true && data.csrf) { CSRF = data.csrf; return done(true); }
+      if (r.ok && data.ok === true && data.csrf) { loggedIn(data); return done(true); }
       err.textContent = r.status === 401 ? tr('login.bad') : r.ok ? tr('login.failed') : (data.error || tr('asks.offline')); err.hidden = false; input.value = ''; input.focus();
     });
     d.showModal(); input.focus();
   });
 }
-async function post(card, body) {
-  return fetch(`/api/asks/${encodeURIComponent(card)}/answer`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': await csrf() }, body: JSON.stringify(body) });
+/** Send an answer, the first time or again; null, unsent, once the person who began it (`mine`) left. */
+async function post(card, body, mine) {
+  const token = await csrf();
+  return mine !== left ? null : fetch(`/api/asks/${encodeURIComponent(card)}/answer`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': token }, body: JSON.stringify(body) });
 }
 async function answer(it, choice, comment) {
   if (!choice || S.sending.has(keyOf(it))) return;
@@ -179,15 +199,16 @@ async function answer(it, choice, comment) {
   const { ask, revision, scope } = it.request;
   const body = { ask, revision, scope, choice, ...(comment ? { comment } : {}) };
   S.sending.add(keyOf(it)); S.err.delete(keyOf(it)); render();
-  let why = '';
+  let why = ''; const mine = left;
   try {
-    let res = await post(it.card, body);
-    if (res.status === 403) { CSRF = ''; res = await post(it.card, body); }
-    if (res.status === 401) { CSRF = ''; res = (await login()) ? await post(it.card, body) : null; }
+    let res = await post(it.card, body, mine);
+    if (res?.status === 403 && mine === left) { CSRF = ''; res = await post(it.card, body, mine); }
+    if (res?.status === 401 && mine === left) { CSRF = ''; res = (await login()) ? await post(it.card, body, mine) : null; }
     const data = (res && await res.json().catch(() => null)) || {};
     const eff = ['proceed', 'respec', 'cancel'].includes(data.effect) ? tr(`asks.eff.${data.effect}`) : tr('asks.eff.done');
+    if (mine !== left) why = res?.ok ? '' : tr('write.left'); // the next person reads neither the choice nor its outcome
     // An answer that does not name the effect is not the board's: the decision may be recorded, the pick and the memo stay.
-    if (res?.ok && typeof data.effect !== 'string') why = tr('write.unknown');
+    else if (res?.ok && typeof data.effect !== 'string') why = tr('write.unknown');
     else if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: eff })); S.pick.delete(keyOf(it)); }
     else why = tr('asks.err', { e: res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin') });
   } catch { why = tr('asks.err', { e: tr('asks.offline') }); }
@@ -230,6 +251,7 @@ async function load(background = false) {
 }
 render();
 load();
+if (!SAMPLE) csrf(); // whose page this is, before anything is typed
 // Not while a memo is being typed: render() rebuilds the list and the field would lose focus mid-word.
 setInterval(() => { if (!document.hidden && !S.sending.size && !typing()) load(true); }, REFRESH_MS);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.sending.size) load(true); });
