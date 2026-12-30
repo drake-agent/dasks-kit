@@ -387,6 +387,23 @@ test('a commit another PR may have taken goes to no PR, also when the history is
   }
 });
 
+test('new work without a PR waits as of its own write, also after older work of unknown origin was cut off', () => {
+  // Real case: a listed commit is cleared by hand, the history squashed and a note added; then the next commit is checked or listed
+  for (const by of ['list', 'checks'] as const) for (const cut of ['before the link', 'after the link'] as const) for (const hand of [true, false]) {
+    const b = board({}, 0), what = `${by}, cut ${cut}, linked by hand ${hand}`;
+    try {
+      b.finish(PR(2)); b.link(PR(2), files(B)); b.link('', files('')); list(b, C); b.outside(files('')); squash(b.root); note(b);
+      if (by === 'list') list(b, A); else b.evidence(A);
+      if (cut === 'before the link') squash(b.root);
+      if (hand) b.outside({ pr: PR(2) }, same); else b.link(PR(2));
+      if (cut === 'after the link') squash(b.root);
+      assert.deepEqual([here(b), cold(b)], [A, A], what);
+      const heads = (JSON.parse(readFileSync(path.join(b.root, LOG), 'utf8')) as { heads: { pr: string; sha: string }[] }).heads;
+      assert.ok(!heads.some((h) => h.pr === PR(2) && h.sha === C), `${what}: the older one stays out`);
+    } finally { b.cleanup(); }
+  }
+});
+
 test('a PR change written while git could not tell is completed once it can', () => {
   const b = board({}, 0);
   try {
