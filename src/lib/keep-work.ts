@@ -307,7 +307,10 @@ export async function addWorktree(repo: string, dir: string, args: string[]): Pr
   if (added.code !== 0) throw new Error(`git worktree add: ${why(added)}`);
   const side = gitSide(dir);
   if (!side || folderOf(side) !== realFolder(dir)) throw new Error('the new worktree lost its index');
-  link(dir, renameSide(side));
+  const assigned = renameSide(side);
+  link(dir, assigned);
+  // A post-checkout hook may already have initialized these repos under the old Git id.
+  await pointSubmodules(assigned, dir, dir);
   const whole = await git(dir, ['diff-index', '--cached', '--quiet', 'HEAD', '--']);
   if (whole.code !== 0) throw new Error(`the new worktree is not whole: ${why(whole)}`);
 }
@@ -362,14 +365,14 @@ async function setAside(repo: string, dir: string, machine: string, card: string
   } catch (e) { failed = not(messageOf(e)); }
   // It could not go back either, or not be linked again: the lock holds its git side until finishMove does that.
   if (failed && !fs.existsSync(path.join(dir, '.git'))) return `${failed} ${stays(machine, aside)}`;
-  if (failed) try { await relink(repo, dir); } catch { return failed; }
+  if (failed) try { if (await relink(repo, dir) === 'missing') return failed; } catch { return failed; }
   if (failed && on && !off) await git(dir, ['symbolic-ref', 'HEAD', on]);
   if (lock === MOVE_LOCK) await git(repo, ['worktree', 'unlock', failed ? dir : aside]);
   return failed || (off ? `The uncommitted files stay on ${machine} at ${aside}, but it still holds the branch (${off}).` : stays(machine, aside));
 }
 /** Link the folder at `dir`, which did not move, to its git side again when that has a new name: a move got no further, or was
- *  taken back. Takes the move's lock off. */
-async function relink(repo: string, dir: string): Promise<void> {
+ *  taken back. Takes the move's lock off. Never run Git through a pointer whose index belongs to another checkout. */
+async function relink(repo: string, dir: string): Promise<'missing' | void> {
   const file = path.join(dir, '.git');
   if (!fs.lstatSync(file).isFile()) return;
   const named = path.resolve(dir, /^gitdir: (.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1] ?? ''), all = path.dirname(named), here = realFolder(dir);
@@ -381,7 +384,7 @@ async function relink(repo: string, dir: string): Promise<void> {
     const candidates = (fs.existsSync(all) ? fs.readdirSync(all) : [])
       .filter((id) => id.startsWith(prefix)).map((id) => path.join(all, id))
       .filter((s) => folderOf(s) === here);
-    if (!exists && !candidates.length) return; // no git side any more: a plain folder
+    if (!candidates.length) return 'missing';
     if (candidates.length !== 1) throw new Error(`cannot identify the worktree index of ${dir}`);
     side = candidates[0];
     link(dir, side);
@@ -411,7 +414,14 @@ async function detach(dir: string): Promise<string> {
 async function finishMove(repo: string, dir: string, machine: string): Promise<{ note: string; stuck: boolean }> {
   let stuck = false;
   if (!fs.existsSync(path.dirname(dir))) return { note: '', stuck };
-  if (fs.existsSync(path.join(dir, '.git'))) { await relink(repo, dir); return { note: '', stuck }; }
+  if (fs.existsSync(path.join(dir, '.git'))) {
+    if (await relink(repo, dir) !== 'missing') return { note: '', stuck };
+    // Keep the original pointer as data. Git must not follow it after this id is reused.
+    fs.renameSync(path.join(dir, '.git'), path.join(dir, `.git.stale-${randomUUID()}`));
+    const aside = `${dir}.kept-${Date.now()}`;
+    fs.renameSync(dir, aside);
+    return { note: `The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`, stuck };
+  }
   const ended: string[] = [];
   for (const name of fs.readdirSync(path.dirname(dir)).filter((n) => n.startsWith(`${path.basename(dir)}.kept-`))) {
     const aside = path.join(path.dirname(dir), name);
