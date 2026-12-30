@@ -127,6 +127,48 @@ if [ "$CALL" = "worktree repair" ]; then while read -r s; do [ -f "$s/gitdir" ] 
   }
 });
 
+// Real case: another checkout with the same basename reuses the Git id after the first runner stops mid-move.
+for (const locked of [false, true]) test(`relink after another checkout reused the Git id (locked: ${locked})`, async () => {
+  const w = world(), other = path.join(w.tmp, 'other', CARD);
+  try {
+    w.add(w.dir, BRANCH);
+    w.stage(w.dir);
+    git(w.repo, 'worktree', 'lock', '--reason', 'dasks runner: setting this worktree aside', w.dir);
+    git(w.dir, 'update-ref', '--no-deref', 'HEAD', git(w.dir, 'rev-parse', 'HEAD'));
+    const original = git(w.dir, 'rev-parse', '--absolute-git-dir');
+    fs.renameSync(original, original + '.kept-111');
+    git(w.repo, 'worktree', 'add', ...(locked ? ['--lock'] : []), '-q', '-b', 'other', other, 'origin/main');
+    assert.equal(git(other, 'rev-parse', '--absolute-git-dir'), original);
+    fs.writeFileSync(path.join(other, 'README.md'), 'other stage');
+    git(other, 'add', 'README.md');
+    const note = await w.clear();
+    assert.equal(git(other, 'show', ':README.md'), 'other stage');
+    assert.equal(git(other, 'branch', '--show-current'), 'other');
+    assert.equal(kept(w).length, 1, note);
+    assert.equal(git(kept(w)[0], 'show', ':README.md'), 'staged');
+    git(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+  } finally { w.done(); }
+});
+
+// Real case: a plain folder kept after losing its index still has a .git file, and Git reuses that name in another home.
+test('an old kept folder cannot claim a reused index while its new owner is moving', async () => {
+  const w = world(), other = path.join(w.tmp, 'other', CARD);
+  try {
+    w.add(w.dir, BRANCH);
+    const pointer = fs.readFileSync(path.join(w.dir, '.git'));
+    git(w.repo, 'worktree', 'remove', w.dir);
+    const aside = w.dir + '.kept-1';
+    fs.mkdirSync(aside);
+    fs.writeFileSync(path.join(aside, '.git'), pointer);
+    w.add(other, 'other');
+    git(w.repo, 'worktree', 'lock', '--reason', 'dasks runner: setting this worktree aside', other);
+    const before = git(w.repo, 'worktree', 'list', '--porcelain');
+    await w.clear();
+    assert.equal(git(w.repo, 'worktree', 'list', '--porcelain'), before);
+    assert.equal(git(other, 'branch', '--show-current'), 'other');
+  } finally { w.done(); }
+});
+
 // Real case: the Mac restarts between two steps of the move that are no git call: the git side has its new name, and the
 // folder does not know it yet, or its submodules do not.
 test('a move stopped right after the git side got its new name is taken up again, with nothing lost', async () => {

@@ -360,10 +360,16 @@ async function relink(repo: string, dir: string): Promise<void> {
   if (!fs.lstatSync(file).isFile()) return;
   const named = path.resolve(dir, /^gitdir: (.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1] ?? ''), all = path.dirname(named), here = realFolder(dir);
   let side = named;
-  if (!fs.existsSync(named)) {
-    side = (fs.existsSync(all) ? fs.readdirSync(all) : []).filter((id) => id.startsWith(`${path.basename(named).replace(/\.kept-\d+$/, '')}.kept-`)).map((id) => path.join(all, id))
-      .find((s) => { try { return folderOf(s) === here; } catch { return false; } }) ?? '';
-    if (!side) return; // no git side any more: a plain folder
+  // Git can reuse a vacated id before the interrupted checkout updates its .git file.
+  const exists = fs.existsSync(named);
+  if (!exists || folderOf(named) !== here) {
+    const prefix = path.basename(named).replace(/\.kept-\d+$/, '') + '.kept-';
+    const candidates = (fs.existsSync(all) ? fs.readdirSync(all) : [])
+      .filter((id) => id.startsWith(prefix)).map((id) => path.join(all, id))
+      .filter((s) => folderOf(s) === here);
+    if (!exists && !candidates.length) return; // no git side any more: a plain folder
+    if (candidates.length !== 1) throw new Error(`cannot identify the worktree index of ${dir}`);
+    side = candidates[0];
     link(dir, side);
   }
   if (lockOf(side) !== MOVE_LOCK) { if (side !== named) await pointSubmodules(side, dir, dir); return; }
@@ -396,8 +402,14 @@ async function finishMove(repo: string, dir: string, machine: string): Promise<{
   for (const name of fs.readdirSync(path.dirname(dir)).filter((n) => n.startsWith(`${path.basename(dir)}.kept-`))) {
     const aside = path.join(path.dirname(dir), name);
     let side = '', at = '';
-    try { side = gitSide(aside); at = side && path.join(folderOf(side), '.git'); } catch { continue; } // no worktree of ours
-    if (!side || (fs.existsSync(at) && lockOf(side) !== MOVE_LOCK)) continue;
+    try { side = gitSide(aside); at = side && folderOf(side); } catch { continue; } // no worktree of ours
+    if (!side) continue;
+    // A stale pointer can name another checkout, even one locked for its own move.
+    // Only forgetLost can recover from a different home. It records the original Git id in the folder name.
+    const recovered = name.endsWith('-' + path.basename(side).replace(/\.kept-\d+$/, '')) && lockOf(side) === MOVE_LOCK;
+    if (fs.existsSync(path.join(at, '.git'))) {
+      if (at !== realFolder(aside) || lockOf(side) !== MOVE_LOCK) continue;
+    } else if (at !== realFolder(dir) && !recovered) continue;
     try { await tellGit(repo, side, dir, aside); } catch (e) {
       stuck = true;
       ended.push(`${stays(machine, aside)} Git does not know that place yet (${said(messageOf(e), 120)}); the next cleanup tries again.`);
