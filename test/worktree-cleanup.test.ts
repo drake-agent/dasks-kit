@@ -1186,7 +1186,7 @@ test('a hard link or a link to a folder next to a separate git folder does not m
 });
 
 // Real case: the disk of a repo is locked for a while, and a checkout of it is in an ignored folder.
-test('a .git file whose repo cannot be reached keeps everything in place; one whose repo is gone does not', { skip: process.getuid?.() === 0 }, async () => {
+test('a .git file whose repo cannot be reached keeps everything in place; one whose repo is gone does not', async () => {
   for (const how of ['clear', 'keep', 'save', 'spec', 'spec, no repo'] as const) {
     const w = withIgnored(), spec = how.startsWith('spec'), top = spec ? path.join(w.tmp, 'views/v') : w.dir, safe = path.join(w.tmp, 'safe'), other = path.join(safe, 'other'), at = path.join(top, 'vendor/theirs');
     try {
@@ -1208,7 +1208,7 @@ test('a .git file whose repo cannot be reached keeps everything in place; one wh
   }
 });
 
-test('a worktree or view whose own repo cannot be reached is left as it is', { skip: process.getuid?.() === 0 }, async () => {
+test('a worktree or view whose own repo cannot be reached is left as it is', async () => {
   const w = withIgnored(), view = path.join(w.tmp, 'views/v'), all = path.join(w.repo, '.git/worktrees');
   try {
     git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH); w.stage(w.dir);
