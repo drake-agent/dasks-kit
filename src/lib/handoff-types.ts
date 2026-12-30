@@ -19,8 +19,8 @@ export interface HumanDecisions { state: 'verified' | 'unverified'; entries: Dec
 export interface EvidenceFacts { card?: string; card_version?: unknown; ci_sha?: string; checks?: { name: string; status: string; detail?: string }[]; recorded_by?: string; recorded_at?: string; card_pr?: unknown; made_for?: string | null }
 /** The parts of a stored review row (review-runs.ts) read here; its PR as in EvidenceFacts. made_before: for a row that
  *  names no card version, a later one it surely came before; made_since: one it surely came after. left_head: it read a commit its PR has left since,
- *  or one of several whose order is unknown. */
-export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number; made_since?: number; left_head?: true }
+ *  or one of several whose order is unknown. before_head: the PR's latest commit was named after it. */
+export interface ReviewFacts { pass: number; verdict?: string; head?: string; reviewer?: string; actor?: string; open?: number; noted?: number; at?: string; ts?: string; builders?: string[]; card_version?: unknown; activity_count?: unknown; card_pr?: unknown; made_for?: string | null; made_before?: number; made_since?: number; left_head?: true; before_head?: true }
 /** The parts of an ask (asks.ts) read here. */
 export interface AskFacts { id: string; kind?: string; wants?: string; asked_by?: string; asked_at?: string; options?: { key: string; text: string }[]; answer?: { choice: string; effect: string; at: string; entry: string } }
 /** The parts of a card message read here (the routes pass messages in; no module under src/lib/ reads them itself). */

@@ -189,9 +189,12 @@ eligibility stays owned by the board's merge gates). Reviews and evidence belong
 or to the first one linked after them: replacing or unlinking that PR sets them aside, whichever write did it. Linking it
 again brings its stored reviews back, and its evidence only while the card still has it: a card keeps just its latest
 evidence bundle. One GitHub PR counts as the same under any letter case or sub page. The board logs a card's PR
-links, and the latest commits each PR was at, in `data/pr-links/<project>/t-<slug>.json`; for reviews and evidence from before that log it reads the card's own
-stored versions once. When those cannot tell either, open findings and failed checks keep counting,
-but say nothing about which commit the PR is at. A
+links, and the latest commits each PR was at, in `data/pr-links/<project>/t-<slug>.json`. For what that log does not hold
+(reviews and evidence from before it, and a `pr` or `touches_sha` changed by committing the card file yourself) it reads the
+card's own stored versions, once per such change, and the next write of the card adds what it found to the log. Where such a
+change would matter even when it was undone since, it reads them once per commit of the board: for a card without a PR whose
+reviews or evidence wait for one, and for a PR that checks or a review moved past its file list. When those
+cannot tell either, open findings and failed checks keep counting, but say nothing about which commit the PR is at. A
 dependency your token may not read is `restricted`, whatever its state, and the `unblocked` entry that would tell it is
 done is left out of the activity too. Both are information only: no gate reads them.
 

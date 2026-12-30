@@ -39,7 +39,7 @@ function standingByLog({ reviews, named, checked }: Records, head: LatestHead): 
   const at = [named, checked].find((c) => !!c && sameSha(c.sha, head.sha)) ?? { sha: head.sha, source: head.source };
   // A file list makes the version it names; checks leave the card at theirs, where only the time can tell a review from them.
   const checkedAt = secOf(head.at), readAt = secOf(row?.ts ?? row?.at);
-  const reviewLater = v !== null && (v !== head.version ? v > head.version : head.source === 'touches_sha' || (checkedAt !== null && readAt !== null && readAt > checkedAt));
+  const reviewLater = !row?.before_head && v !== null && (v !== head.version ? v > head.version : head.source === 'touches_sha' || (checkedAt !== null && readAt !== null && readAt > checkedAt));
   return { at, reviewLater, left: null, proven: true };
 }
 

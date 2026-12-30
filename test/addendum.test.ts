@@ -143,7 +143,7 @@ test('ideas: add, edit with versions, drop/reopen, promote = task + links both w
     assert.deepEqual(git(root, ['show', '--name-only', '--format=', 'HEAD']).trim().split('\n').sort(),
       ['data/activity/beta/t-group-boards.jsonl', 'data/activity/ideas/beta.jsonl', 'data/claims/beta/t-group-boards.json', 'data/ideas/beta.json', 'data/pr-links/beta/t-group-boards.json', 'data/tasks/beta/t-group-boards.md']);
     assert.deepEqual(JSON.parse(git(root, ['show', 'HEAD:data/pr-links/beta/t-group-boards.json'])),
-      { v: 1, card: task.id, whole: true, links: [{ version: 1, pr: '' }], heads: [] }, 'the PR log of a new card: whole, no PR, no commit');
+      { v: 2, card: task.id, whole: true, links: [{ version: 1, pr: '' }], heads: [] }, 'the PR log of a new card: whole, no PR, no commit');
     assert.match(git(root, ['log', '-1', '--format=%s']), /^codex@desktop: create beta\.t-group-boards \(todo\) from idea beta\.i-group-boards/);
     assert.equal(idea.status, 'promoted'); assert.equal(idea.promoted_task_id, task.id); assert.equal(idea.promoted_by, 'codex@desktop');
     const t = readTask(root, task.id);
