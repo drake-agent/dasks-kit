@@ -25,6 +25,34 @@ async function proxied(w: Awaited<ReturnType<typeof world>>, take: (method: stri
   fs.writeFileSync(client, JSON.stringify({ ...JSON.parse(fs.readFileSync(client, 'utf8')), url: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}` }), { mode: 0o600 });
   return () => { proxy.closeAllConnections(); proxy.close(); };
 }
+/** `world` behind a proxy that runs `first` before it passes a call on, and may change the JSON of the board's reply. `first` may
+ *  answer itself (a body, sent as 429). */
+async function through(w: Awaited<ReturnType<typeof world>>, first: (method: string, url: string) => Promise<string | void>, reply: (method: string, url: string, body: string) => string = (_m, _u, body) => body) {
+  const proxy = http.createServer(async (req, res) => {
+    const sent: Buffer[] = [];
+    for await (const c of req) sent.push(c as Buffer);
+    const own = await first(req.method!, req.url!);
+    if (own) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(own); return; }
+    const { host: _h, connection: _c, 'content-length': _l, ...headers } = req.headers as Record<string, string>;
+    const r = await fetch(w.url + req.url, { method: req.method, headers, ...(sent.length ? { body: Buffer.concat(sent) } : {}) }), text = await r.text();
+    res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') ?? '' });
+    res.end(reply(req.method!, req.url!, text));
+  }).listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  const client = path.join(w.home, '.dasks/client.json');
+  fs.writeFileSync(client, JSON.stringify({ ...JSON.parse(fs.readFileSync(client, 'utf8')), url: `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}` }), { mode: 0o600 });
+  return () => { proxy.closeAllConnections(); proxy.close(); };
+}
+/** A teammate's write to the card, straight to the board. */
+async function teamWrites(w: Awaited<ReturnType<typeof world>>, route: string, body: unknown) {
+  const r = await fetch(`${w.url}/api/tasks/${w.card}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${w.token}`, 'X-Dasks-Actor': 'codex@testbox' }, body: JSON.stringify(body) });
+  assert.ok(r.ok, await r.text());
+}
+/** Both review passes of the card, used and not clean. */
+async function usePasses(w: Awaited<ReturnType<typeof world>>) {
+  const answer = 'R1 [P1] [money] a.ts:1 charges twice\nVERDICT: changes\n', log_sha256 = createHash('sha256').update(answer).digest('hex');
+  for (const pass of [1, 2]) await teamWrites(w, '/review-runs', { pass, head: 'a'.repeat(40), base: 'main', merge_base: '', tier: 'normal', mode: 'simple', reviewer: 'codex', impl: 'claude', verdict: 'open', open: 1, noted: 0, at: '2026-01-01T00:00:00Z', log_sha256, answer });
+}
 const count = (rows: { action: string }[], action: string) => rows.filter((a) => a.action === action).length;
 
 describe('runner-hand-back', { concurrency: 3 }, () => {
@@ -177,6 +205,47 @@ test('e2e: the card changes between the read of a retry and its finish: the boar
     const next = await w.runner('--once'), card = await w.get();
     assert.deepEqual([card.status, card.claimed_by, count(card.activity, 'finish'), w.state().running], ['review', '', 1, {}], next.out);
   } finally { proxy.closeAllConnections(); proxy.close(); await w.stop(); }
+});
+
+for (const clear of [{ summary: '' }, { pr: '', pr_summary: '' }] as { pr?: string; pr_summary?: string; summary?: string }[])
+  test(`e2e: the card cannot be read before the first finish, the team edits it, the next finish gets a 429, the team sets ${JSON.stringify(clear)}: every edit and the clear stay`, async () => {
+    const w = await world(), old = 'https://github.com/example/proj/pull/3';
+    let step = 0;
+    await teamWrites(w, '', { pr: old, summary: 'From an earlier attempt.' });
+    const close = await through(w, async (method, url) => (step === 1 && method === 'POST' && url.endsWith('/finish') ? SLOW : undefined),
+      (method, url, body) => { if (step !== 0 || method !== 'GET' || !url.startsWith(`/api/tasks/${w.card}?`)) return body; const { version: _v, ...half } = JSON.parse(body); return JSON.stringify(half); });
+    try {
+      const first = await w.runner('--once');
+      const waits = w.state().running[w.card]?.handback;
+      assert.deepEqual([!!waits, waits?.before, count((await w.get()).activity, 'finish')], [true, undefined, 0], first.out);
+      await teamWrites(w, '', { summary: 'The team wrote this summary.' });
+      step = 1;
+      const second = await w.runner('--once'); // a new process: what it read is in the state file
+      assert.equal(w.state().running[w.card]?.handback?.before?.summary, 'The team wrote this summary.', second.out);
+      await teamWrites(w, '', clear);
+      step = 2;
+      const third = await w.runner('--once'), card = await w.get();
+      assert.deepEqual([card.status, card.pr ?? '', card.summary ?? '', card.claimed_by], ['review', clear.pr ?? old, clear.summary ?? 'The team wrote this summary.', ''], third.out);
+      assert.match(card.body, /The runner's draft PR is https:\/\/github\.com\/example\/proj\/pull\/7\./);
+      assert.deepEqual([count(card.activity, 'finish'), w.state().running], [1, {}]);
+    } finally { close(); await w.stop(); }
+  });
+
+test('e2e: a team note lands just before the block at the review limit: the record stays, and the next look blocks the card and tells the user once', async () => {
+  const w = await world();
+  let notes = 0;
+  await usePasses(w);
+  const close = await through(w, async (method, url) => { if (method === 'POST' && url.endsWith('/spec/block') && notes++ === 0) await teamWrites(w, '', { note: 'a note in between' }); });
+  const told = async () => (await (await fetch(`${w.url}/api/tasks/${w.card}/messages`)).json()).messages.filter((m: { to: string }) => m.to === 'user').length;
+  try {
+    const first = await w.runner('--once'), held = await w.get();
+    assert.match(first.out, /blocking at the review limit failed \(.*version conflict.*will retry/);
+    assert.deepEqual([held.status, held.claimed_by, held.spec_state === 'blocked', !!w.state().running[w.card]?.handback, await told()], ['review', 'runner@testbox', false, true, 0]);
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.claimed_by, card.spec_state, w.state().running, await told()], ['review', '', 'blocked', {}, 1], next.out);
+    assert.deepEqual([count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1], 'each once');
+    assert.match(card.body, /a note in between/);
+  } finally { close(); await w.stop(); }
 });
 
 test('e2e: a proxy\'s HTML 404 for the passes of a card that used both: no reviewer runs and the card goes back; the board\'s own list then blocks it', async () => {

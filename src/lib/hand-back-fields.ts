@@ -23,12 +23,13 @@ export function handBackFields(card: unknown): HandBackFields {
   return Object.fromEntries(FIELDS.map((k) => { const v = t[k] ?? context[k]; return [k, typeof v === 'string' ? v : '']; })) as HandBackFields;
 }
 
-/** The fields of `now` that are somebody's edit since `before`, '' for one they cleared. Without `before` (a record of an older
- *  runner, or a card that could not be read before the first try) every filled field may be an edit, and no clear is known. What
- *  a card in review must have is filled again: the result, the context, and the PR summary of a card with a PR. */
-export function editedSince(before: Record<string, string> | undefined, now: HandBackFields, pr: string): Partial<HandBackFields> {
-  const cleared = (k: typeof FIELDS[number]) => now[k] === '' && !!before?.[k], unlinked = cleared('pr');
+/** The fields of `now` that are somebody's edit since `before`, '' for one they cleared. `edited`: the fields an earlier try
+ *  found edited; they stay theirs whatever they say now. Without `before` (nothing stored yet: a record of an older runner, or no
+ *  usable read until now) every filled field may be an edit. What a card in review must have is filled again: the result, the
+ *  context, and the PR summary of a card with a PR. */
+export function editedSince(before: Record<string, string> | undefined, now: HandBackFields, pr: string, edited: readonly string[] = []): Partial<HandBackFields> {
+  const cleared = (k: typeof FIELDS[number]) => now[k] === '' && (!!before?.[k] || edited.includes(k)), unlinked = cleared('pr');
   return Object.fromEntries(FIELDS.filter((k) => (now[k] === ''
     ? cleared(k) && (k === 'pr' || k === 'summary' || (k === 'pr_summary' && unlinked))
-    : now[k] !== (before?.[k] ?? '') && !(k === 'pr' && samePr(now.pr, pr)))).map((k) => [k, now[k]]));
+    : (edited.includes(k) || now[k] !== (before?.[k] ?? '')) && !(k === 'pr' && samePr(now.pr, pr)))).map((k) => [k, now[k]]));
 }

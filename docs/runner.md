@@ -43,7 +43,8 @@ flowchart LR
   cleared; its note names the runner's own draft PR. (The result, the context and the summary of a linked PR are filled again:
   a card in review must have them.) A reply without the card's version or fields is no read: the runner writes nothing and
   looks again. A card that already moved on (another status, or another PR in review) is left as it is and only the claim is given
-  back. A record from an older runner has no stored values: there every filled field counts as an edit.
+  back. When nothing was stored before the first try (the card could not be read, or an older runner wrote the record), every
+  field filled at the next read counts as an edit, and what it says then is stored.
 - **Success** means: the agent exited 0, was not stopped, ended with `RESULT: built …` and made commits after the
   branch tip it started from. Anything else is a failed attempt, and its work is saved for the next one (below).
 - **Giving a card back:** the work is saved first (below), then the failed attempt's outcome is recorded for that run (it

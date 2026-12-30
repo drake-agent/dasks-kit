@@ -303,6 +303,39 @@ test('handBack: a PR or summary cleared after a failed finish stays cleared, and
   try { assert.equal(await legacy.go(), true); assert.equal(legacy.now().pr, PR, 'no clear is known without the values from before'); } finally { legacy.clean(); }
 });
 
+test('handBack: the first read fails: what is filled at the next one is kept, and so is a clear after it', async () => {
+  const slow = () => answerOf('POST /finish', 429, '{"error":"Too Many Requests"}');
+  const clears: [Record<string, unknown>, unknown, unknown][] = [[{ summary: undefined }, OLD_PR, undefined], [{ pr: undefined, pr_summary: '' }, undefined, 'Team'], [{}, OLD_PR, 'Team']];
+  for (const start of ['unread', 'legacy']) for (const [clear, pr, summary] of clears) {
+    let tries = 0;
+    const h = await handedBack({ ...HELD, version: 4, pr: OLD_PR, pr_summary: 'old' }, start === 'legacy' ? LEGACY : undefined, () => (tries++ < 2 ? slow() : undefined));
+    try {
+      if (start === 'unread') {
+        h.serve(() => ({}));
+        assert.equal(await h.go(), false);
+        assert.deepEqual([h.finishes.length, h.record().handback?.before], [0, undefined], 'waits for the first usable read');
+        h.serve((v) => v);
+      }
+      assert.equal(await h.go({ version: 5, summary: 'Team' }), false);
+      assert.deepEqual([h.record().handback?.before?.summary, h.record().handback?.edited, 'summary' in h.finishes[0]], ['Team', ['pr', 'pr_summary', 'summary'], false], 'stored before the write');
+      assert.equal(await h.go({ version: 6 }), false, 'an unchanged value is still theirs');
+      assert.ok(!('summary' in h.finishes[1]) && !('pr' in h.finishes[1]));
+      assert.equal(await h.go({ version: 7, ...clear }), true);
+      assert.deepEqual([h.now().pr, h.now().summary, h.now().status, h.finishes[2].expected_version, h.record()], [pr, summary, 'review', 7, undefined], `${start} ${JSON.stringify(clear)}`);
+      assert.ok(String(h.finishes[2].note).includes(PR));
+    } finally { h.clean(); }
+  }
+  // Written after the first read, seen by one try, cleared before the next.
+  let tries = 0;
+  const h = await handedBack({ ...HELD, version: 4 }, undefined, () => (tries++ < 2 ? slow() : undefined));
+  try {
+    assert.equal(await h.go(), false);
+    assert.equal(await h.go({ version: 5, summary: 'Team', pr: TEAM_PR, pr_summary: 'Team' }), false);
+    assert.equal(await h.go({ version: 6, summary: undefined, pr: undefined, pr_summary: '' }), true);
+    assert.deepEqual([h.now().pr, h.now().summary, h.now().pr_summary], [undefined, undefined, '']);
+  } finally { h.clean(); }
+});
+
 test('handBack: a read without the version or a field of the card writes nothing, first or later; a whole one keeps the edit', async () => {
   const less = (...keys: string[]) => (v: Record<string, unknown>) => Object.fromEntries(Object.entries(v).filter(([k]) => !keys.includes(k)));
   const only = (...keys: string[]) => (v: Record<string, unknown>) => Object.fromEntries(Object.entries(v).filter(([k]) => keys.includes(k)));
@@ -403,7 +436,7 @@ test('runner state: every shape a runner has stored is read whole', () => {
   const full = {
     backoff: { claude: '2026-11-20T10:00:00Z' }, daily: { day: '2026-11-20', count: 2 }, held: { '/repo': 'over 5' }, update: { at: 't', note: 'n' },
     running: { [CARD]: RECORD, 'web.t-spec': { ...RECORD, kind: 'spec', phase: 'speccing' },
-      'web.t-back': { ...RECORD, saved: '', heavy: true, phase: 'handing-back', pending: { reason: 'r', count: true }, handback: { pr: 'u', title: 't', summary: 's', review_note: 'n', open: [], blocked: false, skipped: ['x'], before: { pr: '', summary: 'x' } } } },
+      'web.t-back': { ...RECORD, saved: '', heavy: true, phase: 'handing-back', pending: { reason: 'r', count: true }, handback: { pr: 'u', title: 't', summary: 's', review_note: 'n', open: [], blocked: false, skipped: ['x'], before: { pr: '', summary: 'x' }, edited: ['summary'] } } },
     history: [{ card: CARD, tool: 'codex', started: 'a', ended: 'b', outcome: 'review', detail: 'd', log: 'l', pr: 'u' }],
     spec_failures: { [CARD]: { hash: 'h', count: 1, at: 't' } }, parked: { [CARD]: { key: '', why: 'w', at: 't' } }, from_a_newer_runner: { x: 1 },
   };
@@ -414,7 +447,7 @@ test('runner state: every shape a runner has stored is read whole', () => {
 });
 
 test('runner state: a part that cannot be read is named and left out; the rest stays', () => {
-  for (const bad of [null, 'x', [], {}, { ...RECORD, tool: 'other' }, { ...RECORD, pid: '42' }, { ...RECORD, run_id: null }, { ...RECORD, dir: 7 }, { ...RECORD, pending: true }, { ...RECORD, handback: { pr: 'u' } }, { ...RECORD, handback: { ...LEGACY, before: { pr: 7 } } }]) {
+  for (const bad of [null, 'x', [], {}, { ...RECORD, tool: 'other' }, { ...RECORD, pid: '42' }, { ...RECORD, run_id: null }, { ...RECORD, dir: 7 }, { ...RECORD, pending: true }, { ...RECORD, handback: { pr: 'u' } }, { ...RECORD, handback: { ...LEGACY, before: { pr: 7 } } }, { ...RECORD, handback: { ...LEGACY, edited: 'pr' } }]) {
     const { state, problems } = parseRunnerState({ running: { 'web.t-bad': bad, [CARD]: RECORD }, daily: { day: 'd', count: 3 } });
     assert.deepEqual([Object.keys(state.running), state.daily.count, problems], [[CARD], 3, ['running.web.t-bad cannot be read']], JSON.stringify(bad));
   }

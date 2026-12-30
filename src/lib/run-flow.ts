@@ -238,8 +238,8 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
  *  only this run's claim on it is released. */
 export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: string, title: string, summary: string, reviewNote: string, open: string[], blocked = false, skipped: string[] = []): Promise<boolean> {
   const tool = TOOL_NAME[r.tool], again = !!r.handback;
-  let before = r.handback?.before;
-  const save = () => env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note: reviewNote, open, blocked, skipped, ...(before ? { before } : {}) } }); });
+  let before = r.handback?.before, edited = r.handback?.edited ?? [], kept: Partial<HandBackFields> = {};
+  const save = () => env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note: reviewNote, open, blocked, skipped, ...(before ? { before, edited } : {}) } }); });
   save();
   /** Is this the card in review with this run, linking `link` ('' = no PR, which only a whole reply can say)? */
   const isMoved = (v: unknown, link = pr) => { const t = cardReply(v); return t?.id === card && t.status === 'review' && t.run_id === r.run_id && samePr(t.pr, link) && (link !== '' || isWholeCard(v)); };
@@ -265,9 +265,13 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
       return true;
     }
     seen(read);
-    if (!again) { before = handBackFields(read); save(); } // stored before the first write, so any later try can tell an edit
+    // Stored before any write, so any later try can tell an edit. On a retry with nothing stored, what is filled may be one.
+    const fields = handBackFields(read);
+    kept = editedSince(again ? before : fields, fields, pr, edited);
+    before ??= fields; edited = [...new Set([...edited, ...Object.keys(kept)])];
+    save();
   }
-  const kept = moved ? {} : editedSince(before, handBackFields(read), pr), link = kept.pr ?? pr;
+  const link = kept.pr ?? pr;
   if (!moved) try {
     for (const note of skipped) if (!again || !noted.includes(note)) seen(await env.api('POST', `/api/tasks/${card}`, { note, expected_version: version }));
   } catch (e) {
@@ -304,7 +308,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, pr: str
   if (kept.pr === undefined) await recordPrFiles(env, card, pr);
   if (blocked && kept.pr === undefined) {
     try { await blockAtLimit(env, card, r, pr, open); } catch (e) {
-      if (!isRefusal(e)) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
+      if (!isRefusal(e) || isVersionConflict(e)) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: the board refused the block at the review limit: ${messageOf(e)}`);
     }
   }
