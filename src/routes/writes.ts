@@ -26,16 +26,16 @@ import {
 import { MAX_BODY, send, readJson, originOk, safeDecode } from './http.ts';
 import { approveProjectUnified, archiveProjectUnified, cleanupDelegateRun, slackBridge } from './services.ts';
 import { requireBoardHuman, tokenProjectScope, tokenCardScope, extractTokenTarget } from './access.ts';
-import { taskWrites } from './task-writes.ts';
+import { REVIEW_RUNS_PATH, SPEC_PATH, taskWrites } from './task-writes.ts';
 
 export async function writeRoutes(req: http.IncomingMessage, res: http.ServerResponse, url: URL, actor: string) {
   const p = url.pathname;
   if (!originOk(req)) return send(res, 403, { error: 'cross-origin write refused' });
   // PUT /spec takes a spec up to 256 KB, which JSON escapes can blow up to ~1.5 MiB: its own raw limit, checked first.
-  const sp = req.method === 'PUT' ? /^\/api\/tasks\/([^/]+)\/spec$/.exec(p) : null;
+  const specPut = req.method === 'PUT' && SPEC_PATH.test(p);
   // POST /review-runs takes an answer up to 256 KB: the same 2 MiB raw limit, for this route only.
-  const rr = req.method === 'POST' ? /^\/api\/tasks\/([^/]+)\/review-runs$/.exec(p) : null;
-  const body = await readJson(req, sp ? SPEC_MAX_BODY : rr ? REVIEW_RUN_MAX_BODY : MAX_BODY, !!(sp || rr));
+  const reviewRun = req.method === 'POST' && REVIEW_RUNS_PATH.test(p);
+  const body = await readJson(req, specPut ? SPEC_MAX_BODY : reviewRun ? REVIEW_RUN_MAX_BODY : MAX_BODY, specPut || reviewRun);
   if (isHumanActor(actor)) requireBoardHuman(req); // again: the session may have been logged out mid-body
   // Enforce card/project scope strictly per route (matching the exact field each route writes to).
   const scopedCard = tokenCardScope.get(req);
@@ -313,5 +313,5 @@ export async function writeRoutes(req: http.IncomingMessage, res: http.ServerRes
     if (provider) void notifyDelegateCancel(run.provider, provider, updated, human.member);
     return send(res, 200, { run: updated });
   }
-  return taskWrites(req, res, url, actor, body, sp, rr);
+  return taskWrites(req, res, url, actor, body);
 }

@@ -321,18 +321,26 @@ function reloadFiles(rels: string[]): boolean {
   } catch (e) { console.error('incremental reload failed; reloading the whole board', e); reload(); }
   return true;
 }
-/** Tell the open pages something changed (a reload, or a commit that moved HEAD: the spec facts changed). */
-function announce() {
+/** Send one SSE event to the open pages. A page on an expired or revoked team token is cut off instead; `mayHear` leaves
+ *  out other token pages (their scope). */
+export function broadcast(event: string, data: unknown, mayHear: (page: SseEntry) => boolean = () => true) {
   const now = Date.now();
-  const msg = `event: change\ndata: ${JSON.stringify({ version, boot: BOOT })}\n\n`;
+  const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const c of [...clients]) {
-    const entry = sseEntryByRes.get(c);
-    if (entry?.expiresMs && now >= entry.expiresMs) { entry.expire(); continue; }
-    const live = entry?.tokenId ? teamListenerAlive(entry.tokenId, now) : 'ok';
-    if (live === 'revoked') { disconnectTokenListeners(entry!.tokenId!); continue; }
-    if (live === 'expired') { entry!.expire(); continue; }
+    const entry = sseEntryByRes.get(c); // set for team-token pages only
+    if (entry) {
+      if (entry.expiresMs && now >= entry.expiresMs) { entry.expire(); continue; }
+      const live = teamListenerAlive(entry.tokenId, now);
+      if (live === 'revoked') { disconnectTokenListeners(entry.tokenId); continue; }
+      if (live === 'expired') { entry.expire(); continue; }
+      if (!mayHear(entry)) continue;
+    }
     try { c.write(msg); } catch { clients.delete(c); }
   }
+}
+/** Tell the open pages something changed (a reload, or a commit that moved HEAD: the spec facts changed). */
+function announce() {
+  broadcast('change', { version, boot: BOOT });
   wakeWaiters();
 }
 let reloadTimer: NodeJS.Timeout | null = null;

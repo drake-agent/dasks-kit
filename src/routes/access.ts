@@ -32,10 +32,12 @@ export function setWarningHeader(warnings: string[], res: http.ServerResponse) {
   if (warnings.length) res.setHeader('X-Dasks-Warning', encodeURIComponent(warnings.join('; ')));
 }
 
+/** The options writeOpts makes: the warnings list is always there to add to. */
+export type WriteOpts = UpdateOpts & { warnings: string[] };
 /** Split the side-by-side options off a write body; what is left is the field patch. */
-export function writeOpts(body: Body, req?: http.IncomingMessage): { opts: UpdateOpts; rest: Body } {
+export function writeOpts(body: Body, req?: http.IncomingMessage): { opts: WriteOpts; rest: Body } {
   const { expected_version, lease_id: _leaseId, what, why, do: doField, rec, after, ...rest } = body;
-  const opts: UpdateOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(cardPr(pr) ?? pr); return !!st?.ok && st.state === 'MERGED'; } };
+  const opts: WriteOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(cardPr(pr) ?? pr); return !!st?.ok && st.state === 'MERGED'; } };
   const run = req ? runOf(req) : '';
   if (run) opts.run = run; // checked again under the repo lock (updateTask)
   if (expected_version !== undefined && expected_version !== null && expected_version !== '') {

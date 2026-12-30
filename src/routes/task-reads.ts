@@ -65,7 +65,7 @@ export async function taskReads(req: http.IncomingMessage, res: http.ServerRespo
     if (!t) return send(res, 404, { error: 'not found' });
     const who = rawActor(req);
     if (mr[2] === 'participants') {
-      return send(res, 200, { card: id, note: 'names are labels, not identities', participants: participants(id, t as any, readMessages(ROOT, id)) });
+      return send(res, 200, { card: id, note: 'names are labels, not identities', participants: participants(id, t, readMessages(ROOT, id)) });
     }
     const f = parseFilter(url.searchParams);
     if (mr[2] === 'messages') {
