@@ -218,8 +218,9 @@ const madeFrom = (id: string) => { try { return folderOf(id); } catch { return i
 
 /** Finds what ties two folders by their paths, under `dir`: every `.git` (the file of a checkout whose index is elsewhere, a repo,
  *  or a link to either), the objects or HEAD of a repo by any other name, and the registration of a checkout made from one. Asked of the
- *  disk, as no ignore rule or index says what git needs; it follows no link: what one leads to does not move. */
-const search = (dir: string) => runBounded('find', ['-P', dir, '(', '-name', '.git', '-o', '-name', 'objects', '-o', '-name', 'HEAD', '-o', '-path', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'], { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+ *  disk, in capitals too (where a disk does not tell them apart git opens a `.GIT`), as no ignore rule or index says what git needs; it follows no link: what one leads to does not move. */
+const search = (dir: string) => runBounded('find', ['-P', dir, '(', '-iname', '.git', '-o', '-iname', 'objects', '-o', '-iname', 'HEAD', '-o', '-ipath', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'], { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+const isDotGit = (p: string) => path.basename(p).toLowerCase() === '.git';
 const isFile = (p: string) => { const st = fs.lstatSync(p, { throwIfNoEntry: false }); return !!st && !st.isDirectory(); };
 /** Is `at` the folder of a git repo, whole or with parts of it lost? A lost HEAD, refs or config leaves the staged files and
  *  commits there, and somebody can still get them back. */
@@ -236,10 +237,10 @@ const isWholeRepo = (at: string) => ['HEAD', 'config', 'objects', 'refs'].every(
  *  or next to the repo tells it from a clone of its own. Test data of the project is none: git has every file of it as it is. */
 async function repoIn(dir: string, ties: string): Promise<string> {
   const ask = asker(dir);
-  const found = new Set(names(ties).filter((f) => path.basename(f) !== 'gitdir').map((f) => (path.basename(f) === '.git' ? f : path.dirname(f))));
+  const found = new Set(names(ties).filter((f) => path.basename(f).toLowerCase() !== 'gitdir').map((f) => (isDotGit(f) ? f : path.dirname(f))));
   for (const at of found) {
     if (!fs.lstatSync(at).isDirectory() || !isRepo(at)) continue;
-    if (path.basename(at) === '.git') return at; // git never tracks one
+    if (isDotGit(at)) return at; // git never tracks one
     const [top, name] = at === dir ? [dir, '.'] : [path.dirname(at), path.basename(at)];
     const beside = await ask(['--literal-pathspecs', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored', '--ignore-submodules=none', '--', name], top).catch((e: unknown) => messageOf(e) || 'unknown');
     if (beside) return at;
@@ -258,7 +259,7 @@ function boundBy(dir: string, side: string, ties: string): string {
   for (const at of side ? moduleRepos(side) : []) if (!isWholeRepo(at)) return `the submodule repo at ${at} has lost a part of it; repair or delete that one first`;
   const ours = [fs.realpathSync(dir), ...(side ? [path.join(side, 'modules')] : [])];
   for (const file of names(ties)) {
-    const folder = path.dirname(file), name = path.basename(file);
+    const folder = path.dirname(file), name = path.basename(file).toLowerCase();
     if (name === 'gitdir') {
       if (isThere(path.join(folder, '../../HEAD'))) return madeFromIt(madeFrom(folder));
     } else if (name === '.git' && folder !== dir) {
@@ -311,7 +312,7 @@ async function checkoutsIn(dir: string, side: string, ties: string) {
     if (!tree.out.trim()) unlocated.add(fs.realpathSync(at));
     add(at, tree.out.trim() ? path.resolve(at, tree.out.trim()) : path.join(dir, path.relative(side, at).replace(/^modules\/|\/modules(?=\/)/g, '')));
   }
-  for (const file of names(ties)) if (path.basename(file) === '.git' && path.dirname(file) !== dir && isFile(file)) {
+  for (const file of names(ties)) if (isDotGit(file) && path.dirname(file) !== dir && isFile(file)) {
     const at = repoNamedIn(file);
     if (at && isThere(at)) unlocated.delete(fs.realpathSync(at));
     add(at, path.dirname(file));
