@@ -337,3 +337,29 @@ for (const [kind, first, other, name, key] of [['card', 'beta.t-login', 'beta.t-
   await expect(field(page, name, key)).toBeFocused();
   await expect(field(page, name, key)).toHaveValue('Typed in the other one');
 });
+
+// Real case: a person marks a card done, thinks better of it and discards, then writes something else; the board refuses the
+// move only now, and its reason would read as if it were about the new text.
+test('the late reason for a refused status of a discarded save is not shown over newer text', async ({ page }) => {
+  await page.goto('/#/board');
+  await logInFromMenu(page);
+  await openFull(page, 'beta.t-ship');
+  await field(page, 'task', 'status').selectOption('done');
+  const release = await holdPosts(page, '**/api/tasks/beta.t-ship');
+  await save(page, 'task').click();
+  page.once('dialog', (d) => d.accept());
+  await panel(page).locator('[data-action="qv-back"]').click();
+  await openFull(page, 'beta.t-ship');
+  await field(page, 'task', 'title').fill('New draft');
+  // Every notice from here on: one that fades by itself was still shown.
+  await toast(page).evaluate((el) => {
+    const said: string[] = []; Object.assign(window, { said });
+    new MutationObserver(() => said.push(el.textContent ?? '')).observe(el, { childList: true, characterData: true, subtree: true });
+  });
+  const refused = page.waitForResponse((r) => r.status() === 409);
+  release();
+  expect(await (await refused).json()).toHaveProperty('decision_request');
+  await page.waitForTimeout(500); // nothing is to come: give a wrong notice the time to show
+  expect(await page.evaluate(() => (window as unknown as { said: string[] }).said)).toEqual([]);
+  await expect(field(page, 'task', 'title')).toHaveValue('New draft');
+});
