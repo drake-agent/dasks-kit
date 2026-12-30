@@ -145,3 +145,33 @@ test('login state: a read overtaken by a later read or a logout changes nothing;
   assert.equal(app.AUTH.in, false);
   assert.equal(changes.at(-1), true, 'a logout: the person left');
 });
+
+test('a write is done only when the board says so; any other answer throws the same words and never its own text', async () => {
+  let answer = () => new Response('{}'), online = false, posts = 0;
+  const app = await loadUi(pageGlobals('/', { fetch: async (_u: string, init?: { method?: string }) => {
+    if (!online) return new Promise(() => {});
+    if (init?.method !== 'POST') return new Response('<!doctype html>login', { headers: { 'Content-Type': 'text/html' } });
+    posts++; return answer();
+  } }));
+  online = true;
+  const json = (body: string, status = 200) => () => new Response(body, { status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+  const html = (status: number) => () => new Response('<!doctype html><h1>Sign in to the proxy</h1>', { status, headers: { 'Content-Type': 'text/html' } });
+  const send = () => app.write('/api/tasks/beta.t-a', { note: 'hi' }, (r: { id?: string }) => r.id === 'beta.t-a');
+  const shapes = { 'a login page': html(200), 'a proxy error page': html(502), 'no fields': json('{}'), 'another card': json('{"id":"beta.t-b"}'), 'a list': json('[]'), 'null': json('null'), 'cut short': json('{"id":"beta.t'), 'HTML called JSON': json('<!doctype html>') };
+  for (const [name, a] of Object.entries(shapes)) {
+    answer = a; posts = 0;
+    await assert.rejects(send(), (e: Error & { unconfirmed?: boolean }) => e.unconfirmed === true && e.message === app.DICT.en['write.unknown'], name);
+    assert.equal(posts, 1, `${name}: sent once`);
+  }
+  answer = json('{"error":"the card changed","rule":"version"}', 409);
+  await assert.rejects(send(), (e: Error & { status?: number; rule?: string }) => e.status === 409 && e.rule === 'version' && e.message === 'the card changed', 'the board\'s own refusal is unchanged');
+  answer = html(403);
+  await assert.rejects(send(), { message: 'HTTP 403' });
+  answer = json('{"id":"beta.t-a","version":"2"}');
+  assert.deepEqual(await send(), { id: 'beta.t-a', version: '2' });
+});
+
+test('every write of the board page goes through write(), which checks the answer', () => {
+  assert.doesNotMatch(appSource, /\bapi\((?:`[^`]*`|'[^']*'),/);
+  assert.ok((appSource.match(/\bawait write\(/g) ?? []).length >= 15);
+});

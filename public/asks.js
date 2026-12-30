@@ -115,7 +115,7 @@ function item(it) {
     h('div', { class: 'ask-choices', role: 'group', 'aria-label': tr('asks.choices') }, buttons),
     memo,
     send,
-    err ? h('p', { class: 'ask-err', role: 'alert', text: tr('asks.err', { e: err }) }) : null);
+    err ? h('p', { class: 'ask-err', role: 'alert', text: err }) : null);
   // One structure on every width: the card, then its background. Wide screens lay them side by side (background open
   // beside the card); narrow ones stack them, background folded under the card (asks.css).
   return h('div', { class: 'ask-split' }, card, bg.length ? h('aside', { class: 'ask-aside', 'aria-label': tr('asks.bg') }, bgFold(it, bg)) : null);
@@ -175,7 +175,7 @@ async function post(card, body) {
 }
 async function answer(it, choice, comment) {
   if (!choice || S.sending.has(keyOf(it))) return;
-  if (SAMPLE) { S.err.set(keyOf(it), tr('asks.sample.nosend')); render(); return; }
+  if (SAMPLE) { S.err.set(keyOf(it), tr('asks.err', { e: tr('asks.sample.nosend') })); render(); return; }
   const { ask, revision, scope } = it.request;
   const body = { ask, revision, scope, choice, ...(comment ? { comment } : {}) };
   S.sending.add(keyOf(it)); S.err.delete(keyOf(it)); render();
@@ -184,11 +184,13 @@ async function answer(it, choice, comment) {
     let res = await post(it.card, body);
     if (res.status === 403) { CSRF = ''; res = await post(it.card, body); }
     if (res.status === 401) { CSRF = ''; res = (await login()) ? await post(it.card, body) : null; }
-    const data = res ? await res.json().catch(() => ({})) : {};
+    const data = (res && await res.json().catch(() => null)) || {};
     const eff = ['proceed', 'respec', 'cancel'].includes(data.effect) ? tr(`asks.eff.${data.effect}`) : tr('asks.eff.done');
-    if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: eff })); S.pick.delete(keyOf(it)); }
-    else why = res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin');
-  } catch { why = tr('asks.offline'); }
+    // An answer that does not name the effect is not the board's: the decision may be recorded, the pick and the memo stay.
+    if (res?.ok && typeof data.effect !== 'string') why = tr('write.unknown');
+    else if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: eff })); S.pick.delete(keyOf(it)); }
+    else why = tr('asks.err', { e: res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin') });
+  } catch { why = tr('asks.err', { e: tr('asks.offline') }); }
   S.sending.delete(keyOf(it));
   if (why) S.err.set(keyOf(it), why);
   render();

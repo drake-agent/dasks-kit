@@ -2,7 +2,7 @@
 import { formOf, resetForms, settle } from './app-drafts.js';
 import { esc } from './app-html.js';
 import { t } from './app-lang.js';
-import { AUTH, USER, api } from './app-session.js';
+import { AUTH, USER, api, write } from './app-session.js';
 import { S } from './app-state.js';
 
 /** Inline Team workspace tool panel (Propose project, Agent tokens, Slack channel sync). */
@@ -98,20 +98,22 @@ const said = (fd, name) => String(fd.get(name) || '').trim();
  *  nowhere when the form was closed meanwhile. Returns what the board answered. */
 export async function sendTeamForm(kind, draft, fd) {
   if (kind === 'team-propose') {
-    const r = await api('/api/projects', { id: said(fd, 'id'), title: said(fd, 'title'), why: said(fd, 'why'), repo: said(fd, 'repo') || undefined });
+    const id = said(fd, 'id');
+    const r = await write('/api/projects', { id, title: said(fd, 'title'), why: said(fd, 'why'), repo: said(fd, 'repo') || undefined }, (x) => x.project?.id === id);
     if (settle(draft, fd)) S.teamTool = null;
     return r;
   }
   if (kind === 'team-token') {
     const scope = said(fd, 'project_scope'), ttl = said(fd, 'ttl_sec');
-    const r = await api('/api/team/tokens', { agent: said(fd, 'agent') || 'claude', note: said(fd, 'note'), ...(scope ? { project_scope: scope } : {}), ...(ttl ? { ttl_sec: Number(ttl) } : {}) });
+    const r = await write('/api/team/tokens', { agent: said(fd, 'agent') || 'claude', note: said(fd, 'note'), ...(scope ? { project_scope: scope } : {}), ...(ttl ? { ttl_sec: Number(ttl) } : {}) }, (x) => typeof x.token === 'string' && x.token !== '');
     if (!formOf(draft)) return r;
     settle(draft, fd);
     S.teamMintedToken = r.token || ''; S.teamMintedPrompt = r.connect_prompt || '';
     await loadTeamToolData('tokens');
     return r;
   }
-  const r = await api('/api/slack/syncs', { project_id: said(fd, 'project_id'), slack_channel: said(fd, 'slack_channel') });
+  const project_id = said(fd, 'project_id');
+  const r = await write('/api/slack/syncs', { project_id, slack_channel: said(fd, 'slack_channel') }, (x) => x.sync?.project_id === project_id);
   if (!formOf(draft)) return r;
   settle(draft, fd);
   S.teamSyncCmd = r.accept_command || '';

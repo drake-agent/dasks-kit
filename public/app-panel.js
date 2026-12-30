@@ -4,7 +4,7 @@ import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast }
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
 import { seenCard } from './app-seen.js';
-import { AUTH, api, onAuthChange } from './app-session.js';
+import { AUTH, api, onAuthChange, write } from './app-session.js';
 import { D, MS_STATUSES, S, STATUSES, appName, appOf, laneOptions } from './app-state.js';
 import { cardLead, foldLog } from './app-text.js';
 
@@ -206,10 +206,10 @@ export async function specUnblock(el) {
     try { sv = Number((await api(`/api/tasks/${encodeURIComponent(id)}/spec`)).metadata.version) || 0; }
     catch (e) { if (e.status !== 404) throw e; }
     if (!window.confirm(t('sb.confirm', { note: d.note, by: d.by, at: String(d.at || '').slice(0, 16).replace('T', ' '), bv: d.bv, cv: sv }))) return;
-    await api(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv });
+    await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => r.id === id);
     lifted = true;
   } catch (e) {
-    toast(e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
+    toast(e.unconfirmed ? e.message : e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
   } finally {
     SB_INFLIGHT.delete(id);
     for (const b of document.querySelectorAll(`[data-action="spec-unblock"][data-id="${CSS.escape(id)}"]`)) b.disabled = false;

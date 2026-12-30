@@ -1,7 +1,7 @@
 // Changes to a card from the board screens, each guarded by the version on screen.
 import { toast } from './app-html.js';
 import { stLabel, t } from './app-lang.js';
-import { api } from './app-session.js';
+import { write } from './app-session.js';
 import { load, render } from './app-shell.js';
 import { D } from './app-state.js';
 
@@ -14,7 +14,7 @@ export async function writeTask(id, body, okMsg) {
     // A card that asks the user (review, blocked-on-user) moves on only with a signed decision.
     // A card waiting on a user decision (user_ask) is answered in /asks; a hand move needs no approve/reject receipt.
     if (x && !x.user_ask && body.status && body.status !== x.status && ASKING.includes(x.status)) await decideFirst(x, body.status === 'done' ? 'approve' : 'reject');
-    await api(`/api/tasks/${encodeURIComponent(id)}`, guarded);
+    await write(`/api/tasks/${encodeURIComponent(id)}`, guarded, (r) => r.id === id);
   // A refused move (state rule) says why; only a version conflict means someone else changed the card.
   } catch (e) { toast(e.status === 409 && e.rule !== 'transition' ? t('toast.changed') : e.message, true); await load(); return false; }
   toast(okMsg);
@@ -29,7 +29,7 @@ const ASKING = ['review', 'blocked-on-user'];
 export async function decideFirst(x, choice) {
   const want = x.decision_request;
   if (!want || want.card !== x.id || want.revision !== (x.version ?? 0)) throw Object.assign(new Error(t('toast.changed')), { status: 409 });
-  try { await api('/api/decisions', { card: want.card, revision: want.revision, scope: want.scope, choice }); }
+  try { await write('/api/decisions', { card: want.card, revision: want.revision, scope: want.scope, choice }, (r) => r.card === want.card && r.choice === choice); }
   catch (e) { if (!(e.status === 409 && e.data && e.data.decision && e.data.decision.choice === choice && e.data.decision.scope_hash === want.scope_hash)) throw e; }
 }
 export async function setStatus(id, status) {

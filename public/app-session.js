@@ -9,15 +9,28 @@ let CSRF = '';
 async function csrfToken() {
   if (CSRF) return CSRF;
   const r = await fetch('/api/session', { credentials: 'same-origin' });
-  if (r.ok) CSRF = (await r.json()).csrf || '';
+  if (r.ok) CSRF = (await r.json().catch(() => ({}))).csrf || '';
   return CSRF;
 }
+const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+/** A write whose answer does not say it was made: a login page, a proxy, a cut reply. It may have landed, so nobody reports
+ *  it done, drops what was typed or sends it again unasked; the answer itself is never shown. */
+const unconfirmed = () => Object.assign(new Error(t('write.unknown')), { unconfirmed: true });
+/** Change something on the board. `shows` tells from the board's answer that this very change was made. */
+export async function write(path, body, shows) {
+  const r = await api(path, body);
+  if (!shows(r)) throw unconfirmed();
+  return r;
+}
+/** One request to the board; with a `body` it is a write, sent through write(). */
 export async function api(path, body, retried = false) {
   const actorHdr = AUTH.teamMode && AUTH.member ? AUTH.member : 'user';
   const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actorHdr, 'X-Dasks-CSRF': await csrfToken() }, body: JSON.stringify(body) };
   const r = await fetch(path, opts);
   const ct = r.headers.get('content-type') || '';
-  const data = ct.includes('json') ? await r.json() : await r.text();
+  let data = null;
+  try { data = ct.includes('json') ? await r.json() : await r.text(); } catch (e) { if (body === undefined) throw e; }
+  if (body !== undefined && !isObject(data) && (r.ok || r.status >= 500)) throw unconfirmed();
   if (body !== undefined && !retried && data && typeof data === 'object') {
     if (r.status === 401 && data.login) { CSRF = ''; await login(); return api(path, body, true); }
     if (r.status === 403 && /CSRF/.test(data.error || '')) { CSRF = ''; return api(path, body, true); } // token of an older session

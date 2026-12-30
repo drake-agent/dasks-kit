@@ -65,9 +65,10 @@ $('chat-form').addEventListener('submit', async (ev) => {
   const box = ev.target.text, err = $('chat-err');
   err.hidden = true;
   const r = await fetch('/api/captain/chat', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': csrf }, body: JSON.stringify({ text: box.value }) });
-  if (r.ok) { box.value = ''; return refresh(); }
-  const d = await r.json().catch(() => ({}));
-  err.textContent = tr('fleet.chat.err', { e: d.error || r.status }); err.hidden = false;
+  const d = await r.json().catch(() => null);
+  if (r.ok && Number.isInteger(d?.seq)) { box.value = ''; return refresh(); }
+  // An answer that does not show the message leaves it in the box: it may have been sent.
+  err.textContent = r.ok ? tr('write.unknown') : tr('fleet.chat.err', { e: d?.error || r.status }); err.hidden = false;
   if (r.status === 401) await session();
 });
 $('login-form').addEventListener('submit', async (ev) => {
