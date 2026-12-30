@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
-import { gitSide, lockOf, registeredSide, viewHolds } from './keep-work.ts';
+import { folderOf, lockOf, realFolder, registeredSide, sideNamedBy, viewHolds } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
 import { messageOf, statusOf } from './unknown.ts';
@@ -74,14 +74,22 @@ export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string
     const f = git(repo, 'fetch', '-q', 'origin');
     if (!f.ok) note = `git fetch failed (${oneLine(f.err, 120)}); read the last fetched ${'origin'} state`;
   }
-  const base = defaultBranch(repo);
+  const label = src.kind === 'github' ? src.name : repo, base = defaultBranch(repo);
   const sha = git(repo, 'rev-parse', base).out;
   fs.mkdirSync(viewsDir, { recursive: true });
-  const dir = path.join(viewsDir, `${prefix}${card}-${randomUUID().slice(0, 8)}`);
-  const w = git(repo, 'worktree', 'add', '-q', '--detach', dir, sha);
-  if (!w.ok) throw new Error(`could not make the read-only view: ${oneLine(w.err, 200)}`);
+  // Without links in them: these paths are what is left to find git's part of the view by when a link on the way is gone or leads elsewhere.
+  repo = fs.realpathSync(repo);
+  const dir = path.join(fs.realpathSync(viewsDir), `${prefix}${card}-${randomUUID().slice(0, 8)}`);
+  // Marked as ours before its files come, which can take a while: a run killed meanwhile leaves one that the next can remove.
+  let w = git(repo, 'worktree', 'add', '-q', '--no-checkout', '--detach', dir, sha);
+  if (w.ok) {
+    fs.writeFileSync(markOf(sideNamedBy(dir)), `${dir}\n`);
+    w = git(dir, 'checkout', '-q', '-f', '--detach', 'HEAD');
+  }
+  // Not removed here: a hook of the project may have failed after it put something there.
+  if (!w.ok) throw new Error(`could not make the read-only view: ${oneLine(w.err, 200)}${fs.existsSync(dir) ? `; what there is of it is at ${dir}` : ''}`);
   setWritable(dir, false);
-  return { dir, repo, base, sha, label: src.kind === 'github' ? src.name : repo, note, facts: repoFacts(dir) };
+  return { dir, repo, base, sha, label, note, facts: repoFacts(dir) };
 }
 
 const FACT_FILES = 400;
@@ -96,35 +104,50 @@ export function repoFacts(dir: string): string {
 const VIEW_LOCK = 'dasks spec: this view is still needed';
 /** Remove a view (also one a crashed run left behind, or whose folder is gone), and only it: never `git worktree prune`, which
  *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). It stays while a
- *  checkout or repo is tied to it (a hook sets up submodules and clones in it too), its git side has what no commit has, or nothing
- *  can say so. `repo` '' = the one its `.git` file names. Answers why it stays and where, '' = it is gone. Never throws. */
+ *  checkout or repo is tied to it (a hook sets up submodules and clones in it too), another folder is in its place, it has what no
+ *  commit has, or nothing can say so. `repo` '' = nobody remembers it: the one its `.git` file names, and only
+ *  a view that is marked as ours there (openRepoView) is touched at all. Answers why it stays and where, '' = it is gone. Never throws. */
 export async function closeRepoView(repo: string, dir: string): Promise<string> {
   try { return await close(repo, dir); } catch (e) { return `The view at ${dir} was not removed: ${oneLine(messageOf(e), 200)}.`; }
 }
+/** The file in git's part of a view that says we made it, and where. Git leaves it alone, and takes it away with the rest. */
+const markOf = (side: string) => path.join(side, 'dasks-view');
+const isMarked = (side: string, at: string) => fs.statSync(markOf(side), { throwIfNoEntry: false })?.isFile() === true && fs.readFileSync(markOf(side), 'utf8') === `${at}\n`;
 async function close(repo: string, dir: string): Promise<string> {
   const stays = (why: string) => `The view at ${dir} was not removed: ${why}.`;
+  const named = sideNamedBy(dir); // what the folder itself says it is: git's note of a path can outlive the folder it was made for
   let common = '';
   if (repo) {
     const r = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir');
     if (!r.ok) return stays(`git could not read ${repo} (${oneLine(r.err, 160)})`);
     common = r.out;
-  } else {
-    const named = gitSide(dir);
-    if (named) common = path.resolve(named, fs.readFileSync(path.join(named, 'commondir'), 'utf8').trim());
-  }
+  } else if (named) common = path.resolve(named, fs.readFileSync(path.join(named, 'commondir'), 'utf8').trim());
+  else return stays('nothing in it shows that dask spec made it, as it has no .git file that leads to git\'s part of a view; delete it once nobody needs it');
   const side = common && registeredSide(common, dir), lock = side ? lockOf(side) : null;
+  const known = realFolder(dir); // git finds a worktree whose parent folder is gone only by the path it noted
+  let other = '';
+  if (named && (!side || named !== fs.realpathSync(side))) {
+    let back = '';
+    try { back = folderOf(named); } catch { /* it leads nowhere */ }
+    // Its .git file leads to a git side that does not lead back: git takes that one for lost, and what it has is only there.
+    if (back !== known) return `WARNING: git no longer knows where this view is, so a git worktree prune can delete git's part of it at ${named}. ${stays(`run git worktree repair ${known} in ${path.resolve(named, '../../..')} first`)}`;
+    other = `a worktree of another repo is in its place (${named}); remove that one with git worktree remove first`;
+    if (!side) return stays(other);
+  }
+  if (!repo && !isMarked(side, known)) return stays(`nothing shows that dask spec made it: it can be somebody's worktree (${side}); if nobody needs it, run git worktree remove ${known} in ${path.dirname(common)}`);
   if (lock !== null && lock !== VIEW_LOCK) return stays(`it is locked (${oneLine(lock, 120)}); git's part of it is at ${side}`);
-  const holds = await viewHolds(dir, side).catch((e: unknown) => `git could not read it (${oneLine(messageOf(e), 160)})`);
-  if (holds) setWritable(dir, true); // no view any more: whoever works with that repo, or moves it out, has to write there
+  const holds = other || await viewHolds(dir, side, common).catch((e: unknown) => `git could not read it (${oneLine(messageOf(e), 160)})`);
+  // A retained view can be used again. Never chmod a different checkout that now occupies its path.
+  if (holds && named && side && !other) setWritable(dir, true);
   if (holds && !side) return stays(holds);
   if (holds) {
-    const err = lock === null ? git(common, 'worktree', 'lock', '--reason', VIEW_LOCK, dir).err : '';
+    const err = lock === null ? git(common, 'worktree', 'lock', '--reason', VIEW_LOCK, known).err : '';
     if (lockOf(side) === VIEW_LOCK) return `${stays(holds)} Git keeps its part of it, locked, at ${side}.`;
     return `WARNING: it could not be locked (${oneLine(err, 160)}), so a git worktree prune can delete git's part of it at ${side}. ${stays(holds)}`;
   }
-  if (lock !== null) { const free = git(common, 'worktree', 'unlock', dir); if (!free.ok) return stays(`it could not be unlocked (${oneLine(free.err, 160)})`); }
+  if (lock !== null) { const free = git(common, 'worktree', 'unlock', known); if (!free.ok) return stays(`it could not be unlocked (${oneLine(free.err, 160)})`); }
   setWritable(dir, true);
-  const forget = () => git(common, 'worktree', 'remove', '--force', dir);
+  const forget = () => git(common, 'worktree', 'remove', '--force', known);
   const forgotten = !!side && forget().ok;
   fs.rmSync(dir, { recursive: true, force: true });
   if (side && !forgotten) { // git removes one without a folder too
@@ -143,7 +166,7 @@ export async function cleanStaleCliViews(viewsDir: string, alive: (pid: number) 
   for (const n of names) {
     const m = /^cli-(\d+)-/.exec(n);
     if (!m || alive(Number(m[1]))) continue;
-    const dir = path.join(viewsDir, n);
+    const dir = realFolder(path.join(viewsDir, n));
     const note = await closeRepoView('', dir);
     if (note) kept.push(note); else gone.push(dir);
   }

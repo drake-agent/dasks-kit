@@ -560,12 +560,21 @@ test('dask spec: a stop ends the agent group and removes the view; a view a kill
     assert.deepEqual(fs.readdirSync(views), [], 'the view is removed');
     assert.equal(w.g(w.proj, 'worktree', 'list').trim().split('\n').length, 1);
     // A run killed hard leaves its view: the next dask spec removes it.
-    const stale = path.join(views, 'cli-999999-beta.t-spec-dead');
-    w.g(w.proj, 'worktree', 'add', '-q', '--detach', stale, 'HEAD');
+    fs.rmSync(path.join(w.fake, 'draft.pid'));
+    const killed = spawn('python3', [path.join(ROOT, 'bin/dask'), 'spec', w.card, '--tool', 'claude'], { env: { ...w.env }, stdio: 'ignore' }), ended = new Promise((r) => killed.once('exit', r));
+    await until(() => fs.existsSync(path.join(w.fake, 'draft.pid')), 30000);
+    const [left] = fs.readdirSync(views), stale = path.join(views, left);
+    for (const p of [Number(/^cli-(\d+)-/.exec(left)![1]), Number(fs.readFileSync(path.join(w.fake, 'draft.pid'), 'utf8'))]) try { process.kill(p, 'SIGKILL'); } catch { /* it ended with the other */ }
+    await ended;
+    // Somebody's own worktree under such a name is not ours, clean or not.
+    const theirs = path.join(views, 'cli-999999-beta.t-spec-mine');
+    w.g(w.proj, 'worktree', 'add', '-q', '--detach', theirs, 'HEAD');
     const again = await w.dask(['spec', w.card, '--tool', 'claude'], { FAKE_DRAFT: 'empty' });
-    assert.match(again.out, /removed a view a stopped run left: .*cli-999999-beta\.t-spec-dead/);
-    assert.ok(!fs.existsSync(stale));
-    assert.equal(w.g(w.proj, 'worktree', 'list').trim().split('\n').length, 1);
+    assert.ok(again.out.includes(`removed a view a stopped run left: ${fs.realpathSync(views)}/${left}`) || again.out.includes(`removed a view a stopped run left: ${stale}`), again.out);
+    assert.ok(!fs.existsSync(stale) && fs.existsSync(theirs));
+    assert.deepEqual(fs.readdirSync(views), [path.basename(theirs)]);
+    assert.doesNotMatch(w.g(w.proj, 'worktree', 'list', '--porcelain'), /^locked/m);
+    assert.equal(w.g(w.proj, 'worktree', 'list').trim().split('\n').length, 2);
   } finally { await w.stop(); }
 });
 

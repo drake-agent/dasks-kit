@@ -173,14 +173,15 @@ const isHeld = async (ask: Ask, sha: string) => !!(await ask(['for-each-ref', '-
 /** The first thing in the checkout at `top` that is not in commit `sha`: a path as it is on disk or as it is staged, or what a
  *  repo inside it has (a submodule, a clone: only a pointer in the commit), asked the same way down to the last one. '' = none.
  *  Each checkout is compared by itself, through a new index of `sha`: what git says of a repo from outside follows the settings
- *  of both (`submodule.<name>.ignore`, `status.showUntrackedFiles`), and those are about what to show. `rel`: where `top` is. */
-async function missingFrom(ask: Asker, top: string, sha: string, rel = ''): Promise<string> {
+ *  of both (`submodule.<name>.ignore`, `status.showUntrackedFiles`), and those are about what to show. `rel`: where `top` is.
+ *  `gone`: does a file that is not there any more count? */
+async function missingFrom(ask: Asker, top: string, sha: string, rel = '', gone = true): Promise<string> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-clean-'));
   try {
     const own = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index') };
     await ask(['read-tree', sha], top, own);
     await git(top, ['-c', 'core.fsmonitor=false', 'update-index', '-q', '--really-refresh'], own); // exits 1 when a file differs
-    const changed = names(await ask(['diff-files', '--name-only', '--ignore-submodules=none', '-z'], top, own))[0]
+    const changed = names(await ask(['diff-files', '--name-only', '--ignore-submodules=none', ...(gone ? [] : ['--diff-filter=d']), '-z'], top, own))[0]
       ?? names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], top, own))[0];
     if (changed) return path.join(rel, changed);
     // What somebody put in the index counts though it is ignored: announced only (add -N), its text is on disk and nowhere else.
@@ -196,7 +197,7 @@ async function missingFrom(ask: Asker, top: string, sha: string, rel = ''): Prom
       if (!fs.existsSync(path.join(at, '.git'))) { if (fs.readdirSync(at).length) return here; continue; } // never set up: git shows no file there
       const repo = (await ask(['rev-parse', '--absolute-git-dir'], at)).trim();
       if (await onlyInRepo(ask, repo) || await onlyInModules(ask, repo)) return here;
-      const deeper = await missingFrom(ask, at, 'HEAD', here);
+      const deeper = await missingFrom(ask, at, 'HEAD', here, gone);
       if (deeper) return deeper;
     }
     return '';
@@ -215,14 +216,16 @@ function checkoutFrom(side: string): string {
 const madeFrom = (id: string) => { try { return folderOf(id); } catch { return id; } };
 
 /** Finds what ties two folders by their paths, under `dir`: every `.git` (the file of a checkout whose index is elsewhere, a repo,
- *  or a link to either), the objects of a repo by any other name, and the registration of a checkout made from one. Asked of the
+ *  or a link to either), the objects or HEAD of a repo by any other name, and the registration of a checkout made from one. Asked of the
  *  disk, as no ignore rule or index says what git needs; it follows no link: what one leads to does not move. */
-const search = (dir: string) => runBounded('find', ['-P', dir, '(', '-name', '.git', '-o', '-name', 'objects', '-o', '-path', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'], { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+const search = (dir: string) => runBounded('find', ['-P', dir, '(', '-name', '.git', '-o', '-name', 'objects', '-o', '-name', 'HEAD', '-o', '-path', '*/worktrees/*/gitdir', '-type', 'f', ')', '-print0'], { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
 const isFile = (p: string) => { const st = fs.lstatSync(p, { throwIfNoEntry: false }); return !!st && !st.isDirectory(); };
 /** Is `at` the folder of a git repo, whole or with parts of it lost? A lost HEAD, refs or config leaves the staged files and
  *  commits there, and somebody can still get them back. */
 function isRepo(at: string): boolean {
   const objects = path.join(at, 'objects'), holds = (sub: string, name: RegExp) => { const p = path.join(objects, sub); return !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(p).some((f) => name.test(f)); };
+  // A bare repo can lose access to its objects and still be the only place that names its local branches.
+  if (isFile(path.join(at, 'HEAD')) && (isThere(path.join(at, 'refs')) || isFile(path.join(at, 'packed-refs')))) return true;
   if (isFile(path.join(at, 'index')) || (isThere(objects) && ['HEAD', 'config', 'packed-refs'].some((n) => isFile(path.join(at, n))))) return true;
   return holds('.', /^/) && (holds('pack', /\.pack$/) || fs.readdirSync(objects).some((n) => /^[0-9a-f]{2}$/.test(n) && holds(n, /^([0-9a-f]{38}|[0-9a-f]{62})$/)));
 }
@@ -286,13 +289,37 @@ async function mustStay(dir: string, side = gitSide(dir), searched?: ProcResult)
   const tied = await tiedBy(dir, side, searched);
   return tied && `The worktree was not moved or removed: ${tied}. It stays at ${dir}.`;
 }
-/** Why a spec view must stay, '' = it need not: another checkout or repo is tied to it, or its git side has what no commit has. Its
- *  own files are a read-only copy, and say nothing. `side`: its git folder ('' = none). */
-export async function viewHolds(dir: string, side: string): Promise<string> {
-  const tied = isThere(dir) ? await tiedBy(dir, side) : '';
-  if (tied || !side) return tied;
-  const from = checkoutFrom(side);
-  return from ? madeFromIt(from) : unsavedInSide(side, '', dir);
+/** Why a spec view must stay, '' = it need not: another checkout or repo is tied to it, or it has what no commit has. `side`: its
+ *  git folder ('' = none), `common`: that of its repo ('' = unknown). Its files are a read-only copy of a commit until somebody works
+ *  in it. Ignored ones are build output only where the folder is the view itself: its `.git` file names `side`. */
+export async function viewHolds(dir: string, side: string, common: string): Promise<string> {
+  const there = isThere(dir), tied = there ? await tiedBy(dir, side) : '';
+  if (tied) return tied;
+  const from = side && checkoutFrom(side), unsaved = from ? madeFromIt(from) : side && await unsavedInSide(side, '', dir);
+  if (unsaved || !there) return unsaved;
+  const own = !!side && sideNamedBy(dir) === fs.realpathSync(side);
+  const file = own ? await missingFrom(asker(dir, side), dir, 'HEAD', '', false) : await notInRepo(dir, common);
+  return file && `${file} is in no commit${own ? '' : ', and its .git does not say whose folder this is now'}`;
+}
+/** The git side that the `.git` file of a folder names, '' = it has no such file, or what that names is gone. */
+export const sideNamedBy = (dir: string) => fs.statSync(path.join(dir, '.git'), { throwIfNoEntry: false })?.isDirectory() ? '' : gitSide(dir);
+/** The first file under `dir`, ignored or not, whose text no commit of the repo `common` ('' = unknown) has, '' = none: for a folder
+ *  that nothing ties to a commit. Its files are hashed as git would add them, into a folder of our own. */
+async function notInRepo(dir: string, common: string): Promise<string> {
+  const found = await runBounded('find', ['-P', `${dir}/`, '!', '-type', 'd', '!', '-path', `${dir}/.git`, '!', '-path', `${dir}//.git`, '-print0'], { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+  if (found.code !== 0) throw new Error(why(found));
+  const [first] = names(found.out);
+  if (!first || !common) return first ? path.relative(dir, first) : '';
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-clean-')), ask = asker(dir);
+  try {
+    const own = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index'), GIT_OBJECT_DIRECTORY: path.join(tmp, 'objects'), GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(common, 'objects') };
+    const at = ['--git-dir', common, '--work-tree', dir];
+    fs.mkdirSync(path.join(tmp, 'objects'));
+    await ask([...at, 'add', '-A', '-f', '--', '.'], dir, own);
+    const has = new Set((await ask([...at, 'rev-list', '--objects', '--no-object-names', '--all'])).split('\n'));
+    for (const entry of names(await ask([...at, 'ls-files', '-s', '-z'], dir, own))) if (!has.has(entry.split(' ')[1])) return entry.slice(entry.indexOf('\t') + 1);
+    return '';
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 /** Is `at` a folder under `top` itself, by no link on the way? */
 const isOwnFolder = (top: string, at: string) => { try { return fs.realpathSync(at) === path.join(fs.realpathSync(top), path.relative(top, at)); } catch { return false; } };
@@ -353,7 +380,7 @@ function neverMoved(side: string, head: string): boolean {
 async function forgetLost(repo: string, dir: string, card: string, machine: string): Promise<string> {
   const common = await git(repo, ['rev-parse', '--git-common-dir']);
   if (common.code !== 0) throw new Error(why(common));
-  const all = path.join(path.resolve(repo, common.out.trim()), 'worktrees'), here = fs.existsSync(path.dirname(dir)) ? path.join(fs.realpathSync(path.dirname(dir)), path.basename(dir)) : dir;
+  const all = path.join(path.resolve(repo, common.out.trim()), 'worktrees'), here = realFolder(dir);
   const notes: string[] = [];
   for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
     let side = path.join(all, id), folder = '', head = '';
@@ -381,6 +408,7 @@ async function forgetLost(repo: string, dir: string, card: string, machine: stri
         continue;
       }
       const aside = `${dir}.kept-${Date.now()}-${gitId(side)}`;
+      fs.mkdirSync(path.dirname(here), { recursive: true }); // what a link on the way to `dir` leads to can be gone
       side = renameSide(side);
       fs.mkdirSync(aside, { recursive: true });
       link(aside, side);
@@ -491,13 +519,24 @@ export async function addWorktree(repo: string, dir: string, args: string[]): Pr
   if (whole.code !== 0) throw new Error(`the new worktree is not whole: ${why(whole)}`);
 }
 /** The folder the git side is of, as git has it. */
-const folderOf = (side: string) => path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()));
-const realFolder = (p: string) => path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+export const folderOf = (side: string) => path.dirname(path.resolve(side, fs.readFileSync(path.join(side, 'gitdir'), 'utf8').trim()));
+/** `p` without links in it, there or not: what is gone keeps its name under what is left of the way, and a link that leads nowhere
+ *  still says where it led. Only the disk saying that something is not there counts as gone; any other error is thrown. */
+function realPath(p: string): string {
+  const orGone = <T>(read: () => T): T | undefined => { try { return read(); } catch (e) { if (['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return undefined; throw e; } };
+  const real = orGone(() => fs.realpathSync(p));
+  if (real !== undefined) return real;
+  const up = realPath(path.dirname(p)), at = path.join(up, path.basename(p));
+  return orGone(() => fs.lstatSync(at))?.isSymbolicLink() ? realPath(path.resolve(up, fs.readlinkSync(at))) : at;
+}
+/** The place of a folder as git notes it for a worktree, also when the folder, or more of the way to it, is gone. A link in its own
+ *  place stays one: it is not what it leads to. */
+export const realFolder = (p: string) => { const at = path.resolve(p); return path.join(realPath(path.dirname(at)), path.basename(at)); };
 
 /** Find a specific checkout by its registration, even when the folder and its .git file are gone. */
 export function registeredSide(common: string, dir: string): string {
   const all = path.join(common, 'worktrees');
-  const here = fs.existsSync(path.dirname(dir)) ? realFolder(dir) : path.resolve(dir);
+  const here = realFolder(dir);
   for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
     const side = path.join(all, id);
     try { if (folderOf(side) === here) return side; } catch { continue; } // another checkout was removed

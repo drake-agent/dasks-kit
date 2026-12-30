@@ -79,6 +79,22 @@ for (const kind of KINDS) {
     } finally { w.done(); }
   });
 
+  // Real case: a bare cache's objects are temporarily offline. Its branch names are still needed on recovery.
+  test(`${kind}: a bare repo without its objects keeps its local refs`, async () => {
+    const w = world(kind), cache = path.join(w.dir, 'vendor/cache.git'), objects = path.join(cache, 'objects');
+    try {
+      w.add();
+      git(w.tmp, 'clone', '-q', '--bare', w.bare, cache);
+      git(cache, 'branch', 'private');
+      const tip = git(cache, 'rev-parse', 'private');
+      fs.renameSync(objects, w.at('offline'));
+      const note = await w.clean();
+      assert.ok(note.includes('vendor/cache.git') && fs.existsSync(cache), note);
+      fs.renameSync(w.at('offline'), objects);
+      assert.equal(git(cache, 'rev-parse', 'private'), tip);
+    } finally { w.done(); }
+  });
+
   // Real case: `git add -f vendor/cache.git/HEAD`: one file of a bare repo is in the project, its commits are in no other place.
   test(`${kind}: a bare repo of which the project tracks only HEAD stays, with its local commits`, async () => {
     const w = world(kind), rel = 'vendor/cache.git', cache = path.join(w.dir, rel), x = w.at('x');

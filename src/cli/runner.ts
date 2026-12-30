@@ -344,7 +344,8 @@ async function look(): Promise<void> {
   if (!cfg.enabled) { if (!disabledSaid) log('runner is off (config.json runner.enabled is false); nothing to do'); disabledSaid = true; return; }
   disabledSaid = false;
   if (cfg.rethinks > 0) await supersede(env);
-  const repos = projectRepos(doc);
+  // Without links in them, as they are recorded with a run and compared: a link can be gone when its worktree is cleaned up.
+  const repos = new Map([...projectRepos(doc)].map(([id, r]) => [id, path.isAbsolute(r) && fs.existsSync(r) ? fs.realpathSync(r) : r]));
   void codemap.refresh([...new Set(repos.values())].filter((r) => fs.existsSync(path.join(r, '.git'))));   // background, never awaited
   // The whole queue (open, unclaimed, deps done): ready specs are built, the rest may get a spec (runner.spec).
   const queue = readyReply(await env.api('GET', '/api/ready?all=1'));

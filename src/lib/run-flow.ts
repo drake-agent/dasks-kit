@@ -532,7 +532,8 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
   fs.mkdirSync(env.runsDir, { recursive: true });
   const logFile = path.join(env.runsDir, `${card}-${stamp(t0)}.log`);
   const branch = `dasks/${card}`;
-  const dir = path.join(env.worktreesDir, card);
+  fs.mkdirSync(env.worktreesDir, { recursive: true });
+  const dir = path.join(fs.realpathSync(env.worktreesDir), card); // recorded: it must lead there when a link on the way is gone too
 
   // Claimed for runner@<machine> by <tool>@<machine>: the board's claim history then names the model that builds, which
   // is what a recorded review is checked against (docs/captain.md).
@@ -558,7 +559,6 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
   try {
     gitOk(repo, 'fetch', '-q', 'origin');
     const base = defaultBase(repo);
-    fs.mkdirSync(env.worktreesDir, { recursive: true });
     // An earlier attempt may have left its worktree here because it could not be set aside: still so, no build starts.
     const left = await dropWorktree(env, card, r);
     if (fs.existsSync(dir)) throw new Error(left);
