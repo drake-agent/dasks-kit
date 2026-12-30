@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { clearWorktree, saveWork } from '../src/lib/keep-work.ts';
+import { clearWorktree, keepLocal, saveWork } from '../src/lib/keep-work.ts';
 import { closeRepoView } from '../src/lib/spec-flow.ts';
 
 const CARD = 'web.t-one', BRANCH = `dasks/${CARD}`, KINDS = ['card', 'spec'] as const;
@@ -44,6 +44,26 @@ async function goes(w: World, told: string) {
 }
 
 for (const kind of KINDS) {
+  // Real case: a named submodule left behind on a branch change lost both links to its worktree.
+  test(`${kind}: a module name need not be its ignored checkout path`, async () => {
+    const w = world(kind);
+    try {
+      git(w.repo, 'submodule', '--quiet', 'add', '--name', 'different', w.bare, 'sub');
+      git(w.repo, 'commit', '-qm', 'module'); git(w.repo, 'push', '-q', 'origin', 'main');
+      w.add(); git(w.dir, 'submodule', '--quiet', 'update', '--init');
+      git(w.dir, 'rm', '-q', '--cached', 'sub');
+      fs.appendFileSync(path.join(w.dir, '.gitignore'), 'sub/\n');
+      git(w.dir, 'commit', '-qam', 'untrack');
+      git(w.repo, 'branch', 'hold', git(w.dir, 'rev-parse', 'HEAD'));
+      const sub = path.join(w.dir, 'sub'), side = git(sub, 'rev-parse', '--absolute-git-dir');
+      fs.writeFileSync(path.join(sub, 'README.md'), 'only here');
+      fs.rmSync(path.join(sub, '.git'));
+      git(w.tmp, 'config', '--file', path.join(side, 'config'), '--unset', 'core.worktree');
+      const note = await w.clean(), parent = path.dirname(w.dir);
+      assert.deepEqual(fs.readdirSync(parent).map((n) => read(path.join(parent, n, 'sub/README.md'))), ['only here'], note);
+    } finally { w.done(); }
+  });
+
   // Real case: `git clone --separate-git-dir=vendor/meta/.git <url> ~/dep`; a tool then ran `git -C vendor/meta reset --hard HEAD`,
   // which writes every file next to the git folder too: it looks like a clean clone of its own.
   test(`${kind}: a git folder kept apart from its checkout stays, though a reset wrote its files beside it`, async () => {
@@ -187,6 +207,54 @@ for (const kind of KINDS) {
         await goes(w, told);
       } finally { w.done(); }
     }
+  });
+
+  // Real case: `git rm --cached sub` and `sub/` in .gitignore, or a hook that sets up the submodules and then switches to a branch
+  // without them: git leaves the files there, and no commit, index or status of the project names them any more.
+  test(`${kind}: work in a submodule the project has no pointer to any more stays, though its .git file or setting is lost; without any it goes`, async () => {
+    const w = world(kind), middle = w.at('middle.git'), made = w.at('middle'); // one for all: only the worktree is made anew
+    const works: Record<string, [file: string, make: (sub: string) => void]> = {
+      announced: ['out/work.ts', (sub) => { fs.mkdirSync(path.join(sub, 'out')); fs.writeFileSync(path.join(sub, 'out/work.ts'), 'mine'); git(sub, 'add', '-f', '-N', 'out/work.ts'); }],
+      edited: ['README.md', (sub) => fs.writeFileSync(path.join(sub, 'README.md'), 'mine')],
+      'edited in its own submodule': ['deep/README.md', (sub) => fs.writeFileSync(path.join(sub, 'deep/README.md'), 'mine')],
+      new: ['work.ts', (sub) => fs.writeFileSync(path.join(sub, 'work.ts'), 'mine')],
+      staged: ['README.md', (sub) => { fs.writeFileSync(path.join(sub, 'README.md'), 'mine'); git(sub, 'add', 'README.md'); }],
+      none: ['README.md', () => {}],
+    };
+    const losses: Record<string, (sub: string, module: string) => void> = {
+      nothing: () => {}, 'its .git file': (sub) => fs.rmSync(path.join(sub, '.git')), 'where its .git file leads': (sub) => fs.writeFileSync(path.join(sub, '.git'), 'gitdir: ../nowhere\n'),
+      'its setting': (_sub, module) => { git(w.tmp, 'config', '--file', path.join(module, 'config'), '--unset', 'core.worktree'); },
+      'both': (sub, module) => { fs.rmSync(path.join(sub, '.git')); git(w.tmp, 'config', '--file', path.join(module, 'config'), '--unset', 'core.worktree'); },
+      'what its HEAD names': (_sub, module) => fs.writeFileSync(path.join(module, 'HEAD'), 'ref: refs/heads/gone\n'),
+    };
+    try {
+      git(w.tmp, 'clone', '-q', '--bare', w.bare, middle); git(w.tmp, 'clone', '-q', middle, made);
+      git(made, 'submodule', '--quiet', 'add', w.bare, 'deep'); git(made, 'commit', '-qm', 'deep'); git(made, 'push', '-q', 'origin', 'main');
+      git(w.repo, 'submodule', '--quiet', 'add', middle, 'sub'); git(w.repo, 'commit', '-qm', 'sub'); git(w.repo, 'push', '-q', 'origin', 'main');
+      git(w.repo, 'rm', '-q', '--cached', 'sub'); fs.appendFileSync(path.join(w.repo, '.gitignore'), 'sub/\n'); git(w.repo, 'add', '.gitignore'); git(w.repo, 'commit', '-qm', 'without it'); git(w.repo, 'push', '-q', 'origin', 'HEAD:without');
+      const ends = kind === 'spec' ? { closed: w.clean } : { cleared: w.clean, 'its card lost': async () => { const note = await keepLocal(w.repo, w.dir, 'box'); git(w.repo, 'worktree', 'prune', '--expire', 'now'); return note; } };
+      for (const [work, [rel, make]] of Object.entries(works)) for (const [loss, lose] of Object.entries(losses)) for (const [end, run] of Object.entries(ends)) {
+        if (!['nothing', 'its .git file'].includes(loss) && !['edited', 'none'].includes(work)) continue; // each kind of work, then each loss
+        const told = `${kind}, ${work}, lost: ${loss}, ${end}`, around = path.dirname(w.dir), sub = path.join(w.dir, 'sub');
+        w.add(); git(w.dir, 'submodule', '--quiet', 'update', '--init', '--recursive');
+        if (kind === 'card') { git(w.dir, 'rm', '-q', '--cached', 'sub'); fs.appendFileSync(path.join(w.dir, '.gitignore'), 'sub/\n'); git(w.dir, 'add', '.gitignore'); git(w.dir, 'commit', '-qm', 'without it'); }
+        else git(w.dir, 'checkout', '-q', '--detach', 'origin/without');
+        assert.equal(git(w.dir, 'status', '--porcelain'), '', told);
+        make(sub); lose(sub, path.join(w.side(), 'modules/sub'));
+        const text = read(path.join(sub, rel)), note = await run();
+        const left = fs.readdirSync(around).map((n) => path.join(around, n));
+        if (work === 'none' && ['nothing', 'its setting'].includes(loss)) {
+          assert.equal(note, '', told);
+          if (end !== 'its card lost') assert.deepEqual(left, [], told); // that end only looks: the cleanup after it removes
+        } else {
+          assert.deepEqual(left.map((k) => read(path.join(k, 'sub', rel))), [text], `${told}: ${note}`);
+          assert.ok(note.includes(left[0]), `${told}: ${note}`);
+          if (kind === 'spec') assert.ok(/ sub\b/.test(note) || note.includes('modules/sub'), `${told}: ${note}`);
+        }
+        for (const k of left) { execFileSync('chmod', ['-R', 'u+w', k]); fs.rmSync(k, { recursive: true }); }
+        fs.rmSync(path.join(w.repo, '.git/worktrees'), { recursive: true, force: true }); if (kind === 'card') git(w.repo, 'branch', '-q', '-D', BRANCH);
+      }
+    } finally { w.done(); }
   });
 
   // Real case: the project's .git folder is on a disk that became read-only, or belongs to another user: git can lock nothing.
