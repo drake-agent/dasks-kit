@@ -171,7 +171,9 @@ function completed(root: string, id: string, log: PrLog, card: StoredCard, curre
   const past = read?.links.length ? read : null;
   if (current && !past) return log;
   // While the stored versions cannot be read, only the log tells what waits: for a read, a link and a commit named now alike.
-  const waits = !past && waitsAt(card.version, { ...log, end: log.links.at(-1) }), unproven = !past && !waits && !!card.sha && loggedFor(log, card.sha) === '';
+  // A file list first seen once the last PR the log knows was unlinked or replaced by hand may be that PR's.
+  const end = log.links.at(-1), waits = !past && waitsAt(card.version, { ...log, end }), of = loggedFor(log, card.sha);
+  const unproven = !past && !waits && !!card.sha && (of === '' || (of === undefined && !!end?.pr && !samePr(end.pr, card.pr)));
   const listedFor = current && log.listed !== undefined ? log.listedFor : unproven ? UNKNOWN_PR : listedElsewhere(log, card, past);
   let links = past ? mergedLinks(log, past) : log.links, heads = past ? mergedHeads(log, past, links) : headsAt(log.heads, card.pr, waits);
   if (!current) {
