@@ -8,10 +8,10 @@ const formsIn = (root, sel = 'form[data-form]') => [...root.querySelectorAll(sel
 const fieldsOf = (f) => [...f.elements].filter((el) => el.name);
 /** One person's stretch on this page. A draft of an earlier one is nobody's, and a write of it is not sent any more. */
 export let era = 0;
-const drafts = new WeakMap(); // form element -> its draft ({ sending, era }), handed on to the element a redraw puts in its place
+const drafts = new WeakMap(); // form element -> its draft ({ sending }), handed on to the element a redraw puts in its place
 /** The draft a form holds; take it before an await, as the form may be drawn anew or emptied meanwhile. */
 export function draftOf(f) {
-  if (!drafts.has(f)) drafts.set(f, { sending: false, era });
+  if (!drafts.has(f)) drafts.set(f, { sending: false });
   return drafts.get(f);
 }
 /** The form that holds `draft`, on the screen or kept; undefined once the draft ended. */
@@ -72,8 +72,6 @@ export function redraw(root, html) {
   }
   if (at) focusAgain(root, at);
 }
-/** Keep form `f` (off the screen) until its place is drawn again; not when its person is gone. */
-export function holdForm(f, draft) { if (draft.era === era) kept.set(nameOf(f), f); }
 /** Put kept forms back, themselves (base, version, conflict note), in place of the fresh ones just drawn in `root`. */
 export function giveBack(root) {
   for (const fresh of formsIn(root)) {
@@ -87,7 +85,6 @@ export function putBack(parent, form, id) {
   const f = kept.get(`${form}|${id}`); if (!f) return;
   kept.delete(nameOf(f)); parent.append(f); showSending(f);
 }
-export const isOver = (draft) => draft.era !== era;
 /** End the drafts of the forms `sel` names: emptied, and answers still on their way reach nothing. In one region (`root`) only
  *  what it shows; on the whole page, what is kept off the screen too. */
 export function resetForms(sel, root = document) {
