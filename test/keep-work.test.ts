@@ -8,6 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { clearWorktree, pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
 import { BoardError, settle, storedPasses, type FlowEnv } from '../src/lib/run-flow.ts';
 import { emptyState, type RunRecord } from '../src/lib/runner-state.ts';
+import { world as runnerWorld } from './runner-rig.ts';
 
 const BRANCH = 'dasks/web.t-one', CARD = 'web.t-one', BASE = 'origin/main';
 const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
@@ -550,4 +551,174 @@ test('clearWorktree: after a WIP commit an index that holds nothing more frees t
       assert.equal(fs.existsSync(w.dir), false, `${name}: ${note}`);
     } finally { w.done(); }
   }
+});
+
+/** A card's cleanup in its own process, as a runner that can be killed, with `bin` first on its PATH. */
+function cleanupProcess(o: Parameters<typeof clearWorktree>[0], bin: string) {
+  const code = `import { clearWorktree } from ${JSON.stringify(path.resolve(import.meta.dirname, '../src/lib/keep-work.ts'))}; console.log(await clearWorktree(${JSON.stringify(o)}));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  return { signal: r.signal, out: r.stdout + r.stderr };
+}
+
+/** A worktree with a submodule whose last commit was never pushed, and README.md staged as "staged" but saved as "on disk". */
+function heldWorld() {
+  const w = world();
+  w.worktree();
+  FIXED[' (with a submodule)'](w);
+  const sub = w.commit(path.join(w.dir, 'sub'), 'n.txt', 'only here', 'never pushed');
+  stage(w, 'staged', 'on disk');
+  const bin = path.join(w.tmp, 'bin'), real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.mkdirSync(bin);
+  /** `git` as the cleanup sees it: `script` runs first, with the real one as $GIT and the cleanup as $PPID. */
+  const wrap = (script: string) => fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nGIT='${real}'\n${script}\nexec "$GIT" "$@"\n`, { mode: 0o755 });
+  const cleanup = (card = CARD, dir = w.dir) => cleanupProcess({ repo: w.repo, dir, card, machine: 'box' }, bin);
+  const lock = () => /^locked ?(.*)$/m.exec(w.g(w.repo, 'worktree', 'list', '--porcelain'))?.[1];
+  const versions = () => {
+    assert.equal(asides(w).length, 1, fs.readdirSync(w.tmp).join(', '));
+    const at = path.join(w.tmp, asides(w)[0]);
+    assert.equal(fs.readFileSync(path.join(at, 'README.md'), 'utf8'), 'on disk');
+    assert.equal(w.g(at, 'show', ':README.md'), 'staged');
+    return at;
+  };
+  /** Both versions and the submodule's commit are in the kept folder, and the branch is free at the old path. */
+  const isKept = (lockReason?: string) => {
+    const at = versions();
+    assert.equal(w.g(path.join(at, 'sub'), 'rev-parse', 'HEAD'), sub);
+    assert.equal(w.g(path.join(at, 'sub'), 'show', 'HEAD:n.txt'), 'only here');
+    assert.equal(lock(), lockReason);
+    w.g(w.repo, 'worktree', 'prune');
+    assert.equal(w.g(at, 'show', ':README.md'), 'staged');
+    w.g(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+  };
+  return { ...w, wrap, cleanup, lock, versions, isKept };
+}
+const KILL_AT_REPAIR = 'if [ "$1 $2" = "worktree repair" ]; then kill -9 $PPID; exit 1; fi';
+
+// Real case: two cards of one repo end at the same time, and the other one's cleanup prunes while this folder is moved.
+test('clearWorktree: a prune by another process between the rename and the repair loses nothing', () => {
+  const w = heldWorld();
+  try {
+    w.wrap('if [ "$1 $2" = "worktree repair" ]; then "$GIT" worktree prune; fi');
+    const r = w.cleanup();
+    assert.match(r.out, /The uncommitted files stay on box at /);
+    w.isKept();
+  } finally { w.done(); }
+});
+
+// Real case: the Mac restarts during a cleanup, and another card of the repo is cleaned up first.
+test('clearWorktree: killed before the repair, only the same card\'s next cleanup finishes the move', () => {
+  const w = heldWorld();
+  try {
+    w.wrap(KILL_AT_REPAIR);
+    assert.equal(w.cleanup().signal, 'SIGKILL');
+    assert.equal(fs.existsSync(w.dir), false);
+    w.wrap('');
+    const lock = w.lock(), list = w.g(w.repo, 'worktree', 'list', '--porcelain');
+    assert.ok(lock);
+    const two = path.join(w.tmp, 'wt-two');
+    w.g(w.repo, 'worktree', 'add', '-q', '-b', 'dasks/web.t-two', two, BASE);
+    assert.equal(w.cleanup('web.t-two', two).out.trim(), '');
+    assert.equal(w.g(w.repo, 'worktree', 'list', '--porcelain'), list, 'the unfinished move is left as it was');
+    assert.match(w.cleanup().out, /The uncommitted files stay on box at /);
+    w.isKept();
+  } finally { w.done(); }
+});
+
+// Real case: the Mac restarts during a cleanup, at each other step of the move.
+for (const [when, script] of [
+  ['after the lock, before the rename', 'if [ "$1 $2" = "worktree lock" ]; then "$GIT" "$@"; kill -9 $PPID; exit 0; fi'],
+  ['after the repair, before the branch is free', 'if [ "$1 $2" = "worktree repair" ]; then "$GIT" "$@"; kill -9 $PPID; exit 0; fi'],
+  ['before the unlock', 'if [ "$1 $2" = "worktree unlock" ]; then kill -9 $PPID; exit 1; fi'],
+] as const) test(`clearWorktree: killed ${when}, the next cleanup finishes the move`, () => {
+  const w = heldWorld();
+  try {
+    w.wrap(script);
+    assert.equal(w.cleanup().signal, 'SIGKILL');
+    w.wrap('');
+    w.cleanup();
+    w.isKept();
+  } finally { w.done(); }
+});
+
+// Real case: a person locked the worktree, and the Mac restarts during its cleanup or does not.
+for (const killed of [false, true]) test(`clearWorktree: a person's lock and its reason stay${killed ? ' through a killed cleanup' : ''}`, () => {
+  const w = heldWorld();
+  try {
+    w.g(w.repo, 'worktree', 'lock', '--reason', 'mine, do not touch', w.dir);
+    if (killed) { w.wrap(KILL_AT_REPAIR); assert.equal(w.cleanup().signal, 'SIGKILL'); }
+    w.wrap('');
+    w.cleanup();
+    w.isKept('mine, do not touch');
+  } finally { w.done(); }
+});
+
+// Real case: git cannot write to the repo, so the lock that would protect the move cannot be taken.
+test('clearWorktree: without a lock the folder is not moved', () => {
+  const w = heldWorld();
+  try {
+    w.wrap('if [ "$1 $2" = "worktree lock" ]; then echo "lock unavailable" >&2; exit 1; fi');
+    const r = w.cleanup();
+    assert.match(r.out, /lock unavailable/);
+    assert.deepEqual(asides(w), []);
+    assert.equal(w.g(w.dir, 'show', ':README.md'), 'staged');
+    assert.equal(fs.readFileSync(path.join(w.dir, 'README.md'), 'utf8'), 'on disk');
+  } finally { w.done(); }
+});
+
+// Real case: a folder kept as a plain folder names the git side that the card's next worktree got under the same name.
+test('clearWorktree: a plain folder kept earlier does not take over the git side of the card\'s new worktree', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    fs.writeFileSync(path.join(w.dir, 'old.txt'), 'old');
+    fs.rmSync(path.join(w.repo, '.git/worktrees'), { recursive: true });
+    const clear = () => clearWorktree({ repo: w.repo, dir: w.dir, card: CARD, machine: 'box' });
+    assert.match(await clear(), /as a plain folder/);
+    const plain = asides(w)[0];
+    w.g(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+    stage(w, 'staged', 'on disk');
+    await clear();
+    const at = path.join(w.tmp, asides(w).find((n) => n !== plain)!);
+    assert.equal(w.g(at, 'show', ':README.md'), 'staged');
+    assert.equal(fs.readFileSync(path.join(w.tmp, plain, 'old.txt'), 'utf8'), 'old');
+    w.g(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH);
+  } finally { w.done(); }
+});
+
+// Real case: the Mac restarts during a cleanup, and git cannot repair the worktree when the runner comes back.
+test('e2e: no build starts while an unfinished move cannot be finished; the next look with a working repair goes on', async () => {
+  const w = await runnerWorld();
+  const trees = path.join(w.home, '.dasks/worktrees'), dir = path.join(trees, w.card);
+  const wrap = (script: string) => fs.writeFileSync(path.join(w.fake, 'git'), `#!/bin/sh\nPATH="\${PATH#*:}"\n${script}\nexec git "$@"\n`, { mode: 0o755 });
+  const kept = () => { const names = fs.readdirSync(trees).filter((n) => n.startsWith(`${w.card}.kept-`)); assert.equal(names.length, 1); return path.join(trees, names[0]); };
+  const hasBoth = () => { assert.equal(fs.readFileSync(path.join(kept(), 'half.txt'), 'utf8'), 'on disk'); assert.equal(w.g(kept(), 'show', ':half.txt'), 'staged'); };
+  const listed = () => w.g(w.proj, 'worktree', 'list', '--porcelain');
+  try {
+    fs.mkdirSync(trees, { recursive: true });
+    w.g(w.proj, 'worktree', 'add', '-q', '-b', `dasks/${w.card}`, dir, 'origin/main');
+    w.g(dir, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', w.bare, 'sub');
+    w.g(dir, ...id, 'commit', '-qm', 'submodule');
+    fs.writeFileSync(path.join(dir, 'half.txt'), 'staged');
+    w.g(dir, 'add', 'half.txt');
+    fs.writeFileSync(path.join(dir, 'half.txt'), 'on disk');
+    wrap(KILL_AT_REPAIR);
+    const died = cleanupProcess({ repo: w.proj, dir, card: w.card, machine: 'box' }, w.fake);
+    assert.equal(died.signal, 'SIGKILL', died.out);
+
+    wrap('if [ "$1 $2" = "worktree repair" ]; then echo "repair unavailable" >&2; exit 1; fi');
+    const stopped = await w.runner('--once');
+    assert.equal((await w.get()).status, 'todo', stopped.out);
+    assert.match(stopped.out, /repair unavailable/);
+    assert.ok(stopped.out.includes(path.basename(kept())), 'the log says where the files are');
+    assert.equal(w.read('claude.args'), '', 'no agent ran');
+    hasBoth();
+    assert.match(listed(), /^locked /m);
+
+    wrap('');
+    const next = await w.runner('--once');
+    assert.equal((await w.get()).status, 'review', next.out);
+    hasBoth();
+    assert.doesNotMatch(listed(), /^locked/m);
+    assert.equal(w.g(path.join(kept(), 'sub'), 'rev-parse', 'HEAD'), w.g(kept(), 'rev-parse', 'HEAD:sub'));
+  } finally { await w.stop(); }
 });
