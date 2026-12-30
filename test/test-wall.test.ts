@@ -172,7 +172,24 @@ test('TERM and INT stop the whole group', { timeout: 60_000 }, async () => {
   }
 });
 
-test('bad input exits 2', { timeout: 60_000 }, async () => {
+// Real case: a CI runner under load answers the wrapper's first `ps` late, and the stop signal comes in while it waits.
+test('a TERM during the first, slow ps still stops the whole group', { timeout: 60_000 }, async () => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'test-wall-ps-'));
+  fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh\nif mkdir '${bin}/asked' 2>/dev/null; then sleep 3; fi\nexec /bin/ps "$@"\n`, { mode: 0o755 });
+  const run = wall([...INNER, F + 'busy.fixture.ts'], { DASKS_TEST_WALL_MS: '60000', PATH: `${bin}${path.delimiter}${process.env.PATH}` }, 15000);
+  try {
+    for (const deadline = Date.now() + 10000; !fs.existsSync(path.join(bin, 'asked')); await sleep(20)) assert.ok(Date.now() < deadline, 'ps was never asked');
+    process.kill(run.pid, 'SIGTERM');
+    const r = await run.result;
+    assert.equal(r.code, 143, r.err);
+    await gone([r.pgid], markPids(r.marks));
+  } finally {
+    run.cleanup();
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('bad input exits 2',{ timeout: 60_000 }, async () => {
   for (const env of [{ DASKS_TEST_WALL_MS: 'abc' }, { DASKS_TEST_WALL_MS: '0' }]) {
     const run = wall([...INNER, F + 'ok.fixture.ts'], env);
     try {

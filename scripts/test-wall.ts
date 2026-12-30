@@ -38,6 +38,11 @@ if (!/^[1-9][0-9]*$/.test(capRaw) || capMs > 86_400_000) {
   process.exit(2);
 }
 
+// Before the group exists: a signal while the setup below waits for `ps` would end only this process and leave the group
+// running. Node runs these once the setup is done.
+process.on('SIGTERM', () => void stopAndExit(`SIGTERM: stopping pgid=${pgid}`, 143));
+process.on('SIGINT', () => void stopAndExit(`SIGINT: stopping pgid=${pgid}`, 130));
+
 // Its stdin is 'ignore': the group is not the terminal's foreground group, so a read there would stop it with SIGTTIN.
 const child = spawn(command === 'node' ? process.execPath : command, args, {
   detached: true,
@@ -142,8 +147,6 @@ const cap = setTimeout(() => {
     void stopAndExit(`WALL CAP ${(capMs / 1000).toFixed(1)}s pgid=${pgid}`, 124);
   }
 }, capMs);
-process.on('SIGTERM', () => void stopAndExit(`SIGTERM: stopping pgid=${pgid}`, 143));
-process.on('SIGINT', () => void stopAndExit(`SIGINT: stopping pgid=${pgid}`, 130));
 
 child.on('exit', async (code, signal) => {
   if (ending) return;
