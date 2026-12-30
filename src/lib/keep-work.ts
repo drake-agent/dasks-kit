@@ -80,8 +80,8 @@ export async function saveWork(o: SaveInput): Promise<string> {
  *  Committed work stays on the local branch as always. Answers the sentence for the note. Never throws. */
 export async function keepLocal(repo: string, dir: string, machine: string, card = path.basename(dir)): Promise<string> {
   try {
-    const { note } = await finishMove(repo, dir, machine);
-    if (!fs.existsSync(dir)) return note;
+    const { note, stuck } = await finishMove(repo, dir, machine);
+    if (stuck || !fs.existsSync(dir)) return note;
     if (!await unsavedIn(dir, card).catch(() => 'git could not read it')) return '';
     return await setAside(repo, dir, machine, card);
   } catch (e) { return `Work not kept: ${said(messageOf(e))}.`; }
@@ -142,6 +142,10 @@ async function missingFrom(ask: Ask, top: string, sha: string, rel = ''): Promis
     const changed = names(await ask(['diff-files', '--name-only', '--ignore-submodules=none', '-z'], top, own))[0]
       ?? names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], top, own))[0];
     if (changed) return path.join(rel, changed);
+    // What somebody put in the index counts though it is ignored: announced only (add -N), its text is on disk and nowhere else.
+    const added = names(await ask(['diff-index', '--cached', '--name-only', '--no-renames', '--ita-visible-in-index', '--ignore-submodules=none', '--diff-filter=A', '-z', sha], top))
+      .find((p) => fs.lstatSync(path.join(top, p), { throwIfNoEntry: false }));
+    if (added) return path.join(rel, added);
     const staged = await stagedBeside((args) => ask(args, top), sha);
     if (staged) return `a staged version of ${path.join(rel, staged)}`;
     for (const p of await pointers(ask, top, own)) {
@@ -158,41 +162,45 @@ async function missingFrom(ask: Ask, top: string, sha: string, rel = ''): Promis
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
-/** A checkout somebody made from a repo in this git folder (`git worktree add` in a submodule or a clone, by the folder it is
- *  in), '' = none. Its index is in here and its `.git` file names this very path: renaming or deleting it breaks that one. */
-export function checkoutFrom(repo: string, own = false): string {
-  for (const at of [...(own ? [repo] : []), ...moduleRepos(repo)]) {
+/** A checkout somebody made from a submodule repo in this git folder (`git worktree add` in it, by the folder it is in), '' =
+ *  none. Its index is in here and its `.git` file names this very path: renaming or deleting it breaks that one. */
+export function checkoutFrom(side: string): string {
+  for (const at of moduleRepos(side)) {
     const all = path.join(at, 'worktrees');
-    for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
-      try { return folderOf(path.join(all, id)); } catch { return path.join(all, id); }
+    for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) return madeFrom(path.join(all, id));
+  }
+  return '';
+}
+const madeFrom = (id: string) => { try { return folderOf(id); } catch { return id; } };
+
+/** `find` arguments for every file under `dir` that ties two folders by their paths: the `.git` file of a checkout whose index
+ *  is elsewhere, and the registration of a checkout made from a repo in here (a clone, bare or not). Asked of the disk, as no
+ *  ignore rule or index says what git needs; it follows no link: what one leads to does not move. */
+export const tieSearch = (dir: string) => ['-P', dir, '(', '-name', '.git', '-o', '-path', '*/worktrees/*/gitdir', ')', '-type', 'f', '-print0'];
+/** Why the worktree at `dir` must stay where it is and as it is, '' = it need not. `side`: its git folder ('' = none), `ties`: what
+ *  tieSearch found. A checkout elsewhere has its index in here, or one in here has it elsewhere. */
+export function boundBy(dir: string, side: string, ties: string): string {
+  const made = (from: string) => `the checkout at ${from} was made from a submodule or clone in it; remove that one with git worktree remove first`;
+  const from = side && checkoutFrom(side);
+  if (from) return made(from);
+  const ours = [fs.realpathSync(dir), ...(side ? [path.join(side, 'modules')] : [])];
+  for (const file of names(ties)) {
+    const folder = path.dirname(file);
+    if (path.basename(file) === 'gitdir') {
+      if (fs.existsSync(path.join(folder, '../../HEAD'))) return made(madeFrom(folder));
+    } else if (folder !== dir) {
+      const named = /^gitdir: (.+)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1], index = named ? path.resolve(folder, named) : '';
+      if (!index || !fs.existsSync(index)) continue; // git takes it for no checkout either
+      if (!ours.some((o) => fs.realpathSync(index).startsWith(o + path.sep))) return `another checkout is at ${path.relative(dir, folder)}; move that one with git worktree move first`;
     }
   }
   return '';
 }
-/** Why the worktree at `top` (git folder `repo`) must stay where it is and as it is, '' = it need not: a checkout elsewhere was
- *  made from a repo in it, or somebody else's checkout has the place of a submodule. git knows either by path. */
-async function boundBy(ask: Ask, top: string, repo: string, own = false): Promise<string> {
-  const from = checkoutFrom(repo, own);
-  if (from) return `the checkout at ${from} was made from a submodule or clone in it; remove that one with git worktree remove first`;
-  const clones = names(await ask(['ls-files', '--others', '--exclude-standard', '-z'], top)).filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1));
-  for (const p of [...await pointers(ask, top), ...clones]) {
-    const at = path.join(top, p);
-    if (!isOwnFolder(top, at)) continue; // what a link leads to does not move
-    let file: fs.Stats;
-    try { file = fs.lstatSync(path.join(at, '.git')); } catch { continue; } // no repo there
-    const inner = file.isDirectory() ? fs.realpathSync(path.join(at, '.git')) : file.isFile() ? gitSide(at) : '';
-    if (!inner) continue;
-    if (!file.isDirectory() && !inner.startsWith(path.join(repo, 'modules') + path.sep)) return `another checkout is at ${p}, in place of the submodule; move that one with git worktree move first`;
-    const deeper = await boundBy(ask, at, inner, file.isDirectory());
-    if (deeper) return deeper;
-  }
-  return '';
-}
-/** A checkout whose dependencies Git cannot list must stay in place for a later retry. */
-async function mustStay(dir: string): Promise<string> {
-  const side = gitSide(dir);
-  if (!side) return '';
-  const bound = await boundBy(asker(dir), dir, side);
+/** The same for a card's folder, as a sentence for the note. One that could not be searched whole stays too: what is in the part
+ *  nobody could read may need its path. */
+async function mustStay(dir: string, side = gitSide(dir)): Promise<string> {
+  const found = await runBounded('find', tieSearch(dir), { cwd: path.dirname(dir), env: process.env, timeoutMs: GIT_MS, maxOut: 16 << 20 });
+  const bound = found.code !== 0 || found.truncated ? `part of it cannot be read (${said(why(found, 120))})` : boundBy(dir, side, found.out);
   return bound && `The worktree was not moved or removed: ${bound}. It stays at ${dir}.`;
 }
 /** Is `at` a folder under `top` itself, by no link on the way? */
@@ -200,7 +208,8 @@ const isOwnFolder = (top: string, at: string) => { try { return fs.realpathSync(
 
 /** What removing the worktree would lose, '' = nothing: its files are those of its HEAD, or of a WIP commit kept aside for
  *  the card, so is all it has staged, and a ref holds its commits. Read from git and the disk now, never from what an earlier step said it saved.
- *  Any doubt (a git step that fails) is a reason too. Ignored files do not count, as in the WIP commit. */
+ *  Any doubt (a git step that fails) is a reason too. Ignored files do not count, as in the WIP commit, unless they were added to
+ *  an index on purpose. */
 async function unsavedIn(dir: string, card: string): Promise<string> {
   const ask = asker(dir);
   // A folder git does not know as a worktree would be answered for by a repo around it.
@@ -428,12 +437,12 @@ async function setAside(repo: string, dir: string, machine: string, card: string
   const aside = `${dir}.kept-${Date.now()}`;
   let side = gitSide(dir);
   const not = (e: string) => `The uncommitted files could not be set aside (${said(e, 240)}).`;
+  const bound = await mustStay(dir, side);
+  if (bound) return bound;
   if (!side) { // the folder no longer names its git side: it is only a folder, and what git has of it goes by itself
     try { fs.renameSync(dir, aside); } catch (e) { return not(messageOf(e)); }
     return [`The uncommitted files stay on ${machine} at ${aside}, as a plain folder.`, await forgetLost(repo, dir, card, machine)].filter(Boolean).join(' ');
   }
-  const bound = await mustStay(dir);
-  if (bound) return bound;
   const locked = await git(repo, ['worktree', 'lock', '--reason', MOVE_LOCK, dir]), lock = lockOf(side);
   if (lock === null) return not(`it could not be locked first: ${why(locked, 120)}`);
   // Off the branch first: a move that stops half way then holds up no later run.
@@ -501,6 +510,8 @@ async function finishMove(repo: string, dir: string, machine: string): Promise<{
   if (!fs.existsSync(path.dirname(dir))) return { note: '', stuck };
   if (fs.existsSync(path.join(dir, '.git'))) {
     if (await relink(repo, dir) !== 'missing') return { note: '', stuck };
+    const bound = await mustStay(dir, '');
+    if (bound) return { note: bound, stuck: true };
     // Keep the original pointer as data. Git must not follow it after this id is reused.
     fs.renameSync(path.join(dir, '.git'), path.join(dir, `.git.stale-${randomUUID()}`));
     const aside = `${dir}.kept-${Date.now()}`;
@@ -533,10 +544,10 @@ async function finishMove(repo: string, dir: string, machine: string): Promise<{
 
 async function save({ repo, dir, branch, base, card, machine, reason, gitleaks }: SaveInput): Promise<string> {
   const ref = `refs/heads/${branch}`;
-  const { note: earlier } = await finishMove(repo, dir, machine);
+  const { note: earlier, stuck } = await finishMove(repo, dir, machine);
   const head = await tipOf(repo, ref);
   if (!head) return earlier;
-  const wip: Wip = fs.existsSync(dir) ? await wipCommit(dir, branch, card, reason, head) : { leftOut: 0 };
+  const wip: Wip = !stuck && fs.existsSync(dir) ? await wipCommit(dir, branch, card, reason, head) : { leftOut: 0 };
   const tip = wip.sha ?? head;
   const kept = wip.refused || wip.leftOut ? await setAside(repo, dir, machine, card) : earlier;
   const extras = [

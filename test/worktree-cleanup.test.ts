@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { addWorktree, clearWorktree, keepLocal } from '../src/lib/keep-work.ts';
+import { addWorktree, clearWorktree, keepLocal, saveWork } from '../src/lib/keep-work.ts';
 import { closeRepoView } from '../src/lib/spec-flow.ts';
 import { world as runnerWorld } from './runner-rig.ts';
 
@@ -460,7 +460,6 @@ test('files where a submodule was never set up keep the worktree; an empty folde
     ['only a folder', true, (sub) => fs.mkdirSync(path.join(sub, 'src'))], ['a link in it', true, (sub) => fs.symlinkSync('/nowhere', path.join(sub, 'l'))],
     ['a .git that leads nowhere', true, (sub) => fs.symlinkSync('/nowhere', path.join(sub, '.git'))],
     ['a file in its place', true, (sub) => { fs.rmdirSync(sub); fs.writeFileSync(sub, 'mine'); }], ['a link in its place', true, (sub) => { fs.rmdirSync(sub); fs.symlinkSync('/nowhere', sub); }],
-    ['a folder that cannot be read', true, (sub) => { fs.writeFileSync(path.join(sub, 'mine.txt'), 'mine'); fs.chmodSync(sub, 0); }],
   ];
   for (const [what, keeps, make] of cases) {
     const w = withSub(), sub = path.join(w.dir, 'sub');
@@ -470,7 +469,6 @@ test('files where a submodule was never set up keep the worktree; an empty folde
       assert.deepEqual(fs.readdirSync(sub), []);
       make(sub);
       const note = await w.clear();
-      if (what === 'a folder that cannot be read') fs.chmodSync(path.join(kept(w)[0] ?? w.dir, 'sub'), 0o700);
       assert.deepEqual([kept(w).length, note !== '', fs.existsSync(w.dir)], [keeps ? 1 : 0, keeps, false], `${what}: ${note}`);
       if (keeps && fs.existsSync(path.join(kept(w)[0], 'sub/mine.txt'))) assert.equal(fs.readFileSync(path.join(kept(w)[0], 'sub/mine.txt'), 'utf8'), 'mine');
     } finally { w.done(); }
@@ -767,6 +765,189 @@ test('a spec view stays while a checkout was made from a submodule in it', () =>
     const x = extraFrom(w, path.join(view, 'sub'));
     closeRepoView(w.repo, view);
     x.intact('view'); assert.ok(fs.existsSync(view));
+    x.remove();
+    closeRepoView(w.repo, view);
+    assert.equal(fs.existsSync(view), false);
+  } finally { w.done(); }
+});
+
+// ---------- what git ignores ----------
+
+/** `vendor/` and `out/` are ignored by the project. */
+function withIgnored() {
+  const w = withSub();
+  for (const at of [w.sub, w.dir]) { git(at, 'checkout', '-q', '-B', at === w.dir ? BRANCH : 'ignores'); fs.writeFileSync(path.join(at, '.gitignore'), 'vendor/\nout/\n'); git(at, 'add', '-A'); git(at, 'commit', '-qm', 'ignore'); if (at === w.sub) { git(at, 'push', '-q', 'origin', 'ignores'); git(at, 'fetch', '-q'); } }
+  const out = (at: string, name = 'built.js') => { fs.mkdirSync(path.join(at, 'out'), { recursive: true }); fs.writeFileSync(path.join(at, 'out', name), 'mine'); return path.join(at, 'out', name); };
+  const clone = (rel: string, ...how: string[]) => { const at = path.join(w.dir, rel); fs.mkdirSync(path.dirname(at), { recursive: true }); git(w.tmp, 'clone', '-q', ...how, w.bare, at); return at; };
+  return { ...w, out, clone };
+}
+type IgnoredWorld = ReturnType<typeof withIgnored>;
+
+// Real case: a build tool cloned a dependency into vendor/, a developer made a checkout of it beside, and staged a fix there.
+test('a checkout made from a repo in an ignored folder keeps the worktree in place, wherever the repo is', async () => {
+  const repos: Record<string, (w: IgnoredWorld) => string> = {
+    'a clone': (w) => w.clone('vendor/dep'), 'deeper, in an ignored folder of a clone': (w) => { w.clone('vendor/dep'); return w.clone('vendor/dep/out/a/b/dep'); }, 'a bare clone': (w) => w.clone('vendor/cache/dep.git', '--bare'),
+    'in an ignored folder of a submodule': (w) => w.clone('sub/vendor/dep'), 'a submodule of a clone': (w) => { const at = w.clone('vendor/dep'); git(at, 'submodule', '--quiet', 'add', w.bare, 'in'); return path.join(at, 'in'); },
+  };
+  for (const [what, make] of Object.entries(repos)) {
+    const w = withIgnored();
+    try {
+      const at = make(w), x = extraFrom(w, at);
+      assert.equal(git(w.dir, 'status', '--porcelain'), '', what);
+      for (const run of [() => w.clear(), () => w.clear()]) {
+        const note = await run();
+        x.intact(`${what}: ${note}`);
+        assert.ok(note.includes(x.extra) && note.includes('It stays at '), `${what}: ${note}`);
+      }
+      assert.deepEqual([kept(w), fs.existsSync(at)], [[], true], what);
+      x.remove();
+      assert.equal(await w.clear(), '', `${what}: ignored content goes with the worktree again`);
+      assert.equal(fs.existsSync(w.dir), false, what);
+    } finally { w.done(); }
+  }
+});
+
+test('a checkout of another repo in an ignored folder keeps the worktree in place, and its index is not pruned', async () => {
+  const w = withIgnored(), clone = path.join(w.tmp, 'clone'), there = path.join(w.dir, 'out/theirs');
+  try {
+    git(w.tmp, 'clone', '-q', w.bare, clone); git(clone, 'worktree', 'add', '-q', '-b', 'mine', there); w.stage(there);
+    const before = pointer(there), note = await w.clear();
+    assert.match(note, /another checkout is at out\/theirs.* It stays at /);
+    git(clone, 'worktree', 'prune');
+    assert.deepEqual([pointer(there), git(there, 'show', ':README.md'), kept(w)], [before, 'staged', []]);
+    git(clone, 'worktree', 'remove', '--force', there);
+    assert.equal(await w.clear(), '');
+  } finally { w.done(); }
+});
+
+test('ignored output still goes: clones nobody depends on, links, and .git files that lead nowhere', async () => {
+  const w = withIgnored(), outside = path.join(w.tmp, 'outside');
+  try {
+    w.out(w.dir); w.out(w.sub); const dep = w.clone('vendor/dep'); w.clone('vendor/cache/dep.git', '--bare');
+    git(dep, 'submodule', '--quiet', 'add', w.bare, 'in');
+    git(w.tmp, 'clone', '-q', w.bare, outside); const x = extraFrom(w, outside);
+    fs.symlinkSync(outside, path.join(w.dir, 'vendor/link')); // a clone elsewhere that others depend on
+    for (const [name, text] of [['dead', 'gitdir: ../../../nowhere/.git/modules/x\n'], ['empty', ''], ['odd', 'not a pointer']]) { fs.mkdirSync(path.join(w.dir, 'vendor', name)); fs.writeFileSync(path.join(w.dir, 'vendor', name, '.git'), text); }
+    fs.mkdirSync(path.join(w.dir, 'out/worktrees/a'), { recursive: true }); fs.writeFileSync(path.join(w.dir, 'out/worktrees/a/gitdir'), 'a file of that name');
+    assert.equal(await w.clear(), '');
+    assert.deepEqual([fs.existsSync(w.dir), kept(w), known(w)], [false, [], []]);
+    x.intact('what a link led to');
+  } finally { w.done(); }
+});
+
+test('a folder that cannot be read whole stays where it is, with everything in it, until it can', async () => {
+  for (const what of ['an ignored folder', 'a submodule never set up', 'a plain folder']) {
+    const w = withIgnored();
+    try {
+      let at = path.join(w.dir, 'out');
+      if (what === 'a submodule never set up') { fs.rmSync(w.dir, { recursive: true }); assert.equal(await w.clear(), ''); git(w.repo, 'worktree', 'add', '-q', w.dir, BRANCH); at = w.sub; }
+      fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(path.join(at, 'mine.txt'), 'mine');
+      if (what === 'a plain folder') { fs.rmSync(path.join(w.dir, '.git')); fs.rmSync(w.sub, { recursive: true }); }
+      fs.chmodSync(at, 0);
+      for (const run of [() => w.clear(), () => keepLocal(w.repo, w.dir, 'box'), () => w.clear()]) {
+        const note = await run();
+        assert.ok(note === '' ? what === 'an ignored folder' : /part of it cannot be read .*It stays at /.test(note), `${what}: ${note}`); // '': git shows no work in it, and nothing was moved
+      }
+      fs.chmodSync(at, 0o700);
+      assert.deepEqual([kept(w), fs.readFileSync(path.join(at, 'mine.txt'), 'utf8')], [[], 'mine'], what);
+      await w.clear();
+      assert.equal(fs.existsSync(w.dir), false, what);
+    } finally { w.done(); }
+  }
+});
+
+// Real case: a checkout of another repo was committed as a pointer (`git add -f vendor/dep`), and a tool took the read bit off
+// the folder above it: the search cannot list it, though git works in it.
+test('another checkout in a folder that cannot be listed keeps its place and its index, through every cleanup and a prune', async () => {
+  for (const state of ['whole', 'its index is gone', 'its id is another worktree\'s'] as const) {
+    const w = withIgnored(), clone = path.join(w.tmp, 'clone'), vendor = path.join(w.dir, 'vendor'), at = path.join(vendor, 'dep');
+    try {
+      git(w.tmp, 'clone', '-q', w.bare, clone); git(clone, 'worktree', 'add', '-q', '-b', 'mine', at);
+      git(w.dir, 'add', '-f', 'vendor/dep'); git(w.dir, 'commit', '-qm', 'pin'); w.stage(at);
+      const before = pointer(at), side = git(w.dir, 'rev-parse', '--absolute-git-dir');
+      if (state !== 'whole') fs.rmSync(side, { recursive: true });
+      if (state === 'its id is another worktree\'s') w.add(path.join(w.tmp, 'other', CARD), 'other');
+      fs.chmodSync(vendor, 0o111);
+      const top = pointer(w.dir);
+      for (const run of [() => w.clear(), () => keepLocal(w.repo, w.dir, 'box'), () => saveWork({ repo: w.repo, dir: w.dir, branch: BRANCH, base: 'origin/main', card: CARD, machine: 'box', reason: 'timeout', gitleaks: null }), () => w.clear()]) {
+        const note = await run();
+        git(clone, 'worktree', 'prune', '--expire', 'now');
+        assert.deepEqual([kept(w), pointer(w.dir), pointer(at), git(at, 'show', ':README.md'), fs.readFileSync(path.join(at, 'README.md'), 'utf8')], [[], top, before, 'staged', 'on disk'], `${state}: ${note}`);
+      }
+      assert.match(await w.clear(), /part of it cannot be read .*It stays at /, state);
+      if (state === 'its id is another worktree\'s') assert.equal(git(path.join(w.tmp, 'other', CARD), 'branch', '--show-current'), 'other');
+      fs.chmodSync(vendor, 0o700);
+      assert.match(await w.clear(), /another checkout is at vendor\/dep/, state);
+    } finally { try { fs.chmodSync(vendor, 0o700); } catch { /* gone */ } w.done(); }
+  }
+});
+
+test('a spec view stays for a checkout made from an ignored clone in it, or one that is in it; without them it goes', () => {
+  for (const what of ['clone', 'theirs', 'neither']) {
+    const w = withIgnored(), view = path.join(w.tmp, 'views', 'view-1'), other = path.join(w.tmp, 'other');
+    try {
+      git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
+      fs.mkdirSync(path.join(view, 'vendor'));
+      const at = path.join(view, 'vendor/dep');
+      if (what === 'theirs') { git(w.tmp, 'clone', '-q', w.bare, other); git(other, 'worktree', 'add', '-q', '-b', 'mine', at); w.stage(at); } else git(w.tmp, 'clone', '-q', w.bare, at);
+      const x = what === 'clone' ? extraFrom(w, at) : null;
+      execFileSync('chmod', ['-R', 'a-w', view]);
+      closeRepoView(w.repo, view);
+      if (what === 'neither') { assert.equal(fs.existsSync(view), false); continue; }
+      git(w.repo, 'worktree', 'prune');
+      x?.intact(what);
+      if (what === 'theirs') { git(other, 'worktree', 'prune'); assert.equal(git(at, 'show', ':README.md'), 'staged'); }
+      execFileSync('chmod', ['-R', 'u+w', view]);
+      if (x) x.remove(); else git(other, 'worktree', 'remove', '--force', at);
+      closeRepoView(w.repo, view);
+      assert.deepEqual([fs.existsSync(view), known(w).includes(view)], [false, false], what);
+    } finally { execFileSync('chmod', ['-R', 'u+w', w.tmp]); w.done(); }
+  }
+});
+
+// Real case: an agent announced a file the project ignores (`git add -f -N`), to commit it later; the run was stopped first.
+test('an ignored file somebody announced or added is kept with its text, in the worktree or a submodule', async () => {
+  for (const where of ['worktree', 'submodule']) for (const how of [['-f', '-N'], ['-f']]) for (const more of [false, true]) {
+    const w = withIgnored(), at = where === 'worktree' ? w.dir : w.sub, told = `${where}, add ${how.join(' ')}${more ? ', with other work' : ''}`;
+    try {
+      const file = w.out(at, 'new.ts');
+      git(at, 'add', ...how, 'out/new.ts');
+      if (how.length === 1) fs.writeFileSync(file, 'mine'); // as staged
+      if (more) fs.writeFileSync(path.join(w.dir, 'work.txt'), 'other work');
+      const saved = more ? await saveWork({ repo: w.repo, dir: w.dir, branch: BRANCH, base: 'origin/main', card: CARD, machine: 'box', reason: 'timeout', gitleaks: null }) : '';
+      const note = await w.clear();
+      assert.equal(kept(w).length, 1, `${told}: ${saved} ${note}`);
+      assert.ok(`${saved} ${note}`.includes(kept(w)[0]), told);
+      assert.equal(fs.readFileSync(path.join(kept(w)[0], where === 'worktree' ? '' : 'sub', 'out/new.ts'), 'utf8'), 'mine', told);
+      if (more) assert.equal(git(w.repo, 'show', `${BRANCH}:work.txt`), 'other work', told);
+    } finally { w.done(); }
+  }
+});
+
+test('an announced ignored file that a WIP commit kept aside does not have is kept; one that is gone, or committed, holds nothing', async () => {
+  const cases: [string, boolean, (w: IgnoredWorld) => void][] = [
+    ['announced after the WIP commit', true, (w) => { fs.writeFileSync(path.join(w.dir, 'work.txt'), 'w'); git(w.dir, 'add', 'work.txt'); git(w.dir, 'commit', '-qm', 'wip'); git(w.dir, 'update-ref', `refs/dasks/kept/${CARD}/abc`, 'HEAD'); git(w.dir, 'reset', '-q', '--mixed', 'HEAD~1'); w.out(w.dir, 'new.ts'); git(w.dir, 'add', '-f', '-N', 'out/new.ts'); }],
+    ['the same without it', false, (w) => { fs.writeFileSync(path.join(w.dir, 'work.txt'), 'w'); git(w.dir, 'add', 'work.txt'); git(w.dir, 'commit', '-qm', 'wip'); git(w.dir, 'update-ref', `refs/dasks/kept/${CARD}/abc`, 'HEAD'); git(w.dir, 'reset', '-q', '--mixed', 'HEAD~1'); w.out(w.dir, 'new.ts'); }],
+    ['gone from disk', false, (w) => { const f = w.out(w.dir, 'new.ts'); git(w.dir, 'add', '-f', '-N', 'out/new.ts'); fs.rmSync(f); }],
+    ['committed', false, (w) => { w.out(w.dir, 'new.ts'); git(w.dir, 'add', '-f', 'out/new.ts'); git(w.dir, 'commit', '-qm', 'it'); w.out(w.dir, 'other.js'); }],
+    ['committed, edited since', true, (w) => { const f = w.out(w.dir, 'new.ts'); git(w.dir, 'add', '-f', 'out/new.ts'); git(w.dir, 'commit', '-qm', 'it'); fs.writeFileSync(f, 'more'); }],
+  ];
+  for (const [what, keeps, make] of cases) {
+    const w = withIgnored();
+    try { make(w); const note = await w.clear(); assert.deepEqual([kept(w).length, fs.existsSync(w.dir)], [keeps ? 1 : 0, false], `${what}: ${note}`); } finally { w.done(); }
+  }
+});
+
+// Real case: a prune dropped the registration of a view whose folder was away for a moment (a disk that was not mounted).
+test('a spec view git no longer knows stays for a checkout made from an ignored clone in it, and goes after that one', () => {
+  const w = withIgnored(), view = path.join(w.tmp, 'views', 'view-1');
+  try {
+    git(w.repo, 'worktree', 'add', '-q', '--detach', view, BRANCH);
+    const side = git(view, 'rev-parse', '--absolute-git-dir'), dep = path.join(view, 'vendor/dep');
+    git(w.tmp, 'clone', '-q', w.bare, dep);
+    const x = extraFrom(w, dep);
+    fs.rmSync(side, { recursive: true });
+    for (const repo of [w.repo, '']) { closeRepoView(repo, view); x.intact(repo || 'no repo'); assert.ok(fs.existsSync(dep)); }
     x.remove();
     closeRepoView(w.repo, view);
     assert.equal(fs.existsSync(view), false);

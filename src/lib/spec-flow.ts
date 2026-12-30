@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
-import { checkoutFrom, registeredSide } from './keep-work.ts';
+import { boundBy, checkoutFrom, registeredSide, tieSearch } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
 import { messageOf, statusOf } from './unknown.ts';
@@ -93,9 +93,14 @@ export function repoFacts(dir: string): string {
     'Recent commits:', ...log.split('\n').filter(Boolean).map((l) => '  ' + l)].join('\n');
 }
 
+const isBound = (dir: string, side: string): boolean => {
+  if (!fs.existsSync(dir)) return !!side && !!checkoutFrom(side);
+  const found = spawnSync('find', tieSearch(dir), { encoding: 'utf8', timeout: 120_000, maxBuffer: 16 << 20 });
+  try { return found.status !== 0 || !!boundBy(dir, side, found.stdout); } catch { return true; }
+};
 /** Remove a view (also one a crashed run left behind, or whose folder is gone), and only it: never `git worktree prune`, which
  *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). It stays while a
- *  checkout elsewhere was made from a submodule a hook set up in it: that one's index is in here. */
+ *  checkout elsewhere needs it, or has its place (a hook sets up submodules and clones in it too), or nothing can say so. */
 export function closeRepoView(repo: string, dir: string): void {
   if (repo) {
     const common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir');
@@ -106,13 +111,13 @@ export function closeRepoView(repo: string, dir: string): void {
       const file = path.join(side, 'locked');
       const lock = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : null;
       if (lock !== null && lock !== reason) return;
-      if (checkoutFrom(side)) {
+      if (isBound(dir, side)) {
         if (lock === null) git(repo, 'worktree', 'lock', '--reason', reason, dir);
         return;
       }
       if (lock === reason && !git(repo, 'worktree', 'unlock', dir).ok) return;
-    }
-  }
+    } else if (isBound(dir, '')) return;
+  } else if (isBound(dir, '')) return;
   setWritable(dir, true);
   const forgotten = !!repo && git(repo, 'worktree', 'remove', '--force', dir).ok;
   fs.rmSync(dir, { recursive: true, force: true });
