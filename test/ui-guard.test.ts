@@ -56,3 +56,25 @@ test('old lines edited in place in two files are allowed when one becomes what t
   passes(guard(t, before, after, 'a.css'));
   passes(guard(t, before, after, 'b.css'));
 });
+
+const saveButton = '<button type="submit" style="color:#fff">Save</button>\n';
+const renamedButton = saveButton.replace('Save', 'Save draft');
+
+test('an old button that gets new words keeps its old colour when a new button takes its old words', (t) => {
+  const before = { 'a.html': `${saveButton}<hr>\n` };
+  const after = { 'a.html': `${renamedButton}<hr>\n<button type="button">Save</button>\n` };
+  passes(guard(t, before, after));
+  passes(guard(t, before, after, 'a.html'));
+});
+
+test('the same edit in two places of a page is allowed, where no button is the only one of its kind', (t) => {
+  const page = (buttons: string) => `${buttons}<hr>\n<p>text</p>\n<hr>\n${buttons}`;
+  passes(guard(t, { 'a.html': page(saveButton) }, { 'a.html': page(`<button type="button">Save</button>\n${renamedButton}`) }));
+});
+
+test('a new button that takes the old words and the old colour fails when the old button lost its colour', (t) => {
+  const r = guard(t, { 'a.html': `${saveButton}<hr>\n` },
+    { 'a.html': '<button type="submit">Save draft</button>\n<hr>\n<button type="button" style="color:#fff">Save</button>\n' });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /a\.html:3:/);
+});
