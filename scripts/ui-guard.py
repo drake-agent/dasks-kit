@@ -340,13 +340,18 @@ def same_tags(old, new):
         wanted = Counter(n for found_for in grown.values() for n in found_for)
         found.update((o, ns[0]) for o, ns in grown.items() if len(ns) == 1 and wanted[ns[0]] == 1)
 
-    in_order(5)
-    by_mark((0, 3, 2, 1), range(len(old)), range(len(new)))
+    everywhere = range(len(old)), range(len(new))
+    blocks = in_order(5)
+    by_mark((0, 2), *everywhere)
+    # Attributes that another tag has too still tell a tag from the ones it changed with, before its words do.
+    for a, b, c, d in blocks:
+        by_mark((2,), range(a, b), range(c, d))
+    by_mark((3, 1), *everywhere)
     by_parts()
     blocks = in_order(0)
     for a, b, c, d in blocks:
         here = range(a, b), range(c, d)
-        by_mark((3, 2, 1), *here)
+        by_mark((2, 3, 1), *here)
         if Counter(tag[1] for tag in old[a:b]) != Counter(tag[1] for tag in new[c:d]):
             by_mark((4,), *here)
         for name in dict.fromkeys(tag[1] for tag in new[c:d]):
