@@ -526,7 +526,7 @@ test('e2e: a record of an older runner that was pushing proves nothing: the card
 });
 
 // Real case: the Mac restarted after a runner had died in a build, and the next runner ended a program that had got the agent's pid.
-for (const [whose, says] of [['the agent\'s', null], ['a later process\'s', /process \d+ is left alone: it is not the agent of this run any more/], ['not known to be the agent\'s', /process \d+ is left alone: nobody can tell whether it still is the agent/]] as const)
+for (const [whose, says] of [['the agent\'s', null], ['a later process\'s', /process \d+ is left alone: it is not the agent of this run any more/]] as const)
   test(`e2e: the runner is killed while its agent works, and the stored pid is ${whose}: ${says ? 'the process is left alone, and the log says so' : 'the agent is ended'}`, async () => {
     const w = await world({ FAKE_AGENT: 'slowclaim' }), bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' }), first = w.runnerProc('--once'), gone = once(first, 'exit');
     let agent = 0;
@@ -535,13 +535,49 @@ for (const [whose, says] of [['the agent\'s', null], ['a later process\'s', /pro
       first.kill('SIGKILL'); await gone;
       const r: RunRecord = w.state().running[w.card]; agent = r.pid;
       assert.equal(r.phase, 'building'); assert.equal(isSameProcess(agent, r.pid_start!), true, 'its start is stored with it');
-      if (says) editRecord(w, (x) => { x.pid = bystander.pid!; if (whose.startsWith('a later')) x.pid_start = procStartSec(bystander.pid!) - 4; else delete x.pid_start; });
+      if (says) editRecord(w, (x) => { x.pid = bystander.pid!; x.pid_start = procStartSec(bystander.pid!) - 4; });
       w.config((c) => { c.runner.enabled = false; });
       const next = await w.runner('--once');
       assert.deepEqual([groupAlive(agent), groupAlive(bystander.pid!), w.state().running], [!!says, true, {}], next.out);
       if (says) assert.match(next.out, says); else assert.doesNotMatch(next.out, /left alone/);
       assert.match((await w.get()).body, /the runner restarted mid-run/);
     } finally { first.kill('SIGKILL'); if (agent) try { process.kill(-agent, 'SIGKILL'); } catch { /* ended */ } bystander.kill('SIGKILL'); await w.stop(); }
+  });
+
+// Real case: a record of an older runner had only the pid of an agent that was still at work. The worktree was removed under it, and what
+// the agent wrote from then on was lost.
+for (const isLate of [false, true])
+  test(`e2e: nobody can tell whether the stored pid is the agent's, ${isLate ? 'for a day: the card goes back, and its worktree stays and is built in by nobody' : 'and it ends within the day: nothing is done with the card before, and its work is saved then'}`, async () => {
+    const w = await world({ FAKE_AGENT: 'slowclaim' }), first = w.runnerProc('--once'), gone = once(first, 'exit');
+    let agent = 0;
+    const end = async () => { try { process.kill(-agent, 'SIGKILL'); } catch { /* ended */ } await until(() => !groupAlive(agent), 5000); };
+    try {
+      await until(() => w.read('claude.args') !== '' && w.state().running[w.card].pid > 0, 15000);
+      first.kill('SIGKILL'); await gone;
+      const { pid, dir }: RunRecord = w.state().running[w.card]; agent = pid;
+      editRecord(w, (x) => { delete x.pid_start; if (isLate) x.unclear_since = new Date(Date.now() - 25 * 3600_000).toISOString(); });
+      fs.writeFileSync(path.join(w.fake, 'mode'), 'skip');
+      const next = await w.runner('--once'), card = await w.get();
+      assert.deepEqual([groupAlive(agent), fs.existsSync(dir), builds(w)], [true, true, 1], next.out);
+      assert.match(next.out, new RegExp(`process ${agent} may still be the agent of this run, at work in .*stop it \\(kill -TERM -${agent}\\)`));
+      fs.writeFileSync(path.join(dir, 'late.txt'), 'late\n'); // the agent writes on
+      if (!isLate) {
+        assert.deepEqual([card.status, card.claimed_by, nextStep(w.state().running[w.card])], ['doing', 'runner@testbox', 'give-up'], next.out);
+        const since = w.state().running[w.card].unclear_since;
+        await w.runner('--once'); assert.equal(w.state().running[w.card].unclear_since, since, 'counted from the first look');
+        w.config((c) => { c.runner.enabled = false; }); await end();
+        const last = await w.runner('--once');
+        assert.deepEqual([(await w.get()).claimed_by, w.g(w.bare, 'show', `${BRANCH}:late.txt`), fs.existsSync(dir)], ['', 'late\n', false], last.out);
+        return;
+      }
+      assert.deepEqual([card.status, card.claimed_by, w.state().running, w.state().writers], ['todo', '', {}, { [w.card]: { dir, pid: agent } }], next.out);
+      assert.ok(card.body.includes(`The worktree stays on testbox at ${dir}, as it is: process ${agent} may still write in it.`), card.body);
+      const again = await w.runner('--once');
+      assert.match(again.out, new RegExp(`skipped: process ${agent} may still write in its worktree at `));
+      assert.deepEqual([(await w.get()).version, fs.readFileSync(path.join(dir, 'late.txt'), 'utf8')], [card.version, 'late\n'], 'no claim and no note on every look');
+      await end(); const built = await w.runner('--once'), all = path.dirname(dir), kept = fs.readdirSync(all).find((n) => n.includes('.kept-'))!;
+      assert.deepEqual([builds(w), w.state().writers, fs.readFileSync(path.join(all, kept, 'late.txt'), 'utf8')], [2, {}, 'late\n'], built.out);
+    } finally { first.kill('SIGKILL'); if (agent) await end(); await w.stop(); }
   });
 
 // Real case: a cloud delegate held the card's lease for a moment, the board refused the release, and the runner forgot a card that stayed
@@ -670,10 +706,10 @@ test('one next step for every record: a known PR first, then the decision to giv
 });
 
 test('the state file keeps every part of a decision; a part of the wrong type is damage, one that is absent is not', () => {
-  const full = { ...emptyState(), running: { [CARD]: { ...RECORD, saved: '', publish: { ...INTENT, to: '/srv/proj.git', creating: true, updated: PR7, card: { pr: '', summary: 's' } }, pending: { reason: 'r', count: true, outcome: 'skipped' as const, lost: true, note: 'n', told_breaker: true } } } };
+  const full = { ...emptyState(), writers: { [CARD]: { dir: '/w', pid: 7 } }, running: { [CARD]: { ...RECORD, unclear_since: 't', saved: '', publish: { ...INTENT, to: '/srv/proj.git', creating: true, updated: PR7, card: { pr: '', summary: 's' } }, pending: { reason: 'r', count: true, outcome: 'skipped' as const, lost: true, note: 'n', told_breaker: true, writer: 7 } } } };
   assert.deepEqual(parseRunnerState(JSON.parse(JSON.stringify(full))), { state: full, problems: [] });
   assert.deepEqual(parseRunnerState({ running: { [CARD]: { ...RECORD, pending: { reason: 'r', count: false } } } }).problems, []);
-  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { publish: { ...INTENT, to: 1 } }, { pid_start: '1' }, { refused_at: 1 }, { publish: { ...INTENT, card: { pr: 1 } } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
+  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { publish: { ...INTENT, to: 1 } }, { pid_start: '1' }, { unclear_since: 1 }, { pending: { reason: 'r', count: false, writer: 'x' } }, { refused_at: 1 }, { publish: { ...INTENT, card: { pr: 1 } } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
     assert.equal(parseRunnerState({ running: { [CARD]: { ...RECORD, ...bad } } }).problems.length, 1, JSON.stringify(bad));
 });
 

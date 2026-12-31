@@ -2,8 +2,10 @@
 // names exactly one next step; each step may be done again, and the record goes only when the board shows the card given back.
 import { type Parked } from './alarm-park.ts';
 import { type FlowEnv } from './flow-env.ts';
+import { isOverdue } from './run-claim.ts';
 import { settle } from './run-end.ts';
 import { finishPublish, resumeHandBack } from './run-publish.ts';
+import { saveRecord } from './run-record.ts';
 import { type Phase, type RunRecord } from './runner-state.ts';
 import { endGroup, groupAlive } from './supervise.ts';
 import { isSameProcess } from './write-commit.ts';
@@ -13,24 +15,32 @@ import { isSameProcess } from './write-commit.ts';
 export type NextStep = 'hand-back' | 'release' | 'publish' | 'give-up';
 export const nextStep = (r: Pick<RunRecord, 'handback' | 'pending' | 'publish'>): NextStep => (r.handback ? 'hand-back' : r.pending ? 'release' : r.publish ? 'publish' : 'give-up');
 
+const RESTARTED = 'the runner restarted mid-run';
 /** The phases an agent runs in. In any other one a stored pid is of an agent long gone, and may be anybody's by now. */
 const AGENT_PHASES: readonly Phase[] = ['building', 'reviewing', 'fixing', 'speccing'];
 
-/** End the agent that the dead runner left, only when its pid still is that very process. */
-async function endLeftover(env: FlowEnv, card: string, { pid, pid_start = 0 }: RunRecord): Promise<void> {
-  if (pid <= 0 || !groupAlive(pid)) return;
+/** End the agent that the dead runner left, only when its pid still is that very process. False: it may still be at work, as nobody can
+ *  tell whether what has the pid is the agent, or it did not end. */
+async function endLeftover(env: FlowEnv, card: string, { pid, pid_start = 0, dir }: RunRecord): Promise<boolean> {
+  if (pid <= 0 || !groupAlive(pid)) return true;
   const isAgent = isSameProcess(pid, pid_start);
-  if (isAgent) return endGroup(pid, env.graceMs);
-  env.log(`${card}: process ${pid} is left alone: ${isAgent === null ? 'nobody can tell whether it still is the agent of this run; if it is, stop it yourself' : 'it is not the agent of this run any more'}`);
+  if (isAgent === false) { env.log(`${card}: process ${pid} is left alone: it is not the agent of this run any more`); return true; }
+  if (isAgent) await endGroup(pid, env.graceMs);
+  if (isAgent && !groupAlive(pid)) return true;
+  env.log(`${card}: process ${pid} may still be the agent of this run, at work in ${dir}: nothing is done with the card until it ends, for a day at most. If it is the agent, stop it (kill -TERM -${pid})`);
+  return false;
 }
 
 /** Take that step. True: the run is over; false: its record stays, for the next look or start. */
 export async function finishRun(env: FlowEnv, card: string, r: RunRecord): Promise<boolean> {
   const step = nextStep(r);
-  if (step === 'give-up' && AGENT_PHASES.includes(r.phase)) await endLeftover(env, card, r);
+  if (step === 'give-up' && AGENT_PHASES.includes(r.phase) && !await endLeftover(env, card, r)) {
+    if (!r.unclear_since) saveRecord(env, card, r, { unclear_since: new Date().toISOString() });
+    return isOverdue(r.unclear_since!) && settle(env, card, r, RESTARTED, false, { writer: r.pid });
+  }
   if (step === 'hand-back') return resumeHandBack(env, card, r);
   if (step === 'publish') return finishPublish(env, card, r);
-  return settle(env, card, r, r.pending?.reason ?? 'the runner restarted mid-run', r.pending?.count ?? false);
+  return settle(env, card, r, r.pending?.reason ?? RESTARTED, r.pending?.count ?? false);
 }
 
 /** A run that is both parked on an alarm and among the running ones: the runner died while it moved from one to the other. Which of the

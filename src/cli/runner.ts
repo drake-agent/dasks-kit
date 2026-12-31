@@ -31,7 +31,7 @@ import { runSpecCard, type SpecRunEnv } from '../lib/run-spec.ts';
 import { alarmParker, alarmPollMs, dropParked, parkedCards, parkedRunFor, readParked } from '../lib/alarm-park.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
-import { type Supervised } from '../lib/supervise.ts';
+import { groupAlive, type Supervised } from '../lib/supervise.ts';
 import { secretGate } from '../lib/secret-gate.ts';
 import { versionHolds } from '../lib/version-mode.ts';
 import { applyUpdate, boardDbCopy, mayUpdate, planUpdate } from '../lib/self-update.ts';
@@ -404,6 +404,17 @@ async function buildCandidates(l: Look, parked: Map<string, string>): Promise<Ca
   return out;
 }
 
+/** Why a card given back while a process may still write in its worktree here waits (src/lib/run-end.ts). Forgotten once the process or
+ *  the folder is gone: the build then clears the worktree as any other. */
+function checkWriters(): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [card, { dir, pid }] of Object.entries(loadState().writers ?? {})) {
+    if (groupAlive(pid) && fs.existsSync(dir)) out.set(card, `process ${pid} may still write in its worktree at ${dir}: stop that process, or move the folder away`);
+    else update((s) => { delete s.writers?.[card]; });
+  }
+  return out;
+}
+
 /** Start the builds that fit now; answers how many started. */
 async function startBuilds(l: Look, cands: Candidate[], held: Map<string, string>, state: RunnerState, now: Date): Promise<number> {
   const { env, cfg, rules, repos } = l;
@@ -413,9 +424,10 @@ async function startBuilds(l: Look, cands: Candidate[], held: Map<string, string
   if (fixSpecWaits && !fixSpecSaid) log('a red main\'s fix card waits for its spec: only fix cards start until it has one');
   fixSpecSaid = fixSpecWaits;
   // A card parked here on its alarm is never started again as a new run (it would take over its worktree).
-  const alarmParked = parkedCards(PARKED_FILE);
+  const alarmParked = parkedCards(PARKED_FILE), writers = checkWriters();
+  for (const c of cands) if (writers.has(c.id)) saySkip(c.id, writers.get(c.id)!);
   const { picked, skipped } = pickCards({
-    ready: (fixSpecWaits ? cands.filter((c) => c.main_fix) : cands).filter((c) => !alarmParked.has(c.id)),
+    ready: (fixSpecWaits ? cands.filter((c) => c.main_fix) : cands).filter((c) => !alarmParked.has(c.id) && !writers.has(c.id)),
     running, cfg, startedToday: startedToday(state, now), tools: l.tools, backoff: state.backoff, repos, now, held, machine: env.machine,
     codemap: (repo) => codemap.view(repo), holdImportOverlap: rules.hold_import_overlap, splitHeavyQueue: rules.split_heavy_queue, maxHeavyParallel: rules.max_heavy_parallel,
   });

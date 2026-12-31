@@ -25,19 +25,21 @@ export async function dropWorktree(env: FlowEnv, card: string, r: RunRecord): Pr
  *  retry cap only when `count`), then a release that names the run. Both carry where the work is. If the board cannot be
  *  reached, the record stays with `pending` and the next look or a restart tries again: the first decision then stands, whatever is
  *  asked for now. `ownsBranch` false: the caller found the card lost, or could not ask, so the work stays on this Mac whatever the
- *  board says now. `note`: the whole release note, in place of the usual one; `skipped`: why the card is parked. Returns true when the board confirmed. */
-export async function settle(env: FlowEnv, card: string, r: RunRecord, why: string, counts: boolean, { outcome: ends, ownsBranch = true, note, skipped }: { outcome?: HistoryRow['outcome']; ownsBranch?: boolean; note?: string; skipped?: string } = {}): Promise<boolean> {
+ *  board says now. `note`: the whole release note, in place of the usual one; `skipped`: why the card is parked. `writer`: a process that
+ *  may still write in the worktree: nothing in it is saved, moved or removed. Returns true when the board confirmed. */
+export async function settle(env: FlowEnv, card: string, r: RunRecord, why: string, counts: boolean, { outcome: ends, ownsBranch = true, note, skipped, writer: mayWrite }: { outcome?: HistoryRow['outcome']; ownsBranch?: boolean; note?: string; skipped?: string; writer?: number } = {}): Promise<boolean> {
   const again = !!r.pending; // this release was tried before
   if (!r.pending) {
     r.phase = 'releasing';
-    r.pending = { reason: why, count: counts, ...(ends ? { outcome: ends } : {}), ...(ownsBranch ? {} : { lost: true }), ...(note ? { note } : {}) };
+    r.pending = { reason: why, count: counts, ...(ends ? { outcome: ends } : {}), ...(ownsBranch ? {} : { lost: true }), ...(note ? { note } : {}), ...(mayWrite ? { writer: mayWrite } : {}) };
     const { phase, pending } = r;
     env.update((s) => {
       if (s.running[card]) Object.assign(s.running[card], { phase, pending });
       if (skipped) (s.parked ??= {})[card] = { key: '', why: skipped, at: r.since }; // with the decision: a runner that dies now still knows
     });
   }
-  const { reason, count, outcome = count ? 'released' : 'error' } = r.pending;
+  const { reason, count, outcome = count ? 'released' : 'error', writer } = r.pending;
+  if (writer) r.saved = `The worktree stays on ${r.machine} at ${r.dir}, as it is: process ${writer} may still write in it. Stop that process, or move the folder away; until then ${r.machine} starts no build of this card.`;
   if (r.saved === undefined && r.kind !== 'spec' && r.repo && r.base) {
     // A run that lost the card (a runner back from the dead, say) leaves the branch to the run that holds it now.
     const lost = !!r.pending.lost || await runOwner(env, card, r) === 'lost';
@@ -61,8 +63,9 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, why: stri
   if (!await releaseRun(env, card, r, r.pending.note ?? `claim: #${r.job} closed (runner: ${oneLine(reason, 200)}). The runner gave the card back: ${oneLine(reason, 400)}.${where} Log: ${r.log}`, again)) return false;
   // Whatever `saved` says (it may be from before a restart, or tell of a save that failed), the worktree goes only when
   // nothing is lost with it. Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
-  const kept = await dropWorktree(env, card, r);
-  if (r.kind !== 'spec' && r.repo && r.dir && r.base && gitOk(r.repo, 'merge-base', '--is-ancestor', `refs/heads/${r.branch}`, r.base)) gitOk(r.repo, 'branch', '-D', r.branch);
+  const kept = writer ? '' : await dropWorktree(env, card, r);
+  if (writer && r.kind !== 'spec') env.update((s) => { (s.writers ??= {})[card] = { dir: r.dir, pid: writer }; });
+  if (!writer && r.kind !== 'spec' && r.repo && r.dir && r.base && gitOk(r.repo, 'merge-base', '--is-ancestor', `refs/heads/${r.branch}`, r.base)) gitOk(r.repo, 'branch', '-D', r.branch);
   env.log(`${card}: released (${reason})${count ? '; attempt counted' : ''}`);
   if (count && r.kind !== 'spec' && !r.pending.told_breaker) {
     saveRecord(env, card, r, { pending: { ...r.pending, told_breaker: true } });

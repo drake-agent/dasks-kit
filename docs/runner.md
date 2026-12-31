@@ -40,8 +40,10 @@ flowchart LR
   | none of them | a leftover agent is stopped (below), the work is saved and the card goes back, no attempt counted |
 
   A leftover agent is stopped only when its pid still belongs to the process that the runner started: the record has that process's start
-  time too. When the pid is another program's by now, or nobody can tell (a record of an older runner, or an agent that is gone while
-  something it started still runs), nothing is stopped and the log names the pid.
+  time too. A pid that is another program's by now is left alone. When nobody can tell (a record of an older runner, or an agent that is
+  gone while something it started still runs), nothing is stopped and nothing else is done: record, claim and worktree stay, and each look
+  logs the pid until it has ended. After a day the card goes back, and the worktree stays where it is, unsaved: the card's note says where,
+  and this Mac starts no build of the card until that process has ended or you moved the folder away.
 
   A record goes away only after the board confirmed the release or the hand-back. A state file with a part that cannot be read is copied to `state.json.corrupt-<time>`; the records that
   can be read are still given back, and no card starts until you have looked at the copy and deleted it.

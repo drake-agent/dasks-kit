@@ -404,7 +404,7 @@ async function save({ repo, dir, branch, base, card, machine, reason, gitleaks }
   }
   const moved = await moveBranch();
   if (moved && moved.code !== 0) return tell(`Work not pushed: the WIP commit could not go on ${branch} (${why(moved, 120)}). ${here(before)}.`);
-  const push = await git(repo, ['push', '-q', 'origin', `${ref}:${ref}`], undefined, PUSH_MS);
+  const push = await git(repo, ['push', '-q', 'origin', `${tip}:${ref}`], undefined, PUSH_MS); // the scanned commit: the branch may be on from it by now
   if (push.code !== 0) return tell(`Work not pushed: git push failed (${said(why(push), 160)}). ${here(commits)}.`);
   return tell(`Work saved: branch ${branch} on origin @ ${tip.slice(0, 7)}${wip.sha ? ', with a WIP commit of the uncommitted changes' : ''}.`);
 }
