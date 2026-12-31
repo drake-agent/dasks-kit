@@ -10,7 +10,7 @@ import { buildStage, handsOffNote, handsOffOn, personOnly } from './hands-off.ts
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
 import {
-  type OutcomeKind, type OutcomeInput, type OutcomeRecord, type Route, parseOutcome, outcomeRel, runIdOf, allOutcomes, taskOutcomes,
+  type OutcomeKind, type OutcomeInput, type OutcomeRecord, type Route, parseOutcome, outcomeRel, runIdOf, allOutcomes, outcomesFor, taskOutcomes,
   withHandoff, countRuns, assertRetryAllowed,
 } from './outcome-history.ts';
 export {
@@ -49,7 +49,7 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
   const input = parseOutcome(body);
   return withRepoLock(root, () => {
     const cur = readTask(root, id);
-    const all = allOutcomes(root), outcomes = all.filter((o) => o.id === id);
+    const { outcomes, cardOfJob } = outcomesFor(root, id);
     const epoch = Number(cur.reset_epoch || 0);
     // A done or cancelled card is closed: outcome-or-fail (every launcher job end calls it) never writes there, stale ids
     // included, and answers with the stored response for its key or the card as it is.
@@ -79,8 +79,7 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
     const attempt = cur.run_id ? Number(cur.attempt) : outcomes.find((o) => o.job === job)?.attempt ?? outcomes.length + 1;
     const rel = outcomeRel({ id, job, run_id: runId, attempt });
     let previous = outcomes.find((o) => cur.run_id ? o.run_id === runId && o.attempt === attempt : o.job === job);
-    const global = all.find((o) => o.job === job);
-    if (global && global.id !== id) throw new HttpError(409, 'job belongs to another card', { rule: 'outcome-job' });
+    if ((cardOfJob(job) ?? id) !== id) throw new HttpError(409, 'job belongs to another card', { rule: 'outcome-job' });
     // outcome-or-fail only asks whether this never-started card already has an outcome, so later edits do not matter here.
     if (missingOnly && !previous && !cur.run_id) previous = outcomes.find((o) => o.job === implicit) ?? anyImplicit;
     // A needs-spec question that arrives after the launcher's outcome-or-fail fallback recorded the run as failed replaces

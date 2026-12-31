@@ -8,6 +8,7 @@ import { isFields, parseJson } from './unknown.ts';
 import { hasKeyShape } from './secret-shapes.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
+import { fileCache } from './outcome-cache.ts';
 
 function isLogPath(value: string): boolean { return !!value.trim() && value.length <= 2000 && !/[\r\n\0]/.test(value); }
 
@@ -100,17 +101,43 @@ function isRecord(o: unknown, file: string): o is OutcomeRecord {
   return path.basename(outcomeRel({ id: o.id, job: o.job, run_id: o.run_id, attempt: o.attempt })) === file;
 }
 
-export function allOutcomes(root: string): OutcomeRecord[] {
-  const dir = path.join(root, 'data/outcomes');
-  if (!boardFiles.existsSync(dir)) return [];
-  return boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')).map((file) => {
-    let row: unknown;
-    try { row = parseJson(boardFiles.readFileSync(path.join(dir, file), 'utf8')); } catch { row = null; }
-    if (!isRecord(row, file)) throw new HttpError(503, `card outcome ${file} is damaged; restore it from git history`, { retry_after: 5 });
-    return row;
-  }).sort((a, b) => a.at.localeCompare(b.at) || a.version - b.version);
+/** What decisions about another card, or about retries, need of an outcome: all but its texts and the stored answer. */
+export type OutcomeFacts = Pick<OutcomeRecord, 'id' | 'job' | 'at' | 'version' | 'run_id' | 'state' | 'as_state' | 'cause' | 'as_cause' | 'reset_epoch'>;
+const factsOf = ({ id, job, at, version, run_id, state, as_state, cause, as_cause, reset_epoch }: OutcomeRecord): OutcomeFacts => ({ id, job, at, version, run_id, state, as_state, cause, as_cause, reset_epoch });
+const byTime = (a: OutcomeFacts, b: OutcomeFacts) => a.at.localeCompare(b.at) || a.version - b.version;
+const remembered = fileCache<OutcomeFacts>();
+
+function readOutcome(dir: string, file: string): OutcomeRecord {
+  let row: unknown;
+  try { row = parseJson(boardFiles.readFileSync(path.join(dir, file), 'utf8')); } catch { row = null; }
+  if (!isRecord(row, file)) throw new HttpError(503, `card outcome ${file} is damaged; restore it from git history`, { retry_after: 5 });
+  return row;
 }
-export function taskOutcomes(root: string, id: string) { return allOutcomes(root).filter((o) => o.id === id); }
+/** The facts of every stored outcome, in no order, and the whole records of the cards `whole` names, by time. Each file is looked at,
+ *  so that a damaged one of any card stops the caller, but its text is read only when it was written since the last time or is one of
+ *  those cards'. The records are the caller's own. */
+function readOutcomes(root: string, whole: (id: string) => boolean): { facts: OutcomeFacts[]; rows: OutcomeRecord[] } {
+  const dir = path.resolve(root, 'data/outcomes'), facts: OutcomeFacts[] = [], rows: OutcomeRecord[] = [];
+  if (!boardFiles.existsSync(dir)) return { facts, rows };
+  const cache = remembered(dir);
+  for (const file of boardFiles.readdirSync(dir)) {
+    if (!file.endsWith('.json')) continue;
+    const at = path.join(dir, file), hit = cache.get(at);
+    if (hit && !whole(hit.id)) { facts.push(hit); continue; }
+    const row = cache.load(at, () => readOutcome(dir, file), factsOf);
+    facts.push(factsOf(row));
+    if (whole(row.id)) rows.push(row);
+  }
+  cache.done();
+  return { facts, rows: rows.sort(byTime) };
+}
+export const allOutcomes = (root: string): OutcomeRecord[] => readOutcomes(root, () => true).rows;
+export const taskOutcomes = (root: string, id: string): OutcomeRecord[] => readOutcomes(root, (x) => x === id).rows;
+/** One card's outcomes, and which card has a job: a job belongs to the card of its first outcome. Of one read of the board. */
+export function outcomesFor(root: string, id: string): { outcomes: OutcomeRecord[]; cardOfJob: (job: string) => string | undefined } {
+  const { facts, rows } = readOutcomes(root, (x) => x === id);
+  return { outcomes: rows, cardOfJob: (job) => facts.filter((o) => o.job === job).sort(byTime)[0]?.id };
+}
 const HANDOFF_BLOCK = /(?:^|\n)## Handoff[ \t]*\n<!-- dasks-handoff -->\n([\s\S]*?)\n<!-- \/dasks-handoff -->/;
 export function handoffOf(body: string): string {
   return HANDOFF_BLOCK.exec(body)?.[1] ?? /(?:^|\n)## Handoff[ \t]*\n([\s\S]*?)(?=\n## (?!#)|$)/.exec(body)?.[1].trimEnd() ?? '';
@@ -122,9 +149,9 @@ export function withHandoff(body: string, handoff: string): string {
 /** The failed runs of a card in one reset epoch, by the cap that bounds them: retry_cap, quota_retry_cap (quota and rate limits)
  *  and infra_retry_cap (rerouted needs-user outcomes included). */
 export interface RunCounts { failed: number; caused: number; infra: number }
-/** Counts one card's outcomes (taskOutcomes) for the reset epoch `t` is in. A run counts once in each kind, however many outcomes
+/** Counts one card's outcomes for the reset epoch `t` is in. A run counts once in each kind, however many outcomes
  *  it has. Pure: whoever has the rows of a decision counts those. */
-export function countRuns(rows: readonly OutcomeRecord[], t: Pick<Task, 'reset_epoch'>): RunCounts {
+export function countRuns(rows: readonly OutcomeFacts[], t: Pick<Task, 'reset_epoch'>): RunCounts {
   const epoch = Number(t.reset_epoch || 0);
   const runs = { failed: new Set<string>(), caused: new Set<string>(), infra: new Set<string>() };
   for (const o of rows) {
@@ -136,18 +163,20 @@ export function countRuns(rows: readonly OutcomeRecord[], t: Pick<Task, 'reset_e
   }
   return { failed: runs.failed.size, caused: runs.caused.size, infra: runs.infra.size };
 }
+/** The same of the stored outcomes; on a board that did not change this reads no file's text. */
+const storedRuns = (root: string, t: Task): RunCounts => countRuns(readOutcomes(root, () => false).facts.filter((o) => o.id === t.id), t);
 /** Failed runs that count toward retry_cap in the current reset epoch: quota / rate-limit / infra failures do not. */
-export const failedRuns = (root: string, t: Task): number => countRuns(taskOutcomes(root, t.id), t).failed;
+export const failedRuns = (root: string, t: Task): number => storedRuns(root, t).failed;
 /** Quota / rate-limit failed runs in the current reset epoch (bounded by quota_retry_cap). */
-export const causedRuns = (root: string, t: Task): number => countRuns(taskOutcomes(root, t.id), t).caused;
+export const causedRuns = (root: string, t: Task): number => storedRuns(root, t).caused;
 /** Infra failed runs in the current reset epoch (bounded by infra_retry_cap), rerouted needs-user outcomes included. */
-export const infraRuns = (root: string, t: Task): number => countRuns(taskOutcomes(root, t.id), t).infra;
+export const infraRuns = (root: string, t: Task): number => storedRuns(root, t).infra;
 /** False when the card is capped in its reset epoch: the terminal lane, or retry_cap, quota_retry_cap or infra_retry_cap
  *  reached. */
 export function retryAllowed(root: string, t: Task): boolean {
   const cfg = loadConfig(root);
   if (t.lane === 'failed-terminal') return false;
-  const { failed, caused, infra } = countRuns(taskOutcomes(root, t.id), t);
+  const { failed, caused, infra } = storedRuns(root, t);
   return !(failed >= cfg.retry_cap || caused >= cfg.quota_retry_cap || infra >= cfg.infra_retry_cap);
 }
 export function assertRetryAllowed(root: string, t: Task): void {

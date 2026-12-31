@@ -67,7 +67,7 @@
   ],
   "ownerHashes": {
     "src/lib/auth.ts": "sha256:b3f794babcc7febc02668879003d6a81cb059f3035200e3760fcef6ea1573d69",
-    "src/lib/board-files.ts": "sha256:bccd0cf447c44f19fe28c080253574d32a3eba32c83f0663271ee95f21ca028e",
+    "src/lib/board-files.ts": "sha256:5dd1ca0acc4cb546ec4e04567f04927cb8ea9e908beb20e570a65c89c0046afc",
     "src/lib/board-sqlite.ts": "sha256:e82cee90b34f191eb664547fb2a64d256fe06af3b942be129055bca6ae64702b",
     "src/lib/claim-guard.ts": "sha256:744fdce9dfe9eb8180ae079ba3d36c383fef2a44b7784e43aa022f8666032d27",
     "src/lib/decisions.ts": "sha256:0bbac36b7c084ace20dafefb723959d8be3eb4db59da9b1781f0a89c8c250762",

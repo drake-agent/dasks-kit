@@ -23,15 +23,29 @@ export function handBackFields(card: unknown): HandBackFields {
   return Object.fromEntries(FIELDS.map((k) => { const v = t[k] ?? context[k]; return [k, typeof v === 'string' ? v : '']; })) as HandBackFields;
 }
 
-/** The fields of `now` that are somebody's edit since `before`, '' for one they cleared. `edited`: the fields an earlier try
- *  found edited; they stay theirs whatever they say now. Without `before` (nothing stored yet: a record of an older runner, or no
- *  usable read until now) every filled field may be an edit. What a card in review must have is filled again, also when what they
- *  left is not enough for the board: a blank result (parseCardAction), or a context field, or the PR summary of a card with a PR,
- *  that has no text (contextErrors). */
-export function editedSince(before: Record<string, string> | undefined, now: HandBackFields, pr: string, edited: readonly string[] = []): Partial<HandBackFields> {
+/** What the tries of one hand-back remember of the card (the run's record, src/lib/runner-state.ts): the fields as the first usable
+ *  read had them, and those found to be somebody's edit since, which stay theirs whatever they say later. */
+export interface SeenFields { before?: Record<string, string>; edited?: readonly string[] }
+
+/** One more look at the card, before anything is written: what to remember from now on, and the fields to leave as they are
+ *  (`kept`, '' for one somebody cleared). `last`: what the earlier tries remember, absent on the first. Tries without a `before` (a
+ *  record of an older runner, or no usable read until now) leave every filled field alone: it may be an edit. */
+export function lookAgain(last: SeenFields | undefined, now: HandBackFields, pr: string): { seen: SeenFields; kept: Partial<HandBackFields> } {
+  const before = last ? last.before : now, kept = editedSince(before, now, pr, last?.edited);
+  // The runner's own link, put on the card by somebody, is nothing to keep but something to remember: a clear after it is theirs too.
+  const linked = now.pr !== '' && now.pr !== (before?.pr ?? '');
+  return { seen: { before: before ?? now, edited: [...new Set([...last?.edited ?? [], ...Object.keys(kept), ...(linked ? ['pr'] : [])])] }, kept };
+}
+
+/** The fields of `now` that are somebody's edit since `before`, '' for one they cleared. A link to the runner's own PR is one when it
+ *  is not the runner's very link (`/files`, a line of the diff), on the first try too. What a card in review must have is filled
+ *  again, also when what they left is not enough for the board: a blank result (parseCardAction), or a context field, or the PR
+ *  summary of a card with a PR, that has no text (contextErrors). */
+function editedSince(before: Record<string, string> | undefined, now: HandBackFields, pr: string, edited: readonly string[] = []): Partial<HandBackFields> {
   const cleared = (k: typeof FIELDS[number]) => now[k] === '' && (!!before?.[k] || edited.includes(k)), unlinked = cleared('pr');
   const isEnough = (k: typeof FIELDS[number]) => k === 'pr' || k === 'summary' || (k === 'result' ? now.result.trim() !== '' : (k === 'pr_summary' && unlinked) || hasText(now[k]));
+  const isEdit = (k: typeof FIELDS[number]) => (k === 'pr' && samePr(now.pr, pr) ? now.pr !== pr : edited.includes(k) || now[k] !== (before?.[k] ?? ''));
   return Object.fromEntries(FIELDS.filter((k) => (now[k] === ''
     ? cleared(k) && (k === 'pr' || k === 'summary' || (k === 'pr_summary' && unlinked))
-    : isEnough(k) && (edited.includes(k) || now[k] !== (before?.[k] ?? '')) && !(k === 'pr' && samePr(now.pr, pr)))).map((k) => [k, now[k]]));
+    : isEnough(k) && isEdit(k))).map((k) => [k, now[k]]));
 }
