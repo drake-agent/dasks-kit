@@ -10,7 +10,7 @@ import { buildStage, handsOffNote, handsOffOn, personOnly } from './hands-off.ts
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
 import {
-  type OutcomeKind, type OutcomeInput, type OutcomeRecord, type Route, parseOutcome, outcomeRel, runIdOf, allOutcomes, outcomesFor, taskOutcomes,
+  type OutcomeKind, type OutcomeInput, type OutcomeRecord, type Route, parseOutcome, outcomeRel, runIdOf, allOutcomes, outcomesChanged, outcomesFor,
   withHandoff, countRuns, assertRetryAllowed,
 } from './outcome-history.ts';
 export {
@@ -43,7 +43,7 @@ function jobEndMark(root: string, id: string, runId: string, attempt: number): {
  *  agent posted itself, whatever its text, is never replaced. */
 const isFallback = (o: OutcomeRecord) => o.fallback === true;
 export function runOutcome(root: string, t: Task): OutcomeRecord | undefined {
-  return t.run_id ? taskOutcomes(root, t.id).find((o) => o.run_id === t.run_id && o.attempt === Number(t.attempt)) : undefined;
+  return t.run_id ? outcomesFor(root, t.id).outcomes.find((o) => o.run_id === t.run_id && o.attempt === Number(t.attempt)) : undefined;
 }
 export function recordOutcome(root: string, id: string, body: Record<string, unknown>, actor: string, opts: UpdateOpts = {}, missingOnly = false): Task {
   const input = parseOutcome(body);
@@ -183,8 +183,9 @@ export function recordOutcome(root: string, id: string, body: Record<string, unk
     const fill = (k: string) => (ended && have[k] && /[\p{L}\p{N}]/u.test(have[k]!) ? '' : reason);
     const context = asked ? asked.context : !stays && ['review', 'blocked-on-user'].includes(status) ? { what: fill('what'), why: fill('why'), do: fill('do'), rec: fill('rec'), after: fill('after') } : undefined;
     const as = state !== input.state || cause !== input.cause ? { as_state: state, ...(cause ? { as_cause: cause } : {}) } : {};
-    const next = updateTask(root, id, patch, actor, { ...opts, context, body: input.handoff !== undefined ? withHandoff(cur.body, input.handoff) : undefined, action: 'outcome', outcome: state, appendNote: asked ? `${asked.note} · ${note}` : note,
-      extraFiles: (response) => [...(asked ? [asked.file] : []), { rel, content: JSON.stringify({ ...input, job, id, run_id: runId, attempt, reset_epoch: epoch, actor, at, version: Number(response.version), ...(route ? { route } : {}), ...as, ...(terminal ? { status_kept: terminal } : {}), ...(missingOnly ? { fallback: true as const } : {}), response } satisfies OutcomeRecord) + '\n' }] });
+    let next: Task;
+    try { next = updateTask(root, id, patch, actor, { ...opts, context, body: input.handoff !== undefined ? withHandoff(cur.body, input.handoff) : undefined, action: 'outcome', outcome: state, appendNote: asked ? `${asked.note} · ${note}` : note,
+      extraFiles: (response) => [...(asked ? [asked.file] : []), { rel, content: JSON.stringify({ ...input, job, id, run_id: runId, attempt, reset_epoch: epoch, actor, at, version: Number(response.version), ...(route ? { route } : {}), ...as, ...(terminal ? { status_kept: terminal } : {}), ...(missingOnly ? { fallback: true as const } : {}), response } satisfies OutcomeRecord) + '\n' }] }); } finally { outcomesChanged(root, rel); }
     if (input.state === 'needs-user') {
       try { decisionsToday(root, at.slice(0, 10)); } catch { /* GET rebuilds the projection from the committed ledger */ }
     }

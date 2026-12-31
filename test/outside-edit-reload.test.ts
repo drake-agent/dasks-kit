@@ -10,6 +10,8 @@ import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createTask, serializeTask } from '../src/lib/write.ts';
 import { tempRepo, task } from './helpers.ts';
 import { dataStamps, unwatched } from '../src/lib/board-files.ts';
+import { ledgerRel } from '../src/lib/outcome-history.ts';
+import { recordOutcome } from '../src/lib/outcome.ts';
 
 const SERVER = path.resolve(import.meta.dirname, '../src/server.ts');
 const DROP_WATCH = path.resolve(import.meta.dirname, 'drop-watch-preload.ts');
@@ -67,6 +69,25 @@ async function outsideEdits(nodeArgs: string[]) {
 
 // Another process (a runner's CLI, a hand edit in an editor) writes under data/ while the server runs.
 test('outside edits under data/ reach the server: committed new cards, uncommitted hand edits, a removed file', () => outsideEdits([]));
+
+// Another process records a run's outcome, a person breaks one of another card, then removes it.
+for (const [how, nodeArgs] of [['', []], [', when the file watcher drops every event', ['--import', DROP_WATCH]]] as const) test(`an outcome written or damaged by another process shows on the card${how}`, async () => {
+  const { root, cleanup } = tempRepo([mk('beta.t-hand', { status: 'doing' }), mk('beta.t-other', { status: 'doing' })]);
+  const s = await startServer(root, [...nodeArgs]);
+  const until = async (want: (status: number, t: any) => boolean, why: string) => {
+    for (const end = Date.now() + SEEN_MS; Date.now() < end; await sleep(50)) { const r = await fetch(`${s.url}/api/tasks/beta.t-hand`, { headers: { 'X-Dasks-Actor': 'test@scratch' } }); if (want(r.status, await r.json())) return; }
+    assert.fail(why);
+  };
+  try {
+    await until((status, t) => status === 200 && t.outcomes.length === 0, 'none yet');
+    recordOutcome(root, 'beta.t-hand', { job: 'j1', state: 'failed', note: 'n', evidence: [] }, 'job-runner');
+    await until((_, t) => t.outcomes?.length === 1, 'a new outcome');
+    const bad = path.join(root, ledgerRel('j2')); fs.writeFileSync(bad, '{');
+    await until((status, t) => status === 503 && /is damaged/.test(t.error), 'damage');
+    fs.rmSync(bad);
+    await until((status, t) => status === 200 && t.outcomes.length === 1, 'the damaged one is gone');
+  } finally { await stopServer(s.proc); cleanup(); }
+});
 
 // The same edits on a busy Mac where the watcher delivers none of them (forced: the watcher reports nothing).
 test('outside edits reach the server when the file watcher drops every event', () => outsideEdits(['--import', DROP_WATCH]));

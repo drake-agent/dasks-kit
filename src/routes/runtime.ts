@@ -22,6 +22,7 @@ import { nodeProblem } from '../lib/node-floor.ts';
 import * as boardFiles from '../lib/board-files.ts';
 import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
+import { outcomesChanged, serveOutcomes } from '../lib/outcome-history.ts';
 import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
 
 export const ROOT = boardRoot();
@@ -108,6 +109,7 @@ try {
  *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
 let dataSeen: Map<string, string> | null = STORE_MODE === 'git' ? dataStamps(ROOT) : null;
 export let board: Board = loadBoard(ROOT);
+if (STORE_MODE === 'git') serveOutcomes(ROOT); // after dataSeen: a change from there on is told below
 /** Spec state per task for the read routes, from one pinned commit (lib/spec-state.ts committedSpecIndex). */
 export let specIndex: SpecIndex = { head: '', facts: new Map() };
 /** Why the last rebuild failed ('' = the index is current). Read routes keep serving the last good index meanwhile;
@@ -342,11 +344,13 @@ export let pending: Set<string> | null = new Set();
 /** After a write: re-read the files this server committed. The watcher's queue is left alone there, so a hand edit it
  *  already reported still arrives; a full reload covers the queue too. */
 export function reloadAfterWrite() { if (!reloadFiles([...committedSinceReload])) { reload(); pending = new Set(); } }
+const relInRepo = (inData: string) => `data/${inData.split(path.sep).join('/')}`;
 /** Test-only (DASKS_RELOAD_GATE names a file): while that file exists the watcher holds its reload, keeping the reported
  *  files, so a test can read the board while it still holds a working-tree write. No effect when unset or absent. */
 const RELOAD_GATE = process.env.DASKS_RELOAD_GATE || '';
 function scheduleReload(file: string | null) {
-  if (pending) { if (file) pending.add(`data/${file.split(path.sep).join('/')}`); else pending = null; }
+  outcomesChanged(ROOT, file && relInRepo(file));
+  if (pending) { if (file) pending.add(relInRepo(file)); else pending = null; }
   armReload(150);
 }
 /** The debounce restarts on every event, but never past this: constant events (an append every 100 ms) would otherwise
@@ -368,7 +372,8 @@ function armReload(delay: number) {
   }, delay);
 }
 // A full reload every 10 minutes too: a lost file event must not leave a card stale until the next restart.
-setInterval(reload, 10 * 60_000).unref();
+const reloadAll = () => { outcomesChanged(ROOT, null); reload(); };
+setInterval(reloadAll, 10 * 60_000).unref();
 /** Every 2 s (git store) a stat sweep of data/ reports each file that changed since the last sweep or watcher event,
  *  through the same reload path: macOS drops file events on a busy machine. A file is never skipped for holding what
  *  this server last wrote (a hand rm then `git restore` brings back exactly those bytes and the card must show again);
@@ -386,7 +391,7 @@ function sweepData(): boolean {
     if (dataSeen) {
       for (const [f, stamp] of now) if (dataSeen.get(f) !== stamp) scheduleReload(f);
       for (const f of dataSeen.keys()) if (!now.has(f)) scheduleReload(f);
-    } else if (sweepCapSaid) reload(); // back under the cap after it was off: one full reload, then compare from here
+    } else if (sweepCapSaid) reloadAll(); // back under the cap after it was off: one full reload, then compare from here
     dataSeen = now;
     return true;
   } catch (e) { console.error(`data sweep: ${messageOf(e)}`); return false; }
@@ -418,11 +423,12 @@ if (STORE_MODE === 'git') try { // sqlite: cards are not under data/; nothing ed
     // No name, or a folder's name (macOS can fold the changes under a folder into one event): sweep now, which names
     // each changed file, instead of reloading the whole board.
     if (name === null || namesDirectory(name)) { if (!sweepData()) scheduleReload(name); return; }
+    outcomesChanged(ROOT, relInRepo(name)); // also when the stamp says that nothing did: reading one file costs less than being wrong
     if (noteSeen(name)) scheduleReload(name);
   });
   const sweep = setInterval(() => { if (stopping) clearInterval(sweep); else sweepData(); }, SWEEP_MS);
   sweep.unref();
-} catch (e) { console.error('file watcher unavailable; falling back to polling', e); setInterval(reload, 5000); }
+} catch (e) { console.error('file watcher unavailable; falling back to polling', e); setInterval(reloadAll, 5000); }
 setInterval(() => {
   const now = Date.now();
   for (const c of [...clients]) {

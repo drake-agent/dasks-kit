@@ -31,9 +31,10 @@ const TABLES = ['files', 'changes', 'change_files', 'meta'];
 // HEAD before any), import_pid (the import lock), export_pid (the export lock).
 const IMPORT_META = ['root', 'branch', 'head', 'export_repo', 'export_branch', 'export_head'];
 
-interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync }
+interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync }
 export interface SqliteBoard { root: string; realRoot: string; dbPath: string; db: DatabaseSync; q: Stmts }
 let open: SqliteBoard | null = null;
+let opened = 0;
 
 const gitIn = (dir: string, args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trim();
 
@@ -65,8 +66,10 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
     keep: db.prepare('INSERT INTO change_files (seq, rel, content) VALUES (?, ?, ?)'),
     change: db.prepare('INSERT INTO changes (at, message) VALUES (?, ?)'),
     head: db.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM changes'),
+    mark: db.prepare('PRAGMA data_version'), count: db.prepare('SELECT total_changes() AS n'),
   };
   open = { root: path.resolve(root), realRoot: fs.realpathSync(root), dbPath, db, q };
+  opened++; ownWrites = [];
   const why = create ? '' : storeProblem();
   if (why) {
     const code = fileCount() === 0
@@ -184,6 +187,22 @@ export function listUnder(rel: string): { rel: string; seq: number }[] {
   return (open!.q.under.all(...range(rel)) as { rel: string; seq: number }[]).map((r) => ({ rel: r.rel, seq: Number(r.seq) }));
 }
 
+/** Changes with every row written since the store was opened: by another connection (data_version), or by this one, a write that was
+ *  taken back included (total_changes). A change number cannot say that: it is given again after a rollback. */
+const markNow = () => `${opened}:${(open!.q.mark.get() as { data_version: number }).data_version}:${(open!.q.count.get() as { n: number }).n}`;
+/** The mark for a reader that remembers what it read, or null inside a transaction: what it reads there may never have been. */
+export function writeMark(): string | null { return open && !open.db.isTransaction ? markNow() : null; }
+/** The latest commits of this process, each with the marks before and after it. */
+let ownWrites: { from: string; to: string; rels: string[] }[] = [];
+const OWN_WRITES = 256;
+/** The files written since `mark`, when commit() here made every write since, else null: anything may have changed. */
+export function writesSince(mark: string): string[] | null {
+  const now = writeMark(), first = ownWrites.findIndex((w) => w.from === mark);
+  if (mark === now) return [];
+  const since = first < 0 ? [] : ownWrites.slice(first);
+  return since.length && since.at(-1)!.to === now && since.every((w, i) => !i || w.from === since[i - 1].to) ? since.flatMap((w) => w.rels) : null;
+}
+
 /** A write whose `expect` bytes no longer match (write.ts answers 409). */
 export class StoreConflict extends Error {}
 /** Write board files in one transaction and keep the change for the export. `expect`: rel -> bytes the caller based its
@@ -192,6 +211,7 @@ export function commit(files: { rel: string; content: string | Buffer }[], messa
   const { db, q } = open!;
   db.exec('BEGIN IMMEDIATE');
   try {
+    const from = markNow(); // no other connection writes from here to the COMMIT
     for (const f of files) if (Object.hasOwn(expect, f.rel)) {
       const r = row(f.rel); const want = expect[f.rel];
       if (want === null ? !!r : !r || !Buffer.from(r.content).equals(Buffer.from(want))) throw new StoreConflict(`${f.rel} changed while this write was prepared; re-read it and retry`);
@@ -209,7 +229,9 @@ export function commit(files: { rel: string; content: string | Buffer }[], messa
     const seq = Number(q.change.run(new Date(now).toISOString(), message).lastInsertRowid);
     // the last content of a rel named twice wins, as on disk
     for (const [rel, b] of new Map(files.map((f) => [f.rel, Buffer.from(f.content)]))) { q.put.run(rel, b, now, seq); q.keep.run(seq, rel, b); }
+    const to = markNow();
     db.exec('COMMIT');
+    ownWrites = [...ownWrites, { from, to, rels: [...writing] }].slice(-OWN_WRITES);
     return seq;
   } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
