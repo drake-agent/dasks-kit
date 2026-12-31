@@ -363,7 +363,7 @@ async function main() {
       if (sub !== 'chat' || !['read', 'reply'].includes(verb)) die(`usage: ${PROG} captain | captain chat read [--since N] | captain chat reply "<text>"`);
       if (verb === 'read') {
         if (opt.since !== undefined && !/^\d+$/.test(opt.since)) die('--since must be a message number');
-        return show(await board.chat(Number(opt.since ?? 0)), (r) => r.messages.map((m) => `#${m.seq} ${m.at.slice(0, 16).replace('T', ' ')} ${m.from}\n    ${m.text.split('\n').join('\n    ')}`).join('\n') || `(no messages after #${opt.since ?? 0}; last #${r.last_seq})`);
+        return show(await board.chat(opt.since), (r) => r.messages.map((m) => `#${m.seq} ${m.at.slice(0, 16).replace('T', ' ')} ${m.from}\n    ${m.text.split('\n').join('\n    ')}`).join('\n') || `(no messages after #${opt.since ?? 0}; last #${r.last_seq})`);
       }
       if (!rest.length) die(`usage: ${PROG} captain chat reply "<text>"`);
       const text = rest.join(' ') === '-' ? fs.readFileSync(0, 'utf8') : rest.join(' ');

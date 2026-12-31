@@ -57,6 +57,9 @@ test('lease: one holder; a second gets 409 with the holder; renew needs the leas
     assert.throws(() => c.post('user', 'x'.repeat(2001)), /at most/);
     c.post('user', 'one'); c.post('captain@two', 'two');
     assert.deepEqual(new CaptainChat(dir).since(1).map((m) => m.text), ['two']);
+    const ends = (since: number | null) => { const got = c.since(since, 2).map((m) => m.seq); return [got[0], got.at(-1)]; };
+    c.post('user', 'three');
+    assert.deepEqual([ends(null), ends(0), ends(1)], [[2, 3], [1, 2], [2, 3]], 'a first look has the newest, one that goes on the next');
   } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
   assert.deepEqual(harnessArgv('claude', 'P', '/f'), ['claude', 'P']);
   assert.deepEqual(harnessArgv('my-cli --system {prompt_file} --go', 'P', '/f'), ['my-cli', '--system', '/f', '--go']);
@@ -129,6 +132,17 @@ test('lease over HTTP and the chat round trip: human writes, only the lease hold
     assert.equal((await post(s.url, '/api/captain/lease/release', 'captain@one', { lease_id: 'nope' })).status, 409);
     assert.equal((await post(s.url, '/api/captain/lease/release', 'captain@one', { lease_id: one.body.lease_id })).status, 200);
     assert.equal((await post(s.url, '/api/captain/lease', 'captain@two', {})).status, 200, 'free again');
+  } finally { await s.stop(); cleanup(); sec.cleanup(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+// Real case: the captain's session started its watch on a new board, was away for a day, and the first messages of the human were never told.
+test('dasks-captain-watch tells every chat message since its last look, also more than one answer holds', async () => {
+  const { root, cleanup } = tempRepo(), home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-watch-')), sec = humanSecrets(), s = await serve(root, sec.env);
+  try {
+    const watch = () => spawnSync(NODE[0], [...NODE.slice(1), path.join(ROOT, 'src/cli/captain-watch.ts'), '--once'], { env: { ...clean(), HOME: home, DASKS_URL: s.url }, encoding: 'utf8', timeout: 30000 }).stdout;
+    assert.equal(watch(), '');
+    for (let i = 1; i <= 201; i++) assert.equal((await asHuman(s.url, '/api/captain/chat', { text: `message ${i}` })).status, 201);
+    assert.equal(watch() + watch(), Array.from({ length: 201 }, (_, i) => `CHAT ${i + 1}\n`).join(''));
   } finally { await s.stop(); cleanup(); sec.cleanup(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 

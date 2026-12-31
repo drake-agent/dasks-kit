@@ -169,19 +169,20 @@ test('the fleet and the captain chat stay when they cannot be read again; a firs
 
 // Real case: the fleet page stayed open while the board could not be reached for some hours and the captain wrote on. The board answers with
 // the first 200 messages it has not shown, and the page went on from the last one there is: it never showed those between.
-test('the captain chat shows every message written while it could not be read, also more than one answer holds', async ({ page, server }) => {
+for (const had of [0, 1]) test(`the captain chat, ${had ? 'with' : 'without'} a message before, shows every one written while it could not be read, also more than one answer holds`, async ({ page, server }) => {
   const said = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `message ${from + i}`), captain = 'codex@desktop';
   const { lease_id } = await (await server.post('/api/captain/lease', { ttl_sec: 600 }, captain)).json();
   const write = async (from: number, to: number) => { for (const text of said(from, to)) expect((await server.post('/api/captain/chat', { text, lease_id }, captain)).status).toBe(201); };
-  await write(1, 1);
+  await write(1, had);
   await page.clock.install();
   await page.goto('/fleet');
   const shown = page.locator('#chat .fleet-text'), chat = /\/api\/captain\/chat\?/;
-  await expect(shown).toHaveText(said(1, 1));
+  await expect(page.locator('#chat li')).toHaveCount(1); // the message, or the line that there is none
+  await expect(shown).toHaveText(said(1, had));
   await page.route(chat, BAD['a server error']);
   await page.clock.runFor(10_000);
   await expect(page.locator('#missed')).toHaveText(MISSED);
-  await write(2, 402);
+  await write(had + 1, 402);
   await page.unroute(chat);
   await page.clock.runFor(10_000);
   await expect(shown).toHaveCount(402);

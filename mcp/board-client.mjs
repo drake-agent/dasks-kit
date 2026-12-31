@@ -274,7 +274,7 @@ export function client({ url = boardUrl(), actor = envActor(), token, retryDelay
     reviewTriage: () => req('GET', '/api/review-triage'),
     summary: () => req('GET', '/api/summary'),
     captain: () => req('GET', '/api/captain'),
-    chat: (since = 0) => req('GET', `/api/captain/chat${qs({ since })}`),
+    chat: (since) => req('GET', `/api/captain/chat${qs({ since })}`),
     chatReply: (text, lease_id) => req('POST', '/api/captain/chat', { text, lease_id }),
     leaseCheck: (lease_id) => req('POST', '/api/captain/lease/check', { lease_id }),
     lease: (o = {}) => req('POST', '/api/captain/lease', clean(o)),
