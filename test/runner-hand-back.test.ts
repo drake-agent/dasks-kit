@@ -219,6 +219,48 @@ for (const [wrong, edit, filled] of PLACEHOLDERS) test(`e2e: the finish gets a 4
   } finally { close(); await w.stop(); }
 });
 
+// Real case: a teammate opened the draft PR of a run whose finish got a 429 and linked one file of it. The retry replaced the link
+// with the plain one. At the review limit the card is still the one with this PR, so it is blocked all the same.
+for (const limit of [false, true]) test(`e2e: the finish gets a 429, then the team links a file of the runner's own PR${limit ? ', at the review limit' : ''}: that very link stays over more tries, and the PR is handed back as the card's own`, async () => {
+  const w = await world(), pr = 'https://github.com/example/proj/pull/7/files#diff-abc';
+  let on = true;
+  if (limit) await usePasses(w);
+  const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 } : null));
+  try {
+    await w.runner('--once');
+    await teamWrites(w, '', { pr });
+    await w.runner('--once');
+    assert.deepEqual([(await w.get()).status, !!w.state().running[w.card]?.handback], ['doing', true]);
+    on = false;
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.pr, card.claimed_by, card.spec_state === 'blocked', w.state().running], ['review', pr, '', limit, {}], next.out);
+    assert.match(card.pr_summary, /^Draft PR for /);
+    assert.match(parseContext(card.body)!.do!, limit ? /^(?:Read the open findings|Nothing while a rethink)/ : /^Read the PR and its checks/);
+    assert.match(card.body, /Kept as edited meanwhile: pr\. /);
+  } finally { close(); await w.stop(); }
+});
+
+// Real case: the card had no PR; a teammate linked the runner's draft PR by hand between two tries, then took it off again. The
+// link was not seen as theirs, so the third try put it back.
+test('e2e: between tries the team links the very PR of the runner, then unlinks it: the next finish leaves the card without a PR', async () => {
+  const w = await world();
+  let on = true;
+  const close = await proxied(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? { body: SLOW, status: 429 } : null));
+  try {
+    await w.runner('--once');
+    assert.equal((await w.get()).pr ?? '', '');
+    await teamWrites(w, '', { pr: 'https://github.com/example/proj/pull/7' });
+    await w.runner('--once');
+    assert.deepEqual([(await w.get()).status, !!w.state().running[w.card]?.handback], ['doing', true]);
+    await teamWrites(w, '', { pr: '' });
+    on = false;
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.pr ?? '', card.claimed_by, w.state().running], ['review', '', '', {}], next.out);
+    assert.match(card.body, /The runner's draft PR is https:\/\/github\.com\/example\/proj\/pull\/7\. Kept as edited meanwhile: pr \(cleared\)/);
+    assert.deepEqual([count(card.activity, 'finish'), count(card.activity, 'release')], [1, 1], 'each once');
+  } finally { close(); await w.stop(); }
+});
+
 for (const answer of [{ body: '{"error":"not found"}', status: 404 }, { body: 'null' }]) test(`e2e: a ready card whose spec is answered with ${answer.body} is not started; once the board answers it is`, async () => {
   const w = await world();
   let on = true;
