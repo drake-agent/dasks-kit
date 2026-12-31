@@ -142,9 +142,14 @@ function parseOwner(s: string): { pid: number; boot: number; start: number } {
   const [p, b, st] = s.trim().split(/\s+/);
   return { pid: Number(p) || 0, boot: Number(b) || 0, start: Number(st) || 0 };
 }
-/** When a process started (epoch seconds, from `ps`), or 0 when unknown. */
-function procStartSec(pid: number): number {
-  try { const t = Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 }).trim()); return Number.isNaN(t) ? 0 : Math.round(t / 1000); } catch { return 0; }
+/** When a process started (epoch seconds, from `ps`, whose dates follow the locale), or 0 when unknown. */
+export function procStartSec(pid: number): number {
+  try { const t = Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000, env: { ...process.env, LC_ALL: 'C' } }).trim()); return Number.isNaN(t) ? 0 : Math.round(t / 1000); } catch { return 0; }
+}
+/** Is a pid still the process that started at `start` (procStartSec)? Null when nobody can tell: no start was stored, or `ps` shows none. */
+export function isSameProcess(pid: number, start: number): boolean | null {
+  const now = start > 0 ? procStartSec(pid) : 0;
+  return now > 0 ? Math.abs(now - start) <= 5 : null;
 }
 /** A lock owner that cannot be holding it any more. */
 function ownerGone(o: { pid: number; boot: number }, lock: string): boolean {
@@ -161,7 +166,7 @@ const pidReused = (o: { pid: number; start: number }, age: number) => {
   if (o.pid <= 0 || o.pid === process.pid || !o.start || age < 30_000) return false;
   const k = `${o.pid} ${o.start}`; const c = reusedSeen.get(k);
   if (c && Date.now() - c.at < 10_000) return c.reused;
-  const now = procStartSec(o.pid); const reused = now > 0 && Math.abs(now - o.start) > 5;
+  const reused = isSameProcess(o.pid, o.start) === false;
   reusedSeen.set(k, { at: Date.now(), reused });
   return reused;
 };

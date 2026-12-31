@@ -171,8 +171,8 @@ const STALE = { error: 'stale', rule: 'stale-run' }, OTHER_RUN = { error: 'on an
 const MISSING = { error: 'not found', close: [], hint: 'list ids with GET /api/tasks?fields=id' }, PLAIN_404 = { error: 'not found' }; // the board's own, and one that may be a proxy's
 const NO_ROUTE = { error: 'no route matches the requested URL' }; // a proxy's 404, as JSON
 /** Ends RECORD on a board that refuses `verb` with `status` and shows the card as `now`: is the record given up, and what was sent. */
-async function ended(verb: 'finish' | 'release' | 'outcome', status: number, body: object, now: unknown, times = 1) {
-  const run = runnerOn(null), record: RunRecord = { ...RECORD, repo: '', dir: '' };
+async function ended(verb: 'finish' | 'release' | 'outcome', status: number, body: object, now: unknown, times = 1, over: Partial<RunRecord> = {}) {
+  const run = runnerOn(null), record: RunRecord = { ...RECORD, repo: '', dir: '', ...over };
   run.env.update((s) => { s.running[CARD] = record; });
   const sent: string[] = [];
   let first = verb === 'finish'; // the read before the first finish: the card as the run left it
@@ -429,6 +429,25 @@ test('handBack and settle: a refusal ends the run when the board means this card
   assert.deepEqual(await ended('finish', 409, { error: 'version conflict' }, IN_REVIEW), { done: [true], sent: ['finish', 'release'], kept: false, history: ['review'] }, 'the card shows the move all the same');
 });
 
+// Real case: the card's file was in somebody else's staged change. The board refused the release with a 409, and the runner forgot the card
+// while the board still showed it as the runner's.
+test('a refused release ends the run only when the card is no longer its own; an outcome is refused for good only by a rule of its run; both for a day at most', async () => {
+  const passing = [{ error: 'data/tasks/x.md changed on disk while this write was prepared; re-read it and retry' }, { error: 'lease expired for card:x', rule: 'lease-expired' }];
+  const final = [{ error: 'retry cap reached', rule: 'retry-cap' }, { error: 'a different outcome for this run is already recorded', rule: 'outcome-conflict' }];
+  const kept = { done: [false, false], kept: true, history: [] }, YESTERDAY = new Date(Date.now() - 25 * 3600_000).toISOString(), NOW = new Date().toISOString();
+  for (const body of [...passing, ...final]) assert.deepEqual(await ended('release', 409, body, HELD, 2), { ...kept, sent: ['release', 'release'] }, body.error);
+  assert.deepEqual(await ended('release', 400, { error: 'bad note' }, HELD, 2), { ...kept, sent: ['release', 'release'] });
+  for (const body of passing) assert.deepEqual(await ended('outcome', 409, body, HELD, 2), { ...kept, sent: ['outcome', 'outcome'] }, body.error);
+  for (const body of final) assert.deepEqual(await ended('outcome', 409, body, HELD), { done: [true], sent: ['outcome', 'release'], kept: false, history: ['released'] }, body.error);
+  const over = { done: [true], sent: ['release'], kept: false, history: ['error'] };
+  assert.deepEqual(await ended('release', 409, passing[0], { ...HELD, status: 'todo', claimed_by: '' }), over, 'somebody else released it');
+  assert.deepEqual(await ended('release', 409, STALE, null), over, 'the board says that it is another run\'s');
+  assert.deepEqual(await ended('release', 409, passing[0], HELD, 1, { refused_at: YESTERDAY }), over, 'refused for a day');
+  assert.deepEqual((await ended('release', 409, passing[0], HELD, 1, { refused_at: NOW })).kept, true);
+  assert.deepEqual((await ended('release', 403, { error: 'Forbidden' }, HELD, 1, { refused_at: YESTERDAY })).kept, true, 'about who asks: may be a proxy\'s, or a token to renew');
+  assert.deepEqual(await ended('release', 409, passing[0], HELD, 1, { run_id: '' }), over, 'a record that names no run has nothing to release');
+});
+
 test('readSpec: only the board\'s own words mean that a card has no spec; the words are those of a real board', async () => {
   const { root, cleanup } = tempRepo([task({ id: REAL })]), srv = await serve(root);
   try {
@@ -596,8 +615,8 @@ test('e2e: two open passes on the board and a pass list that cannot be read: no 
   }
 });
 
-test('spec run, real board: a release that is not confirmed keeps the record; a refused one ends it', async () => {
-  for (const [reply, ends] of [[{}, false], [{ id: REAL }, false], [new BoardError(409, 'task is held by codex@mini', {}), true]] as const) {
+test('spec run, real board: a release that is not confirmed keeps the record, also a refused one while the card shows the claim; one that names another run ends it', async () => {
+  for (const [reply, ends] of [[{}, false], [{ id: REAL }, false], [new BoardError(409, 'staged changes pending', { error: 'staged changes pending' }), false], [new BoardError(409, 'on another run', OTHER_RUN), true]] as const) {
     const { root, cleanup } = tempRepo([task({ id: REAL })]), srv = await serve(root), r = runnerOn(null, () => null, REAL);
     const state = emptyState();
     r.env.update = (fn) => { fn(state); return state; };
@@ -610,7 +629,7 @@ test('spec run, real board: a release that is not confirmed keeps the record; a 
     try {
       await r.flows.spec(); // no repo in this rig: the run gives the card back at once
       assert.equal(!state.running[REAL], ends, JSON.stringify(reply));
-      if (!ends) assert.match(r.lines.join('\n'), /did not confirm it; will retry/);
+      if (!ends) assert.match(r.lines.join('\n'), /will retry/);
     } finally { await srv.stop(); cleanup(); r.clean(); }
   }
 });

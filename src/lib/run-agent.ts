@@ -8,6 +8,7 @@ import { saveRecord } from './run-record.ts';
 import { type RunnerConfig } from './runner-settings.ts';
 import { type RunRecord } from './runner-state.ts';
 import { supervise, worktreeStamp } from './supervise.ts';
+import { procStartSec } from './write-commit.ts';
 
 /** One agent phase under the card's limits; the agent is tracked so a stop signal ends it. Past timeout_min the run is
  *  kept while its log or its worktree still changes (docs/runner.md "Limits"). */
@@ -15,7 +16,7 @@ export async function agentPhase(env: FlowEnv, card: string, r: RunRecord, cfg: 
   const agent = supervise({
     cmd: cmd.cmd, args: cmd.args, cwd: r.dir, logFile, cardStart: Date.parse(r.since), limits: cfg, tickMs: env.tickMs, graceMs: env.graceMs,
     env: { ...process.env, ...env.agentEnv, ...runEnv(card, r.run_id), DASK_TOOL: tool, DASK_SESSION: 'runner' },
-    onStart: (pid) => env.update((s) => { if (s.running[card]) s.running[card].pid = pid; }),
+    onStart: (pid) => { const pid_start = procStartSec(pid); env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { pid, pid_start }); }); },
     activity: () => worktreeStamp(r.dir), activityMs: env.activityMs,
     onKept: (idle) => env.log(`${card}: past ${cfg.timeout_min} min and still writing (last change ${Math.floor(idle)} min ago): kept until ${cfg.idle_min} min without a change or ${cfg.max_min} min in all`),
   });

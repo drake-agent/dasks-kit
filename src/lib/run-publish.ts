@@ -14,7 +14,7 @@ import { handBackFields, isWholeCard } from './hand-back-fields.ts';
 import { type HumanStep, humanStepLine } from './human-steps.ts';
 import { originRef, pushableBranch } from './keep-work.ts';
 import { oneLine } from './proc.ts';
-import { FENCED, ownerIn, readCard, runOwner } from './run-claim.ts';
+import { FENCED, isOverdue, ownerIn, readCard, runOwner } from './run-claim.ts';
 import { settle, stoppedStop } from './run-end.ts';
 import { git, gitOk, pushesTo } from './run-git.ts';
 import { saveRecord } from './run-record.ts';
@@ -60,9 +60,6 @@ export async function publish(env: FlowEnv, card: string, r: RunRecord, { title,
 
 /** Where publishing got to: the PR to hand back, a reason to give the card back, or something that did not answer. */
 type Step = { pr: string } | { giveUp: string; count?: boolean } | { later: string };
-/** A run that cannot tell for this long what became of its push or PR gives the card back all the same. */
-const GIVE_UP_MS = 24 * 3600_000;
-const isOverdue = (p: PublishIntent) => !(Date.now() - Date.parse(p.at) < GIVE_UP_MS); // also when no time can be read
 
 /** Go on with what the record says is to be published, from wherever it got to: safe to do again after a restart. `isHeld`: the board
  *  said just now that the run holds the card. */
@@ -70,7 +67,7 @@ export async function finishPublish(env: FlowEnv, card: string, r: RunRecord, is
   const p = r.publish!, cwd = fs.existsSync(r.dir) ? r.dir : r.repo;
   let step = await publishStep(env, card, r, p, cwd, isHeld).catch((e: unknown): Step => ({ later: messageOf(e) }));
   if ('pr' in step) return handBackPr(env, card, r, p, step.pr);
-  if ('later' in step && isOverdue(p)) step = { giveUp: `gave up publishing after a day: ${step.later}` };
+  if ('later' in step && isOverdue(p.at)) step = { giveUp: `gave up publishing after a day: ${step.later}` };
   const said = 'later' in step ? step.later : step.giveUp;
   try { fs.appendFileSync(r.log, `\n# ${said}\n`); } catch { /* the log line is optional */ }
   if ('later' in step) { env.log(`${card}: not published yet (${said}); will retry`); return false; }
@@ -88,7 +85,7 @@ export async function resumeHandBack(env: FlowEnv, card: string, r: RunRecord): 
  *  it says is made of the review as it was recorded, so no try adds to the words of the one before. */
 async function handBackPr(env: FlowEnv, card: string, r: RunRecord, p: PublishIntent, pr: string): Promise<boolean> {
   const cwd = fs.existsSync(r.dir) ? r.dir : r.repo, at = originTip(cwd, r.branch);
-  if (at === null && !isOverdue(p)) { env.log(`${card}: not handed back yet (origin does not say where ${r.branch} is); will retry`); return false; }
+  if (at === null && !isOverdue(p.at)) { env.log(`${card}: not handed back yet (origin does not say where ${r.branch} is); will retry`); return false; }
   const repo = originRepo(cwd), fate = repo && fateOf({ cwd, repo, branch: r.branch, card, intent: p }, pr);
   const draft = at === p.tip ? p.draft : notAsReviewed(p.draft, p.tip, at);
   return handBack(env, card, r, { ...(fate ? notAsOpened(draft, fate) : draft), pr });

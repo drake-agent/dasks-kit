@@ -3,6 +3,7 @@
 import { cardReply, claimReply, isJudged, isRefusal, refusalOf, rowsIn, runOnCard, saysNone, showsReleased } from './board-replies.ts';
 import { type BoardError, type FlowEnv } from './flow-env.ts';
 import { oneLine } from './proc.ts';
+import { saveRecord } from './run-record.ts';
 import { type RunRecord } from './runner-state.ts';
 import { fieldsOf, messageOf } from './unknown.ts';
 
@@ -42,18 +43,31 @@ export async function readCard(env: FlowEnv, card: string): Promise<unknown> {
 }
 /** Does a read say enough to send a write again: that there is no card, or its status, holder and run (none on an older board)? */
 export const isTold = (now: unknown, card: string): boolean => now === NO_CARD || (runOnCard(now, card) !== null && typeof fieldsOf(now).status === 'string' && typeof fieldsOf(now).claimed_by === 'string');
-/** Does a refusal of a write of this run end it? One about who asks or where may come from a proxy just as well: it ends the
- *  run only when the card shows that it is no longer this run's, or the board has no such card either. */
-export async function isFinal(env: FlowEnv, card: string, r: RunRecord, refusal: BoardError): Promise<boolean> {
-  if (isJudged(refusal)) return true;
+/** How long a run goes on with what does not end: a push or PR nobody can tell of, a write the board refuses each time. */
+const GIVE_UP_MS = 24 * 3600_000;
+export const isOverdue = (since: string): boolean => !(Date.now() - Date.parse(since) < GIVE_UP_MS); // also when no time can be read
+
+/** A 409 of the board's state and not of what was sent: a cloud delegate's lease on the card, or its file in another write. Every 409 of
+ *  the board that stays true names another rule. */
+const isPassing = ({ status, body }: BoardError): boolean => status === 409 && /^(?:$|lease-)/.test(refusalOf(body).rule);
+/** Does a refusal of a write of this run end it? One that may pass, or is about who asks or where, does so only when the run is over. */
+export const isFinal = async (env: FlowEnv, card: string, r: RunRecord, refusal: BoardError): Promise<boolean> => (isJudged(refusal) && !isPassing(refusal)) || isOver(env, card, r, refusal);
+/** Is the run over, though the board refused its write? Yes when the card shows that it is no longer this run's, or the board has no such
+ *  card either; and a day after the first refusal that only the board can have made: the claim then runs out by itself (stale_hours). */
+async function isOver(env: FlowEnv, card: string, r: RunRecord, refusal: BoardError): Promise<boolean> {
   const now = await readCard(env, card);
-  return showsReleased(now, card, env.actor, r.run_id) || (refusal.status === 404 && now === NO_CARD);
+  if (showsReleased(now, card, env.actor, r.run_id) || (refusal.status === 404 && now === NO_CARD)) return true;
+  if (!isJudged(refusal)) return false;
+  if (!r.refused_at) saveRecord(env, card, r, { refused_at: new Date().toISOString() });
+  if (!isOverdue(r.refused_at!)) return false;
+  env.log(`${card}: given up after a day of refusals; if the claim stands, it runs out by itself`);
+  return true;
 }
 export const UNREAD = 'an earlier try may have landed and the card cannot be read; nothing is sent again until it can';
 export const WILL_RETRY = 'the board did not confirm it; will retry';
 
-/** Release this run's claim. True: the board shows that the run holds the card no longer, or refused the release for good.
- *  False: not known, so the record stays and the release is tried again. An answer that does not show it is checked against
+/** Release this run's claim. True: the board shows that the run holds the card no longer, says that it is another run's, or has refused
+ *  for a day (isOver). False: the record stays and the release is tried again. An answer that does not show it is checked against
  *  the card before anything is sent twice; `again`: an earlier try may have landed, so the card is read first. */
 export async function releaseRun(env: FlowEnv, card: string, r: RunRecord, note: string, again: boolean): Promise<boolean> {
   const isFree = (now: unknown) => showsReleased(now, card, env.actor, r.run_id);
@@ -66,8 +80,10 @@ export async function releaseRun(env: FlowEnv, card: string, r: RunRecord, note:
   try {
     if (showsReleased(await env.api('POST', `/api/tasks/${card}/release`, { run_id: r.run_id, note }), card, env.actor, r.run_id)) return true;
   } catch (e) {
-    if (isRefusal(e) && await isFinal(env, card, r, e)) {
-      env.log(e.status === 409 && refusalOf(e.body).rule === 'run' ? `${card}: already on another run; nothing to release` : `${card}: release refused: ${messageOf(e)}`);
+    // The board says so itself, or the record names no run that could be released.
+    const isOthers = isRefusal(e) && isJudged(e) && (!r.run_id || ['run', 'stale-run'].includes(refusalOf(e.body).rule));
+    if (isOthers || (isRefusal(e) && await isOver(env, card, r, e))) {
+      env.log(isOthers ? `${card}: ${r.run_id ? 'already on another run' : 'the record names no run'}; nothing to release` : `${card}: release refused: ${messageOf(e)}`);
       return true;
     }
     why = `${messageOf(e)}; will retry`;

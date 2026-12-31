@@ -5,7 +5,8 @@ import { type FlowEnv } from './flow-env.ts';
 import { settle } from './run-end.ts';
 import { finishPublish, resumeHandBack } from './run-publish.ts';
 import { type Phase, type RunRecord } from './runner-state.ts';
-import { endGroup } from './supervise.ts';
+import { endGroup, groupAlive } from './supervise.ts';
+import { isSameProcess } from './write-commit.ts';
 
 /** hand-back: its PR is known. release: it was decided to give the card back. publish: a reviewed build is on its way out. give-up: it
  *  got no further than its agents (also a record of an older runner that was pushing: it does not say what), so the card goes back. */
@@ -15,10 +16,18 @@ export const nextStep = (r: Pick<RunRecord, 'handback' | 'pending' | 'publish'>)
 /** The phases an agent runs in. In any other one a stored pid is of an agent long gone, and may be anybody's by now. */
 const AGENT_PHASES: readonly Phase[] = ['building', 'reviewing', 'fixing', 'speccing'];
 
+/** End the agent that the dead runner left, only when its pid still is that very process. */
+async function endLeftover(env: FlowEnv, card: string, { pid, pid_start = 0 }: RunRecord): Promise<void> {
+  if (pid <= 0 || !groupAlive(pid)) return;
+  const isAgent = isSameProcess(pid, pid_start);
+  if (isAgent) return endGroup(pid, env.graceMs);
+  env.log(`${card}: process ${pid} is left alone: ${isAgent === null ? 'nobody can tell whether it still is the agent of this run; if it is, stop it yourself' : 'it is not the agent of this run any more'}`);
+}
+
 /** Take that step. True: the run is over; false: its record stays, for the next look or start. */
 export async function finishRun(env: FlowEnv, card: string, r: RunRecord): Promise<boolean> {
   const step = nextStep(r);
-  if (step === 'give-up' && r.pid > 0 && AGENT_PHASES.includes(r.phase)) await endGroup(r.pid, env.graceMs);
+  if (step === 'give-up' && AGENT_PHASES.includes(r.phase)) await endLeftover(env, card, r);
   if (step === 'hand-back') return resumeHandBack(env, card, r);
   if (step === 'publish') return finishPublish(env, card, r);
   return settle(env, card, r, r.pending?.reason ?? 'the runner restarted mid-run', r.pending?.count ?? false);

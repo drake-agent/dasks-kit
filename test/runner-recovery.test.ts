@@ -11,12 +11,15 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { parseContext } from '../src/lib/collab.ts';
+import { acquireLease, closeLeasesDb, releaseLease } from '../src/lib/leases-store.ts';
 import { finishRun, nextStep, staysParked } from '../src/lib/run-recovery.ts';
 import { type FlowEnv } from '../src/lib/flow-env.ts';
 import { settle } from '../src/lib/run-end.ts';
 import { pushesTo } from '../src/lib/run-git.ts';
 import { type GhResult, isCut, isRejected, originRepo, prUrlIn } from '../src/lib/runner-prs.ts';
 import { emptyState, parseRunnerState, type PublishIntent, type RunRecord } from '../src/lib/runner-state.ts';
+import { groupAlive } from '../src/lib/supervise.ts';
+import { isSameProcess, procStartSec } from '../src/lib/write-commit.ts';
 import { world } from './runner-rig.ts';
 import { until } from './state-support.ts';
 
@@ -522,6 +525,42 @@ test('e2e: a record of an older runner that was pushing proves nothing: the card
   } finally { bystander.kill('SIGKILL'); await w.stop(); }
 });
 
+// Real case: the Mac restarted after a runner had died in a build, and the next runner ended a program that had got the agent's pid.
+for (const [whose, says] of [['the agent\'s', null], ['a later process\'s', /process \d+ is left alone: it is not the agent of this run any more/], ['not known to be the agent\'s', /process \d+ is left alone: nobody can tell whether it still is the agent/]] as const)
+  test(`e2e: the runner is killed while its agent works, and the stored pid is ${whose}: ${says ? 'the process is left alone, and the log says so' : 'the agent is ended'}`, async () => {
+    const w = await world({ FAKE_AGENT: 'slowclaim' }), bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' }), first = w.runnerProc('--once'), gone = once(first, 'exit');
+    let agent = 0;
+    try {
+      await until(() => w.read('claude.args') !== '' && w.state().running[w.card].pid > 0, 15000);
+      first.kill('SIGKILL'); await gone;
+      const r: RunRecord = w.state().running[w.card]; agent = r.pid;
+      assert.equal(r.phase, 'building'); assert.equal(isSameProcess(agent, r.pid_start!), true, 'its start is stored with it');
+      if (says) editRecord(w, (x) => { x.pid = bystander.pid!; if (whose.startsWith('a later')) x.pid_start! -= 60; else delete x.pid_start; });
+      w.config((c) => { c.runner.enabled = false; });
+      const next = await w.runner('--once');
+      assert.deepEqual([groupAlive(agent), groupAlive(bystander.pid!), w.state().running], [!!says, true, {}], next.out);
+      if (says) assert.match(next.out, says); else assert.doesNotMatch(next.out, /left alone/);
+      assert.match((await w.get()).body, /the runner restarted mid-run/);
+    } finally { first.kill('SIGKILL'); if (agent) try { process.kill(-agent, 'SIGKILL'); } catch { /* ended */ } bystander.kill('SIGKILL'); await w.stop(); }
+  });
+
+// Real case: a cloud delegate held the card's lease for a moment, the board refused the release, and the runner forgot a card that stayed
+// claimed by it.
+test('e2e: the board refuses the release for as long as a lease is on the card: the record stays, and the card is given back once it is gone', async () => {
+  const w = await world({ FAKE_AGENT: 'skip' });
+  let lease_id = '';
+  const lease = { kind: 'card', key: w.card, holder: 'cloud@other' };
+  const close = await between(w, (method, url) => { if (!lease_id && method === 'POST' && url.endsWith('/release')) ({ lease_id } = acquireLease(w.root, { ...lease, ttl_s: 600 }).lease); return null; });
+  try {
+    const first = await w.runner('--once'), held = await w.get();
+    assert.match(first.out, /release failed \(.* -> 409 .*; will retry\)/);
+    assert.deepEqual([held.status, held.claimed_by, !!w.state().running[w.card]?.pending, w.state().history], ['doing', 'runner@testbox', true, []], first.out);
+    releaseLease(w.root, { ...lease, lease_id });
+    const next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.claimed_by, w.state().running, w.state().history.map((h: { outcome: string }) => h.outcome)], ['todo', '', {}, ['skipped']], next.out);
+  } finally { closeLeasesDb(w.root); close(); await w.stop(); }
+});
+
 for (const [mode, outcome] of [['skip', 'skipped'], ['ratelimit', 'rate-limited']] as const) for (const when of ['before', 'after'] as const)
   test(`e2e: killed ${when} the release of a run that ended ${outcome}: the history still says so${mode === 'skip' ? ', and the card stays parked' : ''}`, async () => {
     const w = await world({ FAKE_AGENT: mode });
@@ -609,6 +648,12 @@ test('where origin pushes to is read without the login in its URL, and is the pu
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('the start of a process is read whatever the language of its dates', () => {
+  const was = process.env.LC_ALL;
+  try { for (const lang of ['ko_KR.UTF-8', 'de_DE.UTF-8']) { process.env.LC_ALL = lang; assert.ok(Math.abs(procStartSec(process.pid) - (Date.now() / 1000 - process.uptime())) < 5, lang); } }
+  finally { if (was === undefined) delete process.env.LC_ALL; else process.env.LC_ALL = was; }
+});
+
 test('only GitHub\'s own no is a refusal; a cut line, "already exists" and "not now" are not', () => {
   const said = (stderr: string, status: number | null = 1) => ({ status, stderr, stdout: '' }) as unknown as GhResult;
   for (const no of ['pull request create failed: GraphQL: No commits between main and x (createPullRequest)', 'HTTP 401: Bad credentials (https://api.github.com/graphql)', 'To get started with GitHub CLI, please run:  gh auth login', 'GraphQL: Resource not accessible by personal access token']) assert.ok(isRejected(said(no)), no);
@@ -628,7 +673,7 @@ test('the state file keeps every part of a decision; a part of the wrong type is
   const full = { ...emptyState(), running: { [CARD]: { ...RECORD, saved: '', publish: { ...INTENT, to: '/srv/proj.git', creating: true, updated: PR7, card: { pr: '', summary: 's' } }, pending: { reason: 'r', count: true, outcome: 'skipped' as const, lost: true, note: 'n', told_breaker: true } } } };
   assert.deepEqual(parseRunnerState(JSON.parse(JSON.stringify(full))), { state: full, problems: [] });
   assert.deepEqual(parseRunnerState({ running: { [CARD]: { ...RECORD, pending: { reason: 'r', count: false } } } }).problems, []);
-  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { publish: { ...INTENT, to: 1 } }, { publish: { ...INTENT, card: { pr: 1 } } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
+  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { publish: { ...INTENT, to: 1 } }, { pid_start: '1' }, { refused_at: 1 }, { publish: { ...INTENT, card: { pr: 1 } } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
     assert.equal(parseRunnerState({ running: { [CARD]: { ...RECORD, ...bad } } }).problems.length, 1, JSON.stringify(bad));
 });
 

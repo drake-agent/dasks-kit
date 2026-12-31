@@ -72,7 +72,7 @@ export async function worktreeStamp(dir: string, o: { timeoutMs?: number; budget
   return h.digest('hex');
 }
 
-const groupAlive = (pid: number) => { try { process.kill(-pid, 0); return true; } catch (e) { return codeOf(e) === 'EPERM'; } };
+export const groupAlive = (pid: number) => { try { process.kill(-pid, 0); return true; } catch (e) { return codeOf(e) === 'EPERM'; } };
 function signalGroup(pid: number, sig: NodeJS.Signals) {
   try { process.kill(-pid, sig); } catch { /* gone */ }
   try { process.kill(pid, sig); } catch { /* gone */ }

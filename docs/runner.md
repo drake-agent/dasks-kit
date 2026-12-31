@@ -37,14 +37,21 @@ flowchart LR
   | `handback`: the PR is known | the hand-back goes on, once origin says where the PR's branch is now, or after a day, saying that it did not |
   | `pending`: the card is to be given back | the release, with the same reason, outcome and note, and the attempt counted once |
   | `publish`: a reviewed build on its way out | the push, the PR or the hand-back, whichever is missing (below) |
-  | none of them | a leftover agent is stopped, the work is saved and the card goes back, no attempt counted |
+  | none of them | a leftover agent is stopped (below), the work is saved and the card goes back, no attempt counted |
+
+  A leftover agent is stopped only when its pid still belongs to the process that the runner started: the record has that process's start
+  time too. When the pid is another program's by now, or nobody can tell (a record of an older runner, or an agent that is gone while
+  something it started still runs), nothing is stopped and the log names the pid.
 
   A record goes away only after the board confirmed the release or the hand-back. A state file with a part that cannot be read is copied to `state.json.corrupt-<time>`; the records that
   can be read are still given back, and no card starts until you have looked at the copy and deleted it.
 - **An answer that is not the board's** (a login page or a proxy, whatever its HTTP status, or a lost connection) is
   neither a success nor a refusal, and neither is "not now" (`408`, `425`, `429`), also as JSON. After a claim the runner starts no work: it reads the card, and gives the claim back only
   while the card's log shows it as the newest entry. A finish or a release counts once the card shows it. Until then the
-  record stays, also after a `401`, `403` or `404` while the card is still the run's own; the next look reads the card first and sends only what is still missing. The Spec block,
+  record stays, also after a `401`, `403` or `404` while the card is still the run's own; the next look reads the card first and sends only what is still missing.
+  The same goes for a release that the board refuses while the card shows that the run still holds it (a cloud delegate's lease, a card
+  file in another write): it is tried again on every look, for a day after the first refusal. Then the record goes, and the claim runs
+  out by itself (`stale_hours`). The Spec block,
   the rethink card and the message at the review limit are held to the same rule: the claim is given back only after all of them. Review passes that cannot be read
   start no review, and a card whose spec cannot be read is not started.
 - **Your edits during a hand-back stay.** Before the first try the runner stores what the card says (PR, PR summary,

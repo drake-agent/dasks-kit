@@ -58,11 +58,15 @@ export interface RunRecord {
   /** The branch tip before this attempt: success is judged on commits after it, not ones an earlier attempt left. */
   start_sha: string;
   pid: number;
+  /** When the process of `pid` started (epoch seconds; 0 = not known): a pid alone may be anybody's by now. */
+  pid_start?: number;
   phase: Phase;
   /** Where this run's work is, as the card's note says it. Set once the save ran, so a retried release says the same. */
   saved?: string;
   /** Set once the card is to be given back. */
   pending?: Release;
+  /** When the board first refused to let this run end (src/lib/run-claim.ts). */
+  refused_at?: string;
   /** Set once the reviewed build is to be published. */
   publish?: PublishIntent;
   /** Set once the draft PR is open: what the hand-back needs if it has to be retried. `before`: the fields it writes as the first
@@ -113,8 +117,8 @@ function isRunRecord(r: Fields): r is Fields & RunRecord {
   const back = r.handback;
   return isTool(r.tool) && isText(r.job) && (PHASES as readonly unknown[]).includes(r.phase) && (r.kind === undefined || r.kind === 'spec')
     && [r.run_id, r.machine, r.since, r.deadline, r.log, r.repo, r.dir, r.branch, r.base, r.start_sha].every(isText)
-    && isCount(r.attempt) && isCount(r.pid) && isTexts(r.touches) && (r.saved === undefined || isText(r.saved)) && isFlag(r.heavy)
-    && (r.pending === undefined || isRelease(r.pending)) && (r.publish === undefined || isIntent(r.publish))
+    && isCount(r.attempt) && isCount(r.pid) && (r.pid_start === undefined || isCount(r.pid_start)) && isTexts(r.touches) && (r.saved === undefined || isText(r.saved)) && isFlag(r.heavy)
+    && isMaybeText(r.refused_at) && (r.pending === undefined || isRelease(r.pending)) && (r.publish === undefined || isIntent(r.publish))
     && (back === undefined || isFields(back) && [back.pr, back.title, back.summary, back.review_note].every(isText) && isTexts(back.open) && isFlag(back.blocked) && isFlag(back.block_seen) && (back.skipped === undefined || isTexts(back.skipped)) && (back.edited === undefined || isTexts(back.edited)) && (back.before === undefined || isFields(back.before) && Object.values(back.before).every(isText)));
 }
 /** One stored run, or null when it cannot be acted on (its agent, claim or worktree would be a guess). */
