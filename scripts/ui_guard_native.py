@@ -271,6 +271,49 @@ def rust_hits(text):
             yield "negative-margin", m.start()
 
 
+RUST_ITEM = re.compile(r"(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:(impl\b[^{]*)|fn\s+(\w+))")
+# What a line sets: `.rounded(`, `let panel =`, `panel:`. A call that holds an element or a closure says nothing.
+RUST_SETS = re.compile(r"\.(?!child|when|map\b)(\w+)\((?!.*\|)"
+                       r"|(?:let\s+(?:mut\s+)?|(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|static)\s+)?)(\w+)\s*(?::(?!:)|=(?![=>]))")
+# The steps of one style are the same call: .rounded_md(), .text_sm(), .gap_3().
+RUST_STEP = re.compile(r"_(?:size|xs|sm|md|base|lg|\d?xl|full|none|px|\d+(?:p5)?)$")
+
+
+def rust_functions(lines):
+    """For each line, the impl block and the functions it is in. Every view of an app has its own `fn render`."""
+    found, around = [], []  # around: (indentation, name) of the open ones
+    for line in lines:
+        m, end = RUST_ITEM.match(line), line.rstrip()
+        if m:
+            while around and len(around[-1][0]) >= len(m.group(1)):
+                around.pop()
+            around.append((m.group(1), " ".join((m.group(2) or "fn " + m.group(3)).split())))
+        found.append(tuple(name for _, name in around))
+        if around and (end == around[-1][0] + "}" or m and end.endswith(("}", ";"))):
+            around.pop()
+    return found
+
+
+def rust_by_function(text, order=()):
+    """[(what the line is in, its number, the line without its indentation)], the lines of one function together and the
+    functions in `order`, else as they come: a function that moved stands where it stood. A new one stays below the one above it."""
+    lines, rows, last, above = text.split("\n"), [], 0.5, ()
+    inside = rust_functions(lines)
+    rank = {where: n for n, where in enumerate(dict.fromkeys([(), *(order or inside)]))}
+    for n, where in enumerate(inside):
+        if where in rank and above[:len(where)] != where:  # it starts here
+            last = rank[where] + 0.5
+        above = where
+        rows.append((rank.get(where, last), n))
+    return [(inside[n], n + 1, lines[n].strip()) for _, n in sorted(rows)]
+
+
+def rust_same_call(line, other):
+    """True for `.rounded(px(8.))` and `.rounded_md()`, or two values of one name."""
+    one, two = ((RUST_STEP.sub("", m.group(1) or ""), m.group(2)) if m else None for m in map(RUST_SETS.match, (line, other)))
+    return one is not None and one == two
+
+
 # package.json -----------------------------------------------------------------------------------------------------
 
 # Libraries that do the same job; an app needs one of each kind.
