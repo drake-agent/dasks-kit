@@ -23,6 +23,9 @@ LAYER = re.compile(r"\.zIndex\(\s*(\d+)")
 SWIFT_EMOJI = re.compile(r'\b(?:Text|Label|Button)\(\s*"%s' % EMOJI)
 BUTTON = re.compile(r"\bButton\b(?=\s*[({])")
 NAMED = re.compile(r"\.(?:accessibilityLabel|accessibilityHidden|accessibilityElement|help)\b")
+NAMED_CALL = re.compile(NAMED.pattern + r"\s*(?=\()")
+SWIFT_GROUP = re.compile(r"\s*(label\s*:\s*)?([({])")
+SWIFT_ARGUMENT = re.compile(r"\s*(\w+)\s*:")
 # A name that is an empty string or only whitespace: VoiceOver has nothing to say.
 BLANK = r'"[\s"]*"'
 BLANK_NAME = re.compile(r"\.(?:accessibilityLabel|help)\s*\(\s*(?:%s|Text\s*\(\s*%s\s*\))\s*\)" % (BLANK, BLANK))
@@ -101,6 +104,52 @@ def swift_chain_unnamed(code, end):
             if shut is None:
                 return False
             end = shut
+
+
+def swift_buttons(text):
+    """(start, end, action, label) of each Button of a SwiftUI file, as they are written: no comments, no modifier that
+    names it. The label is its closure, or the title and the image in its parentheses."""
+    plain = SWIFT_NOISE.sub(lambda m: m.group() if m.group()[0] == '"' else spaces(m.group()), text)
+    code = SWIFT_NOISE.sub(lambda m: spaces(m.group()), text)
+    for m in BUTTON.finditer(code):
+        action, label, end, closed = None, "", m.end(), False
+        while True:
+            group = SWIFT_GROUP.match(code, end)
+            # A second closure without a word before it is not part of the button.
+            if not group or end > m.end() and (group.group(2) == "(" or closed and not group.group(1)):
+                break
+            at = group.start(2)
+            shut = balanced(code, at, "()" if group.group(2) == "(" else "{}", len(code))
+            if shut is None:
+                break
+            end = shut
+            if group.group(2) == "{":
+                closed = True
+                if group.group(1) or action is not None:
+                    label += swift_nameless(plain, code, at, shut)
+                else:
+                    action = plain[at:shut]
+                continue
+            at += 1
+            while at < shut:
+                stop = at + len(rust_first_argument(code[at:shut - 1]))
+                word = SWIFT_ARGUMENT.match(code, at, stop)
+                if word and word.group(1) == "action":
+                    action = plain[word.end():stop]
+                else:
+                    label += swift_nameless(plain, code, at, stop) + " "
+                at = stop + 1
+        yield m.start(), end, action or "", label
+
+
+def swift_nameless(plain, code, start, end):
+    """The code from `start` to `end` without the modifiers that name a view."""
+    out = ""
+    for m in NAMED_CALL.finditer(code, start, end):
+        shut = balanced(code, m.end(), "()", len(code))
+        if shut and m.start() >= start:
+            out, start = out + plain[start:m.start()], shut
+    return out + plain[start:end]
 
 
 def swift_hits(text):
