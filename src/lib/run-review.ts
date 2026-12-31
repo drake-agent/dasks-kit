@@ -16,10 +16,11 @@ import { type RunnerConfig } from './runner-settings.ts';
 import { type RunRecord } from './runner-state.ts';
 import { fieldsOf, messageOf } from './unknown.ts';
 
-/** What the review leaves for the PR and the hand-back. `blocked`: the passes are used and the head is not clean. */
-export interface ReviewResult { note: string; open: string[]; followUps: string[]; blocked: boolean; fixTexts: string[] }
+/** What the review leaves for the PR and the hand-back. `head`: the commit it read, the only one to publish;
+ *  absent when none was read here. `blocked`: the passes are used and the head is not clean. */
+export interface ReviewResult { head?: string; note: string; open: string[]; followUps: string[]; blocked: boolean; fixTexts: string[] }
 /** One pass as the reviewer answered it. */
-interface PassResult { pass: number; model: string; text: string; open: number; noted: number; clean: boolean }
+interface PassResult { head: string; pass: number; model: string; text: string; open: number; noted: number; clean: boolean }
 
 /** The review passes stored for a card, oldest first; null when the board cannot say, so no pass may start. Every kit version
  *  answers a card without passes with an empty list, so a 404 never means that there are none. */
@@ -40,12 +41,12 @@ export async function storedPasses(env: Pick<FlowEnv, 'api' | 'log'>, card: stri
 /** The cross-model review as a board review-run row for the head it read, sent as <reviewer>@<machine> so the board
  *  records the reviewer's family itself (docs/captain.md: the captain merges only a head with a clean row whose reviewer
  *  is not a builder and of another family). Best effort: a failure is logged and the run goes on. */
-async function recordReview(env: FlowEnv, card: string, r: RunRecord, { pass, model, text, open, noted, clean }: PassResult): Promise<void> {
+async function recordReview(env: FlowEnv, card: string, r: RunRecord, { head, pass, model, text, open, noted, clean }: PassResult): Promise<void> {
   const reviewer = otherTool(r.tool);
   try {
     const answer = text.length > 200_000 ? text.slice(-200_000) : text;
     await env.api('POST', `/api/tasks/${card}/review-runs`, {
-      pass, head: git(r.dir, 'rev-parse', 'HEAD'), base: r.base, merge_base: git(r.dir, 'merge-base', r.base, 'HEAD'), tier: 'normal', mode: 'simple',
+      pass, head, base: r.base, merge_base: git(r.dir, 'merge-base', r.base, head), tier: 'normal', mode: 'simple',
       reviewer: reviewer === 'claude' ? `claude ${model}`.trim() : 'codex', impl: r.tool, verdict: clean ? 'clean' : 'open', open: clean ? 0 : Math.max(open, 1), noted,
       at: new Date().toISOString(), log_sha256: createHash('sha256').update(Buffer.from(answer, 'utf8')).digest('hex'), answer,
     }, `${reviewer}@${env.machine}`);
@@ -72,13 +73,14 @@ export async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg:
   let since = last ? String(last.head ?? '') : '';
   out.followUps = [...new Set(reads.flatMap((x) => x.followUps.map((f) => f.line)))];
   if (stored.length >= REVIEW_PASSES) {
-    if (last.verdict === 'clean' && last.head === git(r.dir, 'rev-parse', 'HEAD')) return { ...out, note: `${TOOL_NAME[reviewer]} review: already clean at this head` };
+    if (last.verdict === 'clean' && last.head === git(r.dir, 'rev-parse', 'HEAD')) return { ...out, head: String(last.head), note: `${TOOL_NAME[reviewer]} review: already clean at this head` };
     return { ...out, note: `no review of this head: its ${REVIEW_PASSES} passes are used`, open: previous.length ? previous : ['this head has no clean review'], blocked: true };
   }
   const notes: string[] = [];
   for (let pass = stored.length + 1; pass <= REVIEW_PASSES; pass++) {
     if (env.stopping()) return out;
     saveRecord(env, card, r, { phase: 'reviewing' });
+    const head = out.head = git(r.dir, 'rev-parse', 'HEAD'); // before the reviewer starts: a commit that comes later has no review
     const prompt = pass === 1 ? reviewPrompt(card, r.base, tool) : recheckPrompt(card, r.base, tool, previous, since);
     const rlog = logFile.replace(/\.log$/, `.review-${pass}.log`);
     const run = await agentPhase(env, card, r, cfg, reviewer, agentCommand(reviewer, 'review', { model: cfg.model, prompt, dir: r.dir, session: randomUUID() }), rlog);
@@ -90,7 +92,7 @@ export async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg:
       env.log(`${card}: ${out.note}`);
       if (pass < REVIEW_PASSES) return { ...out, open: previous };
       // The last pass gave no answer: it still counts, and the head has no clean review.
-      await recordReview(env, card, r, { pass, model: cfg.model, text: run.text, open: previous.length, noted: 0, clean: false });
+      await recordReview(env, card, r, { head, pass, model: cfg.model, text: run.text, open: previous.length, noted: 0, clean: false });
       return { ...out, open: previous.length ? previous : [`review pass ${pass} gave no answer`], blocked: true };
     }
     const bad = read.blockers.map((f) => f.line);
@@ -98,14 +100,14 @@ export async function reviewStage(env: FlowEnv, card: string, r: RunRecord, cfg:
     notes.push(`${TOOL_NAME[reviewer]} review pass ${pass}: ${bad.length} blocking, ${read.followUps.length} follow-up(s)`);
     out.note = notes.join('; ');
     env.log(`${card}: ${out.note}`);
-    await recordReview(env, card, r, { pass, model: cfg.model, text: run.text, open: bad.length, noted: read.followUps.length, clean: read.clean });
+    await recordReview(env, card, r, { head, pass, model: cfg.model, text: run.text, open: bad.length, noted: read.followUps.length, clean: read.clean });
     if (await fencedStop(env, card, r)) return null; // the review write was fenced: no fix agent for a card we lost
     if (read.clean) return { ...out, open: [] };
     const left = bad.length ? bad : ['the reviewer did not say clean and listed nothing that blocks'];
     if (pass === REVIEW_PASSES) return { ...out, open: left, blocked: true };
     if (!bad.length) return { ...out, open: left };   // nothing to fix, so a second pass would read the same head
     previous = bad;
-    since = git(r.dir, 'rev-parse', 'HEAD');
+    since = head;
     saveRecord(env, card, r, { phase: 'fixing' });
     const before = commitsAfter(r.repo, r.start_sha, r.branch);
     const fx = await agentPhase(env, card, r, cfg, tool, agentCommand(tool, 'fix', { model: cfg.model, prompt: fixPrompt(card, r.branch, bad), dir: r.dir, session, resume: true }), logFile.replace(/\.log$/, '.fix.log'));

@@ -10,6 +10,12 @@ export function git(cwd: string, ...args: string[]): string {
 }
 export const gitOk = (cwd: string, ...args: string[]) => spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 120_000 }).status === 0;
 
+/** Where origin pushes to, without a login that its URL may carry; '' when git does not say. */
+export function pushesTo(cwd: string): string {
+  const r = spawnSync('git', ['remote', 'get-url', '--push', 'origin'], { cwd, encoding: 'utf8', timeout: 30_000 });
+  return r.status === 0 ? r.stdout.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^/]*@/i, '$1') : '';
+}
+
 export function defaultBase(repo: string): string {
   const r = spawnSync('git', ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], { cwd: repo, encoding: 'utf8', timeout: 30_000 });
   if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();

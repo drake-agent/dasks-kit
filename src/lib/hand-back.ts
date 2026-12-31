@@ -13,6 +13,7 @@ import { REVIEW_PASSES } from './review-runs.ts';
 import { isFinal, isTold, NO_CARD, readCard, releaseRun, UNREAD, WILL_RETRY } from './run-claim.ts';
 import { dropWorktree } from './run-end.ts';
 import { endRecord } from './run-record.ts';
+import { type PrFate } from './runner-prs.ts';
 import { type DraftPr, type RunRecord } from './runner-state.ts';
 import { type Fields, fieldsOf, messageOf } from './unknown.ts';
 
@@ -63,9 +64,9 @@ async function leaveChanged(env: FlowEnv, card: string, r: RunRecord, { pr, summ
  *  counts as moved; else the record stays and the hand-back is tried again. Every try reads the card first and writes at the
  *  version read. It finishes only a card still in work and held by this run; a field somebody edited or cleared since the
  *  first try stays so, and no step is noted twice. A card moved on since (another status, or another PR in review) stays as it is;
- *  only this run's claim on it is released. */
-export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: DraftPr): Promise<boolean> {
-  const { pr, title, summary, review_note, open, blocked = false, skipped = [] } = draft;
+ *  only this run's claim on it is released. `draft.fate`: what somebody did with the PR meanwhile, looked up anew for each try. */
+export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: DraftPr & { fate?: PrFate }): Promise<boolean> {
+  const { pr, title, summary, review_note, open, blocked = false, skipped = [], fate } = draft;
   const again = !!r.handback, last: SeenFields | undefined = r.handback ?? (r.publish && { before: r.publish.card }); // else the first look is now
   let seenFields: SeenFields = { before: last?.before, edited: last?.edited }, blockSeen = !!r.handback?.block_seen, kept: Partial<HandBackFields> = {};
   const save = () => env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note, open, blocked, skipped, ...(seenFields.before ? { before: seenFields.before, edited: [...seenFields.edited ?? []] } : {}), ...(blockSeen ? { block_seen: true } : {}) } }); });
@@ -82,7 +83,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: 
     return true;
   }
   if (!moved) {
-    const now = fieldsOf(read), held = !showsReleased(read, card, env.actor, r.run_id);
+    const now = fieldsOf(read), held = r.run_id !== '' && !showsReleased(read, card, env.actor, r.run_id);
     const half = held && (!isWholeCard(read) || (now.status === 'review' && r.run_id !== '' && now.run_id === undefined));
     if (!isTold(read, card) || half) { env.log(`${card}: PR ${pr} is open but the card is not moved yet: ${UNREAD}`); return false; }
     if (now.status !== 'doing' || !held) return leaveChanged(env, card, r, draft, now, held);
@@ -99,7 +100,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: 
     env.log(`${card}: the board refused a skipped-step note: ${messageOf(e)}`);
   }
   if (!moved) try {
-    const body = finishBody({ card, tool: r.tool, pr, title, summary, reviewNote: review_note, open, blocked, skipped: skipped.length, hasRethinks: (env.rethinks ?? 0) > 0 }, kept);
+    const body = finishBody({ card, tool: r.tool, pr, title, summary, reviewNote: review_note, open, blocked, skipped: skipped.length, fate, hasRethinks: (env.rethinks ?? 0) > 0 }, kept);
     const reply = await env.api('POST', `/api/tasks/${card}/finish`, { ...body, expected_version: version });
     if (!isMoved(reply, link) && !isMoved(await readCard(env, card), link)) { env.log(`${card}: PR ${pr} is open but the board move failed (${WILL_RETRY})`); return false; }
   } catch (e) {

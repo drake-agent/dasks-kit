@@ -74,7 +74,8 @@ esac
  *  `ghfault` holds what goes wrong, a line `<verb> <what>` for each call: `kill` ends the runner (kill -9) before the call does anything,
  *  `killed` right after it did, `lost` does it and answers with an error, `down` only answers with one;
  *  `gone` does it, and from then on nothing answers; `empty` (list) shows no PR yet; `refused` (create) is GitHub's own no. */
-const FAKE_PRS_STORE = `import fs from 'node:fs';
+const FAKE_PRS_STORE = `import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 const dir = process.env.FAKE_DIR, file = path.join(dir, 'prs.json'), args = process.argv.slice(2), verb = args[1];
 const opt = (name) => { const i = args.indexOf(name); return i < 0 ? '' : args[i + 1]; };
@@ -88,7 +89,8 @@ if (fault === 'refused') fail('pull request create failed: GraphQL: No commits b
 if (['list', 'create'].includes(verb) && opt('--repo') !== 'github.com/example/proj') fail('asked for the wrong repo: ' + opt('--repo'));
 const here = { headRepository: { name: 'proj' }, headRepositoryOwner: { login: 'example' } };
 const earlier = process.env.FAKE_PR_OPEN ? [{ url: 'https://github.com/example/proj/pull/7', state: process.env.FAKE_PR_STATE || 'OPEN', isDraft: false, body: 'From the last attempt\\n\\nCard: beta.t-build (Dasks)\\nReview: clean.', baseRefName: 'main', headRefName: 'dasks/beta.t-build', ...here }] : [];
-const prs = read('prs.json') ? JSON.parse(read('prs.json')) : earlier;
+const old = { headRefOid: '0'.repeat(40), createdAt: '2026-01-01T00:00:00Z' };
+const prs = (read('prs.json') ? JSON.parse(read('prs.json')) : earlier).map((x) => ({ ...old, ...x }));
 const pr = prs.find((x) => x.url === args[2]);
 let answer = '';
 if (verb === 'list') answer = JSON.stringify(prs.filter((x) => x.headRefName === opt('--head') && (opt('--state') === 'all' || x.state === 'OPEN')));
@@ -100,7 +102,8 @@ if (verb === 'create') {
   const there = prs.find((x) => x.state === 'OPEN' && x.url.includes('/example/proj/') && x.headRepositoryOwner?.login === 'example' && x.headRefName === opt('--head') && x.baseRefName === opt('--base'));
   if (there) fail('a pull request for branch "' + opt('--head') + '" into branch "' + opt('--base') + '" already exists:\\n' + there.url);
   const url = 'https://github.com/example/proj/pull/' + (7 + prs.length);
-  prs.push({ url, state: 'OPEN', isDraft: args.includes('--draft'), body: opt('--body'), baseRefName: opt('--base'), headRefName: opt('--head'), ...here });
+  prs.push({ url, state: 'OPEN', isDraft: args.includes('--draft'), body: opt('--body'), baseRefName: opt('--base'), headRefName: opt('--head'), ...here,
+    headRefOid: execFileSync('git', ['ls-remote', 'origin', 'refs/heads/' + opt('--head')], { encoding: 'utf8' }).split('\\t')[0], createdAt: new Date().toISOString().replace(/\\.\\d+/, '') });
   answer = 'Creating draft pull request\\n' + url;
 }
 if (!['list', 'view'].includes(verb)) fs.writeFileSync(file, JSON.stringify(prs, null, 1));

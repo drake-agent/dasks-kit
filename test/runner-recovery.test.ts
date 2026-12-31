@@ -10,9 +10,11 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { parseContext } from '../src/lib/collab.ts';
 import { finishRun, nextStep, staysParked } from '../src/lib/run-recovery.ts';
 import { type FlowEnv } from '../src/lib/flow-env.ts';
 import { settle } from '../src/lib/run-end.ts';
+import { pushesTo } from '../src/lib/run-git.ts';
 import { type GhResult, isCut, isRejected, originRepo, prUrlIn } from '../src/lib/runner-prs.ts';
 import { emptyState, parseRunnerState, type PublishIntent, type RunRecord } from '../src/lib/runner-state.ts';
 import { world } from './runner-rig.ts';
@@ -247,7 +249,7 @@ for (const edit of [{ summary: 'This is a team summary', pr: 'https://github.com
     } finally { await w.stop(); }
   });
 
-test('e2e: publishing is given up with the board away and another run on the branch, or after its PR was closed and the branch deleted: nothing is pushed again, the files stay here', async () => {
+test('e2e: publishing is given up with the board away and another run on the branch, or the PR was closed and its branch deleted: nothing is pushed again, the files stay here', async () => {
   const w = await world({ FAKE_AGENT: 'leftover' });
   let on = false;
   const close = await between(w, () => (on ? 'refuse' : null));
@@ -270,7 +272,8 @@ test('e2e: publishing is given up with the board away and another run on the bra
     v.config((c) => { c.runner.enabled = false; });
     const r = await v.runner('--once');
     assert.equal(v.g(v.bare, 'for-each-ref', `refs/heads/${BRANCH}`).trim(), '', `the branch they deleted stays deleted: ${r.out}`);
-    assert.match((await v.get()).body, /was closed meanwhile/);
+    assert.match((await v.get()).summary, /Review: the PR was closed meanwhile: the PR's branch is gone from origin; /);
+    assert.ok(fs.readdirSync(path.join(v.home, '.dasks/worktrees')).some((n) => n.includes('.kept-')));
   } finally { await v.stop(); }
 });
 
@@ -323,16 +326,56 @@ test('e2e: a person makes the PR ready and rewrites it while the runner is dead:
   } finally { await w.stop(); }
 });
 
-for (const [what, change, says] of [['closed', { state: 'CLOSED' }, /was closed meanwhile/], ['moved to another base', { baseRefName: 'next' }, /was moved to another base meanwhile/]] as const)
-  test(`e2e: the runner's PR is ${what} by a person while the runner is dead: no other PR is opened, and the card goes back saying so`, async () => {
+// Real case: a person closed the runner's draft PR while the runner was dead. The card was built again and got a second PR, or came to
+// review as if the PR were open.
+for (const [fate, change, when] of [['closed', { state: 'CLOSED' }, 'before'], ['moved to another base', { baseRefName: 'next' }, 'before'], ['merged', { state: 'MERGED' }, 'during'], ['closed', { state: 'CLOSED' }, 'during']] as const)
+  test(`e2e: the runner's PR is ${fate} by a person while the runner is dead, ${when} the hand-back: that PR is handed back, and the card says so first`, async () => {
+    const w = await world(), pushes = watchPushes(w);
+    let on = when === 'during';
+    const close = await between(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? (on = false, 'before') : null));
+    try {
+      if (!on) fault(w, 'create killed');
+      const first = await w.runner('--once'); assert.equal(nextStep(w.state().running[w.card]), when === 'during' ? 'hand-back' : 'publish', first.out);
+      setPrs(w, (all) => { Object.assign(all[0], change); });
+      const next = await w.runner('--once'), card = await w.get(), context = parseContext(card.body)!;
+      await handedBackOnce(w, pushes, next.out);
+      assert.ok(card.summary.includes(`\nReview: the PR was ${fate} meanwhile: `), card.summary);
+      assert.ok(context.what!.startsWith(`The runner's PR for this card was ${fate} meanwhile: `), context.what);
+      assert.doesNotMatch(card.body, /Merge when the checks are green/);
+      assert.equal(/merge it or ask/.test(context.do!), fate === 'moved to another base', context.do);
+      assert.deepEqual(ghWrites(w), ['create']);
+    } finally { close(); await w.stop(); }
+  });
+
+// Real case: whoever closed the PR had also rewritten its text, the mark with it, and the runner opened a second one.
+for (const [made, isOurs] of [['since', true], ['before', false]] as const)
+  test(`e2e: a closed PR of the reviewed commit without the mark, made ${made} the runner went to publish: ${isOurs ? 'it is the run\'s, and no second one is opened' : 'it is not the run\'s, which opens its own'}`, async () => {
     const w = await world(), pushes = watchPushes(w);
     try {
       fault(w, 'create killed'); await w.runner('--once');
-      setPrs(w, (all) => { Object.assign(all[0], change); });
-      fs.writeFileSync(path.join(w.fake, 'mode'), 'skip');
-      const next = await w.runner('--once'), card = await w.get();
-      assert.match(card.body, says, next.out);
-      assert.deepEqual([card.claimed_by, card.pr ?? '', prs(w).length, pushes(), ghWrites(w)], ['', '', 1, 1, ['create']]);
+      setPrs(w, (all) => { Object.assign(all[0], { state: 'CLOSED', body: 'Not this way' }, isOurs ? {} : { createdAt: '2026-01-01T00:00:00Z' }); });
+      const next = await w.runner('--once');
+      if (isOurs) { await handedBackOnce(w, pushes, next.out); assert.match((await w.get()).summary, /Review: the PR was closed meanwhile: /); }
+      else assert.deepEqual([prs(w).length, (await w.get()).pr], [2, prs(w)[1].url], next.out);
+    } finally { await w.stop(); }
+  });
+
+// Real case: origin was pointed at another repo while the runner was dead, and the reviewed build went there.
+for (const hasPlace of [true, false])
+  test(`e2e: origin pushes elsewhere after a restart, and the record ${hasPlace ? 'says where it was for: nothing is pushed or opened, and the work stays here' : 'of an older runner does not say where it was for: it goes on'}`, async () => {
+    const w = await world(), pushes = watchPushes(w), other = path.join(w.tmp, 'other.git');
+    try {
+      fs.writeFileSync(path.join(w.fake, 'killpush'), ''); await w.runner('--once');
+      const { tip, to } = w.state().running[w.card].publish; assert.equal(to, w.bare);
+      if (!hasPlace) editRecord(w, (r) => { delete r.publish!.to; });
+      w.g(w.tmp, 'clone', '-q', '--bare', w.bare, other); w.g(other, 'update-ref', '-d', `refs/heads/${BRANCH}`);
+      w.g(w.bare, 'update-ref', '-d', `refs/heads/${BRANCH}`); w.g(w.proj, 'remote', 'set-url', '--push', 'origin', other);
+      w.config((c) => { c.runner.enabled = false; });
+      const next = await w.runner('--once'), card = await w.get(), there = w.g(other, 'for-each-ref', '--format=%(objectname)', `refs/heads/${BRANCH}`).trim();
+      if (!hasPlace) { assert.equal(there, tip, next.out); return; }
+      assert.deepEqual([there, pushes(), ghWrites(w), card.status, card.claimed_by, w.state().running], ['', 1, [], 'todo', '', {}], next.out);
+      assert.match(card.body, /origin no longer pushes to where it did at the review, so nothing more was pushed and dasks\/beta\.t-build stays on this Mac/);
+      assert.equal(w.g(w.proj, 'rev-parse', BRANCH).trim(), tip);
     } finally { await w.stop(); }
   });
 
@@ -380,6 +423,54 @@ test('e2e: another run takes the card while the runner is dead: nothing more is 
     const next = await w.runner('--once'), card = await w.get();
     assert.deepEqual([card.claimed_by, card.status, pushes(), ghWrites(w), w.state().running], ['codex@other', 'doing', 1, [], {}], next.out);
     assert.match(w.state().history.at(-1).detail, /^fenced: /);
+  } finally { await w.stop(); }
+});
+
+// Real case: a record had lost its run id, and the runner went on with it over the claim of another one.
+for (const [isTaken, phase] of [[true, 'pushing'], [false, 'pushing'], [true, 'handing-back'], [false, 'handing-back']] as const)
+  test(`e2e: a record (${phase}) that names no run, and ${isTaken ? 'another runner holds the card' : 'the card is still under this runner\'s name'}: nothing more is pushed or opened, and the card stays as it is`, async () => {
+    const w = await world(), pushes = watchPushes(w);
+    let on = phase === 'handing-back';
+    const close = await between(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? (on = false, 'before') : null));
+    try {
+      if (!on) fs.writeFileSync(path.join(w.fake, 'killpush'), '');
+      const first = await w.runner('--once'), asked = ghWrites(w); assert.equal(w.state().running[w.card].phase, phase, first.out);
+      if (isTaken) { const took = await teamPost(w, '/claim', { who: 'runner@second', force: true }); assert.ok(took.ok, await took.text()); }
+      editRecord(w, (r) => { delete (r as Partial<RunRecord>).run_id; });
+      const before = await w.get(), next = await w.runner('--once'), after = await w.get();
+      assert.deepEqual([after.version, after.claimed_by, after.run_id, after.body], [before.version, before.claimed_by, before.run_id, before.body], next.out);
+      assert.deepEqual([pushes(), ghWrites(w), w.state().running], [1, asked, {}], next.out);
+    } finally { close(); await w.stop(); }
+  });
+
+// Real case: a commit landed in the worktree right after the review had read it, and was pushed as reviewed.
+test('e2e: a commit made after the review read the branch is not published: the PR is at the reviewed commit, and the new one stays on this Mac', async () => {
+  const w = await world();
+  let reviewed = '', later = '';
+  const close = await between(w, (method, url) => {
+    if (!reviewed && method === 'POST' && url.endsWith('/review-runs')) {
+      const { dir } = w.state().running[w.card]; reviewed = w.g(dir, 'rev-parse', 'HEAD').trim();
+      w.g(dir, '-c', 'user.name=p', '-c', 'user.email=p@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'later'); later = w.g(dir, 'rev-parse', 'HEAD').trim();
+    }
+    return null;
+  });
+  try {
+    const r = await w.runner('--once'), card = await w.get(), { passes } = await (await fetch(`${w.url}/api/tasks/${w.card}/review-runs`)).json() as { passes: { head: string }[] };
+    assert.deepEqual([card.status, card.pr, passes.map((p) => p.head)], ['review', PR7, [reviewed]], r.out);
+    assert.deepEqual([w.g(w.bare, 'rev-parse', BRANCH).trim(), w.g(w.proj, 'rev-parse', BRANCH).trim()], [reviewed, later]);
+    assert.doesNotMatch(card.summary, /not reviewed as it is now/);
+  } finally { close(); await w.stop(); }
+});
+
+// Real case: a teammate linked their PR while the secret scan ran, and the hand-back wrote over it.
+test('e2e: the team edits the card during the scan: the edit stays', async () => {
+  const w = await world(), edit = { summary: 'Set while the scan ran', pr: 'https://github.com/example/proj/pull/55' };
+  try {
+    fs.writeFileSync(path.join(w.fake, 'edit.json'), JSON.stringify(edit));
+    fs.writeFileSync(path.join(w.fake, 'onscan'), `#!/bin/sh\nrm "$0"\ncurl -sf -X POST -H 'Content-Type: application/json' -H 'Authorization: Bearer ${w.token}' -H 'X-Dasks-Actor: codex@other' -d @"$FAKE_DIR/edit.json" ${w.url}/api/tasks/${w.card} > "$FAKE_DIR/edited"\n`, { mode: 0o755 });
+    const r = await w.runner('--once'), card = await w.get();
+    assert.equal(JSON.parse(w.read('edited')).pr, edit.pr);
+    assert.deepEqual([card.status, card.summary, card.pr], ['review', edit.summary, edit.pr], r.out);
   } finally { await w.stop(); }
 });
 
@@ -495,6 +586,16 @@ test('origin\'s repo is read from every form of its URL, and only that repo\'s P
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('where origin pushes to is read without the login in its URL, and is the push URL when there is one', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-origin-')), git = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'ignore' });
+  try {
+    git('init', '-q'); assert.equal(pushesTo(dir), ''); git('remote', 'add', 'origin', 'x');
+    const withLogin = new URL('https://github.com/example/proj.git'); withLogin.username = 'someone'; withLogin.password = 'word';
+    for (const [url, to] of [[withLogin.href, 'https://github.com/example/proj.git'], ['git@github.com:example/proj.git', 'github.com:example/proj.git'], ['/srv/a@b/proj.git', '/srv/a@b/proj.git']]) { git('remote', 'set-url', 'origin', url); assert.equal(pushesTo(dir), to); }
+    git('remote', 'set-url', '--push', 'origin', '/srv/other.git'); assert.equal(pushesTo(dir), '/srv/other.git');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('only GitHub\'s own no is a refusal; a cut line, "already exists" and "not now" are not', () => {
   const said = (stderr: string, status: number | null = 1) => ({ status, stderr, stdout: '' }) as unknown as GhResult;
   for (const no of ['pull request create failed: GraphQL: No commits between main and x (createPullRequest)', 'HTTP 401: Bad credentials (https://api.github.com/graphql)', 'To get started with GitHub CLI, please run:  gh auth login', 'GraphQL: Resource not accessible by personal access token']) assert.ok(isRejected(said(no)), no);
@@ -511,10 +612,10 @@ test('one next step for every record: a known PR first, then the decision to giv
 });
 
 test('the state file keeps every part of a decision; a part of the wrong type is damage, one that is absent is not', () => {
-  const full = { ...emptyState(), running: { [CARD]: { ...RECORD, saved: '', publish: { ...INTENT, creating: true, updated: PR7, card: { pr: '', summary: 's' } }, pending: { reason: 'r', count: true, outcome: 'skipped' as const, lost: true, note: 'n', told_breaker: true } } } };
+  const full = { ...emptyState(), running: { [CARD]: { ...RECORD, saved: '', publish: { ...INTENT, to: '/srv/proj.git', creating: true, updated: PR7, card: { pr: '', summary: 's' } }, pending: { reason: 'r', count: true, outcome: 'skipped' as const, lost: true, note: 'n', told_breaker: true } } } };
   assert.deepEqual(parseRunnerState(JSON.parse(JSON.stringify(full))), { state: full, problems: [] });
   assert.deepEqual(parseRunnerState({ running: { [CARD]: { ...RECORD, pending: { reason: 'r', count: false } } } }).problems, []);
-  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { publish: { ...INTENT, card: { pr: 1 } } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
+  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { publish: { ...INTENT, to: 1 } }, { publish: { ...INTENT, card: { pr: 1 } } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
     assert.equal(parseRunnerState({ running: { [CARD]: { ...RECORD, ...bad } } }).problems.length, 1, JSON.stringify(bad));
 });
 
