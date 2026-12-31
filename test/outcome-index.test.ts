@@ -205,17 +205,43 @@ test('a read that fails once loses no outcome; one that keeps failing is damage'
 });
 
 test('through any changes, the index answers as a look at every file does', () => {
-  const b = servedBoard();
-  let seed = 11; const rnd = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const b = servedBoard(), beside = `${b.root}-beside`, seen = { some: 0, none: 0, damaged: 0 };
+  fs.symlinkSync(b.root, beside); // the same files, of a board that this process does not serve: what is read there tells the index nothing
+  // mulberry32: the low bits of a plain congruential generator repeat, and some of the changes below then never come.
+  let seed = 11; const rnd = (n: number) => { seed = (seed + 0x6D2B79F5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) % n; };
   const see = (f: () => unknown) => { try { return f(); } catch (e) { return (e as Error).message.replace(/[0-9a-f]{64}/, ''); } };
   try {
+    for (const job of ['a-1', 'b-1']) { fs.rmSync(b.file(job)); b.told(job); } // so that a card can have none
     for (let i = 0; i < 1500; i++) {
       const job = `j${rnd(9)}`, op = rnd(12);
       if (op < 7) b.put(job, text([A, B][rnd(2)], job, { at: new Date(1.7e12 + rnd(3) * 1000).toISOString(), version: rnd(2) })); else if (op < 10) fs.rmSync(b.file(job), { force: true }); else if (op === 10 && !rnd(4)) b.put(job, '{');
       if (rnd(40)) b.told(job); else outcomesChanged(b.root, null);
-      for (const id of [A, B]) assert.deepEqual(see(() => taskOutcomes(b.root, id)), see(() => allOutcomes(b.root).filter((o) => o.id === id)), `step ${i}`);
+      for (const id of [A, B]) {
+        const want = see(() => allOutcomes(beside).filter((o) => o.id === id));
+        assert.deepEqual(see(() => taskOutcomes(b.root, id)), want, `step ${i}`);
+        seen[!Array.isArray(want) ? 'damaged' : want.length ? 'some' : 'none']++;
+      }
     }
-  } finally { b.cleanup(); }
+    for (const [what, n] of Object.entries(seen)) assert.ok(n >= 30, `${what}: only ${n} of 3000`);
+  } finally { fs.rmSync(beside); b.cleanup(); }
+});
+
+// Real case: an old backup was imported with a folder where an outcome's file belongs, or with a file named data/outcomes.
+test('sqlite: a folder in the place of an outcome, or a file in the place of all, stops lookups and decisions; a folder of its own does not', () => {
+  const card = task({ id: A, status: 'doing' }), code = (e: unknown) => (e as { status?: number }).status ?? (e as NodeJS.ErrnoException).code;
+  for (const [rel, stops] of [[`${ledgerRel('x')}/backup.txt`, 503], [`${ledgerRel('x')}/deep/er.json`, 503], ['data/outcomes', 'ENOTDIR'], ['data/outcomes/old/nested.json', null]] as const) for (const primed of [false, true]) {
+    const b = tempRepo([card]), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-outcomes-')), told = `${rel}${primed ? ', after a lookup' : ''}`;
+    try {
+      openSqliteBoard(b.root, path.join(dir, 'board.db'), { create: true }); setBoardBackend('sqlite');
+      if (primed) assert.deepEqual([taskOutcomes(b.root, A), failedRuns(b.root, card)], [[], 0]);
+      commit([{ rel, content: 'x' }], 'import');
+      for (const f of [() => taskOutcomes(b.root, A), () => failedRuns(b.root, card), () => outcomesFor(b.root, A), () => allOutcomes(b.root), () => taskOutcomes(b.root, NONE)]) {
+        if (stops) assert.throws(f, (e) => code(e) === stops, told); else assert.doesNotThrow(f, told);
+      }
+      sqliteBoard()!.db.prepare('DELETE FROM files WHERE rel = ?').run(rel);
+      assert.deepEqual([taskOutcomes(b.root, A), failedRuns(b.root, card)], [[], 0], `${told}: gone`);
+    } finally { setBoardBackend('git'); closeSqliteBoard(); b.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 /** The sqlite store of a board with 40 outcomes, and how many of its statements on files run while `run` does. */

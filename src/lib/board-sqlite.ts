@@ -204,8 +204,10 @@ export function writesSince(mark: string): string[] | null {
   return since.length && since.at(-1)!.to === now && since.every((w, i) => !i || w.from === since[i - 1].to) ? since.flatMap((w) => w.rels) : null;
 }
 
-/** The next files under a folder after the one named `after` ('' = from the first), at most `limit`, with their bytes. */
+/** The next files under a folder after the one named `after` ('' = from the first), at most `limit`, with their bytes. A file is no
+ *  folder, as for readDir; one that is not there has no files. */
 export function pageUnder(rel: string, after: string, limit: number): { name: string; content: Uint8Array }[] {
+  if (row(rel)) throw sysErr('ENOTDIR', -20, 'not a directory', 'scandir', rel);
   const [lo, hi] = range(rel);
   return (open!.q.page.all(lo + after, hi, limit) as { rel: string; content: Uint8Array }[]).map((r) => ({ name: r.rel.slice(lo.length), content: r.content }));
 }

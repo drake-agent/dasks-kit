@@ -133,6 +133,8 @@ function looksAt(root: string): OutcomeFiles<OutcomeFacts> {
 }
 /** The facts of an outcome in the sqlite store, by its bytes. */
 const factsIn = (memory: ReturnType<typeof memoryOf>, file: string, bytes: Uint8Array): OutcomeFacts => memory.ofBytes(file, bytes, () => factsOf(outcomeIn(file, () => Buffer.from(bytes).toString('utf8'))));
+/** The outcome that a path under data/outcomes belongs to, '' = none: the file itself, or a folder in its place, which is damage. */
+const outcomeOf = (name: string) => { const [first] = name.split('/'); return first.endsWith('.json') ? first : ''; };
 const PAGE = 200;
 /** One look at every outcome of the board, a step at a time: the index of them in the end. A text is read as an outcome only when it is
  *  not the one it was the last time (outcome-cache.ts). Between two steps anything can be written: the caller knows of that. */
@@ -141,7 +143,10 @@ function* lookAtAll(root: string): Generator<void, OutcomeIndex<OutcomeFacts>> {
   const take = (file: string, read: () => OutcomeFacts) => { try { facts.set(file, read()); } catch { damaged.add(file); } };
   let page = boardFiles.storePage(root, OUTCOMES, '', PAGE);
   if (page) for (; page?.length; page = boardFiles.storePage(root, OUTCOMES, page.at(-1)!.name, PAGE)) {
-    for (const { name, content } of page) if (name.endsWith('.json') && !name.includes('/')) take(name, () => factsIn(memory, name, content));
+    for (const { name, content } of page) {
+      const file = outcomeOf(name);
+      if (file === name) take(name, () => factsIn(memory, name, content)); else if (file) damaged.add(file);
+    }
     yield;
   } else for (const [n, file] of files.list().entries()) {
     const at = path.join(dir, file);
@@ -198,7 +203,7 @@ function saveFacts(root: string): void { if (kept?.root === path.resolve(root)) 
 
 let stored: { mark: string; index: OutcomeIndex<OutcomeFacts> } | null = null;
 let served: { root: string; index: OutcomeIndex<OutcomeFacts> | null; changed: Set<string>; missed?: boolean } | null = null;
-const fileOf = (rel: string) => (path.posix.dirname(rel) === OUTCOMES && rel.endsWith('.json') ? path.posix.basename(rel) : '');
+const fileOf = (rel: string) => (rel.startsWith(`${OUTCOMES}/`) ? outcomeOf(rel.slice(OUTCOMES.length + 1)) : '');
 
 /** The sqlite store's index, as current as reading every row; null in git mode, or inside a transaction. */
 function storeIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
@@ -206,7 +211,7 @@ function storeIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
   if (!writes || !mark) return null;
   if (stored?.mark === mark) return stored.index;
   const rels = stored && writes.since(stored.mark);
-  if (stored && rels) { stored.index.refresh(new Set(rels.map(fileOf).filter(Boolean))); stored.mark = mark; }
+  if (stored && rels && !rels.includes(OUTCOMES)) { stored.index.refresh(new Set(rels.map(fileOf).filter(Boolean))); stored.mark = mark; }
   else stored = { mark, index: indexOf(root) }; // the mark is from before the read: a write meanwhile is read again
   return stored.index;
 }
