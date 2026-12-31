@@ -1,6 +1,9 @@
 // The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
+import { OPEN_FOLDS, actsHtml } from './app-activity.js';
 import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
-import { era, formChanges, formDirty, giveBack, holds, keepForms, putBack, redraw, waitsInFull } from './app-drafts.js';
+import { baseAttrs } from './app-conflicts.js';
+import { era, formDirty, giveBack, keepForms, putBack, redraw, waitsInFull } from './app-drafts.js';
+import { evidenceHtml, handoffHtml } from './app-handoff.js';
 import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
@@ -8,7 +11,7 @@ import { seenCard } from './app-seen.js';
 import { AUTH, api, onAuthChange, write } from './app-session.js';
 import { D, MS_STATUSES, S, STATUSES, appName, appOf, laneOptions } from './app-state.js';
 import { cardLead, foldLog } from './app-text.js';
-import { norm, showsNode, showsUnblocked } from './write-replies.js';
+import { showsUnblocked } from './write-replies.js';
 
 // ---------- side panel ----------
 // One panel for every node. ≥1024px it slides in over the right edge (no scrim; the board keeps its layout and stays
@@ -223,172 +226,7 @@ export async function specUnblock(el) {
   return lifted;
 }
 export const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
-/** A person of this board: `user`, or in team mode an owner or member (/api/board sends their handles). */
-const isPersonActor = (a) => a === 'user' || !!(S.data?.team_mode && [...(S.data.owners || []), ...(S.data.members || [])].includes(a));
-/** Good news that names a failure: "0 failed", "no errors", "errors: 0", "오류 없음", "0건 실패". Dropped from a note before
- *  its words are read; "10 errors" and "v2.0 failed" are not it. */
-const ACT_FINE = [
-  /(?<![\w.,])(0|no|zero|without)( any)?( unhandled| fatal)? (fail\w*|\w*errors?|block\w*|crash\w*|timeouts?|\w*exceptions?|panics?|tracebacks?|segfaults?|ooms?)\b/gi,
-  /(\bexit(ed)?( with)? (code|status)|종료 ?코드(는|가|이)?)[ :=]*0+(?![\w.]*\d)/gi,
-  /\b(fail\w*|errors?) ?[:=] ?0(?![\w.,]*\d)/gi,
-  /(?<![\d.,])0 ?(건|개)?(의)? ?(실패|오류|에러|타임아웃|크래시|예외)/g,
-  /(실패|오류|에러|타임아웃|중단|크래시|예외|깨짐)(은|는|이|가|도)? ?(없(음|이|었|습|는|다|어|고)|0 ?(건|개))/g,
-];
-/** Words in a note that make an entry worth its own line. A wrong hit only keeps a line visible; it never hides one. */
-const ACT_WORDS = [
-  ['failure', new RegExp([
-    /\b(fail(s|ed|ing|ures?)?|crash(es|ed)?|broken|timed?\s*out|timeouts?|\w*errors?|\w*exceptions?|panics?|revert(s|ed|ing)?|abort(ed|s)?|denied|refused)\b/,
-    /\b(fatal|unhandled|traceback|segfault(s|ed)?|segmentation fault|oom|killed|errno|enoent|econnrefused|econnreset|etimedout)\b|\bERR!/,
-    /\b(ci|builds?|checks?|tests?)[ :]+((is|are|was|were|went|still|now|all) )*red\b|\bred (ci|builds?|checks?|tests?)\b/,
-    /\bexit(ed)?( with)? (code|status)[ :=]*-?0*[1-9]|종료 ?코드(는|가|이)?[ :=]*-?0*[1-9]/,
-    /실패|오류|에러|타임아웃|시간\s*초과|중단|되돌림|리버트|크래시|예외|깨짐|깨졌/,
-  ].map((re) => re.source).join('|'), 'i')],
-  ['blocker', /\b(blocked|blockers?|stuck|waiting (on|for) (the )?(you|user|human|owner|approval|decision|answer|input))\b|막힘|막혔/i],
-  ['decision', /\b(decided|approved|rejected|decision:)|결정|승인|반려/i],
-  ['ask', /\?(\s|$)|\bneeds?[ _](you|your|user|a human|input|a decision)\b|\b(please|question)\b|확인해|부탁|질문/i],
-];
-/** What an entry is to a person reading the log: ask, answer, decision, blocker, failure, human, or '' for the rest.
- *  Anything but '' always keeps its own line. */
-export function actSignal(a) {
-  if (a.action === 'ask' || /^user decision k\d+ /.test(a.note || '') || /^\s*HUMAN-STEP:/i.test(a.note || '')) return 'ask';
-  if (a.action === 'answer') return 'answer';
-  const note = ACT_FINE.reduce((s, re) => s.replace(re, ' '), String(a.note || ''));
-  const word = (ACT_WORDS.find(([, re]) => re.test(note)) || [])[0];
-  if (isPersonActor(a.actor)) return word === 'decision' ? 'decision' : 'human';
-  if (a.to === 'blocked-on-user') return 'blocker';
-  return word || '';
-}
-const ROUTINE = new Set(['now', 'note', 'edit', 'claim', 'i18n', 'rename']);
-/** An agent's step on the way: folds with its neighbours. The start of work (todo → doing) is one; other moves are not. */
-const isRoutine = (a) => !!a.actor && !actSignal(a) && (a.from || a.to ? a.from === 'todo' && a.to === 'doing' && (a.action === 'status' || a.action === 'claim') : ROUTINE.has(a.action));
-/** What makes two notes "the same news": the first commit hash in the note (7+ hex, with a digit and a letter), else the
- *  text with its numbers blanked. */
-const actKey = (a) => (a && a.action === 'note' && a.note
-  ? ((/\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/.exec(a.note) || [])[0] || String(a.note).replace(/\d+/g, '#').trim()) : null);
-/** Pure: activity newest first -> groups, every entry in exactly one, order kept. Adjacent routine agent steps share a
- *  group; any other entry is alone in its own. `key`: set while the whole group is the same news. */
-export function foldActs(acts) {
-  const out = [];
-  for (const a of acts || []) {
-    const routine = isRoutine(a), key = routine ? actKey(a) : null, last = out[out.length - 1];
-    if (routine && last && last.routine) { last.items.push(a); if (last.key !== key) last.key = null; }
-    else out.push({ routine, key, items: [a] });
-  }
-  return out;
-}
-const actWhen = (a) => esc(String(a.at || '').slice(5, 16).replace('T', ' '));
-/** A status move as two pills (before → after). */
-const actMove = (a) => (a.from || a.to ? ` <span class="act-move">${a.from ? `<span class="status st-${esc(a.from)}">${esc(stLabel(a.from))}</span>` : '·'} <span aria-hidden="true">→</span> ${a.to ? `<span class="status st-${esc(a.to)}">${esc(stLabel(a.to))}</span>` : '·'}</span>` : '');
-const ACT_TONE = { ask: 'warning', answer: 'success', decision: 'success', blocker: 'warning', failure: 'danger', human: 'info' };
-const actBadge = (sig) => (sig ? ` <span class="ds-badge" data-tone="${ACT_TONE[sig]}">${esc(t(`act.sig.${sig}`))}</span>` : '');
-const actLine = (a) => `<span class="when" title="${esc(a.at || '')}">${actWhen(a)}</span>
-      <b>${esc(actorLabel(a.actor))}</b> ${esc(enumLabel('action', a.action))}${actMove(a)}${actBadge(actSignal(a))}${a.note ? `<div class="note">${esc(a.note)}</div>` : ''}`;
-const actItem = (a) => { const sig = actSignal(a); return `<li${sig ? ` class="act-sig" data-sig="${sig}"` : ''}>${actLine(a)}</li>`; };
-/** Folds the reader opened, by key: a live redraw keeps them open. */
-const OPEN_FOLDS = new Set();
-const foldAttrs = (k) => ` data-fold="${esc(k)}"${OPEN_FOLDS.has(k) ? ' open' : ''}`;
-/** One fold: time span, who, how many, the latest entry; opened, every entry in full. New entries join at the newest end,
- *  so its key is the oldest one. */
-function actFold(g) {
-  const newest = g.items[0], oldest = g.items[g.items.length - 1];
-  const day = (a) => String(a.at || '').slice(0, 10);
-  const to = day(oldest) === day(newest) ? esc(String(newest.at || '').slice(11, 16)) : actWhen(newest);
-  const span = actWhen(oldest) === actWhen(newest) ? actWhen(newest) : `${actWhen(oldest)}–${to}`;
-  const people = [...new Set(g.items.map((a) => actorLabel(a.actor)))].join(', ');
-  const latest = newest.note || (newest.to ? `${stLabel(newest.from)} → ${stLabel(newest.to)}` : enumLabel('action', newest.action));
-  return `<li class="act-fold"><details${foldAttrs(`act|${oldest.at}|${oldest.actor}|${oldest.action}`)}><summary><span class="when">${span}</span> <b>${esc(people)}</b> ${esc(t(g.key ? 'act.fold' : 'act.routine', { n: g.items.length }))}<div class="note">${esc(latest)}</div></summary>
-      <ol class="acts">${g.items.map(actItem).join('')}</ol></details></li>`;
-}
-export function actsHtml(acts, n) {
-  const groups = foldActs(acts);
-  const list = n ? groups.slice(0, n) : groups;
-  return list.length ? `<ol class="acts">${list.map((g) => (g.items.length === 1 ? actItem(g.items[0]) : actFold(g))).join('')}</ol>`
-    : `<p class="empty">${esc(t('act.none'))}</p>`;
-}
-
-// ---------- handoff (work_summary and handoff_delta of GET /api/tasks/:id, src/lib/card-handoff.ts) ----------
-export const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } (drawn at once, like ACTS)
-/** v0 is a version; null is one nobody recorded. */
-const verText = (v) => (v === null || v === undefined ? t('ho.ver.unknown') : `v${v}`);
-const badge = (tone, text) => `<span class="ds-badge"${tone ? ` data-tone="${tone}"` : ''}>${esc(text)}</span>`;
-const sha10 = (s) => String(s || '').slice(0, 10);
-const COV_TONE = { current: 'success', stale: 'warning', unverified: 'warning' };
-/** A decision's id: two answers of one person at one version differ in nothing else. */
-const decisionId = (r) => (r.id ? ` <code>${esc(r.id)}</code>` : '');
-const COV_REF = {
-  commit: (r) => `<code>${esc(sha10(r.sha))}</code>`,
-  review: (r) => `${esc(t('ho.pass', { n: r.pass }))} · ${esc(enumLabel('ho.verdict', r.verdict))}${r.open ? ` (${Number(r.open)})` : ''}${r.head ? ` <code>${esc(sha10(r.head))}</code>` : ''}`,
-  decision: (r) => `${esc(enumLabel('ho.choice', r.choice))}${decisionId(r)}${r.who ? ` · ${esc(actorLabel(r.who))}` : ''}${r.revision !== null && r.revision !== undefined ? ` · v${Number(r.revision)}` : ''}`,
-};
-/** Why one evidence row does not hold, in the page's language, from its refs. */
-function covWhy(kind, c, reasons) {
-  if (c.status === 'unlinked' || c.status === 'unverified') return t(`ho.why.${c.status}`);
-  const code = (reasons.find((r) => r.kind === kind) || {}).code;
-  if (c.status !== 'stale' || !code) return '';
-  const was = c.covered || {}, now = c.current || {};
-  return t(`ho.why.${code}`, { a: sha10(was.sha || now.head), b: sha10(now.sha), n: now.pass ?? was.pass ?? '', c: enumLabel('ho.choice', now.choice), v: now.revision ?? '' });
-}
-const covRow = (kind, c, reasons) => {
-  const ref = c.covered || c.current, why = covWhy(kind, c, reasons);
-  return `<div class="ho-row" data-cov="${kind}" data-status="${esc(c.status)}"><dt>${esc(t(`ho.${kind}`))}</dt><dd>${ref ? `<span class="ho-ref">${COV_REF[kind](ref)}</span> ` : ''}${badge(COV_TONE[c.status], t(`ho.cov.${c.status}`))}${why ? `<span class="ho-why">${esc(why)}</span>` : ''}</dd></div>`;
-};
-/** The handoff summary and whether the commit, review and decision behind it still hold. Until the card's own read is in
- *  (or from a server without it) the summary alone, as before. */
-function workSummaryHtml(x, w) {
-  const head = (extra) => `<h3>${esc(t('sec.summary'))}${extra}</h3>`;
-  const by = (who, at, more = '') => (who ? `<div class="ho-by">${esc(actorLabel(who))}${at ? ` · ${stamp(at)} (${esc(agoText(at))})` : ''}${more}</div>` : '');
-  if (!w) return x.summary ? `<section class="qv-sec handoff-summary" data-qv="worksum">${head('')}<div class="summary-text">${esc(x.summary)}</div>${by(x.summary_by, x.summary_at)}</section>` : '';
-  const rows = ['commit', 'review', 'decision'];
-  // Nothing written and nothing to show: one quiet line instead of three empty rows.
-  if (!w.present && rows.every((k) => w.coverage[k].status === 'absent')) return `<section class="qv-sec handoff-summary" data-qv="worksum">${head('')}<p class="empty">${esc(t('ho.none'))}</p></section>`;
-  const other = w.stale_reasons.filter((r) => !rows.includes(r.kind));
-  const tone = { current: 'success', stale: 'warning' }[w.state];
-  return `<section class="qv-sec handoff-summary" data-qv="worksum" data-state="${esc(w.state)}">${head(` ${badge(tone, t(`ho.state.${w.state}`))}`)}
-    ${w.present ? `<div class="summary-text">${esc(w.text)}</div>${by(w.by, w.at, ` · <span class="ho-ver">${esc(t('ho.covers', { a: verText(w.covered_version), b: verText(w.current_version) }))}</span>`)}` : ''}
-    ${other.length ? `<ul class="ho-list" data-tone="warning">${other.map((r) => `<li title="${esc(r.detail)}">${esc(t(`ho.why.${r.code}`))}</li>`).join('')}</ul>` : ''}
-    <dl class="ho-cov">${rows.map((k) => covRow(k, w.coverage[k], w.stale_reasons)).join('')}</dl></section>`;
-}
-/** One change since the last agent: a log row as in the activity list, the other kinds in the same shape. */
-function changeItem(c) {
-  if (c.kind === 'activity' || c.kind === 'status' || (c.kind === 'decision' && !c.choice)) return actItem(c);
-  const what = c.kind === 'review' ? `${t('ho.review')} ${COV_REF.review(c)}`
-    : c.kind === 'evidence' ? `${esc(t('ho.evidence'))}${c.head ? ` <code>${esc(sha10(c.head))}</code>` : ''}${c.checks_failed ? ` ${badge('danger', t('ho.checks_failed', { n: c.checks_failed }))}` : ''}`
-      : c.kind === 'decision' ? `${esc(t('ho.decision'))}: ${esc(enumLabel('ho.choice', c.choice))}${decisionId(c)}${c.verified ? '' : ` ${badge('warning', t('ho.cov.unverified'))}`}`
-        : `${esc(enumLabel('ho.msg', c.action))} <span class="ho-ver">#${Number(c.seq)}</span>`;
-  const sig = c.kind === 'decision' ? 'decision' : c.kind === 'review' && c.verdict === 'open' || c.checks_failed ? 'failure' : c.action === 'question' ? 'ask' : c.action === 'blocked-on' ? 'blocker' : '';
-  return `<li${sig ? ` class="act-sig" data-sig="${sig}"` : ''}><span class="when" title="${esc(c.at)}">${actWhen(c)}</span> <b>${esc(actorLabel(c.actor))}</b> ${what}${c.from || c.to ? actMove(c) : ''}${c.note ? `<div class="note">${esc(c.note)}</div>` : ''}</li>`;
-}
-const HO_TOP = 4; // changes shown before "more"
-function changesHtml(id, list, omitted = 0) {
-  const all = list.slice().reverse(), rest = all.slice(HO_TOP);
-  return `<ol class="acts">${all.slice(0, HO_TOP).map(changeItem).join('')}</ol>${rest.length ? `<details class="ho-more"${foldAttrs(`ho|${id}`)}><summary>${esc(t('ho.more', { n: rest.length }))}</summary><ol class="acts">${rest.map(changeItem).join('')}</ol></details>` : ''}${omitted ? `<p class="ho-by">${esc(t('ho.omitted', { n: omitted }))}</p>` : ''}`;
-}
-/** A blocker in the page's language; another card is a link when this board has it. */
-function blockerHtml(b) {
-  if (b.kind !== 'dependency') return esc(t(`ho.b.${b.kind}`, { n: b.open ?? b.item ?? 0, p: b.pass ?? '', c: b.name ?? '' })) + (b.note ? `<span class="ho-why">${esc(b.note)}</span>` : '');
-  const x = D.task(b.id);
-  return `${x ? `<a href="#" class="qv-dep" data-action="select" data-id="${esc(b.id)}">${esc(tt(x))}</a> <span class="status st-${esc(x.status)}">${esc(stLabel(x.status))}</span>` : `<span class="mono">${esc(b.id)}</span>`}${b.state === 'open' ? '' : ` ${badge('danger', t(`ho.dep.${b.state}`))}`}`;
-}
-function questionHtml(q, id) {
-  const from = q.from ? `<b>${esc(actorLabel(q.from))}</b> ` : '';
-  return `${q.seq ? `<span class="ho-ver">#${Number(q.seq)}</span> ` : ''}${from}${esc(q.text)}${q.kind === 'ask' ? ` <a class="ho-answer" href="/asks#${encodeURIComponent(id)}">${esc(t('ho.answer'))}</a>` : ''}`;
-}
-/** What changed since the last agent, what is in the way, and who is next. */
-function handoffDeltaHtml(x, d) {
-  if (!d) return '';
-  const a = d.last_agent, n = d.next_responsible, since = d.changes_since_last_agent, own = d.last_agent_changes;
-  const block = (k, items, tone) => (items.length ? `<h4>${esc(t(`ho.${k}`))}</h4><ul class="ho-list" data-ho="${k}"${tone ? ` data-tone="${tone}"` : ''}>${items.map((h) => `<li>${h}</li>`).join('')}</ul>` : '');
-  return `<section class="qv-sec ho-delta" data-qv="delta"><h3>${esc(t('ho.title'))} <span class="ho-ver">${esc(verText(d.from_version))} → ${esc(verText(d.to_version))}</span></h3>
-    <dl class="ho-cov">
-      <div class="ho-row" data-ho="last"><dt>${esc(t('ho.last'))}</dt><dd>${a ? `<b>${esc(actorLabel(a.actor))}</b> <span class="qv-dim">${esc(agoText(a.at))}</span>` : `<span class="qv-dim">${esc(t('ho.last.none'))}</span>`}</dd></div>
-      <div class="ho-row" data-ho="next" data-role="${esc(n.role)}"><dt>${esc(t('ho.next'))}</dt><dd><b>${esc(n.actor ? actorLabel(n.actor) : t(`ho.role.${n.role}`))}</b><span class="ho-why">${esc(t(`ho.n.${n.code}`))}</span></dd></div>
-    </dl>
-    ${block('blockers', d.blockers.map(blockerHtml), 'warning')}
-    ${block('questions', d.questions.map((q) => questionHtml(q, x.id)), 'warning')}
-    ${since.length ? `<h4>${esc(t('ho.since'))}</h4>${changesHtml(x.id, since, d.changes_omitted)}` : own.length ? `<h4>${esc(t('ho.own'))}</h4>${changesHtml(x.id, own)}` : ''}
-  </section>`;
-}
-const handoffHtml = (x) => { const h = HANDOFFS.get(x.id); return workSummaryHtml(x, h?.work_summary) + handoffDeltaHtml(x, h?.handoff_delta); };
+export const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } of GET /api/tasks/:id (drawn at once, like ACTS)
 /** Quick view: chip line, title, red "needs your answer" box, context, facts, PR summary, next steps, latest activity;
  *  a pinned "Open card". */
 export function quickPanel(x) {
@@ -400,7 +238,7 @@ export function quickPanel(x) {
     ${specBlockHtml(x)}
     ${ctx ? `<div class="qv-glance" data-qv="glance">${ctx}</div>` : ''}
     ${qvFacts(x)}
-    <div data-handoff="${esc(x.id)}">${handoffHtml(x)}</div>
+    <div data-handoff="${esc(x.id)}">${handoffHtml(x, HANDOFFS.get(x.id))}</div>
     <div data-evidence="${esc(x.id)}"></div>
     <div data-delegate="${esc(x.id)}"></div>
     <div data-live="${esc(x.id)}">${liveHtml(LIVES.get(x.id))}</div>
@@ -417,74 +255,6 @@ function fullPanel(x) {
 }
 
 const field = (label, html) => `<label>${esc(label)}${html}</label>`;
-/** A form remembers what it showed (data-base) and the version it was rendered from (data-version): a save sends only the
- *  fields the user changed, measured against that, never against data a live reload brought in meanwhile. */
-const valueOf = (o, k) => (k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? ''));
-const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, valueOf(o, k)]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
-/** After a successful save the baseline becomes what was sent (normalized like the server stores it): anything typed
- *  while the request was on its way still differs from it, so it stays an unsaved edit. */
-export function rebase(f, sent, version) {
-  const { base } = formChanges(f);
-  for (const [k, v] of Object.entries(sent)) if (Object.hasOwn(base, k)) base[k] = norm(k, v);
-  setBase(f, base, version);
-}
-/** Measure the form against `base` from now on; the values in it stay. */
-function setBase(f, base, version) {
-  f.dataset.base = JSON.stringify(base); delete f.dataset.doubt;
-  if (version !== undefined) f.dataset.version = String(version);
-  for (const el of f.elements) if (Object.hasOwn(base, el.name)) { // what a reset goes back to, too
-    const v = el.value;
-    if (el.matches('select')) for (const o of el.options) o.defaultSelected = o.value === base[el.name]; else el.defaultValue = base[el.name];
-    el.value = v;
-  }
-}
-
-// ---------- a save refused because the board had moved on ----------
-const nodeIn = (b, id) => (id === 'north' ? b.northstar : b.goals.flatMap((g) => [g, ...g.milestones]).find((x) => x.id === id));
-/** The card, goal or milestone as the board has it now. */
-async function currentOf(form, id) {
-  if (form === 'task') return api(`/api/tasks/${encodeURIComponent(id)}`);
-  return nodeIn(await api('/api/board'), id);
-}
-/** Whether the board, read again now, has the fields `sent` on this goal, milestone or north star (showsNode); no when it cannot be read. */
-export async function nodeHas(id, sent, since) {
-  try { const b = await api('/api/board'); return showsNode(b, nodeIn(b, id), sent, since); } catch { return false; }
-}
-/** A save of `f` got a 409: nothing was written. The form keeps every edit, later ones too, and shows what the board says
- *  now; nothing else on the page is touched. A form that left the screen waits (keepForms) until its panel is drawn again;
- *  one whose edits were discarded meanwhile, also while the board is asked here, gets nothing. */
-export async function saveRefused(f, draft, err) {
-  const { id, form, version } = f.dataset, { base } = formChanges(f);
-  const o = await currentOf(form, id);
-  if (!holds(f, draft)) return;
-  const now = o && Object.fromEntries(Object.keys(base).map((k) => [k, valueOf(o, k)]));
-  const moved = now ? Object.keys(base).filter((k) => norm(k, now[k]) !== norm(k, base[k])) : [];
-  if (!moved.length && (!o || String(o.version ?? 0) === String(version ?? 0))) { toast(err.message, true); return; } // refused for another reason
-  const shown = (k) => { const el = f.elements.namedItem(k); return (el.matches('select') && [...el.options].find((x) => x.value === now[k])?.textContent) || now[k] || '—'; };
-  f.querySelector('.form-conflict')?.remove();
-  f.querySelector('.actions').insertAdjacentHTML('beforebegin', `<div class="ds-banner form-conflict" data-tone="warning" role="alert" data-now="${esc(JSON.stringify({ now, version: o.version }))}"><div class="ds-banner-body"><div class="ds-banner-title">${esc(t(moved.length ? 'conflict.fields' : 'conflict.other'))}</div>
-    <dl>${moved.map((k) => `<dt>${esc(t(`f.${{ needs_user: 'needs', done_criteria: 'criteria' }[k] ?? k}`))}</dt><dd>${esc(shown(k))}</dd>`).join('')}</dl>
-    <div class="actions"><button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="conflict-mine">${esc(t('conflict.mine'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="conflict-theirs">${esc(t('conflict.theirs'))}</button></div></div></div>`);
-  if (f.isConnected) {
-    // A previous sign-in or save notice can still cover the choice on a phone.
-    $('#toast').hidden = true;
-    f.querySelector('.form-conflict').scrollIntoView({ block: 'nearest' });
-    return;
-  }
-  toast(t('conflict.waiting', { title: tt(o) }), true);
-}
-/** The reader chose, having seen the board's values. `mine`: their edits stay and every other field takes the board's value;
- *  else all fields do. Either way the next save names the version they saw, so a change after it is refused again. */
-export function resolveConflict(f, mine) {
-  const note = f.querySelector('.form-conflict'), { now, version } = JSON.parse(note.dataset.now), { changed } = formChanges(f);
-  for (const el of f.elements) if (Object.hasOwn(now, el.name) && !(mine && Object.hasOwn(changed, el.name))) {
-    if (el.matches('select') && ![...el.options].some((o) => o.value === now[el.name])) el.add(new Option(now[el.name], now[el.name]));
-    el.value = now[el.name];
-  }
-  setBase(f, now, version); note.remove();
-  f.querySelector('[type=submit]').focus({ preventScroll: true });
-  renderPanel(); // nothing unsaved left in the panel: draw it fresh
-}
 const saveBtn = () => `<div class="actions"><button class="ds-button" data-variant="primary" type="submit">${esc(t('save'))}</button></div>`;
 
 function nsPanel(ns) {
@@ -536,7 +306,7 @@ export function taskPanel(x) {
   return `<div class="kind">${esc(t('task'))} · ${esc(x.id)}</div><h2>${esc(tt(x))}</h2>
   <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><span class="status st-${esc(x.status)}">${esc(stLabel(x.status))}</span>
     <span class="chip">${esc(enumLabel('kind', x.kind))}</span><span class="chip">${esc(x.priority)}</span>${x.project ? `<span class="chip project" title="${esc(t('qv.f.project'))}">${esc(x.project)}</span>` : ''}${x.approvals !== 'none' ? `<span class="chip">${esc(t('needs.approval', { a: enumLabel('appr', x.approvals) }))}</span>` : ''}</div>
-  <div data-handoff="${esc(x.id)}">${handoffHtml(x)}</div>
+  <div data-handoff="${esc(x.id)}">${handoffHtml(x, HANDOFFS.get(x.id))}</div>
   ${x.needs_user ? `<section><h3>${esc(t('sec.needs'))}</h3><div>${esc(x.needs_user)}</div></section>` : ''}
   ${specBlockHtml(x)}
   ${x.secrets ? `<section><h3>${esc(t('sec.secrets'))}</h3><div><code>${esc(x.secrets)}</code> <span class="muted">${esc(t('secrets.hint'))}</span></div></section>` : ''}
@@ -612,23 +382,11 @@ export async function fillActivity(id, n = 0) {
     fillAlarm(id, x.alarms_unavailable ? null : x.alarms || []);
     const ho = document.querySelector(`#panel [data-handoff="${CSS.escape(id)}"]`);
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
-    if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x);
+    if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x, next);
     el.innerHTML = actsHtml(acts, n);
   } catch (e) { el.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
 }
 
-/** Structured verification evidence viewer inside the card panel (GET /api/tasks/:id/evidence). */
-function evidenceHtml(ev) {
-  if (!ev) return '';
-  const checks = (ev.checks || []).map((c) => `<span class="ev-pill" data-status="${esc(c.status)}">${esc(c.name)}: ${esc(t(`team.ev.${c.status}`) || c.status)}${c.detail ? ` (${esc(c.detail)})` : ''}</span>`).join('');
-  const arts = (ev.artifacts || []).filter((a) => safeUrl(a.url)).map((a) => `<a class="chip" href="${esc(safeUrl(a.url))}" target="_blank" rel="noopener noreferrer">${esc(a.label || a.url)}</a>`).join(' ');
-  return `<section class="qv-sec"><h3>${esc(t('team.ev.title'))}${ev.ci_sha ? ` <span class="mono chip">${esc(t('team.ev.sha'))} ${esc(ev.ci_sha.slice(0, 10))}</span>` : ''}</h3>
-    ${ev.summary ? `<p class="qv-text">${esc(ev.summary)}</p>` : ''}
-    ${checks ? `<div class="ev-checks">${checks}</div>` : ''}
-    ${arts ? `<div style="margin-top:6px">${arts}</div>` : ''}
-    ${ev.recorded_by ? `<div class="muted" style="font-size:12px">${esc(t('team.ev.by', { who: actorLabel(ev.recorded_by) }))}${ev.recorded_at ? ` · ${esc(agoText(ev.recorded_at))}` : ''}</div>` : ''}
-  </section>`;
-}
 async function fillEvidence(id) {
   const el = document.querySelector(`#panel [data-evidence="${CSS.escape(id)}"]`);
   if (!el) return;

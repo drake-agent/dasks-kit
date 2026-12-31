@@ -2,11 +2,12 @@
 import { setStatus, writeTask } from './app-actions.js';
 import { noteAnswered } from './app-board.js';
 import { isTurn } from './app-cards.js';
+import { nodeHas, rebase, resolveConflict, saveRefused } from './app-conflicts.js';
 import { concerns, draftOf, era, formChanges, formDirty, holds, inDoubt, resetForms, settle, whileSending } from './app-drafts.js';
 import { $, safeUrl, toast } from './app-html.js';
 import { enumLabel, t } from './app-lang.js';
 import { dismissSummary, tickSeen, toggleDoneTicker, toggleSummary } from './app-notices.js';
-import { SHEET_MQ, closePanel, fillDelegate, nodeHas, openPanel, rebase, renderPanel, resolveConflict, saveRefused, specUnblock } from './app-panel.js';
+import { SHEET_MQ, closePanel, fillDelegate, openPanel, renderPanel, specUnblock } from './app-panel.js';
 import { authClick, requestId, write } from './app-session.js';
 import { closeDrawer, load, refocus, render, setLang, toggleArchive } from './app-shell.js';
 import { D, S, appOf } from './app-state.js';
@@ -42,6 +43,7 @@ async function onClick(e) {
     openPanel(id); if (S.view === 'goals' || S.view === 'home') render();
   } else if (a === 'conflict-mine' || a === 'conflict-theirs') {
     resolveConflict(el.closest('form'), a === 'conflict-mine');
+    renderPanel(); // nothing unsaved left in the panel: draw it fresh
   } else if (a === 'spec-unblock') {
     if (await specUnblock(el)) await load();
   } else if (a === 'qv-full' || a === 'qv-back') {
