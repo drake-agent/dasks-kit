@@ -60,7 +60,7 @@ export function statSync(p: fs.PathLike, o?: { throwIfNoEntry?: boolean }): fs.S
 export function storeHead(root: string): string | null { return backend === 'sqlite' && store.storeFor(root) ? `sqlite:${store.headSeq()}` : null; }
 /** sqlite mode for this root: what a reader needs that remembers what it read. `mark` changes with every write by anyone (null inside a
  *  transaction: remember nothing); `since` names the files written since one, null = it cannot say. null in git mode. */
-export function storeWrites(root: string): { mark: string | null; since: (mark: string) => string[] | null } | null {
+export function storeWrites(root: string): { mark: string | null; since: (mark: string) => store.Written | null } | null {
   return backend === 'sqlite' && store.storeFor(root) ? { mark: store.writeMark(), since: store.writesSince } : null;
 }
 /** sqlite mode for this root: the files under a folder with their bytes, `limit` at a time, by name after `after`: one query a page,
@@ -71,6 +71,11 @@ export function storePage(root: string, relDir: string, after: string, limit: nu
 /** sqlite mode for this root: the store's files now, for a reader that wants to know after a restart whether anybody wrote to it meanwhile.
  *  null in git mode, or when it cannot be told. */
 export function storeFiles(root: string): store.StoreFiles | null { return backend === 'sqlite' && store.storeFor(root) ? store.storeFiles() : null; }
+/** sqlite mode for this root: where the store stands, to keep over a restart, and what was written since. null = it cannot be told. */
+export function storeStanding(root: string): ReturnType<typeof store.standingNow> { return backend === 'sqlite' && store.storeFor(root) ? store.standingNow() : null; }
+export function storeWrittenSince(root: string, kept: string): ReturnType<typeof store.writtenSince> { return kept && backend === 'sqlite' && store.storeFor(root) ? store.writtenSince(kept) : null; }
+/** sqlite mode for this root: the names in a folder, null in git mode. */
+export function storeNames(root: string, relDir: string): string[] | null { return backend === 'sqlite' && store.storeFor(root) ? store.namesIn(relDir) : null; }
 /** Brings the store's files to rest before the process ends, so that what storeFiles says then still holds at the next start. */
 export function settleStore(root: string): void { if (backend === 'sqlite' && store.storeFor(root)) store.settleStore(); }
 /** Where the board's git history is: in sqlite mode the store's export repo (the checkout's data/ commits stop at the
@@ -92,7 +97,9 @@ export const storeList = (relDir: string) => store.listUnder(relDir);
 // each file that changed since the last sweep or watcher event through its usual reload path. Stat only, no reads.
 
 /** The most files a sweep stats; past it the sweep stops (the watcher and the 10-minute reload still run). */
-export const SWEEP_MAX_FILES = 50_000;
+export const SWEEP_MAX_FILES = 300_000;
+/** So many files are looked at in one go (some 5 ms), before others may run. */
+const SWEEP_STEP = 1000;
 
 /** Files the watcher and the sweep skip: temp files, dot files and folders, decisions/ (the ledger). `f` is relative to
  *  data/ in the platform's separators, as fs.watch names it. */
@@ -131,9 +138,16 @@ export function sightChanges(was: FolderSight | null, now: FolderSight | null): 
 /** One stat of every watched file under <root>/data, or null when there are more than `max` files (the sweep is then skipped, never
  *  half done: a file it did not reach is not "removed"). `closely`: a folder directly in data/ whose reader remembers what it read. */
 export function dataStamps(root: string, closely = '', max = SWEEP_MAX_FILES): DataStamps | null {
+  const sweep = sweepStamps(root, closely, max);
+  let step = sweep.next();
+  while (!step.done) step = sweep.next();
+  return step.value;
+}
+/** The same, a step at a time. A file that changes between two steps is seen as it was or as it is; the next sweep tells. */
+export function* sweepStamps(root: string, closely = '', max = SWEEP_MAX_FILES): Generator<void, DataStamps | null> {
   const files = new Map<string, string>();
   let sight: FolderSight | null = null, over = false;
-  const walk = (dir: string, rel: string) => {
+  const walk = function* (dir: string, rel: string): Generator<void, void> {
     let entries: { name: string; isDirectory(): boolean; isFile(): boolean }[] = [];
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     const changes = rel && rel === closely ? new Map<string, string>() : null;
@@ -142,16 +156,17 @@ export function dataStamps(root: string, closely = '', max = SWEEP_MAX_FILES): D
       if (over) return;
       const r = rel ? path.join(rel, e.name) : e.name;
       if (unwatched(r)) continue;
-      if (e.isDirectory()) walk(path.join(dir, e.name), r);
+      if (e.isDirectory()) yield* walk(path.join(dir, e.name), r);
       else if (e.isFile()) {
         if (files.size >= max) { over = true; return; }
         const s = lookAt(path.join(dir, e.name));
         if (!s?.isFile()) continue;
         files.set(r, stampFrom(s));
         changes?.set(e.name, changeFrom(s));
+        if (files.size % SWEEP_STEP === 0) yield;
       }
     }
   };
-  walk(path.join(root, 'data'), '');
+  yield* walk(path.join(root, 'data'), '');
   return over ? null : { files, closely: sight };
 }

@@ -9,7 +9,8 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { codeOf, messageOf } from './unknown.ts';
+import { codeOf, fieldsOf, isFields, messageOf, parseJson } from './unknown.ts';
+import { isPlain, type LogEnd, namesOn, readLog } from './board-log.ts';
 
 // node:sqlite is loaded only when a store is opened: git mode never needs it (a Node without it still runs the board).
 const sqliteModule = () => createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
@@ -31,12 +32,18 @@ const TABLES = ['files', 'changes', 'change_files', 'meta'];
 // HEAD before any), import_pid (the import lock), export_pid (the export lock).
 const IMPORT_META = ['root', 'branch', 'head', 'export_repo', 'export_branch', 'export_head'];
 
-interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; page: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync }
-export interface SqliteBoard { root: string; realRoot: string; dbPath: string; db: DatabaseSync; q: Stmts }
+interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; page: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync; names: StatementSync; schema: StatementSync }
+export interface SqliteBoard { root: string; realRoot: string; dbPath: string; db: DatabaseSync; q: Stmts; /** board-log.ts can read this db's pages. */ isPlain: boolean }
 let open: SqliteBoard | null = null;
 let opened = 0;
 
 const gitIn = (dir: string, args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trim();
+
+/** Looked at before the db is opened: closing a file here drops every lock that SQLite holds on it in this process. */
+function firstPageIsPlain(dbPath: string): boolean {
+  let fd = -1; const head = Buffer.alloc(100);
+  try { fd = fs.openSync(dbPath, 'r'); return !fs.readSync(fd, head, 0, 100, 0) || isPlain(head); } catch (e) { return codeOf(e) === 'ENOENT'; } finally { if (fd >= 0) fs.closeSync(fd); } // not-board: the db file
+}
 
 /** Open the store for the board at `root` (one per process: opening another closes the first). `create: true` (only
  *  `board-store import`) makes the file and its tables. `create: false` (every other reader) never creates or writes the
@@ -45,7 +52,7 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
   closeSqliteBoard();
   if (!create && !fs.existsSync(dbPath)) throw new Error(`no board store at ${dbPath} (only board-store import creates one)`); // not-board: the db file
   if (create) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new (sqliteModule().DatabaseSync)(dbPath);
+  const plain = firstPageIsPlain(dbPath), db = new (sqliteModule().DatabaseSync)(dbPath);
   try {
     if (create) { db.exec(SCHEMA); db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)").run(randomUUID()); }
     else {
@@ -68,9 +75,10 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
     change: db.prepare('INSERT INTO changes (at, message) VALUES (?, ?)'),
     head: db.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM changes'),
     mark: db.prepare('PRAGMA data_version'), count: db.prepare('SELECT total_changes() AS n'),
+    names: db.prepare('SELECT rel FROM files WHERE rel > ? AND rel < ? ORDER BY rel'), schema: db.prepare('PRAGMA schema_version'),
   };
-  open = { root: path.resolve(root), realRoot: fs.realpathSync(root), dbPath, db, q };
-  opened++; ownWrites = [];
+  open = { root: path.resolve(root), realRoot: fs.realpathSync(root), dbPath, db, q, isPlain: plain };
+  opened++; known = []; seen = null;
   const why = create ? '' : storeProblem();
   if (why) {
     const code = fileCount() === 0
@@ -192,16 +200,78 @@ export function listUnder(rel: string): { rel: string; seq: number }[] {
  *  taken back included (total_changes). A change number cannot say that: it is given again after a rollback. */
 const markNow = () => `${opened}:${(open!.q.mark.get() as { data_version: number }).data_version}:${(open!.q.count.get() as { n: number }).n}`;
 /** The mark for a reader that remembers what it read, or null inside a transaction: what it reads there may never have been. */
-export function writeMark(): string | null { return open && !open.db.isTransaction ? markNow() : null; }
-/** The latest commits of this process, each with the marks before and after it. */
-let ownWrites: { from: string; to: string; rels: string[] }[] = [];
-const OWN_WRITES = 256;
-/** The files written since `mark`, when commit() here made every write since, else null: anything may have changed. */
-export function writesSince(mark: string): string[] | null {
-  const now = writeMark(), first = ownWrites.findIndex((w) => w.from === mark);
-  if (mark === now) return [];
-  const since = first < 0 ? [] : ownWrites.slice(first);
-  return since.length && since.at(-1)!.to === now && since.every((w, i) => !i || w.from === since[i - 1].to) ? since.flatMap((w) => w.rels) : null;
+export function writeMark(): string | null { return open && !open.db.isTransaction ? look() : null; }
+
+/** What was written between two marks. `isWhole`: these are all; else a file may also be gone, or have another name, without being named. */
+export interface Written { rels: string[]; isWhole: boolean }
+/** The last steps from one mark to the next: this process's own commits, and what the log told of others' (board-log.ts). */
+let known: ({ from: string; to: string } & Written)[] = [];
+const KNOWN_STEPS = 256;
+const step = (from: string, to: string, w: Written) => { known = [...known, { from, to, ...w }].slice(-KNOWN_STEPS); };
+/** The files written since `mark`, null = anything may have changed. */
+export function writesSince(mark: string): Written | null {
+  const now = writeMark(), first = known.findIndex((w) => w.from === mark);
+  if (mark === now) return { rels: [], isWhole: true };
+  const since = first < 0 ? [] : known.slice(first);
+  if (since.at(-1)?.to !== now || !since.every((w, i) => !i || w.from === since[i - 1].to)) return null;
+  return { rels: since.flatMap((w) => w.rels), isWhole: since.every((w) => w.isWhole) };
+}
+
+/** Where the store stands, told without its content. `db`: the db file's stamp, '' while a write right after this look could leave it as it is. */
+interface Standing { log: LogEnd | null; db: string; schema: number }
+/** The last mark given out, and where the store stood then or earlier; null = nobody could look. */
+let seen: { mark: string; at: Standing | null } | null = null;
+/** Looks where the store stands, and at what was written since `was`. Only while nobody can write: inside BEGIN IMMEDIATE. */
+function standing(was: Standing | null, isSameDb = false): { at: Standing; written: Written | null } | null {
+  try {
+    const { q, dbPath } = open!, file = fs.realpathSync(dbPath), stat = fs.statSync(file, { bigint: true }); // not-board: the db file
+    const { end, pages, size } = readLog(`${file}-wal`, was?.log), first = pages?.get(1);
+    if (first && !isPlain(first)) open!.isPlain = false;
+    const at = { log: end, db: isOld(stat) ? stampFrom(stat) : '', schema: (q.schema.get() as { schema_version: number }).schema_version };
+    // Without a log then, only a db file nobody touched since says that the log of now has every write since.
+    if (!was || !pages || !open!.isPlain || at.schema !== was.schema || ((isSameDb || !was.log) && (!was.db || was.db !== at.db))) return { at, written: null };
+    const names = pages.size ? namesOn({ pages, size }) : [];
+    return { at, written: names && { rels: [...names].filter((n) => n.startsWith('data/')), isWhole: !pages.size } };
+  } catch { return null; }
+}
+/** Runs `run` while nobody can write; null when somebody does for longer than `waitMs`, or this user may not. */
+function whileStill<T>(run: () => T, waitMs = 250): T | null {
+  const { db } = open!;
+  db.exec(`PRAGMA busy_timeout = ${waitMs}`);
+  try { db.exec('BEGIN IMMEDIATE'); } catch { return null; } finally { db.exec('PRAGMA busy_timeout = 15000'); }
+  try { return run(); } finally { db.exec('ROLLBACK'); }
+}
+/** The mark of now. When it is a new one, somebody wrote: what, is looked up at once, before the log is started over. */
+function look(): string {
+  if (seen?.mark === markNow()) return seen.mark;
+  if (!whileStill(() => { follow(); return true; })) seen = { mark: markNow(), at: null };
+  return seen!.mark;
+}
+/** Inside BEGIN IMMEDIATE: brings `seen` up to now. */
+function follow(): void {
+  const mark = markNow(), now = standing(seen?.at ?? null);
+  if (seen && seen.mark !== mark && now?.written) step(seen.mark, mark, now.written);
+  seen = { mark, at: now?.at ?? null };
+}
+/** Where the store stands, to keep over a restart; null = it cannot be told. */
+export function standingNow(): { mark: string; text: string } | null {
+  if (!open || open.db.isTransaction) return null;
+  return whileStill(() => { follow(); return seen?.at ? { mark: seen.mark, text: JSON.stringify(seen.at) } : null; });
+}
+/** What was written since a kept standing, with the mark of now; null = anything may have changed. The db file itself must be as it was:
+ *  while the server is stopped other things than SQLite can change it. */
+export function writtenSince(kept: string): { mark: string; written: Written } | null {
+  const was = standingFrom(kept);
+  if (!was || !open || open.db.isTransaction) return null;
+  return whileStill(() => { follow(); const w = standing(was, true)?.written; return w ? { mark: seen!.mark, written: w } : null; });
+}
+function standingFrom(kept: string): Standing | null {
+  try {
+    const { log, db, schema } = fieldsOf(parseJson(kept));
+    if (typeof db !== 'string' || typeof schema !== 'number') return null;
+    if (log === null) return { log, db, schema };
+    return isFields(log) && typeof log.salt === 'string' && typeof log.frame === 'number' && typeof log.sum === 'string' ? { log: { salt: log.salt, frame: log.frame, sum: log.sum }, db, schema } : null;
+  } catch { return null; }
 }
 
 /** The store's files as they were at `mark`. `stamp`: two of them are the same only when no program wrote to the store in between, however
@@ -211,6 +281,8 @@ export interface StoreFiles { mark: string; stamp: string; isSettled: boolean }
 /** A write this soon after another can get the same change time, by the tick of the disk's clock; or by its second, when it keeps no more. */
 const TICK_MS = 50, COARSE_MS = 2000;
 const ageOf = (changed: bigint) => Date.now() - Number(changed / 1_000_000n);
+const isOld = (s: fs.BigIntStats) => ageOf(s.ctimeNs) > (s.ctimeNs % 1_000_000_000n ? TICK_MS : COARSE_MS);
+const stampFrom = (s: fs.BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
 /** The db and its write-ahead log, which counts only while it holds something: every open and close makes or removes an empty one. */
 function lookAtFiles(): fs.BigIntStats[] {
   const db = fs.realpathSync(open!.dbPath); // not-board: the db file; SQLite keeps the log beside the real one
@@ -221,8 +293,8 @@ export function storeFiles(): StoreFiles | null {
   const mark = writeMark();
   if (!mark) return null;
   try {
-    const files = lookAtFiles(), stamp = files.map((s) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':')).join('|');
-    const isSettled = files.every((s) => ageOf(s.ctimeNs) > (s.ctimeNs % 1_000_000_000n ? TICK_MS : COARSE_MS));
+    const files = lookAtFiles(), stamp = files.map(stampFrom).join('|');
+    const isSettled = files.every(isOld);
     return writeMark() === mark ? { mark, stamp, isSettled } : null;
   } catch { return null; }
 }
@@ -238,6 +310,11 @@ export function settleStore(): void {
   } catch { /* gone: nothing is kept */ }
 }
 
+/** The names directly in a folder, in no order, from the index alone: no row is looked at. */
+export function namesIn(rel: string): string[] {
+  const [lo, hi] = range(rel);
+  return [...new Set((open!.q.names.all(lo, hi) as { rel: string }[]).map((r) => r.rel.slice(lo.length).split('/', 1)[0]))];
+}
 /** The next files under a folder after the one named `after` ('' = from the first), at most `limit`, with their bytes. A file is no
  *  folder, as for readDir; one that is not there has no files. */
 export function pageUnder(rel: string, after: string, limit: number): { name: string; content: Uint8Array }[] {
@@ -251,10 +328,11 @@ export class StoreConflict extends Error {}
 /** Write board files in one transaction and keep the change for the export. `expect`: rel -> bytes the caller based its
  *  change on (null: the file must not exist); a mismatch throws StoreConflict and writes nothing. Returns the new change number. */
 export function commit(files: { rel: string; content: string | Buffer }[], message: string, expect: Record<string, Buffer | string | null> = {}): number {
-  const { db, q } = open!;
+  const { db, q } = open!; let change: number;
   db.exec('BEGIN IMMEDIATE');
   try {
-    const from = markNow(); // no other connection writes from here to the COMMIT
+    follow(); // no other connection writes from here to the COMMIT
+    const from = seen!.mark;
     for (const f of files) if (Object.hasOwn(expect, f.rel)) {
       const r = row(f.rel); const want = expect[f.rel];
       if (want === null ? !!r : !r || !Buffer.from(r.content).equals(Buffer.from(want))) throw new StoreConflict(`${f.rel} changed while this write was prepared; re-read it and retry`);
@@ -274,9 +352,12 @@ export function commit(files: { rel: string; content: string | Buffer }[], messa
     for (const [rel, b] of new Map(files.map((f) => [f.rel, Buffer.from(f.content)]))) { q.put.run(rel, b, now, seq); q.keep.run(seq, rel, b); }
     const to = markNow();
     db.exec('COMMIT');
-    ownWrites = [...ownWrites, { from, to, rels: [...writing] }].slice(-OWN_WRITES);
-    return seq;
+    step(from, to, { rels: [...writing], isWhole: true });
+    seen = { mark: to, at: seen!.at }; // where it stood before: right too, a later look then finds this commit's rows in the log once more
+    change = seq;
   } catch (e) { db.exec('ROLLBACK'); throw e; }
+  try { whileStill(follow, 0); } catch { /* the write stands, and so does what is noted of it */ }
+  return change;
 }
 
 export function meta(k: string): string | null { return (open!.db.prepare('SELECT v FROM meta WHERE k = ?').get(k) as { v: string } | undefined)?.v ?? null; }

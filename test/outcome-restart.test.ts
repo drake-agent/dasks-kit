@@ -8,8 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { dataStamps, setBoardBackend, sightChanges, storeFiles, type FolderSight } from '../src/lib/board-files.ts';
+import { dataStamps, setBoardBackend, sightChanges, storeFiles, sweepStamps, type FolderSight } from '../src/lib/board-files.ts';
 import { checkedDbCopy, closeSqliteBoard, commit, importFromDisk, openSqliteBoard, sqliteBoard } from '../src/lib/board-sqlite.ts';
+import { FileMemory } from '../src/lib/outcome-cache.ts';
 import type * as History from '../src/lib/outcome-history.ts';
 import { ledgerRel, type OutcomeRecord } from '../src/lib/outcome-history.ts';
 import { HttpError } from '../src/lib/write.ts';
@@ -279,7 +280,7 @@ test('sqlite: a log that is not empty counts with the db, and nothing is kept wh
       const { stamp } = storeFiles(b.root)!; assert.equal(stamp.split('|').length, 2);
       h = await restart(b.root); assert.equal(await fetched(() => h.outcomesReady(b.root)), 0, 'the same db and the same log');
       commit([{ rel: 'data/zz.md', content: 'x' }], 'x'); assert.notEqual(storeFiles(b.root)!.stamp, stamp);
-      h = await restart(b.root); assert.equal(await fetched(() => h.outcomesReady(b.root)), N + 3, 'more in the log');
+      h = await restart(b.root); assert.ok(await fetched(() => h.outcomesReady(b.root)) < N / 2, 'more in the log: the rows it leads to');
     } finally { reader.exec('ROLLBACK'); reader.close(); }
     const { db } = sqliteBoard()!; db.exec('BEGIN'); assert.equal(storeFiles(b.root), null, 'inside a transaction'); db.exec('ROLLBACK');
     // A write right after the look could get the same change time: such a stamp is not kept.
@@ -309,14 +310,14 @@ test('sqlite: kept facts whose stamp was changed, or that are not all there, are
 });
 
 // Real case: a program wrote an outcome's bytes in place, which fires no trigger, and a claim over the retry cap went through.
-test('sqlite: a write by another program makes a running server look at every row, whatever it wrote', async (t) => {
+test('sqlite: a write by another program is seen by a running server, whatever it wrote, for the rows on the pages it changed', async (t) => {
   const b = board(t, 'sqlite'), card = task({ id: A });
   try {
     b.put('a-2', text(A, 'a-2', { state: 'done' }));
     const h = await restart(b.root); await h.outcomesReady(b.root);
     assert.deepEqual([h.failedRuns(b.root, card), h.retryAllowed(b.root, card)], [1, true]);
     b.raw("UPDATE files SET content = 'x' WHERE rel LIKE 'data/goals/%'");
-    assert.ok(await fetched(() => assert.equal(h.failedRuns(b.root, card), 1)) >= N);
+    assert.ok(await fetched(() => assert.equal(h.failedRuns(b.root, card), 1)) < N / 2);
     b.put('a-2', text(A, 'a-2'));
     assert.deepEqual([h.failedRuns(b.root, card), h.retryAllowed(b.root, card)], [2, false]);
     b.raw(`INSERT OR REPLACE INTO files (rowid, rel, content, mtime_ms, seq) SELECT rowid, 'data/zz.md', 'x', 0, 0 FROM files WHERE rel = '${ledgerRel('a-2')}'`);
@@ -392,5 +393,39 @@ test('two sweeps tell each name that changed, an edit that put the old size and 
     assert.deepEqual(sightChanges(was.closely, now.closely)!.sort(), ['a-1', 'new', 'b-1'].map(name).sort());
     assert.equal(now.files.get(rel), was.files.get(rel), 'its stamp says nothing');
     assert.deepEqual([sightChanges(null, null), sightChanges(null, now.closely), sightChanges(now.closely, null)], [[], null, null]);
+  } finally { b.done(); }
+});
+
+// Real case: a board passed 50,000 stored runs, and from then on every restart read all of them again.
+test('the facts of a hundred thousand files are kept over a restart', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-facts-')), file = path.join(dir, 'facts.json'), many = 100_000;
+  const name = (i: number) => `${String(i).padStart(64, '0')}.json`, facts = (i: number) => ({ id: `beta.t-card-${i}`, job: `beta.t-card-${i}:run-${i}`, at: '2026-01-01T00:00:00+09:00', version: i, run_id: `run-${i}`, state: 'failed', reset_epoch: 0 });
+  try {
+    const was = new FileMemory<ReturnType<typeof facts>>(), now = new FileMemory<ReturnType<typeof facts>>();
+    for (let i = 0; i < many; i++) was.ofBytes(name(i), Buffer.from(String(i)), () => facts(i));
+    was.save(file, 'x', 'stamp');
+    assert.equal(now.restore(file, 'x'), 'stamp', 'all of them');
+    for (const i of [0, 50_001, many - 1]) assert.deepEqual(now.ofBytes(name(i), Buffer.from(String(i)), () => assert.fail('read again')), facts(i));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a sweep of many files lets others run in between, and says what one in a single go says', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-sweep-')), dir = path.join(root, 'data/outcomes');
+  try {
+    fs.mkdirSync(dir, { recursive: true }); for (let i = 0; i < 2500; i++) fs.writeFileSync(path.join(dir, `${i}.json`), 'x');
+    const sweep = sweepStamps(root, 'outcomes'); let step = sweep.next(), steps = 0;
+    for (; !step.done; step = sweep.next()) steps++;
+    assert.equal(steps, 2); assert.deepEqual(step.value, dataStamps(root, 'outcomes')); assert.equal(step.value!.closely!.changes.size, 2500);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// Real case: each question for the user writes the list of the day's questions, and read every outcome ever stored for it.
+for (const mode of ['git', 'sqlite'] as const) test(`${mode}: the questions of a day read the texts of those alone`, async (t) => {
+  const b = board(t, mode), day = (o: { state: string; at: string }) => o.state === 'needs-user' && o.at.startsWith('2026-02-02');
+  try {
+    b.put('q-1', text(A, 'q-1', { state: 'needs-user', at: '2026-02-02T00:00:00Z' })); b.put('q-2', text(A, 'q-2', { state: 'needs-user' }));
+    const h = await restart(b.root); await h.outcomesReady(b.root);
+    assert.equal((await costs(t, () => assert.deepEqual(h.outcomesWhere(b.root, day).map((o) => o.job), ['q-1']))).parsed, 1);
+    b.put('old-1', '{'); assert.throws(() => h.outcomesWhere(b.root, day), damaged);
   } finally { b.done(); }
 });

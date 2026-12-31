@@ -9,7 +9,7 @@ import { buildStage, handsOffOn } from './hands-off.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
 import {
-  type OutcomeInput, type OutcomeRecord, parseOutcome, outcomeRel, allOutcomes, outcomesChanged, outcomesFor,
+  type OutcomeInput, type OutcomeRecord, parseOutcome, outcomeRel, outcomesChanged, outcomesFor, outcomesWhere,
   withHandoff, countRuns, assertRetryAllowed,
 } from './outcome-history.ts';
 import { decideMove, movedContext, movedFields } from './outcome-move.ts';
@@ -99,7 +99,7 @@ export function recordRunEnd(root: string, run: { id: string; run_id: string; at
   return recordOutcome(root, run.id, { state: 'failed', note: 'run expired', evidence: [], run_id: run.run_id, attempt: run.attempt, job: `${run.run_id}:${reason}` }, actor);
 }
 export function decisionsToday(root: string, day = isoLocal().slice(0, 10)) {
-  const rows = allOutcomes(root).filter((o) => o.state === 'needs-user' && !o.as_state && !o.status_kept && o.at.slice(0, 10) === day);
+  const rows = outcomesWhere(root, (o) => o.state === 'needs-user' && !o.as_state && o.at.slice(0, 10) === day).filter((o) => !o.status_kept);
   const dir = loadConfig(root).decisions_dir;
   const file = path.resolve(root, dir, `${day}.jsonl`);
   atomicWrite(file, rows.map((o) => JSON.stringify(o)).join('\n') + (rows.length ? '\n' : ''));

@@ -21,6 +21,7 @@ src/lib/ledger-head.ts
 src/lib/merge-ok.ts
 src/lib/board-files.ts
 src/lib/board-sqlite.ts
+src/lib/board-log.ts
 src/lib/write.ts
 src/lib/card-update.ts
 src/lib/unknown.ts

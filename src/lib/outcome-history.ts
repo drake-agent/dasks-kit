@@ -9,7 +9,7 @@ import { hasKeyShape } from './secret-shapes.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
 import { type FolderSight } from './board-files.ts';
-import { type StoreFiles } from './board-sqlite.ts';
+import { type StoreFiles, type Written } from './board-sqlite.ts';
 import { fileMemories } from './outcome-cache.ts';
 import { type OutcomeFiles, OutcomeIndex } from './outcome-index.ts';
 
@@ -110,11 +110,21 @@ const factsOf = ({ id, job, at, version, run_id, state, as_state, cause, as_caus
 const byTime = (a: OutcomeFacts, b: OutcomeFacts) => a.at.localeCompare(b.at) || a.version - b.version;
 const memoryOf = fileMemories<OutcomeFacts>();
 
+/** A stored outcome that cannot be used. `owner`: the card it is of, when that is as sure as for a whole one: the text is JSON, and the card,
+ *  job, run and attempt it names are the ones its file is named after. Of any other damage nobody can say whose it is. */
+class DamagedOutcome extends HttpError {
+  readonly owner?: string;
+  constructor(file: string, row: unknown) {
+    super(503, `card outcome ${file} is damaged; restore it from git history`, { retry_after: 5 });
+    if (isFields(row) && isTaskId(row.id) && isText(row.job) && row.job && (row.run_id === undefined || isText(row.run_id))
+      && path.basename(outcomeRel({ id: row.id, job: row.job, run_id: row.run_id, attempt: row.attempt })) === file) this.owner = row.id;
+  }
+}
 /** The outcome a file's text is; throws when it is none. */
 function outcomeIn(file: string, text: () => string): OutcomeRecord {
   let row: unknown;
   try { row = parseJson(text()); } catch { row = null; }
-  if (!isRecord(row, file)) throw new HttpError(503, `card outcome ${file} is damaged; restore it from git history`, { retry_after: 5 });
+  if (!isRecord(row, file)) throw new DamagedOutcome(file, row);
   return row;
 }
 const readOutcome = (dir: string, file: string) => outcomeIn(file, () => boardFiles.readFileSync(path.join(dir, file), 'utf8'));
@@ -123,7 +133,7 @@ const OUTCOMES = 'data/outcomes';
 function looksAt(root: string): OutcomeFiles<OutcomeFacts> {
   const dir = path.resolve(root, OUTCOMES), memory = memoryOf(dir), inStore = boardFiles.storeHead(root) !== null;
   return {
-    list: () => (boardFiles.existsSync(dir) ? boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')) : []),
+    list: () => (boardFiles.storeNames(root, OUTCOMES) ?? (boardFiles.existsSync(dir) ? boardFiles.readdirSync(dir) : [])).filter((f) => f.endsWith('.json')),
     read(file) {
       const at = path.join(dir, file);
       if (!inStore) return factsOf(readOutcome(dir, file)); // just written: the next look at all remembers it
@@ -168,20 +178,20 @@ function indexOf(root: string, sight: FolderSight | null = null): OutcomeIndex<O
   while (!step.done) step = look.next();
   return step.value;
 }
-/** The facts of every stored outcome, in no order, and the whole records of the cards `whole` names, by time. Each file is looked at,
+/** The facts of every stored outcome, in no order, and the whole records of those that `whole` picks, by time. Each file is looked at,
  *  so that a damaged one of any card stops the caller. The records are the caller's own. */
-function readOutcomes(root: string, whole: (id: string) => boolean): { facts: OutcomeFacts[]; rows: OutcomeRecord[] } {
+function readOutcomes(root: string, whole: (o: OutcomeFacts) => boolean): { facts: OutcomeFacts[]; rows: OutcomeRecord[] } {
   const dir = path.resolve(root, OUTCOMES), facts = new Map<string, OutcomeFacts>(), rows: OutcomeRecord[] = [];
   restoreFacts(root);
   const memory = memoryOf(dir);
   for (const file of boardFiles.existsSync(dir) ? boardFiles.readdirSync(dir) : []) {
     if (!file.endsWith('.json')) continue;
     const at = path.join(dir, file), hit = memory.get(file, at);
-    if (hit && !whole(hit.id)) { facts.set(file, hit); continue; }
+    if (hit && !whole(hit)) { facts.set(file, hit); continue; }
     let row: OutcomeRecord;
     try { row = memory.load(file, at, () => readOutcome(dir, file), factsOf); } catch (e) { outcomesChanged(root, null); throw e; } // this look stops half way: the served board's lookups take one of their own
     facts.set(file, factsOf(row));
-    if (whole(row.id)) rows.push(row);
+    if (whole(row)) rows.push(row);
   }
   // The served board's lookups know from now on what was found here, told or not. In the sqlite store this is a look inside a
   // transaction, at what may never have been: nothing is kept of it.
@@ -199,18 +209,20 @@ const factsAbout = (root: string) => `${path.resolve(root)}#${createHash('sha256
 let restored = '';
 /** The stamp of the store's files that the restored facts are of, until an index is made of them; '' = none. */
 let keptStamp = '';
+/** Where the store stood then: when its files are no longer the same, this may still tell what was written since. */
+let keptStanding = '';
 function restoreFacts(root: string): void {
   if (kept?.root !== path.resolve(root) || restored === kept.root) return;
   restored = kept.root;
-  keptStamp = memoryOf(path.resolve(root, OUTCOMES)).restore(kept.file, kept.about);
+  [keptStamp, keptStanding = ''] = memoryOf(path.resolve(root, OUTCOMES)).restore(kept.file, kept.about).split(' ');
 }
 function saveFacts(root: string): void {
   if (kept?.root !== path.resolve(root)) return;
   const memory = memoryOf(path.resolve(root, OUTCOMES)), all = stored?.index.whole() ?? null;
   if (all) memory.keepOnly(all);
   // With the stamp of the store's files only when these are all the outcomes there are, read at the very state that the stamp is of.
-  const files = all && memory.isJust(all) ? boardFiles.storeFiles(root) : null;
-  memory.save(kept.file, kept.about, files?.isSettled && files.mark === stored?.mark ? files.stamp : '');
+  const files = all && memory.isJust(all) ? boardFiles.storeFiles(root) : null, stands = files && boardFiles.storeStanding(root);
+  memory.save(kept.file, kept.about, files?.isSettled && files.mark === stored?.mark ? `${files.stamp} ${stands?.mark === files.mark ? stands.text : ''}` : '');
 }
 
 /** `mark`: the store's, from before the index was read. */
@@ -219,22 +231,33 @@ let stored: { mark: string; index: OutcomeIndex<OutcomeFacts> } | null = null;
 let served: { root: string; index: OutcomeIndex<OutcomeFacts> | null; changed: Set<string>; missed?: boolean; sight: FolderSight | null } | null = null;
 const fileOf = (rel: string) => (rel.startsWith(`${OUTCOMES}/`) ? outcomeOf(rel.slice(OUTCOMES.length + 1)) : '');
 
-/** The index of the last run's facts, when nobody wrote to the store's files since they were kept; null = every row must be read. */
+/** Brings an index up to what was written; false = that does not say enough, every row must be read. */
+function catchUp(root: string, index: OutcomeIndex<OutcomeFacts>, written: Written | null): boolean {
+  if (!written || written.rels.includes(OUTCOMES)) return false;
+  const files = new Set(written.rels.map(fileOf).filter(Boolean));
+  if (!written.isWhole) for (const f of index.goneFrom(new Set(boardFiles.storeNames(root, OUTCOMES)))) files.add(f);
+  index.refresh(files);
+  return true;
+}
+/** The index of the last run's facts and of what was written since they were kept; null = that cannot be told, every row must be read. */
 function keptIndex(root: string): typeof stored {
   restoreFacts(root);
-  const files = kept?.root === path.resolve(root) ? kept.files : null, isCurrent = !!keptStamp && files?.stamp === keptStamp;
-  keptStamp = '';
-  return files && isCurrent ? { mark: files.mark, index: new OutcomeIndex(looksAt(root), memoryOf(path.resolve(root, OUTCOMES)).values()) } : null;
+  const files = kept?.root === path.resolve(root) ? kept.files : null, [stamp, stands] = [keptStamp, keptStanding];
+  keptStamp = keptStanding = '';
+  if (!files || !stamp) return null;
+  const since = files.stamp === stamp ? { mark: files.mark, written: { rels: [], isWhole: true } } : boardFiles.storeWrittenSince(root, stands);
+  if (!since) return null;
+  const index = new OutcomeIndex(looksAt(root), memoryOf(path.resolve(root, OUTCOMES)).values());
+  return catchUp(root, index, since.written) ? { mark: since.mark, index } : null;
 }
-/** The sqlite store's index, as current as reading every row; null in git mode, or inside a transaction. A write by anyone else means a
- *  look at every row: only this process's own commits say what they wrote. */
+/** The sqlite store's index, as current as reading every row; null in git mode, or inside a transaction. Of what others wrote, only the rows
+ *  that the store's log leads to are read (board-log.ts); every row when it cannot say. */
 function storeIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
   const writes = boardFiles.storeWrites(root), mark = writes?.mark;
   if (!writes || !mark) return null;
   stored ??= keptIndex(root);
   if (stored?.mark === mark) return stored.index;
-  const rels = stored && writes.since(stored.mark);
-  if (stored && rels && !rels.includes(OUTCOMES)) { stored.index.refresh(new Set(rels.map(fileOf).filter(Boolean))); stored.mark = mark; }
+  if (stored && catchUp(root, stored.index, writes.since(stored.mark))) stored.mark = mark;
   else { stored = { mark, index: indexOf(root) }; saveFacts(root); } // the mark is from before the read: a write meanwhile is read again
   return stored.index;
 }
@@ -252,7 +275,7 @@ function servedIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
 export function serveOutcomes(root: string, sight: FolderSight | null = null): void {
   const at = path.resolve(root);
   if (boardFiles.storeHead(root) === null) served = { root: at, index: null, changed: new Set(), sight };
-  kept = { root: at, file: path.join(at, 'run', 'outcome-facts.json'), about: factsAbout(root), files: boardFiles.storeFiles(root) }; restored = ''; keptStamp = '';
+  kept = { root: at, file: path.join(at, 'run', 'outcome-facts.json'), about: factsAbout(root), files: boardFiles.storeFiles(root) }; restored = keptStamp = keptStanding = '';
 }
 /** The server stops: what it read since the last look at all is kept too. */
 export function outcomesServed(root: string): void {
@@ -299,17 +322,25 @@ export function outcomesChanged(root: string, rel: string | null): void {
   if (served?.root !== path.resolve(root)) return;
   if (rel === null || rel === OUTCOMES || rel === 'data') { served.index = null; served.changed.clear(); served.missed = true; served.sight = null; } else if (fileOf(rel)) served.changed.add(fileOf(rel));
 }
-/** One card's whole records, by time: only its own files are read. */
-function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string): OutcomeRecord[] {
+/** Damage that lookups go on without is said once on stderr, not with each of them. */
+let told = new Set<string>();
+function tell(damage: unknown[]): void {
+  const now = new Set(damage.map(messageOf));
+  for (const what of now) if (!told.has(what)) console.error(`outcomes: ${what} (other cards are shown meanwhile; no outcome is recorded)`);
+  told = now;
+}
+/** One card's whole records, by time: only its own files are read. `toShow`: damage that is surely another card's does not matter then. */
+function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string, toShow = false): OutcomeRecord[] {
   const dir = path.resolve(root, OUTCOMES), read = new Map<string, OutcomeRecord>(), other: string[] = [];
-  index.check();
+  let damage = index.check(toShow ? id : undefined);
   for (const [file] of index.card(id)) {
     let row: OutcomeRecord | undefined;
     try { row = readOutcome(dir, file); } catch { /* the index looks again */ }
     if (row?.id === id) read.set(file, row); else other.push(file);
   }
   // Not what the index has: damaged since, which stops here, deleted, or another card's by now. Or only that read failed.
-  if (other.length) { index.refresh(other); index.check(); }
+  if (other.length) { index.refresh(other); damage = index.check(toShow ? id : undefined); }
+  if (toShow) tell(damage);
   return index.card(id).map(([file]) => read.get(file) ?? readOutcome(dir, file)).sort(byTime);
 }
 
@@ -317,13 +348,20 @@ export const allOutcomes = (root: string): OutcomeRecord[] => readOutcomes(root,
 /** One card's outcomes, to show. What decides on a write asks outcomesFor or retryAllowed: they never trust the server's word. */
 export function taskOutcomes(root: string, id: string): OutcomeRecord[] {
   const index = storeIndex(root) ?? servedIndex(root);
-  return index ? rowsIn(index, root, id) : readOutcomes(root, (x) => x === id).rows;
+  return index ? rowsIn(index, root, id, true) : readOutcomes(root, (o) => o.id === id).rows;
+}
+/** The whole outcomes that `pick` takes by their facts, by time. A damaged one of any card stops the caller. */
+export function outcomesWhere(root: string, pick: (o: OutcomeFacts) => boolean): OutcomeRecord[] {
+  const index = storeIndex(root), dir = path.resolve(root, OUTCOMES);
+  if (!index) return readOutcomes(root, pick).rows;
+  index.check();
+  return [...index.whole()!].filter(([, o]) => pick(o)).map(([file]) => readOutcome(dir, file)).sort(byTime);
 }
 /** One card's outcomes, and which card has a job, to decide on a write: a job belongs to the card of its first outcome. */
 export function outcomesFor(root: string, id: string): { outcomes: OutcomeRecord[]; cardOfJob: (job: string) => string | undefined } {
   const index = storeIndex(root);
   if (index) return { outcomes: rowsIn(index, root, id), cardOfJob: (job) => index.job(job).map(([, o]) => o).sort(byTime)[0]?.id };
-  const { facts, rows } = readOutcomes(root, (x) => x === id);
+  const { facts, rows } = readOutcomes(root, (o) => o.id === id);
   return { outcomes: rows, cardOfJob: (job) => facts.filter((o) => o.job === job).sort(byTime)[0]?.id };
 }
 const HANDOFF_BLOCK = /(?:^|\n)## Handoff[ \t]*\n<!-- dasks-handoff -->\n([\s\S]*?)\n<!-- \/dasks-handoff -->/;
