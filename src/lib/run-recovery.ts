@@ -2,9 +2,8 @@
 // names exactly one next step; each step may be done again, and the record goes only when the board shows the card given back.
 import { type Parked } from './alarm-park.ts';
 import { type FlowEnv } from './flow-env.ts';
-import { handBack } from './hand-back.ts';
 import { settle } from './run-end.ts';
-import { finishPublish } from './run-publish.ts';
+import { finishPublish, resumeHandBack } from './run-publish.ts';
 import { type Phase, type RunRecord } from './runner-state.ts';
 import { endGroup } from './supervise.ts';
 
@@ -20,7 +19,7 @@ const AGENT_PHASES: readonly Phase[] = ['building', 'reviewing', 'fixing', 'spec
 export async function finishRun(env: FlowEnv, card: string, r: RunRecord): Promise<boolean> {
   const step = nextStep(r);
   if (step === 'give-up' && r.pid > 0 && AGENT_PHASES.includes(r.phase)) await endGroup(r.pid, env.graceMs);
-  if (step === 'hand-back') return handBack(env, card, r, r.handback!);
+  if (step === 'hand-back') return resumeHandBack(env, card, r);
   if (step === 'publish') return finishPublish(env, card, r);
   return settle(env, card, r, r.pending?.reason ?? 'the runner restarted mid-run', r.pending?.count ?? false);
 }

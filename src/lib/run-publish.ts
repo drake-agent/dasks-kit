@@ -77,9 +77,21 @@ export async function finishPublish(env: FlowEnv, card: string, r: RunRecord, is
   return settle(env, card, r, step.giveUp, step.count ?? false, { ownsBranch: false });
 }
 
-/** The hand-back of a PR whose branch somebody moved after the review: it says so, first of all, and calls nothing else reviewed. */
+/** A hand-back that did not end goes on, after another look where the PR's branch is: somebody may have moved it since the last try. What
+ *  it says is made of the review as it was recorded, so no try adds to the words of the one before. */
+export async function resumeHandBack(env: FlowEnv, card: string, r: RunRecord): Promise<boolean> {
+  const back = r.handback!, p = r.publish;
+  if (!p) return handBack(env, card, r, back); // an older runner's record does not say what the review read
+  const at = originTip(fs.existsSync(r.dir) ? r.dir : r.repo, r.branch);
+  if (at === null) { env.log(`${card}: not handed back yet (origin does not say where ${r.branch} is); will retry`); return false; }
+  return handBack(env, card, r, { ...(at === p.tip ? p.draft : notAsReviewed(p.draft, p.tip, at)), pr: back.pr });
+}
+
+/** The hand-back of a PR whose branch somebody moved, or deleted (`at` ''), after the review: it says so, first of all, and calls nothing
+ *  else reviewed. */
 function notAsReviewed(draft: PublishIntent['draft'], tip: string, at: string): Omit<DraftPr, 'pr'> {
   const [read, now] = [tip, at].map((sha) => sha.slice(0, 7));
+  if (!at) return { ...draft, review_note: `the PR's branch is gone from origin; the review read ${read}: ${draft.review_note}`, open: [`the PR's branch is gone from origin since the review of ${read}`, ...draft.open] };
   return { ...draft, review_note: `not reviewed as it is now: the PR is at ${now}, the review read ${read}. At ${read}: ${draft.review_note}`, open: [`the PR's commits since ${read} have no review`, ...draft.open] };
 }
 

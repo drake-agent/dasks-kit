@@ -34,7 +34,7 @@ flowchart LR
 
   | The record holds | The next step |
   |---|---|
-  | `handback`: the PR is known | the hand-back goes on |
+  | `handback`: the PR is known | the hand-back goes on, once origin says where the PR's branch is now |
   | `pending`: the card is to be given back | the release, with the same reason, outcome and note, and the attempt counted once |
   | `publish`: a reviewed build on its way out | the push, the PR or the hand-back, whichever is missing (below) |
   | none of them | a leftover agent is stopped, the work is saved and the card goes back, no attempt counted |
@@ -162,7 +162,7 @@ flowchart LR
   or a lost answer it links the PR that is there instead of opening another or building again.
   - *What you did meanwhile stays.* A field of the card you set is kept, as in a later hand-back. A PR you made ready or rewrote
     is handed back as it is; one you closed, merged or moved to another base is not replaced, and the card goes back saying so.
-    Commits you put on the PR's branch stay, and the hand-back says first that the PR is not reviewed as it is now, with both
+    Commits you put on the PR's branch stay, and the hand-back, a repeated one too, says first that the PR is not reviewed as it is now, with both
     commits; before there is a PR, none is opened over them.
   - *No answer is not a no.* Once a PR was asked for, an error, an empty or partial list, or "already exists" leaves the record
     and the claim (and its slot) until a later look finds the PR; after a day the card goes back with the reason. Only GitHub's own refusal

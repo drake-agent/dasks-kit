@@ -174,6 +174,33 @@ test('e2e: a person commits on the PR\'s branch while the runner is dead: the PR
   } finally { await w.stop(); }
 });
 
+// Real case: the runner died as it sent the finish, and somebody pushed to the PR's branch before it was started again.
+test('e2e: the same between two tries of the hand-back: it waits for origin, says so once over more tries, and a hand-back that landed is not sent again', async () => {
+  const w = await world(), count = (rows: { action: string }[]) => rows.filter((a) => a.action === 'finish').length;
+  let at: 'before' | 'after' | 'refuse' | null = 'before';
+  const close = await between(w, (method, url) => (method === 'POST' && url.endsWith('/finish') ? at : null));
+  try {
+    const first = await w.runner('--once'), { phase, handback } = w.state().running[w.card];
+    assert.deepEqual([first.status, phase, handback.pr], [null, 'handing-back', PR7], first.out);
+    const tip = w.g(w.bare, 'rev-parse', BRANCH).trim(), theirs = personCommits(w), said = `not reviewed as it is now: the PR is at ${theirs.slice(0, 7)}, the review read ${tip.slice(0, 7)}`;
+    at = null; fs.renameSync(w.bare, `${w.bare}.away`);
+    const away = await w.runner('--once');
+    assert.match(away.out, /not handed back yet \(origin does not say where dasks\/beta\.t-build is\); will retry/);
+    assert.deepEqual([(await w.get()).status, !!w.state().running[w.card].handback], ['doing', true]);
+    fs.renameSync(`${w.bare}.away`, w.bare);
+    at = 'refuse'; await w.runner('--once'); await w.runner('--once');
+    assert.equal(w.state().running[w.card].handback.review_note.split('not reviewed as it is now').length - 1, 1);
+    at = 'after'; const landed = await w.runner('--once'), there = await w.get(); // it lands, and the runner dies before it knows
+    assert.deepEqual([landed.status, there.status, there.pr, there.claimed_by], [null, 'review', PR7, 'runner@testbox'], landed.out);
+    for (const text of [there.summary, there.body]) assert.ok(text.includes(said), text);
+    for (const line of `${there.summary}\n${there.body}`.split('\n')) assert.ok(line.split('not reviewed as it is now').length <= 2, line);
+    assert.doesNotMatch(there.body, /Merge when the checks are green/);
+    at = null; const last = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.summary, card.claimed_by, count(card.activity), builds(w), w.state().running], ['review', there.summary, '', 1, 1, {}], last.out);
+    assert.equal(w.g(w.bare, 'rev-parse', BRANCH).trim(), theirs);
+  } finally { close(); await w.stop(); }
+});
+
 for (const edit of [{ summary: 'This is a team summary', pr: 'https://github.com/example/proj/pull/44' }, { summary: 'Only the summary' }] as { summary: string; pr?: string }[])
   test(`e2e: the team sets ${Object.keys(edit).join(' and ')} on the card while the runner is dead, before the first hand-back: it stays`, async () => {
     const w = await world();
