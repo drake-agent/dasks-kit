@@ -38,7 +38,7 @@ test('an outcome of a card with an empty run id reads, counts and replays by its
     for (const old of [{ ...row, run_id: '' }, without]) {
       fs.writeFileSync(at('job-1'), JSON.stringify(old));
       const before = dataOf(root);
-      assert.deepEqual([taskOutcomes(root, ID).length, failedRuns(root, first)], [1, 1]);
+      assert.deepEqual([taskOutcomes(root, ID).outcomes.length, failedRuns(root, first)], [1, 1]);
       assert.equal(recordOutcome(root, ID, input, 'job-runner').version, first.version, 'the same outcome again is a replay');
       assert.equal(errorOf(() => recordOutcome(root, ID, { ...input, note: 'another' }, 'job-runner'))?.status, 409);
       assert.deepEqual(dataOf(root), before);

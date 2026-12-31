@@ -83,9 +83,9 @@ for (const [how, nodeArgs] of [['', []], [', when the file watcher drops every e
     recordOutcome(root, 'beta.t-hand', { job: 'j1', state: 'failed', note: 'n', evidence: [] }, 'job-runner');
     await until((_, t) => t.outcomes?.length === 1, 'a new outcome');
     const bad = path.join(root, ledgerRel('j2')); fs.writeFileSync(bad, '{');
-    await until((status, t) => status === 503 && /is damaged/.test(t.error), 'damage');
+    await until((status, t) => status === 200 && t.outcomes_incomplete === true, 'damage');
     fs.rmSync(bad);
-    await until((status, t) => status === 200 && t.outcomes.length === 1, 'the damaged one is gone');
+    await until((status, t) => status === 200 && t.outcomes.length === 1 && t.outcomes_incomplete === undefined, 'the damaged one is gone');
   } finally { await stopServer(s.proc); cleanup(); }
 });
 

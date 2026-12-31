@@ -63,7 +63,7 @@ function board(t: TestContext, mode: 'git' | 'sqlite') {
     done: () => { setBoardBackend('git'); closeSqliteBoard(); fs.mkdirSync(path.join(root, 'run'), { recursive: true }); fs.chmodSync(path.join(root, 'run'), 0o755); b.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); },
   };
 }
-const jobsOf = (h: typeof History, root: string, id: string) => h.taskOutcomes(root, id).map((o) => o.job);
+const jobsOf = (h: typeof History, root: string, id: string) => h.taskOutcomes(root, id).outcomes.map((o) => o.job);
 
 for (const mode of ['git', 'sqlite'] as const) {
   // Real case: the board restarts for an update, and the first card opened waited for every outcome ever stored to be read.
@@ -90,12 +90,12 @@ for (const mode of ['git', 'sqlite'] as const) {
       b.put('a-1', text(A, 'a-1', { version: 2 })); b.put('a-2', text(A, 'a-2')); b.drop('b-1'); b.put('old-1', text(B, 'old-1'));
       b.open(); h = await restart(b.root);
       assert.equal((await costs(t, () => h.outcomesReady(b.root))).parsed, 3);
-      assert.deepEqual([h.taskOutcomes(b.root, A).map((o) => [o.job, o.version]).sort(), jobsOf(h, b.root, B)], [[['a-1', 2], ['a-2', 1]], ['old-1']]);
+      assert.deepEqual([h.taskOutcomes(b.root, A).outcomes.map((o) => [o.job, o.version]).sort(), jobsOf(h, b.root, B)], [[['a-1', 2], ['a-2', 1]], ['old-1']]);
       assert.equal(h.outcomesFor(b.root, A).cardOfJob('old-1'), B);
 
       // Damaged while it was stopped, and repaired while it was stopped.
       b.stop(); b.put('old-2', '{'.repeat(9)); b.open(); h = await restart(b.root); await h.outcomesReady(b.root);
-      for (const f of [() => h.taskOutcomes(b.root, A), () => h.failedRuns(b.root, task({ id: A }))]) assert.throws(f, damaged);
+      assert.throws(() => h.failedRuns(b.root, task({ id: A })), damaged); assert.equal(h.taskOutcomes(b.root, A).isIncomplete, true);
       b.stop(); b.put('old-2', text('beta.t-old2', 'old-2')); b.open(); h = await restart(b.root); await h.outcomesReady(b.root);
       assert.equal(jobsOf(h, b.root, A).length, 2);
     } finally { b.done(); }
@@ -167,7 +167,7 @@ test('each board keeps its own', async (t) => {
 
 for (const mode of ['git', 'sqlite'] as const) test(`${mode}: a server started again shows what was written while it was stopped, and leaves the board's files alone`, async (t) => {
   const b = board(t, mode), cfg = mode === 'sqlite' ? { store: { mode: 'sqlite', sqlite_path: b.db } } : {};
-  const outcomes = async (url: string) => { const r = await fetch(`${url}/api/tasks/${A}`, { headers: { 'X-Dasks-Actor': 'x@y' } }), j = await r.json() as { outcomes?: OutcomeRecord[] }; return [r.status, j.outcomes?.map((o) => o.job).sort()]; };
+  const outcomes = async (url: string) => { const r = await fetch(`${url}/api/tasks/${A}`, { headers: { 'X-Dasks-Actor': 'x@y' } }), j = await r.json() as { outcomes?: OutcomeRecord[]; outcomes_incomplete?: boolean }; return [r.status, j.outcomes?.map((o) => o.job).sort(), ...(j.outcomes_incomplete === undefined ? [] : [j.outcomes_incomplete])]; };
   const status = () => execFileSync('git', ['-C', b.root, 'status', '--porcelain', '--', 'data'], { encoding: 'utf8' });
   b.stop();
   try {
@@ -179,7 +179,7 @@ for (const mode of ['git', 'sqlite'] as const) test(`${mode}: a server started a
     s = await serve(b.root, {}, undefined, cfg);
     try { assert.deepEqual(await outcomes(s.url), [200, ['a-1', 'a-2']]); } finally { await s.stop(); }
     b.put('old-3', '{'); s = await serve(b.root, {}, undefined, cfg);
-    try { assert.equal((await outcomes(s.url))[0], 503); } finally { await s.stop(); }
+    try { assert.deepEqual(await outcomes(s.url), [200, ['a-1', 'a-2'], true]); } finally { await s.stop(); }
   } finally { b.done(); }
 });
 
@@ -197,7 +197,7 @@ async function startAgain(b: ReturnType<typeof board>, what: string): Promise<nu
   b.stop(); b.open();
   const h = await restart(b.root), n = await fetched(() => h.outcomesReady(b.root));
   const see = (f: () => OutcomeRecord[]) => { try { return f().map((o) => [o.job, o.version, o.state]); } catch (e) { return damaged(e) ? 'damaged' : String(e); } };
-  for (const id of [A, B, 'beta.t-old1', 'beta.t-none']) assert.deepEqual(see(() => h.taskOutcomes(b.root, id)), see(() => h.allOutcomes(b.root).filter((o) => o.id === id)), `${what}: ${id}`);
+  for (const id of [A, B, 'beta.t-old1', 'beta.t-none']) assert.deepEqual(see(() => { const { outcomes, isIncomplete } = h.taskOutcomes(b.root, id); if (isIncomplete) h.failedRuns(b.root, task({ id })); return outcomes; }), see(() => h.allOutcomes(b.root).filter((o) => o.id === id)), `${what}: ${id}`);
   h.outcomesServed(b.root);
   return n;
 }
@@ -338,7 +338,7 @@ test('git: the first look uses the stats of the server\'s first sweep, and hears
     h = await restart(b.root, sweep());
     const cost = await costs(t, () => h.outcomesReady(b.root));
     assert.deepEqual([cost.read, cost.parsed], [2, 2]);
-    assert.deepEqual([h.taskOutcomes(b.root, A).map((o) => [o.job, o.version]).sort(), jobsOf(h, b.root, B)], [[['a-1', 2], ['a-2', 1]], []]);
+    assert.deepEqual([h.taskOutcomes(b.root, A).outcomes.map((o) => [o.job, o.version]).sort(), jobsOf(h, b.root, B)], [[['a-1', 2], ['a-2', 1]], []]);
 
     // Between the sweep and the first look: what is told counts, by name or that nobody knows.
     for (const how of ['by name', 'nobody knows']) {
@@ -365,11 +365,11 @@ test('git: what a sweep did not look at is looked at on its own: links, a folder
     assert.deepEqual([cost.read, cost.stat], [0, 1], 'the link');
     fs.writeFileSync(aside, text(A, 'a-1', { version: 3 }));
     h = await restart(b.root, dataStamps(b.root, 'outcomes')!.closely); await h.outcomesReady(b.root);
-    assert.deepEqual(h.taskOutcomes(b.root, A).map((o) => o.version), [3], 'what it leads to changed');
+    assert.deepEqual(h.taskOutcomes(b.root, A).outcomes.map((o) => o.version), [3], 'what it leads to changed');
     for (const make of [() => fs.mkdirSync(path.join(dir, 'x.json')), () => fs.writeFileSync(path.join(dir, '.x.json'), text(A, 'x')), () => fs.symlinkSync('/nowhere', path.join(dir, 'y.json'))]) {
       make();
       h = await restart(b.root, dataStamps(b.root, 'outcomes')!.closely); await h.outcomesReady(b.root);
-      assert.throws(() => jobsOf(h, b.root, A), damaged);
+      assert.equal(h.taskOutcomes(b.root, A).isIncomplete, true);
       for (const f of ['x.json', '.x.json', 'y.json']) fs.rmSync(path.join(dir, f), { recursive: true, force: true });
     }
     // No sight of the folder: too many files, or the folder is a link. Then each is looked at, as without a sweep.

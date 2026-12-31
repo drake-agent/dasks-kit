@@ -255,6 +255,10 @@ export async function specUnblock(el) {
 }
 /** @type {Map<string, Activity[]>} */
 export const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
+const MISSING = new Set(); // task ids whose last read said that a damaged run result may be missing (outcomes_incomplete)
+/** The activity of a card as last read, its newest `n` entries (0 = all).
+ *  @param {string} id @param {number} n */
+const activityHtml = (id, n) => (ACTS.has(id) ? (MISSING.has(id) ? `<p class="muted">${esc(t('act.incomplete'))}</p>` : '') + actsHtml(ACTS.get(id), n) : `<p class="empty">${esc(t('loading'))}</p>`);
 /** @type {Map<string, Handoff>} */
 export const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } of GET /api/tasks/:id (drawn at once, like ACTS)
 /** Quick view: chip line, title, red "needs your answer" box, context, facts, PR summary, next steps, latest activity;
@@ -276,7 +280,7 @@ export function quickPanel(x) {
     <div data-live="${esc(x.id)}">${liveHtml(LIVES.get(x.id))}</div>
     ${x.pr_summary ? sec('prsum', t('kv.prsum'), `<p class="qv-text">${esc(x.pr_summary)}</p>`) : ''}
     ${next ? sec('next', t('qv.next'), `<div class="qv-text">${qvLines(next.text)}</div>`) : ''}
-    ${sec('activity', t('qv.activity'), `<div class="activity" data-activity="${esc(x.id)}">${ACTS.has(x.id) ? actsHtml(ACTS.get(x.id), QV_ACTS) : `<p class="empty">${esc(t('loading'))}</p>`}</div>`)}
+    ${sec('activity', t('qv.activity'), `<div class="activity" data-activity="${esc(x.id)}">${activityHtml(x.id, QV_ACTS)}</div>`)}
   </div>
   <div class="qv-foot" data-qv="foot"><button type="button" class="ds-button" data-variant="primary" data-action="qv-full" data-id="${esc(x.id)}">${esc(t('qv.open'))}</button><span class="mono qv-id">${esc(x.id)}</span></div>`;
 }
@@ -380,7 +384,7 @@ export function taskPanel(x) {
   </dl>
   <div data-evidence="${esc(x.id)}"></div>
   <div data-delegate="${esc(x.id)}"></div>
-  <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}">${ACTS.has(x.id) ? actsHtml(ACTS.get(x.id), 0) : `<p class="empty">${esc(t('loading'))}</p>`}</div></section>
+  <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}">${activityHtml(x.id, 0)}</div></section>
   <section><h3>${esc(t('sec.body'))}</h3>${cardLead(x) ? `<p class="lead">${esc(cardLead(x))}</p>` : ''}<pre class="body">${esc(foldLog(x.body).plain)}</pre>${rawToggle(x.body, `${x.id}|body`)}</section>
   <section><h3>${esc(t('sec.addnote'))}</h3><form data-form="note" data-id="${esc(x.id)}"><textarea class="ds-input" name="note" rows="2" placeholder="${esc(t('note.ph'))}"></textarea><div class="actions" style="margin-top:8px"><button class="ds-button" data-variant="secondary" type="submit">${esc(t('note.add'))}</button></div></form></section>`;
 }
@@ -417,7 +421,7 @@ export async function fillActivity(id, n = 0) {
     const x = await api(`/api/tasks/${encodeURIComponent(id)}`);
     if (!el.isConnected) return; // the panel was drawn again meanwhile, with a read of its own: this older one keeps out
     const acts = x.activity.slice().reverse();
-    ACTS.set(id, acts);
+    ACTS.set(id, acts); if (x.outcomes_incomplete) MISSING.add(id); else MISSING.delete(id);
     const next = { work_summary: x.work_summary, handoff_delta: x.handoff_delta };
     const news = JSON.stringify(next) !== JSON.stringify(HANDOFFS.get(id));
     HANDOFFS.set(id, next);
@@ -425,7 +429,7 @@ export async function fillActivity(id, n = 0) {
     const ho = document.querySelector(`#panel [data-handoff="${CSS.escape(id)}"]`);
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
     if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x, next);
-    el.innerHTML = actsHtml(acts, n);
+    el.innerHTML = activityHtml(id, n);
   } catch (e) { el.innerHTML = `<p class="empty">${esc(failure(e).message)}</p>`; }
 }
 

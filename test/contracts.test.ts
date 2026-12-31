@@ -160,6 +160,7 @@ const BAD: [string, string, unknown][] = [
   ['/api/board', '.tasks[0].status', { ...BOARD, tasks: [{ ...BOARD.tasks[0], status: 'lost' }] }], ['/api/board', '.goals[0].milestones', { ...BOARD, goals: [{ ...BOARD.goals[0], milestones: null }] }],
   ['/api/board', '.rollup', { ...BOARD, rollup: undefined }],
   ['/api/tasks/beta.t-a', ' (of something else)', cardRead('beta.t-b')], ['/api/tasks/beta.t-a', '.activity', { ...cardRead('beta.t-a'), activity: 'missing' }], ['/api/tasks/beta.t-a', '', [cardRead('beta.t-a')]],
+  ['/api/tasks/beta.t-a', '.outcomes_incomplete', { ...cardRead('beta.t-a'), outcomes_incomplete: 'yes' }],
   ['/api/tasks/beta.t-a', '.handoff_delta.next_responsible.role', { ...cardRead('beta.t-a'), handoff_delta: { ...cardRead('').handoff_delta, next_responsible: { actor: null, code: 'x' } } }],
   ['/api/views/beta', '.widgets', { ...VIEW, widgets: 123 }], ['/api/views/beta', '.widgets[0].limit', { ...VIEW, widgets: [{ type: 'work', limit: '3' }] }],
   ['/api/views/beta', '.widgets[0].nodes[0].match', { ...VIEW, widgets: [{ type: 'map', nodes: [{ label: 'x', match: 'login' }] }] }], ['/api/views/beta', ' (of something else)', { ...VIEW, app: 'alpha' }],

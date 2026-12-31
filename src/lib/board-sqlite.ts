@@ -26,6 +26,8 @@ CREATE INDEX IF NOT EXISTS changes_pending ON changes (exported, seq);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `;
 const TABLES = ['files', 'changes', 'change_files', 'meta'];
+/** The tables' text as SQLite keeps it in sqlite_master. */
+const TABLE_TEXTS = SCHEMA.split('\n').filter((l) => l.startsWith('CREATE TABLE')).map((l) => l.replace('IF NOT EXISTS ', '').replace(/;$/, ''));
 // meta: db_id (random, set at creation; the export's Board-Change trailer and the export repo's marker name it), root
 // (real path of the checkout the import read: the only one the store serves), branch and head (the checkout's branch and
 // HEAD at the import), export_repo, export_branch, export_head (the commit the store made last there, or the imported
@@ -33,12 +35,15 @@ const TABLES = ['files', 'changes', 'change_files', 'meta'];
 const IMPORT_META = ['root', 'branch', 'head', 'export_repo', 'export_branch', 'export_head'];
 
 interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; page: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync; names: StatementSync; schema: StatementSync }
-export interface SqliteBoard { root: string; realRoot: string; dbPath: string; db: DatabaseSync; q: Stmts; /** board-log.ts can read this db's pages. */ isPlain: boolean }
+export interface SqliteBoard { root: string; realRoot: string; dbPath: string; db: DatabaseSync; q: Stmts; /** board-log.ts can read this db's pages. */ isPlain: boolean; /** The db file it has open (fileAt), '' = not sure. */ file: string; /** isOurs() at a schema_version. */ ours: { version: number; is: boolean } | null }
 let open: SqliteBoard | null = null;
 let opened = 0;
 
 const gitIn = (dir: string, args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trim();
 
+/** The file at a path now, '' = none. Another file put there has another inode, as long as this one is open. */
+const idOf = (s: fs.BigIntStats | undefined) => (s ? `${s.dev}:${s.ino}` : '');
+const fileAt = (dbPath: string) => idOf(fs.statSync(dbPath, { bigint: true, throwIfNoEntry: false })); // not-board: the db file
 /** Looked at before the db is opened: closing a file here drops every lock that SQLite holds on it in this process. */
 function firstPageIsPlain(dbPath: string): boolean {
   let fd = -1; const head = Buffer.alloc(100);
@@ -52,7 +57,7 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
   closeSqliteBoard();
   if (!create && !fs.existsSync(dbPath)) throw new Error(`no board store at ${dbPath} (only board-store import creates one)`); // not-board: the db file
   if (create) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const plain = firstPageIsPlain(dbPath), db = new (sqliteModule().DatabaseSync)(dbPath);
+  const plain = firstPageIsPlain(dbPath), before = fileAt(dbPath), db = new (sqliteModule().DatabaseSync)(dbPath);
   try {
     if (create) { db.exec(SCHEMA); db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)").run(randomUUID()); }
     else {
@@ -77,7 +82,8 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
     mark: db.prepare('PRAGMA data_version'), count: db.prepare('SELECT total_changes() AS n'),
     names: db.prepare('SELECT rel FROM files WHERE rel > ? AND rel < ? ORDER BY rel'), schema: db.prepare('PRAGMA schema_version'),
   };
-  open = { root: path.resolve(root), realRoot: fs.realpathSync(root), dbPath, db, q, isPlain: plain };
+  const file = fileAt(dbPath);
+  open = { root: path.resolve(root), realRoot: fs.realpathSync(root), dbPath, db, q, isPlain: plain, file: !before || before === file ? file : '', ours: null };
   opened++; known = []; seen = null;
   const why = create ? '' : storeProblem();
   if (why) {
@@ -222,6 +228,18 @@ function between(mark: string, now: string | null): Written | null {
   return { rels: since.flatMap((w) => w.rels), isWhole: since.every((w) => w.isWhole) };
 }
 
+/** Are the tables exactly the ones made here, with no trigger? Only then is a changed file's name where board-log.ts looks for it, and
+ *  did a commit write just the files it was given. Looked at again when the schema changes. */
+function isOurs(version: number): boolean {
+  const s = open!;
+  if (s.ours?.version !== version) {
+    const texts = (s.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table'").all() as { sql: string }[]).map((r) => r.sql);
+    s.ours = { version, is: TABLE_TEXTS.every((t) => texts.includes(t)) && !s.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger'").get() };
+  }
+  return s.ours.is;
+}
+const schemaNow = () => (open!.q.schema.get() as { schema_version: number }).schema_version;
+
 /** Where the store stands, told without its content. `db`: the db file's stamp, '' while a write right after this look could leave it as it is. */
 interface Standing { log: LogEnd | null; db: string; schema: number }
 /** The last mark given out, and where the store stood then or earlier; null = nobody could look. */
@@ -229,12 +247,13 @@ let seen: { mark: string; at: Standing | null } | null = null;
 /** Looks where the store stands, and at what was written since `was`. Only while nobody can write: inside BEGIN IMMEDIATE. */
 function standing(was: Standing | null, isSameDb = false): { at: Standing; written: Written | null } | null {
   try {
-    const { q, dbPath } = open!, file = fs.realpathSync(dbPath), stat = fs.statSync(file, { bigint: true }); // not-board: the db file
+    const { dbPath } = open!, file = fs.realpathSync(dbPath), stat = fs.statSync(file, { bigint: true }); // not-board: the db file
+    if (idOf(stat) !== open!.file) return null; // another file was put in its place
     const { end, pages, size } = readLog(`${file}-wal`, was?.log), first = pages?.get(1);
     if (first && !isPlain(first)) open!.isPlain = false;
-    const at = { log: end, db: isOld(stat) ? stampFrom(stat) : '', schema: (q.schema.get() as { schema_version: number }).schema_version };
+    const at = { log: end, db: isOld(stat) ? stampFrom(stat) : '', schema: schemaNow() };
     // Without a log then, only a db file nobody touched since says that the log of now has every write since.
-    if (!was || !pages || !open!.isPlain || at.schema !== was.schema || ((isSameDb || !was.log) && (!was.db || was.db !== at.db))) return { at, written: null };
+    if (!was || !pages || !open!.isPlain || !isOurs(at.schema) || at.schema !== was.schema || ((isSameDb || !was.log) && (!was.db || was.db !== at.db))) return { at, written: null };
     const names = pages.size ? namesOn({ pages, size }) : [];
     return { at, written: names && { rels: [...names].filter((n) => n.startsWith('data/')), isWhole: !pages.size } };
   } catch { return null; }
@@ -294,12 +313,13 @@ function lookAtFiles(): fs.BigIntStats[] {
   const db = fs.realpathSync(open!.dbPath); // not-board: the db file; SQLite keeps the log beside the real one
   return [db, `${db}-wal`].flatMap((f) => { const s = fs.statSync(f, { bigint: true, throwIfNoEntry: false }); return s?.size ? [s] : []; }); // not-board: the db file
 }
-/** null = it cannot be told now: inside a transaction, or when somebody writes meanwhile. */
+/** null = it cannot be told now: inside a transaction, when somebody writes meanwhile, or when the db file is not the one that was opened. */
 export function storeFiles(): StoreFiles | null {
   const mark = writeMark();
   if (!mark) return null;
   try {
     const files = lookAtFiles(), stamp = files.map(stampFrom).join('|');
+    if (idOf(files[0]) !== open!.file) return null;
     const isSettled = files.every(isOld);
     return writeMark() === mark ? { mark, stamp, isSettled } : null;
   } catch { return null; }
@@ -371,9 +391,9 @@ export function commit(files: { rel: string; content: string | Buffer }[], messa
     const seq = Number(q.change.run(new Date(now).toISOString(), message).lastInsertRowid);
     // the last content of a rel named twice wins, as on disk
     for (const [rel, b] of new Map(files.map((f) => [f.rel, Buffer.from(f.content)]))) { q.put.run(rel, b, now, seq); q.keep.run(seq, rel, b); }
-    const to = markNow();
+    const to = markNow(), isAll = isOurs(schemaNow());
     db.exec('COMMIT');
-    step(from, to, { rels: [...writing], isWhole: true });
+    if (isAll) step(from, to, { rels: [...writing], isWhole: true });
     seen = { mark: to, at: seen!.at }; // where it stood before: right too, a later look then finds this commit's rows in the log once more
     if (section) section.mark = to;
     change = seq;

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setBoardBackend } from '../src/lib/board-files.ts';
 import { readLog } from '../src/lib/board-log.ts';
-import { closeSqliteBoard, commit, exclusively, fileCount, importFromDisk, namesIn, openSqliteBoard, snapshotDb, sqliteBoard, standingNow, StoreConflict, writeMark, writesSince, writtenSince } from '../src/lib/board-sqlite.ts';
+import { closeSqliteBoard, commit, exclusively, fileCount, importFromDisk, namesIn, openSqliteBoard, snapshotDb, sqliteBoard, standingNow, StoreConflict, storeFiles, writeMark, writesSince, writtenSince } from '../src/lib/board-sqlite.ts';
 import { updateTask } from '../src/lib/card-update.ts';
 import { recordJobOutcome } from '../src/lib/job-outcome.ts';
 import { recordOutcome } from '../src/lib/outcome.ts';
@@ -211,7 +211,7 @@ test('outcomes of one second and version are in the order of their names, in a r
   try {
     let h = await start(b.root);
     for (const job of names) commit([{ rel: ledgerRel(job), content: ask(job) }], job);
-    const want = names.toSorted((x, y) => (ledgerRel(x) < ledgerRel(y) ? -1 : 1)), order = () => [h.outcomesWhere(b.root, isAsk), h.taskOutcomes(b.root, A).filter(isAsk), h.allOutcomes(b.root).filter(isAsk)].map((l) => l.map((o) => o.job));
+    const want = names.toSorted((x, y) => (ledgerRel(x) < ledgerRel(y) ? -1 : 1)), order = () => [h.outcomesWhere(b.root, isAsk), h.taskOutcomes(b.root, A).outcomes.filter(isAsk), h.allOutcomes(b.root).filter(isAsk)].map((l) => l.map((o) => o.job));
     assert.notDeepEqual(want, names, 'names that were not written in order');
     assert.deepEqual(order(), [want, want, want], 'warm');
     commit([{ rel: ledgerRel(want[0]), content: `${ask(want[0])} ` }], 'read again'); assert.deepEqual(order(), [want, want, want], 'after one was read again');
@@ -318,7 +318,7 @@ test('after a kill, the next start reads what the log says was written, whoever 
 });
 
 // Real case: a hand edit spoiled the time of one card's outcome, and no card of the board could be opened.
-for (const mode of ['sqlite', 'git'] as const) test(`${mode}: damage that names its card stops that card and every decision; damage that names none stops all`, async (t) => {
+for (const mode of ['sqlite', 'git'] as const) test(`${mode}: damage stops the decisions on the card it is of, or may be of, and whoever sends its job; every card is shown, and says when it may lack some`, async (t) => {
   const b = store(t), said = t.mock.method(console, 'error', () => {}); if (mode === 'git') b.close();
   const file = (rel: string) => path.join(b.root, rel);
   let h: typeof History;
@@ -330,25 +330,75 @@ for (const mode of ['sqlite', 'git'] as const) test(`${mode}: damage that names 
   const run = { id: B, job: 'job', run_id: 'run-1', attempt: 1 }, ofRun = `data/outcomes/${(await import('../src/lib/outcome-history.ts')).outcomeRel(run).split('/').at(-1)}`, rel = ledgerRel('b-1');
   try {
     put(ledgerRel('a-1'), text(A, 'a-1')); h = await start(b.root);
-    const shows = (id: string) => h.taskOutcomes(b.root, id).map((o) => o.job), card = task({ id: A });
-    const decides = [() => h.failedRuns(b.root, card), () => h.retryAllowed(b.root, card), () => h.outcomesFor(b.root, A), () => h.allOutcomes(b.root), () => h.outcomesWhere(b.root, () => false)];
+    const shows = (id: string) => { const { outcomes, isIncomplete } = h.taskOutcomes(b.root, id); return [outcomes.map((o) => o.job), isIncomplete]; }, card = task({ id: A });
+    const decides = (id: string) => [() => h.failedRuns(b.root, task({ id })), () => h.retryAllowed(b.root, task({ id })), () => h.outcomesFor(b.root, id)], ofAll = [() => h.allOutcomes(b.root), () => h.outcomesWhere(b.root, () => false)];
     for (const [where, content] of [[rel, text(B, 'b-1', { at: 'no time' })], [rel, text(B, 'b-1', { state: 'odd' as 'done' })], [ofRun, text(B, 'job', { ...run, version: -1 })]] as const) for (const again of [false, true]) {
       put(where, content); if (again) h = await start(b.root);
-      assert.deepEqual(shows(A), ['a-1'], content); assert.deepEqual(shows('beta.t-none'), []);
-      assert.throws(() => shows(B), damaged);
-      for (const f of decides) assert.throws(f, damaged);
-      put(where, null); assert.deepEqual(shows(B), []); assert.equal(h.failedRuns(b.root, card), 1);
+      assert.deepEqual([shows(A), shows('beta.t-none'), shows(B)], [[['a-1'], false], [[], false], [[], true]], content);
+      for (const f of [...decides(B), ...ofAll]) assert.throws(f, (e) => damaged(e) && String(e).includes(path.basename(where)));
+      assert.deepEqual([h.failedRuns(b.root, card), h.retryAllowed(b.root, card)], [1, true]);
+      // Its job stays its own, whoever sends it; any other is nobody's.
+      const { outcomes, cardOfJob } = h.outcomesFor(b.root, A), { job } = JSON.parse(content) as OutcomeRecord;
+      assert.deepEqual([outcomes.length, cardOfJob('a-1'), cardOfJob('free')], [1, A, undefined]); assert.throws(() => cardOfJob(job), damaged);
+      put(where, null); assert.deepEqual(shows(B), [[], false]); assert.equal(h.failedRuns(b.root, card), 1);
     }
-    assert.ok(said.mock.calls.some((c) => /is damaged.*other cards are shown meanwhile/.test(String(c.arguments[0]))), 'it is told, not only left out');
+    assert.ok(said.mock.calls.some((c) => /is damaged.*shown without it meanwhile/.test(String(c.arguments[0]))), 'it is told, not only left out');
     // Nothing sure: no JSON, no card, or one that names another job, run or attempt than its file is named after.
-    for (const content of ['{', '', text(B, 'b-1').slice(0, -1), text('no card', 'b-1'), text(B, 'b-2', { at: 'x' }), text(B, 'b-1', { at: 'x', run_id: 'run-1' })]) {
+    for (const content of ['{', '', `<<<<<<< HEAD\n${text(B, 'b-1')}\n=======\n${text(B, 'b-1', { version: 2 })}\n>>>>>>> x\n`, text(B, 'b-1').slice(0, -1), text('no card', 'b-1'), text(B, 'b-2', { at: 'x' }), text(B, 'b-1', { at: 'x', run_id: 'run-1' })]) {
       put(rel, content);
-      for (const id of [A, B, 'beta.t-none']) assert.throws(() => shows(id), damaged, content);
-      put(rel, null); assert.deepEqual(shows(A), ['a-1']);
+      assert.deepEqual([shows(A), shows(B), shows('beta.t-none')], [[['a-1'], true], [[], true], [[], true]], content);
+      for (const f of [...decides(A), ...decides(B), ...ofAll]) assert.throws(f, (e) => damaged(e) && String(e).includes(path.basename(rel)), content);
+      put(rel, null); assert.deepEqual(shows(A), [['a-1'], false]);
     }
+    // The card is B's, but the answer stored in it is A's: it may be A's.
+    put(rel, text(B, 'b-1', { response: { id: A, version: 1, status: 'todo', body: '' } as unknown as OutcomeRecord['response'] })); assert.throws(() => h.failedRuns(b.root, card), damaged); put(rel, null);
     // Two at once: one of B is no reason to pass over one that nobody knows the card of.
     put(rel, text(B, 'b-1', { at: 'x' })); put(ledgerRel('z'), '{');
-    assert.throws(() => shows(A), damaged); put(ledgerRel('z'), null); assert.deepEqual(shows(A), ['a-1']);
+    assert.throws(() => h.failedRuns(b.root, card), damaged); assert.deepEqual(shows(A), [['a-1'], true]); put(ledgerRel('z'), null); assert.deepEqual([h.failedRuns(b.root, card), shows(A)], [1, [['a-1'], false]]);
+    // The writes themselves: a claim and an outcome of A go through, one for the damaged job is refused and its file stays.
+    updateTask(b.root, A, {}, 'claude-code@desktop', { claim: { op: 'claim', who: 'claude-code@desktop', force: true } });
+    const send = (id: string, job: string) => recordOutcome(b.root, id, { job, state: 'failed', note: 'n', evidence: [] }, 'job-runner');
+    for (const id of [A, B]) assert.throws(() => send(id, 'b-1'), damaged);
+    assert.throws(() => send(B, 'b-2'), damaged); send(A, 'a-2');
+    assert.equal(h.failedRuns(b.root, card), 2); put(rel, null);
+  } finally { b.done(); }
+});
+
+/** The files table made again as another program may leave it, with the same rows. */
+const COLS = 'rel, content, mtime_ms, seq', rebuilt = (def: string) => `CREATE TABLE f2 (${def}; INSERT INTO f2 (${COLS}) SELECT ${COLS} FROM files; DROP TABLE files; ALTER TABLE f2 RENAME TO files;`;
+const [REL, CONTENT, REST] = ['rel TEXT PRIMARY KEY', 'content BLOB NOT NULL', 'seq INTEGER NOT NULL DEFAULT 0'], MTIME = 'mtime_ms INTEGER NOT NULL';
+const MORE = `CREATE TRIGGER more AFTER INSERT ON files WHEN new.rel = 'data/lessons/x.md' BEGIN INSERT INTO files (${COLS}) VALUES ('${ledgerRel('a-2')}', CAST('${text(A, 'a-2')}' AS BLOB), 0, 0); END;`;
+// Real case: a table made again by a repair tool, or a trigger of an audit script, hid a failed run, and a claim went over the retry cap.
+for (const [what, schema, byTrigger] of [['WITHOUT ROWID', rebuilt(`${REL}, ${CONTENT}, ${MTIME}, ${REST}) WITHOUT ROWID`), false], ['with its columns in another order', rebuilt(`${MTIME}, ${REL}, ${CONTENT}, ${REST})`), false], ['with a trigger that writes more', MORE, true]] as const)
+  for (const when of ['before the start', 'while the board runs']) test(`a files table ${what}, made ${when}: every change is seen`, async (t) => {
+    const b = store(t), alter = () => { const d = new DatabaseSync(b.db); d.exec(schema); d.close(); }, card = task({ id: A });
+    try {
+      if (when === 'before the start') { b.close(); alter(); b.open(); }
+      const h = await start(b.root); assert.equal(h.failedRuns(b.root, card), 1);
+      if (when !== 'before the start') { alter(); assert.equal(h.failedRuns(b.root, card), 1); }
+      if (byTrigger) commit([{ rel: 'data/lessons/x.md', content: 'x' }], 'x');
+      else { const d = new DatabaseSync(b.db); d.prepare(`INSERT INTO files (${COLS}) VALUES (?, ?, 0, 0)`).run(ledgerRel('a-2'), Buffer.from(text(A, 'a-2'))); d.close(); }
+      assert.deepEqual([h.failedRuns(b.root, card), h.retryAllowed(b.root, card)], [2, false]);
+      if (!byTrigger) return;
+      // Without the trigger the store is as it was made: the commit's own list is all again.
+      const d = new DatabaseSync(b.db); d.exec('DROP TRIGGER more'); d.close(); h.failedRuns(b.root, card);
+      commit([{ rel: 'data/lessons/y.md', content: 'y' }], 'y'); assert.equal(fetched(() => h.failedRuns(b.root, card)), 0);
+    } finally { b.done(); }
+  });
+
+// Real case: a person moved a restored copy over the store while the board ran; its restart allowed a claim that two stored failures forbid.
+test('another file in the place of the open store: nothing is kept for the next start, which reads every row', async (t) => {
+  const b = store(t), card = task({ id: A }), copy = path.join(b.dir, 'copy.db');
+  try {
+    let h = await start(b.root); assert.equal(h.failedRuns(b.root, card), 1);
+    snapshotDb(copy); const d = new DatabaseSync(copy); d.prepare(`INSERT INTO files (${COLS}) VALUES (?, ?, 0, 0)`).run(ledgerRel('a-2'), Buffer.from(text(A, 'a-2'))); d.close();
+    fs.renameSync(copy, b.db);
+    assert.deepEqual([storeFiles(), standingNow()], [null, null]);
+    h.outcomesServed(b.root); b.close(); for (const f of ['-wal', '-shm']) fs.rmSync(b.db + f, { force: true });
+    b.open(); h = await start(b.root);
+    assert.deepEqual([h.failedRuns(b.root, card), h.retryAllowed(b.root, card)], [2, false]);
+    h.outcomesServed(b.root); b.close(); b.open(); h = await start(b.root);
+    assert.equal(fetched(() => assert.equal(h.failedRuns(b.root, card), 2)), 0, 'and from then on as ever');
   } finally { b.done(); }
 });
 

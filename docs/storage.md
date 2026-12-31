@@ -22,11 +22,15 @@ All of them are looked at again on the 10-minute reload. A write that depends on
 outcome) does not rely on any of that: it looks at every file first, and reads those that changed. The SQLite store tells
 that somebody wrote to it, so there both use the index, and what was written is read again ("Writes by other programs").
 
-A damaged outcome stops every decision on any card (a claim, a new outcome, a retry count) with a 503 until it is repaired
-or gone: what it held may count. To show a card, only damage that may be this card's does. A damaged outcome is another
-card's when its text is still JSON, and the job, run and attempt in it are the ones its file is named after: then the card
-it names is as sure as that of a whole one. The others are shown, that one answers 503, and stderr names the file. When
-the text is cut off, or names another file, nobody can say whose it is, and no card is shown.
+A damaged outcome stops every decision (a claim, a new outcome, a retry count) on the card it is of with a 503 that names
+the file, until it is repaired or gone: what it held may count. Its card is known when the text is still JSON, and the job,
+run and attempt in it are the ones its file is named after, and the answer stored in it is of no other card: then the card
+it names is as sure as that of a whole one, and decisions on other cards go on. Only an outcome for the same job is
+refused, whichever card sends it. When the text is cut off, empty, holds Git's conflict marks, or names another file,
+nobody can say whose it is: decisions on every card stop.
+
+Cards are shown all the same, with the outcomes that can be read. A card that the damaged one is of, or may be of, then
+has `outcomes_incomplete: true` in `GET /api/tasks/<id>`, the panel says so above its activity, and stderr names the file.
 
 What a restart costs: the server listens first and then goes through the outcomes a few milliseconds at a time. Only a
 request that needs them (one card, a write to a card) waits for that; every other one is answered meanwhile. The few
@@ -72,6 +76,9 @@ It reads every row instead whenever the log does not prove that this is all:
 - the log was started over (SQLite does that when all of it is in the db, after some 1,000 pages) and something was
   written before that which the server had not looked at yet, or it was started over twice, or emptied;
 - `VACUUM` or another change of the schema, a db with `auto_vacuum`, reserved bytes or another text encoding than UTF-8;
+- the store's tables are not exactly as the import made them (rebuilt `WITHOUT ROWID`, with another column order or one
+  more column), or the db has a trigger, which can write more than a commit says: then every row is read after each write,
+  the board's own too;
 - another program held the write lock for more than a quarter of a second at the time of the look;
 - more than 64 MB of log were written since the last look: the log is followed to its end, without its pages in memory.
 
@@ -81,7 +88,9 @@ program's open transaction and then counts what that one stored: a claim over th
 refused (409), and neither write is lost. After 15 seconds the answer is a 503 with nothing read or written. Another program
 in turn waits for the board's write; give it a busy timeout. Pages and other reads wait for nobody.
 
-A program that changes the bytes of `board.db` without SQLite while the board runs is not seen, as before.
+A program that changes the bytes of `board.db` without SQLite while the board runs is not seen, as before. When another file
+is put in the place of `board.db`, the running board goes on with the one it opened, and keeps nothing for the next start,
+which then reads every row. Stop the board to restore a store.
 
 ## The SQLite store (optional)
 

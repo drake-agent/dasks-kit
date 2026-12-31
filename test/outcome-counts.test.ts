@@ -88,11 +88,11 @@ test('on a board that did not change, retry checks of any card read no outcome, 
   try {
     assert.deepEqual(reads(t, b.root, () => retryAllowed(b.root, b.card)).seen, of('job-1', 'job-2'), 'the first check');
     for (const card of [b.card, b.other, b.card]) assert.deepEqual(reads(t, b.root, () => [retryAllowed(b.root, card), failedRuns(b.root, card), infraRuns(b.root, card)]), { value: [true, 1, 0], seen: {} });
-    const own = reads(t, b.root, () => taskOutcomes(b.root, ID));
+    const own = reads(t, b.root, () => taskOutcomes(b.root, ID).outcomes);
     assert.deepEqual([own.seen, (own.value as OutcomeRecord[]).map((o) => o.job)], [of('job-1'), ['job-1']]);
     // What a caller does to its records is its own business.
     const [mine] = own.value as OutcomeRecord[]; mine.state = 'done'; mine.evidence.push('x');
-    assert.deepEqual([failedRuns(b.root, b.card), taskOutcomes(b.root, ID)[0].state, taskOutcomes(b.root, ID)[0].evidence], [1, 'failed', []]);
+    assert.deepEqual([failedRuns(b.root, b.card), taskOutcomes(b.root, ID).outcomes[0].state, taskOutcomes(b.root, ID).outcomes[0].evidence], [1, 'failed', []]);
     // A new outcome reads its own card's, and still knows whose every job is.
     const next = reads(t, b.root, () => recordOutcome(b.root, ID, { job: 'job-3', state: 'failed', note: 'n', evidence: [] }, 'job-runner'));
     assert.equal(next.seen[path.basename(ledgerRel('job-2'))], undefined);
@@ -143,8 +143,8 @@ test('a file written a moment ago is read again, until its time tells the next w
   const b = settled(t), warm = () => Object.keys(reads(t, b.root, () => failedRuns(b.root, b.card)).seen).length;
   try {
     b.later.mock.restore();
-    const now = Math.max(...['job-1', 'job-2'].map((j) => fs.statSync(b.file(j)).ctimeMs));
-    let at = now + 1000; t.mock.method(Date, 'now', () => at);
+    const times = ['job-1', 'job-2'].map((j) => fs.statSync(b.file(j)).ctimeMs), now = Math.max(...times);
+    let at = Math.min(...times) + 1000; t.mock.method(Date, 'now', () => at); // the two files may be seconds apart on a busy machine
     assert.deepEqual([warm(), warm()], [2, 2]);
     at = now + 10_000;
     assert.deepEqual([warm(), warm()], [2, 0]);

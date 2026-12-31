@@ -143,7 +143,7 @@ export const handoffDelta = obj({
   blockers: list(handoffBlocker), questions: list(handoffQuestion), next_responsible: obj({ actor: orNull(text), role: text, code: text }),
 });
 export const cardRead = where(
-  obj({ ...cardFields, activity: list(activity), alarms: list(alarm), alarms_unavailable: opt(flag), work_summary: workSummary, handoff_delta: handoffDelta }),
+  obj({ ...cardFields, activity: list(activity), alarms: list(alarm), alarms_unavailable: opt(flag), outcomes_incomplete: opt(flag), work_summary: workSummary, handoff_delta: handoffDelta }),
   (c) => (!c.decision_request || c.decision_request.card === c.id) && c.alarms.every((a) => a.card === c.id), ' (a part of another card)');
 export const evidence = obj({
   card: text, ci_sha: opt(text), summary: opt(text), recorded_by: opt(text), recorded_at: opt(text),

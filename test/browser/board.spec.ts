@@ -196,3 +196,21 @@ test.describe('with the board API down', () => {
     await expect(page.locator('#main')).toHaveText('Could not load the board: board is restarting');
   });
 });
+
+// Real case: a merge left its conflict marks in one stored run result, and no card of the board could be opened.
+for (const [lang, says] of [['en', 'may be incomplete'], ['ko', '빠졌을 수 있어요']] as const) test(`a damaged run result: the card opens, and one line above its activity says so (${lang})`, async ({ page, board }) => {
+  const rel = `data/outcomes/${'0'.repeat(64)}.json`, line = panel(page).locator('.activity > p.muted');
+  board.file(rel, '<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n');
+  await page.goto(`/?lang=${lang}#/board`);
+  await cardOpener(page, 'beta.t-login').click();
+  await expect(line).toHaveCount(1);
+  await expect(line).toContainText(says);
+  await expect(panel(page).locator('.activity .empty, .activity .acts')).toBeVisible();
+  board.file(rel, null);
+  await expect.poll(async () => (await board.card('beta.t-login')).outcomes_incomplete).toBeUndefined();
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await cardOpener(page, 'beta.t-login').click();
+  await expect(panel(page).locator('.activity .empty, .activity .acts')).toBeVisible();
+  await expect(line).toHaveCount(0);
+});

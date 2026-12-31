@@ -1,6 +1,6 @@
 // The stored outcomes of one board by card and by job, kept in memory, so that a lookup touches only the files it is about. It holds
 // what it was told of: whoever has it says which files changed (outcome-history.ts). A file that cannot be read as an outcome is kept
-// as that error, and stops every lookup until it is whole again or gone: all but the one of a card that the error's `owner` is not.
+// as that error until it is whole again or gone: each lookup says which of these errors stop it (check).
 
 /** `read` gives a file's facts, or throws why it is damaged; `list` names every file there is. */
 export interface OutcomeFiles<T> { list(): string[]; read(file: string): T }
@@ -22,18 +22,17 @@ export class OutcomeIndex<T extends { id: string; job: string }> {
     const isThere = this.#listing();
     for (const file of files) { this.#drop(file); this.#take(file, isThere); }
   }
-  /** Throws why a file is damaged, after another look at it: a repair counts at once, told or not. `id`: for a lookup of this card alone.
-   *  Damage that is another card's is answered then, not thrown. */
-  check(id?: string): unknown[] {
-    const isThere = this.#listing(), others: unknown[] = [];
+  /** Why files are damaged, after another look at each: a repair counts at once, told or not. The first that `stops` the caller is thrown. */
+  check(stops: (why: unknown) => boolean): unknown[] {
+    const isThere = this.#listing(), rest: unknown[] = [];
     for (const file of [...this.#damaged.keys()]) {
       this.#drop(file); this.#take(file, isThere);
       if (!this.#damaged.has(file)) continue;
-      const why = this.#damaged.get(file), owner = why instanceof Error && 'owner' in why ? why.owner : undefined;
-      if (!id || !owner || owner === id) throw why;
-      others.push(why);
+      const why = this.#damaged.get(file);
+      if (stops(why)) throw why;
+      rest.push(why);
     }
-    return others;
+    return rest;
   }
   /** The whole files it knows of that are not among `names`. */
   goneFrom(names: ReadonlySet<string>): string[] { return [...this.#facts.keys()].filter((f) => !names.has(f)); }
