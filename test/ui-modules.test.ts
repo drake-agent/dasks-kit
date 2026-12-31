@@ -178,6 +178,34 @@ test('the rules for an answer to a write are pure, in one module that the board 
   for (const f of SCRIPTS.filter((x) => x !== 'write-replies.js')) assert.doesNotMatch(read(f), /(?:function|const) shows(?:[A-Z]\w*)?\b/, f);
 });
 
+// Real case: the card panel's one file read the board, kept drafts and drew the log and the handoff, so a change to a badge sat
+// next to the code that saves an edit.
+test('the activity log and the handoff only draw what they are given; an edit form in conflict does not draw the panel', async () => {
+  for (const f of ['app-activity.js', 'app-handoff.js']) {
+    assert.doesNotMatch(read(f), /\b(?:document|window|fetch|localStorage|await)\b/, f);
+    for (const d of ['app-session.js', 'app-drafts.js', 'app-conflicts.js', 'app-panel.js']) assert.ok(!moduleGraph(f).includes(d), `${f} reaches ${d}`);
+  }
+  assert.ok(!moduleGraph('app-conflicts.js').includes('app-panel.js'));
+
+  const app = await loadUi(pageGlobals('/?lang=en'));
+  const card = { id: 'beta.t-a', summary: 'Parser <done>.', summary_by: 'claude--alex', summary_at: '' };
+  const cardRead = { work_summary: { present: false, coverage: { commit: { status: 'absent' }, review: { status: 'absent' }, decision: { status: 'absent' } }, stale_reasons: [] } };
+  const alone = '<section class="qv-sec handoff-summary" data-qv="worksum"><h3>Handoff summary</h3><div class="summary-text">Parser &lt;done&gt;.</div><div class="ho-by">claude via alex</div></section>';
+  assert.equal(app.handoffHtml(card, undefined), alone, 'before the read is in: the summary alone');
+  assert.ok(app.handoffHtml(card, cardRead).includes(app.DICT.en['ho.none']));
+  assert.equal(app.HANDOFFS.size, 0, 'nothing is kept by drawing');
+  app.HANDOFFS.set(card.id, cardRead);
+  assert.equal(app.handoffHtml(card, undefined), alone, 'only the read it is given counts');
+
+  assert.equal(app.evidenceHtml(null), '');
+  const html = app.evidenceHtml({ ci_sha: '0123456789abcdef', summary: 'ran <all>', recorded_by: 'codex--mina', checks: [{ name: 'e2e', status: 'fail', detail: '<b>1</b>' }],
+    artifacts: [{ label: 'log', url: 'https://ci.example/log?a=1&b=2' }, { label: 'bad', url: 'javascript:alert(1)' }] });
+  assert.match(html, /data-status="fail">e2e: [^<]+ \(&lt;b&gt;1&lt;\/b&gt;\)<\/span>/);
+  assert.match(html, /<a class="chip" href="https:\/\/ci\.example\/log\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">log<\/a>/);
+  assert.match(html, / 0123456789<\/span>.*ran &lt;all&gt;.*codex via mina/s);
+  assert.ok(!html.includes('javascript:') && !html.includes('bad'), 'an unsafe link is left out');
+});
+
 test('every write of the board page goes through write(), which checks the answer', () => {
   assert.doesNotMatch(appSource, /\bapi\((?:`[^`]*`|'[^']*'),/);
   assert.ok((appSource.match(/\bawait write\(/g) ?? []).length >= 15);

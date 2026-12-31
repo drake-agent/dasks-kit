@@ -8,10 +8,13 @@ export const STATIC: Record<string, string> = {
   '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/i18n.js': 'i18n.js', '/style.css': 'style.css',
   // The board's modules (public/app.js and what it imports; test/ui-modules.test.ts keeps this list complete).
   '/app-actions.js': 'app-actions.js',
+  '/app-activity.js': 'app-activity.js',
   '/app-board.js': 'app-board.js',
   '/app-cards.js': 'app-cards.js',
+  '/app-conflicts.js': 'app-conflicts.js',
   '/app-drafts.js': 'app-drafts.js',
   '/app-events.js': 'app-events.js',
+  '/app-handoff.js': 'app-handoff.js',
   '/app-home.js': 'app-home.js',
   '/app-html.js': 'app-html.js',
   '/app-lang.js': 'app-lang.js',
