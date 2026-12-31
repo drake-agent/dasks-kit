@@ -8,9 +8,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
-import type { Reply } from '../public/board-types.ts';
-import { answers, EVENTS } from '../public/contracts.js';
-import { pageReply } from '../src/routes/page-reply.ts';
+import type { Reply, ShapeOf } from '../public/board-types.ts';
+import { answers, EVENTS, type ROUTES } from '../public/contracts.js';
 import { loadUi, pageGlobals, PUBLIC_DIR, publicFiles } from './app-source.ts';
 import { task, tempRepo } from './helpers.ts';
 import { asHuman, humanSecrets, serve } from './state-support.ts';
@@ -244,20 +243,17 @@ test('the browser type check takes every page module, one in a new folder too, a
     assert.deepEqual(fileNames.map((f) => path.relative(dir, f)).sort(), ['public/a.js', 'public/deep/er/b.js']);
     assert.deepEqual([options.checkJs, options.strict], [true, true]);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-  for (const f of publicFiles('.js')) assert.doesNotMatch(fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8'), /@ts-(?:nocheck|ignore|expect-error)|[{<]any[}>]/, f);
+  for (const f of publicFiles('.js')) assert.doesNotMatch(fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8'), /@ts-[a-z]|[{<]any[}>]/, f);
 });
 
-/** Compiled, never run: `tsc -p test` fails when one of these is accepted. */
-export function doesNotCompile(card: Reply<'GET /api/tasks/x'>) {
-  const { version: _version, ...unversioned } = card;
-  // @ts-expect-error a card without its version
-  pageReply('GET /api/tasks/:id', unversioned);
-  // @ts-expect-error a field of another type
-  pageReply('GET /api/captain', { lease: { holder: 'a', expires_at: 7 } });
-  // @ts-expect-error a widget parameter of another type
-  pageReply('GET /api/views/:app', { ...VIEW, widgets: [{ type: 'work', limit: '3' }] });
-  // @ts-expect-error a field the page does not have
-  void card.no_such_field;
-  // @ts-expect-error nothing is known of a request that is not written down
-  void ({} as Reply<'GET /api/nothing'>).id;
-}
+/** Whether the server may send B to route R (src/routes/page-reply.ts): each value below is the only one that compiles. */
+type MaySend<R extends keyof typeof ROUTES, B> = B extends ShapeOf<(typeof ROUTES)[R]> ? true : false;
+type CardRead = Reply<'GET /api/tasks/x'>;
+export const COMPILED: {
+  card: MaySend<'GET /api/tasks/:id', CardRead & { more: string }>;
+  cardWithoutVersion: MaySend<'GET /api/tasks/:id', Omit<CardRead, 'version'>>;
+  fieldOfAnotherType: MaySend<'GET /api/captain', { lease: { holder: string; expires_at: number } }>;
+  widgetOfAnotherType: MaySend<'GET /api/views/:app', Omit<Reply<'GET /api/views/x'>, 'widgets'> & { widgets: { type: string; limit: string }[] }>;
+  fieldTheCardLacks: 'no_such_field' extends keyof CardRead ? true : false;
+  requestNotWrittenDown: [Reply<'GET /api/nothing'>] extends [never] ? true : false;
+} = { card: true, cardWithoutVersion: false, fieldOfAnotherType: false, widgetOfAnotherType: false, fieldTheCardLacks: false, requestNotWrittenDown: true };
