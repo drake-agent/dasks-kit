@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { concurrencyFor, orderFiles, shardFiles } from '../scripts/test-run.ts';
+import { concurrencyFor, HEAVY_FILE, heavyConcurrencyFor, joinRuns, orderFiles, readHeavy, readTimes, shardFiles, TIMES_FILE } from '../scripts/test-run.ts';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNNER = path.join(ROOT, 'scripts', 'test-run.ts');
@@ -28,6 +28,11 @@ test('concurrency: cores minus one, raised to the floor, never below 1', () => {
   assert.equal(concurrencyFor(1, 1), 1);
 });
 
+test('concurrency: cores that are busy as the run starts are left alone, down to the floor; heavy files take a third of the rest', () => {
+  assert.deepEqual([concurrencyFor(18, 4), concurrencyFor(18, 4, 7.9), concurrencyFor(18, 4, 18), concurrencyFor(3, 4, 3)], [17, 10, 4, 4]);
+  assert.deepEqual([heavyConcurrencyFor(18), heavyConcurrencyFor(18, 3), heavyConcurrencyFor(18, 18), heavyConcurrencyFor(3)], [6, 5, 4, 2]);
+});
+
 test('shardFiles: partitions every file exactly once, balanced by recorded ms', () => {
   const times = { a: 100, b: 80, c: 70, d: 60, e: 50, f: 40 };
   const ordered = orderFiles(Object.keys(times), times);
@@ -39,6 +44,34 @@ test('shardFiles: partitions every file exactly once, balanced by recorded ms', 
   assert.equal(sum(s1), 140);
   assert.equal(sum(s2), 130);
   assert.equal(sum(s3), 130);
+});
+
+test('shardFiles: new files are spread like average ones, and a heavy file counts twice', () => {
+  const times = { h1: 100, h2: 100, a: 100, b: 100, c: 100, d: 100 }, heavy = new Set(['h1', 'h2']);
+  const files = [...Object.keys(times), 'new1', 'new2', 'new3', 'new4'];
+  const shards = [1, 2].map((i) => shardFiles(orderFiles(files, times), times, i, 2, heavy));
+  assert.deepEqual(shards.flat().sort(), [...files].sort());
+  for (const s of shards) assert.deepEqual([s.length, s.filter((f) => heavy.has(f)).length, s.filter((f) => f.startsWith('new')).length], [5, 1, 2]);
+});
+
+test('the shards CI runs hold every test file of this checkout exactly once, and none is far from its share', () => {
+  const files = fs.readdirSync(path.join(ROOT, 'test')).filter((f) => f.endsWith('.test.ts')).map((f) => `test/${f}`);
+  const times = readTimes(path.join(ROOT, TIMES_FILE)), heavy = readHeavy(path.join(ROOT, HEAVY_FILE));
+  const total = Number(/--shard=\$\{\{ matrix\.shard \}\}\/(\d+)/.exec(fs.readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8'))![1]);
+  const shards = Array.from({ length: total }, (_, i) => shardFiles(orderFiles(files, times), times, i + 1, total, heavy));
+  assert.deepEqual(shards.flat().sort(), files.sort());
+  const loads = shards.map((s) => s.reduce((sum, f) => sum + (times[f] ?? 0) * (heavy.has(f) ? 2 : 1), 0));
+  const share = loads.reduce((a, b) => a + b, 0) / total;
+  for (const load of loads) assert.ok(Math.abs(load - share) < share / 4, `${loads.map(Math.round).join(', ')} ms`);
+});
+
+test('the heavy files are test files of this checkout, each with a recorded time', () => {
+  const times = readTimes(path.join(ROOT, TIMES_FILE)), heavy = readHeavy(path.join(ROOT, HEAVY_FILE));
+  assert.ok(heavy.size > 0);
+  for (const f of heavy) {
+    assert.ok(fs.existsSync(path.join(ROOT, f)), `${f} is gone: drop it from ${HEAVY_FILE}`);
+    assert.ok(times[f] >= 0, `${f} has no time: run it with --write-times`);
+  }
 });
 
 test('--min-concurrency=N runs N files at once on any machine; the run says how many', { timeout: 60_000 }, () => {
@@ -173,4 +206,74 @@ test('a file time counts its load and after hooks, not only its test bodies', { 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Real case: two git-heavy files next to fifteen others reached the 900 s file timeout; by themselves they pass in minutes.
+test('heavy files run before the others and never next to them; both parts are one report, and exit 0', { timeout: 60_000 }, () => {
+  const { dir, write } = rig();
+  try {
+    // Every file says when it starts and ends; a heavy one stays long enough for a neighbour to show.
+    const file = (n: string, ms: number) => write(`${n}.test.mjs`, `import fs from 'node:fs';\nfs.appendFileSync('log', 'start ${n}\\n');\ntest('${n}', () => new Promise((r) => setTimeout(r, ${ms})));\nprocess.on('exit', () => fs.appendFileSync('log', 'end ${n}\\n'));`);
+    for (const n of ['h1', 'h2', 'h3']) file(n, 300);
+    for (const n of ['a', 'b', 'c', 'd']) file(n, 0);
+    fs.copyFileSync(path.join(ROOT, 'test/fixtures/test-run/marks.fixture.mjs'), path.join(dir, 'marks.test.mjs'));
+    fs.writeFileSync(path.join(dir, 'test', 'heavy-files.txt'), '# by themselves\nh1.test.mjs\nh2.test.mjs # why\n\nh3.test.mjs\nnot-asked-for.test.mjs\n');
+    const names = ['a', 'h1', 'b', 'h2', 'c', 'h3', 'd', 'marks'].map((n) => `${n}.test.mjs`);
+    const r = spawnSync(process.execPath, [RUNNER, '--test-force-exit', '--min-concurrency=4', ...names], { cwd: dir, env: env(), encoding: 'utf8', timeout: 50_000 });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const log = fs.readFileSync(path.join(dir, 'log'), 'utf8').trim().split('\n');
+    assert.deepEqual([log.slice(0, 6).every((l) => l.includes(' h')), log.slice(6).some((l) => l.includes(' h')), log.length], [true, false, 14], log.join(', '));
+    assert.match(r.stderr, /^test-run: 8 files, 3 heavy ones first, \d+ at once; then \d+ at once$/m);
+
+    const top = r.stdout.split('\n').filter((l) => /^(?:ok|not ok|1\.\.|TAP|# (?:tests|suites|pass|fail|cancelled|skipped|todo) )/.test(l));
+    assert.deepEqual(top.filter((l) => /^(?:not )?ok/.test(l)).map((l) => Number(/ok (\d+)/.exec(l)![1])), Array.from({ length: 11 }, (_, i) => i + 1), r.stdout);
+    assert.deepEqual(top.filter((l) => !/^(?:not )?ok/.test(l)), ['TAP version 13', '1..11', '# tests 11', '# suites 1', '# pass 9', '# fail 0', '# cancelled 0', '# skipped 1', '# todo 1']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failure in either part fails the run, a late uncaught error and a file timeout too, and the other part still runs', { timeout: 60_000 }, () => {
+  const bad = {
+    'a failing test': `test('bad', () => { assert.equal(1, 2); });`,
+    'a late uncaught error': `test('done first', () => { setTimeout(() => { throw new Error('late'); }, 10); });\ntest('wait', () => new Promise((r) => setTimeout(r, 100)));`,
+    'an error on load': `throw new Error('load');`,
+    'a hang': `await new Promise(() => setInterval(() => {}, 1000));`,
+  };
+  const { dir, write } = rig();
+  try {
+    write('fine.test.mjs', `test('fine', () => { console.error('RAN fine'); });`);
+    for (const [name, body] of Object.entries(bad)) {
+      write('bad.test.mjs', body);
+      for (const heavy of ['bad.test.mjs', 'fine.test.mjs']) {
+        fs.writeFileSync(path.join(dir, 'test', 'heavy-files.txt'), `${heavy}\n`);
+        const limit = `--import=${path.join(ROOT, 'test/file-limit-preload.ts')}`;
+        const r = spawnSync(process.execPath, [RUNNER, '--test-force-exit', '--test-timeout=1500', limit, 'bad.test.mjs', 'fine.test.mjs'], { cwd: dir, env: env(), encoding: 'utf8', timeout: 20_000 });
+        assert.equal(r.status, 1, `${name}, heavy: ${heavy}\n${r.stdout}${r.stderr}`);
+        assert.match(r.stdout + r.stderr, /RAN fine/, `${name}, heavy: ${heavy}`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('joined runs: the next starts when the one before has ended; one that stops without its summary is no success', async () => {
+  const seen: string[] = [];
+  const run = (n: string, summary: boolean) => async function* () {
+    seen.push(`start ${n}`);
+    yield { type: 'test:pass', data: { nesting: 0, testNumber: 1, name: n, file: n } };
+    yield { type: 'test:pass', data: { nesting: 1, testNumber: 7, name: 'inner', file: n } };
+    yield { type: 'test:diagnostic', data: { nesting: 0, message: 'pass 1' } };
+    yield { type: 'test:diagnostic', data: { nesting: 0, message: 'pass the salt' } };
+    if (summary) yield { type: 'test:summary', data: { success: true, counts: { tests: 2, passed: 2 }, duration_ms: 5 } };
+    seen.push(`end ${n}`);
+  };
+  const joined = async (second: boolean) => { const out = []; for await (const e of joinRuns([run('a', true), run('b', second)])) out.push(e); return out; };
+  const all = await joined(true);
+  assert.deepEqual(seen, ['start a', 'end a', 'start b', 'end b']);
+  assert.deepEqual(all.filter((e) => e.type === 'test:pass').map((e) => e.data.testNumber), [1, 7, 2, 7]);
+  assert.deepEqual(all.filter((e) => e.type === 'test:diagnostic' && /^pass/.test(e.data.message!)).map((e) => e.data.message), ['pass the salt', 'pass the salt', 'pass 4']);
+  assert.deepEqual([all.at(-1)!.type, all.at(-1)!.data.success, all.at(-1)!.data.duration_ms], ['test:summary', true, 10]);
+  assert.equal((await joined(false)).at(-1)!.data.success, false);
 });
