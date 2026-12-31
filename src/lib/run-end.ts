@@ -3,6 +3,7 @@
 import { cardReply, isRefusal } from './board-replies.ts';
 import { type FlowEnv } from './flow-env.ts';
 import { clearWorktree, keepLocal, saveWork } from './keep-work.ts';
+import { MAX_OUTCOME_NOTE } from './outcome-history.ts';
 import { oneLine } from './proc.ts';
 import { FENCED, isFinal, releaseRun, runOwner, WILL_RETRY } from './run-claim.ts';
 import { gitOk } from './run-git.ts';
@@ -53,7 +54,7 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, why: stri
   if (count) {
     try {
       // Sent again under the same job when it is not confirmed: the board then answers with the outcome it stored.
-      const after = cardReply(await env.api('POST', `/api/tasks/${card}/outcome`, { state: 'failed', note: `${oneLine(`runner: ${reason}`, 600)}${where}`, evidence: [r.log], job: r.job, run_id: r.run_id, attempt: r.attempt }));
+      const after = cardReply(await env.api('POST', `/api/tasks/${card}/outcome`, { state: 'failed', note: oneLine(`${oneLine(`runner: ${reason}`, 600)}${where}`, MAX_OUTCOME_NOTE), evidence: [r.log], job: r.job, run_id: r.run_id, attempt: r.attempt }));
       if (after?.id !== card || !after.status || after.status === 'doing') { env.log(`${card}: outcome not recorded yet (${WILL_RETRY})`); return false; }
     } catch (e) {
       if (!isRefusal(e) || !await isFinal(env, card, r, e)) { env.log(`${card}: outcome not recorded yet (${messageOf(e)}); will retry`); return false; }

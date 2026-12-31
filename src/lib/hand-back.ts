@@ -5,16 +5,18 @@ import { cardReply, isRefusal, isVersionConflict, readSpec, showsReleased } from
 import { type FlowEnv } from './flow-env.ts';
 import { handBackFields, type HandBackFields, isWholeCard, lookAgain, type SeenFields } from './hand-back-fields.ts';
 import { finishBody } from './hand-back-finish.ts';
+import { MAX_TEXT_BYTES } from './messages.ts';
 import { recordPrFiles } from './pr-files.ts';
 import { samePr } from './pr-status.ts';
 import { oneLine } from './proc.ts';
-import { fileRethink, limitNote } from './rethink.ts';
+import { fileRethink, fitBytes, limitNote } from './rethink.ts';
 import { REVIEW_PASSES } from './review-runs.ts';
 import { isFinal, isTold, NO_CARD, readCard, releaseRun, UNREAD, WILL_RETRY } from './run-claim.ts';
-import { dropWorktree } from './run-end.ts';
+import { dropWorktree, settle } from './run-end.ts';
 import { endRecord } from './run-record.ts';
 import { type PrFate } from './runner-prs.ts';
 import { type DraftPr, type RunRecord } from './runner-state.ts';
+import { MAX_BLOCK_NOTE_BYTES } from './schema.ts';
 import { type Fields, fieldsOf, messageOf } from './unknown.ts';
 
 /** Not clean after the last pass: Spec block with the open findings, a rethink card (src/lib/rethink.ts) and a message
@@ -31,7 +33,7 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
     const specVersion = (await readSpec(env.api, card))?.version ?? 0;
     const after = cardReply(await env.api('POST', `/api/tasks/${card}/spec/block`, {
       expected_version: t?.version ?? 0, expected_spec_version: specVersion,
-      block_note: oneLine(limitNote(env.actor, REVIEW_PASSES, findings), 1000),
+      block_note: fitBytes(oneLine(limitNote(env.actor, REVIEW_PASSES, findings), 1000), MAX_BLOCK_NOTE_BYTES),
     }));
     if (after?.id !== card || after.spec_state !== 'blocked') throw new Error('the board did not confirm the block'); // tried again: a block that landed is seen above
   }
@@ -42,7 +44,7 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
   const next = re.id ? `Rethink card ${re.id} takes it over with a changed approach.` : `No rethink card: ${re.why}; it waits for you.`;
   const request_id = `review-limit-${r.run_id}`.slice(0, 64);
   const told = fieldsOf(await env.api('POST', `/api/tasks/${card}/messages`, {
-    text: oneLine(`Review of ${card} is not clean after ${REVIEW_PASSES} passes; ${pr} ${fate ? `was ${fate} meanwhile` : 'stays a draft'} and the card is blocked. ${next} Open: ${findings}`, 1000),
+    text: fitBytes(oneLine(`Review of ${card} is not clean after ${REVIEW_PASSES} passes; ${pr} ${fate ? `was ${fate} meanwhile` : 'stays a draft'} and the card is blocked. ${next} Open: ${findings}`, 1000), MAX_TEXT_BYTES),
     to: 'user', kind: 'heads-up', request_id,
   }));
   if (told.request_id !== request_id) throw new Error('the board did not confirm the message to the user'); // the same id again stores nothing twice
@@ -108,6 +110,9 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: 
     if (!isMoved(await readCard(env, card), link)) {
       if (!await isFinal(env, card, r, e)) { env.log(`${card}: PR ${pr} is open but the board move failed (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: PR ${pr} is open but the board refused the move: ${messageOf(e)}`);
+      const now = await readCard(env, card);
+      // Still this run's: the card goes back as a failed attempt, so that a refusal for good is not built again for ever.
+      if (now !== NO_CARD && !showsReleased(now, card, env.actor, r.run_id)) return settle(env, card, r, `the draft PR ${pr} is open, but the board refused its hand-back: ${messageOf(e)}`, true, { ownsBranch: false });
       endRecord(env, card, r, 'error', `board: ${messageOf(e)}`, pr);
       return true;
     }

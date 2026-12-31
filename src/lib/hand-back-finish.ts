@@ -5,6 +5,8 @@ import { type HandBackFields } from './hand-back-fields.ts';
 import { samePr } from './pr-status.ts';
 import { REVIEW_PASSES } from './review-runs.ts';
 import { type PrFate } from './runner-prs.ts';
+import { MAX_SUMMARY_LINE } from './schema.ts';
+import { FIELD_CAPS } from './task-fields.ts';
 import { oneLine } from './write-commit.ts';
 
 /** What the runner has to hand back. `blocked`: the review stopped at the pass limit; `skipped`: steps left for a person;
@@ -29,13 +31,15 @@ export function finishBody(work: HandBackWork, kept: Partial<HandBackFields>): R
   const ours: HandBackFields = {
     pr, result: `runner (${work.tool}): PR ${pr}`,
     pr_summary: samePr(link, pr) ? `Draft PR for ${card}: ${summary}` : `The card was linked to this PR while the runner handed back its own draft PR ${pr}`,
-    summary: [`Runner build by ${tool}: ${summary}`, `Review: ${oneLine(reviewNote, 190)}`, `Draft PR: ${pr}`, ...(skipped ? [`Not done: ${skipped} skipped step(s) wait for you`] : [])].join('\n'),
+    summary: [`Runner build by ${tool}: ${summary}`, `Review: ${reviewNote}`, `Draft PR: ${pr}`, ...(skipped ? [`Not done: ${skipped} skipped step(s) wait for you`] : [])].map((l) => oneLine(l, MAX_SUMMARY_LINE)).join('\n'),
     what: `${fate ? `The runner's PR for this card was ${fate} meanwhile` : 'A draft PR for this card is open'}: ${title}`,
     why: `The runner built the card with ${tool}; ${oneLine(reviewNote, 200)}`,
     do: nextStep(work, link),
     rec: fate === 'merged' ? 'Read the merged diff: it went in before the runner handed it back' : blocked ? `Do not merge: the review is not clean after ${REVIEW_PASSES} passes and gets no third pass` : fate === 'closed' ? 'Find out why the PR was closed before anything is built again' : open.length ? 'Check the findings listed in the PR body before merging' : 'Merge when the checks are green and the diff looks right',
     after: `After the merge, mark the card done (dask done ${card} --pr <url>)`,
   };
+  // What the board would refuse as too long is cut here; the PR's body has it whole. (It cuts the context and the note itself.)
+  for (const k of ['result', 'pr_summary'] as const) ours[k] = oneLine(ours[k], FIELD_CAPS[k]);
   const names = Object.entries(kept).map(([k, v]) => (v === '' ? `${k} (cleared)` : k));
   const sent = Object.entries(ours).filter(([k]) => !(k in kept) && !(k === 'pr_summary' && link === ''));
   return {
