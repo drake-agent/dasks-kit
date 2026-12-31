@@ -419,7 +419,8 @@ test.describe('an error that comes late', () => {
     const said = await notices(page);
     release();
     await answer.handled();
-    expect((await said()).filter((s) => s.startsWith('Late: '))).toEqual(end === 'still edited' ? [then ? 'Late: cannot be read' : 'Late: not a title'] : []);
+    // Polled: a save the board took is no longer sending while the board is read again, and that read is what fails here.
+    await expect.poll(async () => (await said()).filter((s) => s.startsWith('Late: '))).toEqual(end === 'still edited' ? [then ? 'Late: cannot be read' : 'Late: not a title'] : []);
     await expect(field(page, 'task', 'title')).toHaveValue('Typed since');
   });
 
