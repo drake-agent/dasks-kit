@@ -23,7 +23,7 @@ import {
 import { isHumanActor, isTeamMode } from './team.ts';
 import { assertTransition } from './transitions.ts';
 import { gateCard, versionRows, type VersionStatus, versionStatus, versionTarget } from './version-mode.ts';
-import { commitFiles, gate, HttpError, isoLocal, oneLine, safeAbs, withRepoLock } from './write-commit.ts';
+import { commitFiles, gate, hasBoardFile, HttpError, isoLocal, oneLine, safeAbs, withRepoLock } from './write-commit.ts';
 import { fieldsOf, messageOf, statusOf } from './unknown.ts';
 export { updateTask } from './card-update.ts';
 export {
@@ -133,7 +133,7 @@ function findReplay(root: string, base: string, explicit: boolean, goal: string,
   const key = bodyKey(body);
   for (let n = 1; ; n++) {
     const id = n === 1 ? base : `${base}-${n}`;
-    if (!boardFiles.existsSync(path.join(root, taskRelPath(id)))) return null;
+    if (!hasBoardFile(root, taskRelPath(id))) return null;
     let t: Task | null = null;
     try { t = readTask(root, id); } catch (e) { if (statusOf(e) === 503) throw e; /* unparseable: never a replay target */ }
     // A finished card is not the create the client is retrying: cancelling a card and filing it again makes a new one.
@@ -181,8 +181,8 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
       const hit = findReplay(root, id, !!explicit, goal, title, body, now, project);
       if (hit) { copts.replayed = true; return hit; }
     }
-    if (!explicit) { let n = 2; const base = id; while (boardFiles.existsSync(path.join(root, taskRelPath(id)))) id = `${base}-${n++}`; }
-    else if (boardFiles.existsSync(path.join(root, taskRelPath(id)))) throw new HttpError(409, `task "${id}" already exists`);
+    if (!explicit) { let n = 2; const base = id; while (hasBoardFile(root, taskRelPath(id))) id = `${base}-${n++}`; }
+    else if (hasBoardFile(root, taskRelPath(id))) throw new HttpError(409, `task "${id}" already exists`);
     const ts = isoLocal(now);
     const t: Task = {
       id, title, goal,
@@ -232,7 +232,7 @@ export function createTaskOrIdea(root: string, input: NewTask, actor: string, no
       newPrLog(t),
       newClaimHistory(id), // a complete, empty claim history (lib/spec-state.ts)
       ...unblockedFiles(root, null, t, actor, now),
-    ], `${actor}: create ${id} (${t.status})${copts.note ? ` ${copts.note}` : ''}`);
+    ], `${actor}: create ${id} (${t.status})${copts.note ? ` ${copts.note}` : ''}`, { [t.file]: null });
     return readTask(root, id);
   });
 }

@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { loadConfig } from './config.ts';
 import { ACTOR_RE } from './schema.ts';
 import * as boardFiles from './board-files.ts';
+import { isThere } from './git-checkouts.ts';
 import * as sqliteStore from './board-sqlite.ts';
 import { codeOf, messageOf, outputOf, statusOf, stderrOf } from './unknown.ts';
 
@@ -38,6 +39,10 @@ export function sanitizeActor(a: unknown, fallback = 'dasks'): string {
 export function boardText(root: string, rel: string): string {
   try { return boardFiles.readFileSync(path.join(root, rel), 'utf8'); }
   catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw unread(rel, e); }
+}
+/** Is there such a board file? A look that failed is a 503. */
+export function hasBoardFile(root: string, rel: string): boolean {
+  try { return boardFiles.existsSync(path.join(root, rel)); } catch (e) { throw unread(rel, e); }
 }
 /** What a file or folder that is there but cannot be read is answered with. */
 export const unread = (rel: string, e: unknown) => new HttpError(503, `${rel} cannot be read right now (${codeOf(e) ?? messageOf(e)})`, { retry_after: 5 });
@@ -107,7 +112,7 @@ export function withRepoLock<T>(root: string, fn: () => T, timeoutMs = 15000): T
   return withDirLock(lock, () => {
     // First thing after taking the lock, before anything is read: put back an earlier write that could not be rolled
     // back (its journal is still here). If that fails (git busy), nothing is written now: 503, try again.
-    if (outer && fs.existsSync(journalPath(root))) { // not-board: git journal
+    if (outer && isThere(journalPath(root))) { // not-board: git journal
       try { const r = recoverJournal(root); if (r) console.error(`recovery: ${r}`); }
       catch (e) { throw new HttpError(503, `an earlier unfinished write could not be undone yet (${messageOf(e).split('\n')[0]}); try again`, { retry_after: 2 }); }
     }
@@ -268,7 +273,7 @@ export function recoverJournal(root: string): string {
   const before = txn?.before;
   for (const rel of rels) {
     const abs = path.join(root, rel);
-    if (fs.existsSync(abs)) { fs.mkdirSync(path.dirname(path.join(keep, rel)), { recursive: true }); fs.copyFileSync(abs, path.join(keep, rel)); } // not-board: git journal
+    if (isThere(abs)) { fs.mkdirSync(path.dirname(path.join(keep, rel)), { recursive: true }); fs.copyFileSync(abs, path.join(keep, rel)); } // not-board: git journal
     // Index back to HEAD (git errors propagate: the journal then stays and the next lock taker tries again).
     if (hasHead(root)) git(root, ['reset', '-q', '--', rel]);
     if (before && Object.hasOwn(before, rel)) {
@@ -415,7 +420,7 @@ export function commitFiles(root: string, files: { rel: string; content: string 
   if (boardFiles.storeHead(root) !== null) return commitToStore(root, files, message, expect);
   const backups = files.map((f) => {
     const abs = safeAbs(root, f.rel);
-    return { ...f, abs, old: fs.existsSync(abs) ? fs.readFileSync(abs) : null }; // not-board: git store write
+    return { ...f, abs, old: hasBoardFile(root, f.rel) ? fs.readFileSync(abs) : null }; // not-board: git store write
   });
   const rels = backups.map((f) => f.rel);
   for (const f of backups) if (Object.hasOwn(expect, f.rel) && (expect[f.rel] === null ? f.old !== null : !(f.old && f.old.equals(Buffer.from(expect[f.rel]!)))))
@@ -426,7 +431,7 @@ export function commitFiles(root: string, files: { rel: string; content: string 
   let committed = false;
   const journal = journalPath(root);
   // (A journal left by an earlier failed rollback was already undone when the repo lock was taken, before any read.)
-  if (fs.existsSync(journal)) throw new HttpError(503, 'an earlier unfinished write is still being undone; try again', { retry_after: 2 }); // not-board: git store write
+  if (isThere(journal)) throw new HttpError(503, 'an earlier unfinished write is still being undone; try again', { retry_after: 2 }); // not-board: git store write
   const kept = corruptJournals(root);
   if (kept.length) throw new HttpError(503, corruptJournalHelp(root, kept), { rule: 'corrupt-journal' });
   let consistent = false; // committed, or fully rolled back

@@ -21,6 +21,7 @@ import { emptyState, parseRunnerState, type RunnerState, type RunRecord, started
 import { parkStatus, readParkKey } from '../lib/skip-park.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, type FlowEnv } from '../lib/flow-env.ts';
+import { isThere } from '../lib/git-checkouts.ts';
 import { oneLine } from '../lib/proc.ts';
 import { FENCED, routeCard } from '../lib/run-claim.ts';
 import { settle } from '../lib/run-end.ts';
@@ -409,7 +410,9 @@ async function buildCandidates(l: Look, parked: Map<string, string>): Promise<Ca
 function checkWriters(): Map<string, string> {
   const out = new Map<string, string>();
   for (const [card, { dir, pid }] of Object.entries(loadState().writers ?? {})) {
-    if (groupAlive(pid) && fs.existsSync(dir)) out.set(card, `process ${pid} may still write in its worktree at ${dir}: stop that process, or move the folder away`);
+    let isGone = !groupAlive(pid);
+    try { isGone ||= !isThere(dir); } catch { /* nobody can say: not gone then */ }
+    if (!isGone) out.set(card, `process ${pid} may still write in its worktree at ${dir}: stop that process, or move the folder away`);
     else update((s) => { delete s.writers?.[card]; });
   }
   return out;

@@ -45,8 +45,9 @@ export function readdirSync(p: fs.PathLike, o?: { withFileTypes?: boolean }): st
   const ents = store.readDir(r, String(p));
   return typed ? ents.map((e) => dirent(e.name, e.dir, path.resolve(String(p)))) : ents.map((e) => e.name);
 }
-/** fs.existsSync of a board path. */
-export const existsSync: typeof fs.existsSync = (p) => { const r = rel(p); return r === null ? fs.existsSync(p) : store.exists(r); };
+/** Is there such a board path? Unlike fs.existsSync, which says no to every failure, a look that failed throws: whoever makes or replaces
+ *  a file must know that there is none. */
+export const existsSync: typeof fs.existsSync = (p) => { const r = rel(p); return r === null ? !!fs.statSync(p, { throwIfNoEntry: false }) : store.exists(r); };
 /** fs.statSync of a board path (size, mtime, isDirectory, isFile; `throwIfNoEntry: false` honoured). */
 export function statSync(p: fs.PathLike, o?: { throwIfNoEntry?: true }): fs.Stats;
 export function statSync(p: fs.PathLike, o: { throwIfNoEntry: false }): fs.Stats | undefined;

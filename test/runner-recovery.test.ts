@@ -575,6 +575,9 @@ for (const isLate of [false, true])
       const again = await w.runner('--once');
       assert.match(again.out, new RegExp(`skipped: process ${agent} may still write in its worktree at `));
       assert.deepEqual([(await w.get()).version, fs.readFileSync(path.join(dir, 'late.txt'), 'utf8')], [card.version, 'late\n'], 'no claim and no note on every look');
+      fs.chmodSync(path.dirname(dir), 0); // a look at the folder that fails does not say that it is gone
+      try { const blind = await w.runner('--once'); assert.deepEqual([w.state().writers, builds(w)], [{ [w.card]: { dir, pid: agent } }, 1], blind.out); }
+      finally { fs.chmodSync(path.dirname(dir), 0o755); }
       await end(); const built = await w.runner('--once'), all = path.dirname(dir), kept = fs.readdirSync(all).find((n) => n.includes('.kept-'))!;
       assert.deepEqual([builds(w), w.state().writers, fs.readFileSync(path.join(all, kept, 'late.txt'), 'utf8')], [2, {}, 'late\n'], built.out);
     } finally { first.kill('SIGKILL'); if (agent) await end(); await w.stop(); }

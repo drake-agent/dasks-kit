@@ -227,3 +227,19 @@ test('expected_version is a number or a string of digits, on every route that ta
     assert.equal((await s.post(`/api/tasks/${A}`, { note: 'x', expected_version: '7' }, ME)).status, 200);
   } finally { await s.stop(); cleanup(); }
 });
+
+// Real case: the look whether a card's id is taken failed once, and a new card of the same title took the place of the old one, with its PR
+// and its owner.
+for (const id of ['', 'beta.t-taken']) test(`a new card ${id ? 'with an id of its own' : 'of the same title'}: none is made while nobody can say whether the id is taken`, (t) => {
+  const old = task({ id: 'beta.t-taken', title: 'Taken', pr: PR(1), owner: 'ann' }), { root, cleanup } = tempRepo([old]), at = path.join(root, 'data/tasks/beta/t-taken.md');
+  try {
+    const before = fs.readFileSync(at, 'utf8'), make = () => createTaskOrIdea(root, { goal: 'beta', title: 'Taken', body: 'new', ...(id ? { id } : {}) }, ME, new Date(), { exempt: [ME] });
+    const stat = fs.statSync, exists = fs.existsSync;
+    const mocks = [t.mock.method(fs, 'existsSync', (p: fs.PathLike) => String(p) !== at && exists(p)),
+      t.mock.method(fs, 'statSync', ((p: fs.PathLike, ...o: []) => { if (String(p) === at) throw Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO' }); return stat(p, ...o); }) as typeof stat)];
+    try { assert.throws(make, unread('data/tasks/beta/t-taken.md')); } finally { for (const m of mocks) m.mock.restore(); }
+    assert.equal(fs.readFileSync(at, 'utf8'), before);
+    if (id) assert.throws(make, /already exists/); else assert.equal((make() as { id: string }).id, 'beta.t-taken-2');
+    assert.equal(fs.readFileSync(at, 'utf8'), before);
+  } finally { cleanup(); }
+});
