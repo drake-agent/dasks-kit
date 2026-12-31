@@ -2,11 +2,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { type ChildProcess, execFileSync, spawnSync } from 'node:child_process';
 import { tempRepo } from './helpers.ts';
 import { asHuman, humanSecrets, serve } from './state-support.ts';
-import { createTask, git, journalPath, recoverRepo } from '../src/lib/write.ts';
+import { commitFiles, createTask, git, journalPath, recoverRepo, withRepoLock } from '../src/lib/write.ts';
 
 /** Wait for the server process to be gone; resolves with the signal that ended it. */
 function exited(proc: ChildProcess): Promise<NodeJS.Signals | null> {
@@ -98,3 +99,37 @@ test('crash before `git commit` (files written and staged): restart puts back th
   } finally { await stop(s); cleanup(); }
 });
 
+
+/** Runs `run` with a git first on the PATH that fails as on a disk error where its arguments match `what`, and does its work else. */
+function failingGit(what: string, run: () => void): void {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-git-')), was = process.env.PATH, real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/bash\nif [[ "$*" == ${what} ]]; then echo "fatal: unable to read: Input/output error" >&2; exit 128; fi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${was}`;
+  try { run(); } finally { process.env.PATH = was; fs.rmSync(bin, { recursive: true, force: true }); }
+}
+
+// Real case: the server died right after a commit, and one git call of the recovery failed: the landed change was put back, and the next
+// edit committed it so.
+for (const what of ['*rev-parse*HEAD', '*rev-parse*^{commit}', '*" log "*', '*rev-parse*:data/*']) test(`recovery with a git that fails at ${what}: nothing is undone and the journal stays, until git can say that the write landed`, () => {
+  const { root, cleanup } = tempRepo(), rel = 'data/lessons/x.md', at = path.join(root, rel);
+  const put = (content: string, env = {}) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `import { commitFiles, withRepoLock } from ${JSON.stringify(path.resolve('src/lib/write-commit.ts'))};
+    withRepoLock(${JSON.stringify(root)}, () => commitFiles(${JSON.stringify(root)}, [{ rel: ${JSON.stringify(rel)}, content: ${JSON.stringify(content)} }], 'x'));`], { encoding: 'utf8', env: { ...process.env, ...env } });
+  try {
+    assert.equal(put('one\n').status, 0); assert.equal(put('two\n', { DASKS_TEST_CRASH_AT: 'after-commit' }).signal, 'SIGKILL');
+    failingGit(what, () => assert.match(recoverRepo(root).join(), /skipped \(/));
+    assert.deepEqual([fs.readFileSync(at, 'utf8'), fs.existsSync(path.join(root, '.git/dasks-txn.json'))], ['two\n', true]);
+    assert.match(recoverRepo(root).join(), /already committed, nothing undone/);
+    assert.equal(fs.readFileSync(at, 'utf8'), 'two\n');
+  } finally { cleanup(); }
+});
+
+// Real case: somebody had staged a part of a card's file, the look at the index did not finish, and the board's write staged over it.
+test('a write while git cannot say whether changes are staged on its file: 503, and the file and the index stay as they are', () => {
+  const { root, cleanup } = tempRepo(), rel = 'data/lessons/x.md', at = path.join(root, rel);
+  try {
+    withRepoLock(root, () => commitFiles(root, [{ rel, content: 'one\n' }], 'x'));
+    fs.writeFileSync(at, 'staged\n'); git(root, ['add', '--', rel]); fs.writeFileSync(at, 'staged\nand more\n');
+    failingGit('*diff*--cached*', () => assert.throws(() => withRepoLock(root, () => commitFiles(root, [{ rel, content: 'two\n' }], 'x')), /503|could not say whether changes are staged/));
+    assert.deepEqual([git(root, ['show', `:${rel}`]), fs.readFileSync(at, 'utf8')], ['staged\n', 'staged\nand more\n']);
+  } finally { cleanup(); }
+});

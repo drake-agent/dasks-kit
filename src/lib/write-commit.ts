@@ -233,8 +233,10 @@ export function withDirLock<T>(lock: string, fn: () => T, timeoutMs = 15000): T 
 // ---------- recovery ----------
 /** The id git stores each text under (rel -> blob id): only git can say it, as line ends (core.autocrlf) and filters change what it stores. */
 const blobIds = (root: string, texts: Record<string, string>) => Object.fromEntries(Object.entries(texts).map(([rel, text]) => [rel, git(root, ['hash-object', '--stdin', '--path', rel], text).trim()]));
-/** A timed-out lookup is not "no HEAD": it throws, so no caller undoes a write it cannot see. */
-const hasHead = (root: string) => { try { git(root, ['rev-parse', '-q', '--verify', 'HEAD']); return true; } catch (e) { if (codeOf(e) === 'ETIMEDOUT') throw e; return false; } };
+/** The id a revision names (a commit, or `<commit>:<path>`), '' when there is none. Only git's own no (exit 1) says so. Any other failure
+ *  throws, so that no caller undoes a write it cannot see. */
+const idOf = (root: string, rev: string): string => { try { return git(root, ['rev-parse', '-q', '--verify', rev]).trim(); } catch (e) { if (statusOf(e) === 1) return ''; throw e; } };
+const hasHead = (root: string) => idOf(root, 'HEAD') !== '';
 const realRoot = (root: string) => { try { return fs.realpathSync(root); } catch { return path.resolve(root); } }; // not-board: the checkout root
 
 /** Put the files of this checkout's unfinished write back to HEAD (copy of what was found kept in the git dir).
@@ -281,9 +283,7 @@ export function recoverJournal(root: string): string {
       if (before[rel] === null) fs.rmSync(abs, { force: true }); else atomicWrite(abs, Buffer.from(before[rel]!, 'base64')); // not-board: git journal
     } else {
       // No before-image for this path (only a damaged journal lacks one): HEAD is the safe state.
-      let inHead = true;
-      try { git(root, ['cat-file', '-e', `HEAD:${rel}`]); } catch { inHead = false; }
-      if (inHead) git(root, ['checkout', '-q', 'HEAD', '--', rel]); else fs.rmSync(abs, { force: true }); // not-board: git journal
+      if (idOf(root, `HEAD:${rel}`)) git(root, ['checkout', '-q', 'HEAD', '--', rel]); else fs.rmSync(abs, { force: true }); // not-board: git journal
     }
   }
   fs.rmSync(journal, { force: true }); // not-board: git journal
@@ -294,15 +294,10 @@ export function recoverJournal(root: string): string {
  *  have changed the files again; one commit holding all of them is enough. null = git could not tell. */
 function writeLanded(root: string, head: string, rels: string[], ids: () => Record<string, string>): boolean | null {
   try {
-    if (!hasHead(root)) return false;
-    let commits: string[];
-    try { commits = git(root, ['log', '--format=%H', head ? `${head}..HEAD` : 'HEAD', '--', ...rels]).split('\n').filter(Boolean); }
-    catch (e) { if (codeOf(e) === 'ETIMEDOUT') return null; return false; } // a parent that is gone: nothing of ours landed
+    if (!hasHead(root) || (head && !idOf(root, `${head}^{commit}`))) return false; // a parent that is gone: nothing of ours landed
+    const commits = git(root, ['log', '--format=%H', head ? `${head}..HEAD` : 'HEAD', '--', ...rels]).split('\n').filter(Boolean);
     const written = commits.length ? ids() : {};
-    return commits.some((c) => rels.every((rel) => {
-      let blob = ''; try { blob = git(root, ['rev-parse', '-q', '--verify', `${c}:${rel}`]).trim(); } catch (e) { if (codeOf(e) === 'ETIMEDOUT') throw e; }
-      return written[rel] === blob;
-    }));
+    return commits.some((c) => rels.every((rel) => written[rel] === idOf(root, `${c}:${rel}`)));
   } catch { return null; }
 }
 
@@ -310,7 +305,7 @@ function writeLanded(root: string, head: string, rels: string[], ids: () => Reco
 export function corruptJournals(root: string): string[] {
   if (boardFiles.storeHead(root) !== null) return []; // sqlite store: no git write journal (one left from git mode is not this store's)
   const j = journalPath(root), dir = path.dirname(j), base = path.basename(j) + '.corrupt-';
-  try { return fs.readdirSync(dir).filter((f) => f.startsWith(base)).sort().map((f) => path.join(dir, f)); } catch { return []; } // not-board: git journal
+  try { return fs.readdirSync(dir).filter((f) => f.startsWith(base)).sort().map((f) => path.join(dir, f)); } catch (e) { if (codeOf(e) === 'ENOENT') return []; throw unread(dir, e); } // not-board: git journal
 }
 /** What a human does about a kept journal (shared by the write refusal, /api/health and `dasks check`). */
 export function corruptJournalHelp(root: string, kept: string[]): string {
@@ -401,7 +396,7 @@ function fastHeadSha(root: string): string | null {
       const ref = /^ref:\s*(.+)$/.exec(v)?.[1];
       if (!ref) return null;
       let next: string | undefined;
-      try { next = fs.readFileSync(path.join(common, ref), 'utf8').trim(); } catch { /* packed */ } // not-board: git refs
+      try { next = fs.readFileSync(path.join(common, ref), 'utf8').trim(); } catch (e) { if (codeOf(e) !== 'ENOENT') return null; /* packed */ } // not-board: git refs
       if (next === undefined) {
         let packed = ''; try { packed = fs.readFileSync(path.join(common, 'packed-refs'), 'utf8'); } catch { /* none */ } // not-board: git refs
         next = packed.split('\n').find((l) => l.endsWith(' ' + ref))?.split(' ')[0];
@@ -427,7 +422,10 @@ export function commitFiles(root: string, files: { rel: string; content: string 
     throw new HttpError(409, `${f.rel} changed on disk while this write was prepared; re-read it and retry`);
   // Refuse rather than clobber someone else's staged-but-uncommitted edits to the same paths.
   try { git(root, ['diff', '--cached', '--quiet', '--', ...rels]); }
-  catch (e) { if (statusOf(e) === 1) throw new HttpError(409, `staged changes pending on ${rels.join(', ')}; commit or unstage them first`); }
+  catch (e) {
+    if (statusOf(e) === 1) throw new HttpError(409, `staged changes pending on ${rels.join(', ')}; commit or unstage them first`);
+    throw new HttpError(503, `git could not say whether changes are staged on ${rels.join(', ')}: ${oneLine(outputOf(e), 200)}`, { retry_after: 2 });
+  }
   let committed = false;
   const journal = journalPath(root);
   // (A journal left by an earlier failed rollback was already undone when the repo lock was taken, before any read.)
@@ -443,7 +441,7 @@ export function commitFiles(root: string, files: { rel: string; content: string 
     const before = Object.fromEntries(backups.map((f) => [f.rel, f.old === null ? null : f.old.toString('base64')]));
     // head + after (the texts written): recovery can tell a commit that landed from one that did not
     head = fastHeadSha(root) ?? '';
-    if (!head) { try { head = git(root, ['rev-parse', '-q', '--verify', 'HEAD']).trim(); } catch { /* first commit */ } }
+    if (!head) head = idOf(root, 'HEAD'); // '' before the first commit
     atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, after }) + '\n');
     for (const f of backups) atomicWrite(f.abs, f.content);
     try { git(root, ['add', '--', ...rels]); }
