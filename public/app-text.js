@@ -1,10 +1,15 @@
 // Card text as people read it: log lines folded, links as their text, machine paths cut. Pure: no DOM, no state.
-/** Markdown links show their text (a link cut off at the end too). Display only: the stored card is never changed. */
+/** @import { Card } from './board-types.ts' */
+/** @typedef {string | null | undefined} Text */
+/** Markdown links show their text (a link cut off at the end too). Display only: the stored card is never changed.
+ *  @param {Text} text */
 export const readable = (text) => String(text ?? '').replace(/\[([^\]\n]+)\]\((?:[^()\s]|\([^()\s]*\))+\)/g, '$1').replace(/\[([^\]\n]+)\]\([^)\s]*$/, '$1');
-/** A whitespace-free path that is not a URL: starts with /, ~/, ./ or ../, or has a / and ends in a file extension. */
+/** A whitespace-free path that is not a URL: starts with /, ~/, ./ or ../, or has a / and ends in a file extension.
+ *  @param {string} w */
 const isPathToken = (w) => !/\s/.test(w) && !/^https?:\/\//.test(w) && (/^(?:\/|~\/|\.\.?\/)/.test(w) || (w.includes('/') && /\.[A-Za-z0-9]{1,5}$/.test(w)));
 /** A line a machine wrote, not a person: "RESULT …"/"STATUS …"-style words, a lone path or "key: path", an
- *  "$ " command or a timestamp with seconds. A sentence that only mentions a path is not one. */
+ *  "$ " command or a timestamp with seconds. A sentence that only mentions a path is not one.
+ *  @param {Text} line */
 export function isLogLine(line) {
   // a board note line ("- 2026-01-15 08:18 codex@desktop: RESULT: …") is judged by what comes after its prefix
   const s = String(line ?? '').trim().replace(/^-\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}\s+[^:\s]{1,40}:\s*/, '');
@@ -14,14 +19,16 @@ export function isLogLine(line) {
     || (kv !== null && isPathToken(kv[1])) || isPathToken(s)
     || s.startsWith('$ ') || /^\[?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(s);
 }
-/** Text without its log lines: { plain (the other lines, trimmed), hidden (how many lines were dropped) }. */
+/** Text without its log lines: { plain (the other lines, trimmed), hidden (how many lines were dropped) }.
+ *  @param {Text} text */
 export function foldLog(text) {
   const lines = String(text ?? '').split('\n');
   const kept = lines.filter((l) => !isLogLine(l));
   return { plain: kept.join('\n').trim(), hidden: lines.length - kept.length };
 }
 /** One line that says what a card is about: its now line (unless it is a log line), else the user's quoted words in its
- *  "## Why" section, else ''. At most 160 characters. */
+ *  "## Why" section, else ''. At most 160 characters.
+ *  @param {Card} x */
 export function cardLead(x) {
   const now = String(x?.now ?? '').trim();
   let lead = now && x.now_lint !== 'log' && !isLogLine(now) ? now : '';
@@ -40,25 +47,32 @@ export function cardLead(x) {
   }
   return lead.length > 160 ? `${lead.slice(0, 159)}…` : lead;
 }
-/** The first line of a card's result once its log lines are folded, else ''. */
+/** The first line of a card's result once its log lines are folded, else ''.
+ *  @param {Card} x */
 export function resultLine(x) {
   return foldLog(x?.result).plain.split('\n')[0].trim();
 }
+/** @param {Text} s */
 export const firstLine = (s) => String(s || '').split('\n').find((l) => l.trim()) || '';
-/** "… PR https://github.com/o/r/pull/12 …" reads as "… PR o/r#12 …" in one-line summaries. */
+/** "… PR https://github.com/o/r/pull/12 …" reads as "… PR o/r#12 …" in one-line summaries.
+ *  @param {Text} s */
 const shortPrs = (s) => String(s || '').replace(/https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\S*/g, '$1#$2');
 /** A result line in people's words: "human (claude): PR owner/repo#86 …" reads "Claude · PR owner/repo#86 …" (the agent
- *  by name). */
+ *  by name).
+ *  @param {Text} s */
 export const plainResult = (s) => shortPrs(s).replace(/^((?:human \((?:claude|codex)\):\s*)?)result:\s*/i, '$1').replace(/^human \((claude|codex)\):\s*/i, (_, a) => `${a[0].toUpperCase()}${a.slice(1).toLowerCase()} · `)
   // A result line reads as a sentence: no "result:" label (stripped above, also after the agent name), a machine path shows its last part ("…/x.md"), and a PR ref
   // said twice ("dasks#81 merged dasks#81") is said once.
   .replace(/\S+/g, shortPath).replace(/^(.*\S)\s+(\S+)\s*$/, (all, head, last) => (sameRefBefore(head, last) ? head : all));
-/** One word of a result line: a machine path shows its last part ("…/x.md"); a URL (anything with "://") stays whole. */
+/** One word of a result line: a machine path shows its last part ("…/x.md"); a URL (anything with "://") stays whole.
+ *  @param {string} w */
 const shortPath = (w) => (w.includes('://') ? w : w.replace(/(?<![^(['"`])(?:~|\/(?:Users|home|private|tmp|var|opt))\/[^)'"`,]+/g, (m) => `…/${m.split('/').filter(Boolean).pop()}`));
 /** The line's last word is a PR ref the line already said, as a whole word (not dasks#810 vs dasks#81, not
- *  other/dasks#81 vs dasks#81). Word by word, so a long line costs one pass. */
+ *  other/dasks#81 vs dasks#81). Word by word, so a long line costs one pass.
+ *  @param {string} head @param {string} last */
 const sameRefBefore = (head, last) => /^[\w.-]+#\d+$/.test(last) && head.split(/\s+/).some((w) => bare(w) === last);
-/** A word without the brackets and quotes around it and the punctuation after it ("(dasks#81)," → "dasks#81"), in one pass from each end. */
+/** A word without the brackets and quotes around it and the punctuation after it ("(dasks#81)," → "dasks#81"), in one pass from each end.
+ *  @param {string} w */
 function bare(w) {
   const open = '([{"\'`', close = ')]}"\'`.,;:'; // a leading dot belongs to the name (.github#81 is not github#81)
   let i = 0, j = w.length;

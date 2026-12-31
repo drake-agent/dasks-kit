@@ -71,4 +71,47 @@ test('the same edit in two places of a page is allowed, where no button is the o
   const page = (buttons: string) => `${buttons}<hr>\n<p>text</p>\n<hr>\n${buttons}`;
   passes(guard(t, { 'a.html': page(saveButton) }, { 'a.html': page(`<button type="button">Save</button>\n${renamedButton}`) }));
 });
-// cheat-ok: assert-removed they pinned a change made to this copy alone; the shared guard decides these close calls the other way
+
+const styledButton = '<button style="color:#fff">Save</button>';
+
+test('Real case: a developer renames a button that has only a style and adds a plain button with the old words', (t) => {
+  const before = { 'a.html': `${styledButton}\n<hr>\n` };
+  const after = { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button>Save</button>\n` };
+  const r = guard(t, before, after);
+  passes(r);
+  assert.match(r.out, /no new UI mistakes/);
+  passes(guard(t, before, after, 'a.html'));
+});
+
+test('Real case: a developer renames and disables a button and adds another with the old words', (t) => {
+  passes(guard(t, { 'a.html': `${saveButton}<hr>\n` },
+    { 'a.html': `${renamedButton.replace(' style', ' disabled style')}<hr>\n<button type="button">Save</button>\n` }));
+});
+
+test('Real case: a developer makes the same rename and addition in two far places of a page', (t) => {
+  const edited = `${styledButton.replace('Save', 'Save draft')}\n<button>Save</button>`;
+  const between = `\n<p>${'text '.repeat(45)}</p>\n`;
+  passes(guard(t, { 'a.html': styledButton + between + styledButton }, { 'a.html': edited + between + edited }));
+});
+
+test('Real case: a developer adds a coloured button after a plain one that stays', (t) => {
+  const r = guard(t, { 'a.html': '<button>Save</button>\n' }, { 'a.html': '<button>Save</button>\n<button style="color:#fff">Go</button>\n' });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /a\.html:2:/);
+});
+
+const otherDraft = '<button id="other">Save draft</button>\n';
+
+test('Real case: a developer gives a button the words of another one on the page and adds one with the old words', (t) => {
+  passes(guard(t, { 'a.html': `${styledButton}\n<hr>\n${otherDraft}` },
+    { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button>Save</button>\n${otherDraft}` }));
+});
+
+test('Real case: in that same edit the added button has its own colour, and only that one is reported', (t) => {
+  const r = guard(t, { 'a.html': `${styledButton}\n<hr>\n${otherDraft}` },
+    { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button style="color:#000">Save</button>\n${otherDraft}` });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /color-token: 1 new/);
+  assert.deepEqual(r.out.match(/a\.html:\d+/g), ['a.html:3']);
+});
+// cheat-ok: assert-removed they pinned a change made to this copy alone; the shared guard lets these close calls pass

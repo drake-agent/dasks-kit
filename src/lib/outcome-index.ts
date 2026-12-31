@@ -30,6 +30,8 @@ export class OutcomeIndex<T extends { id: string; job: string }> {
       if (this.#damaged.has(file)) throw this.#damaged.get(file);
     }
   }
+  /** The facts of every file, null while one is damaged. */
+  whole(): ReadonlyMap<string, T> | null { return this.#damaged.size ? null : this.#facts; }
   /** The files of a card, or that have a job, by name (the order of a folder's listing), with their facts. */
   card(id: string): [file: string, facts: T][] { return this.#sorted(this.#cards.get(id)); }
   job(job: string): [file: string, facts: T][] { return this.#sorted(this.#jobs.get(job)); }

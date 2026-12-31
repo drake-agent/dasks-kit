@@ -7,7 +7,7 @@ import { runnerRules } from '../src/lib/runner-prompts.ts';
 import { isMainFix, pickCards, pickSpecCards, type Candidate, type PickInput, type SpecPickInput } from '../src/lib/runner-schedule.ts';
 import { parkKey, parkStatus, readParkKey } from '../src/lib/skip-park.ts';
 import { priorFindings, rethinkCard, fileRethink } from '../src/lib/rethink.ts';
-import { BoardError } from '../src/lib/run-flow.ts';
+import { BoardError } from '../src/lib/flow-env.ts';
 
 const NOW = new Date('2026-11-02T12:00:00Z');
 const cand = (id: string, over: Partial<Candidate> = {}): Candidate => ({ id, goal: id.split('.')[0], lane: 'claude', priority: 'p2', spec_state: 'ready', touches: [], ...over });

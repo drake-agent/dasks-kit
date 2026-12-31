@@ -8,7 +8,7 @@ import { HttpError, updateTask } from '../src/lib/write.ts';
 import { assertTouchesFree } from '../src/lib/claim-guard.ts';
 import { loadBoard } from '../src/lib/load.ts';
 import { lockTouches, normTouchesValue, prFilesRoute, storedTouches, TOUCHES_CAP } from '../src/lib/touches-actual.ts';
-import { recordPrFiles } from '../src/lib/run-flow.ts';
+import { recordPrFiles } from '../src/lib/pr-files.ts';
 import { task, tempRepo } from './helpers.ts';
 import { serve } from './state-support.ts';
 

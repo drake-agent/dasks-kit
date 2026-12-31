@@ -2,25 +2,47 @@
 // Chat posts go out as the logged-in human (session cookie + CSRF); every value goes in through textContent.
 import { DICT } from './i18n.js';
 
+/** @import { Captain, CaptainChat, Fleet, Lang, Vars } from './board-types.ts' */
+
+/** @type {Lang} */
 const LANG = (() => {
   let l = new URLSearchParams(location.search).get('lang');
   if (l !== 'ko' && l !== 'en') { try { l = localStorage.getItem('dasks.lang'); } catch { l = null; } }
   return l === 'ko' ? 'ko' : 'en';
 })();
+/** @param {string} k @param {Vars} [v] @returns {string} */
 const tr = (k, v) => {
   let s = (DICT[LANG][k] ?? DICT.en[k]) || k;
   if (v) s = s.replace(/\{(\w+)\}/g, (m, x) => (v[x] !== undefined ? String(v[x]) : m));
   return s;
 };
-const $ = (id) => document.getElementById(id);
+/** An element of this page, by id or, for the parts of a form, by selector; fleet.html has each of them.
+ *  @template {HTMLElement} [E=HTMLElement]
+ *  @param {string} sel @returns {E} */
+function must(sel) {
+  /** @type {E | null} */
+  const found = document.querySelector(sel);
+  if (!found) throw new Error(`no ${sel} on this page`);
+  return found;
+}
+/** @param {string} id */
+const $ = (id) => must(`#${id}`);
+/** @param {string} tag @param {string} [cls] @param {string} [text] */
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+/** @param {string} iso */
 const when = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(LANG === 'ko' ? 'ko-KR' : 'en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); };
 document.documentElement.lang = LANG;
 document.title = `Dasks · ${tr('nav.fleet')}`;
 $('fleet-title').textContent = tr('nav.fleet');
-for (const e of document.querySelectorAll('[data-k]')) e.textContent = tr(e.dataset.k);
-document.querySelector('#chat-form textarea').placeholder = tr('fleet.chat.ph');
-document.querySelector('#login-form input').placeholder = tr('fleet.chat.pass');
+/** @type {NodeListOf<HTMLElement>} */
+const labelled = document.querySelectorAll('[data-k]');
+for (const e of labelled) e.textContent = tr(e.dataset.k ?? '');
+/** @type {HTMLTextAreaElement} */
+const box = must('#chat-form textarea');
+box.placeholder = tr('fleet.chat.ph');
+/** @type {HTMLInputElement} */
+const pass = must('#login-form input');
+pass.placeholder = tr('fleet.chat.pass');
 
 let csrf = '', seq = 0;
 async function session() {
@@ -28,6 +50,7 @@ async function session() {
   csrf = r.ok ? (await r.json().catch(() => null))?.csrf || '' : '';
   $('login-form').hidden = !!csrf; $('chat-form').hidden = !csrf;
 }
+/** @param {string} path */
 async function get(path) {
   const r = await fetch(path, { credentials: 'same-origin' });
   if (!r.ok) throw new Error(String(r.status));
@@ -35,6 +58,7 @@ async function get(path) {
 }
 async function refresh() {
   try {
+    /** @type {[Captain, Fleet, CaptainChat]} */
     const [cap, fleet, chat] = await Promise.all([get('/api/captain'), get('/api/fleet'), get(`/api/captain/chat?since=${seq}`)]);
     $('captain').textContent = cap.lease ? tr('fleet.captain.on', { who: cap.lease.holder, t: when(cap.lease.expires_at) }) : tr('fleet.captain.none');
     const list = $('machines');
@@ -42,7 +66,7 @@ async function refresh() {
       const li = el('li', 'fleet-machine');
       const head = el('div', 'fleet-row');
       head.append(el('strong', '', m.machine), el('span', `ds-badge state-${m.state}`, tr(`fleet.state.${m.state}`)));
-      const meta = el('div', 'fleet-meta', [tr('fleet.seen', { t: when(m.last_seen) }), tr('fleet.slots', { n: m.slots }), m.harnesses.join(', '), m.version && `v${m.version}`, m.behind && tr('fleet.behind'), m.update && tr('fleet.held', { why: m.update })].filter(Boolean).join(' · '));
+      const meta = el('div', 'fleet-meta', [tr('fleet.seen', { t: when(m.last_seen) }), tr('fleet.slots', { n: m.slots }), m.harnesses.join(', '), m.version ? `v${m.version}` : '', m.behind ? tr('fleet.behind') : '', m.update ? tr('fleet.held', { why: m.update }) : ''].filter(Boolean).join(' · '));
       li.append(head, meta);
       if (m.cards.length) li.append(el('div', 'fleet-cards', m.cards.join(' ')));
       return li;
@@ -58,11 +82,11 @@ async function refresh() {
       ol.append(li);
     }
     seq = chat.last_seq;
-  } catch (e) { $('captain').textContent = `${tr('fleet.loadfail')} (${e.message})`; }
+  } catch (e) { $('captain').textContent = `${tr('fleet.loadfail')} (${e instanceof Error ? e.message : e})`; }
 }
 $('chat-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const box = ev.target.text, err = $('chat-err');
+  const err = $('chat-err');
   const sent = box.value;
   err.hidden = true;
   const r = await fetch('/api/captain/chat', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': csrf }, body: JSON.stringify({ text: sent }) });
@@ -75,8 +99,8 @@ $('chat-form').addEventListener('submit', async (ev) => {
 $('login-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const err = $('chat-err');
-  const r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: ev.target.passphrase.value }) });
-  ev.target.passphrase.value = '';
+  const r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: pass.value }) });
+  pass.value = '';
   const d = await r.json().catch(() => null);
   if (!r.ok || d?.ok !== true || !d.csrf) { err.textContent = r.ok ? tr('login.failed') : tr('fleet.chat.err', { e: d?.error || r.status }); err.hidden = false; return; }
   err.hidden = true;

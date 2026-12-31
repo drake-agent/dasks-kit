@@ -7,10 +7,12 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { task, tempRepo } from './helpers.ts';
 import { freePort, snapshotFiles, stopServer } from './spec-support.ts';
 import { hashPassphrase } from '../src/lib/auth.ts';
+import { signDelegatePayload } from '../src/lib/delegate.ts';
 import { issueTeamToken } from '../src/lib/team-tokens.ts';
 
 const KIT = path.resolve(import.meta.dirname, '..');
@@ -208,4 +210,103 @@ test('delegate: a run that cannot be stored gives back its lease and its token, 
       assert.equal((await start()).status, 201, 'the card can be delegated again'); assert.equal(dispatched.length, 2);
     });
   } finally { provider.closeAllConnections(); provider.close(); }
+});
+
+/** A secrets file as the server wants it: only its owner may read it. */
+function putSecret(root: string, name: string, value: unknown) {
+  const dir = path.join(root, 'home', 'secrets');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(dir, name), JSON.stringify(value), { mode: 0o600 });
+}
+/** Every delegate start is taken by a provider that only says so; `tokens`: the single-use token of each start, in order. */
+async function withProvider(fn: (b: DelegateBoard, tokens: string[]) => Promise<void>) {
+  const tokens: string[] = [];
+  const provider = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => { raw += d; });
+    req.on('end', () => { const sent = JSON.parse(raw); if (sent.token) tokens.push(sent.token); res.writeHead(202, { 'Content-Type': 'application/json' }); res.end('{}'); });
+  });
+  await new Promise<void>((done) => provider.listen(0, '127.0.0.1', done));
+  try { await withDelegates(`http://127.0.0.1:${(provider.address() as AddressInfo).port}/start`, (b) => fn(b, tokens)); }
+  finally { provider.closeAllConnections(); provider.close(); }
+}
+
+test('delegate callback: what it checks, in order, and that a refused report changes nothing', () => withProvider(async ({ root, call, human, cards: [card], get }, tokens) => {
+  assert.deepEqual(await call('POST', '/api/delegates/del_000000000000/callback', {}, {}), { status: 404, json: { error: 'delegate run not found' } });
+  const { run } = (await call('POST', `/api/tasks/${card}/delegate`, { provider: 'cloud' }, human)).json;
+  const route = `/api/delegates/${run.id}/callback`, as = { Authorization: `Bearer ${tokens[0]}` };
+  const before = await get(`/api/tasks/${card}`);
+  const unproven = { status: 401, json: { error: 'delegate callback requires a valid X-Dasks-Signature or the run single-use Bearer token' } };
+  const report = { event: 'evidence', lease_id: run.lease_id };
+  putSecret(root, 'delegates.json', { cloud: 'provider-signing-key' });
+  // A login proves nothing here, nor does another token, or a signature over other bytes or with another key. That comes before the body.
+  const agent = issueTeamToken(root, { ownerMember: 'alex', agentName: 'claude', scopes: ['read', 'write'] });
+  for (const headers of [{}, human, { Authorization: `Bearer ${agent.token}` }, { 'X-Dasks-Signature': signDelegatePayload('{}', 'provider-signing-key') }, { 'X-Dasks-Signature': signDelegatePayload(JSON.stringify(report), 'another key') }])
+    assert.deepEqual(await call('POST', route, report, headers), unproven, JSON.stringify(Object.keys(headers)));
+  assert.deepEqual(await call('POST', route, [report], as), { status: 400, json: { error: 'invalid JSON object' } });
+  // The lease comes before the event's name.
+  const fenced = await call('POST', route, { event: 'no-such-event', lease_id: 'stale' }, as);
+  assert.deepEqual([fenced.status, fenced.json.rule], [409, 'lease_fenced']);
+  assert.deepEqual(await call('POST', route, { ...report, event: 'constructor' }, as), { status: 400, json: { error: 'event must be progress | evidence | completed | failed' } });
+  assert.equal((await get(`/api/tasks/${card}`)).version, before.version);
+  assert.equal((await get('/api/delegates')).runs[0].status, 'running');
+  // The provider's signature alone is enough; the lease may come as a header.
+  const said = { event: ' Progress ', note: 'half way' };
+  const ok = await call('POST', route, said, { 'X-Dasks-Signature': signDelegatePayload(JSON.stringify(said), 'provider-signing-key'), 'X-Dasks-Lease-Id': run.lease_id });
+  assert.deepEqual([ok.status, Object.keys(ok.json), ok.json.run.status], [200, ['run'], 'running']);
+  assert.match(JSON.stringify(await get(`/api/tasks/${card}?log=1`)), /\[delegate:cloud\] half way/);
+}));
+
+test('delegate callback: evidence keeps the run going; completed without the whole context leaves the card in work; failed gives it back', () => withProvider(async ({ call, human, cards: [card, other], get }, tokens) => {
+  const start = async (id: string) => (await call('POST', `/api/tasks/${id}/delegate`, { provider: 'cloud' }, human)).json.run;
+  const say = (run: any, body: object) => call('POST', `/api/delegates/${run.id}/callback`, { lease_id: run.lease_id, ...body }, { Authorization: `Bearer ${tokens.at(-1)}` });
+  const ended = async (run: any) => {
+    assert.ok(!(await get('/api/leases')).leases.some((l: any) => l.lease_id === run.lease_id), 'the lease is given back');
+    assert.ok((await get('/api/team/tokens')).tokens.find((t: any) => t.id === run.token_id).revoked_at, 'the token is dead');
+    const late = await say(run, { note: 'late' });
+    assert.equal(late.status, 409); assert.match(late.json.error, /is already/);
+  };
+  const first = await start(card);
+  const evidence = await say(first, { event: 'evidence', ci_sha: 'abc1234', summary: 'checks pass' });
+  assert.deepEqual([evidence.status, Object.keys(evidence.json), evidence.json.run.status, evidence.json.run.summary, evidence.json.evidence.ci_sha], [200, ['run', 'evidence'], 'running', 'checks pass', 'abc1234']);
+  const done = await say(first, { event: 'completed', pr_url: 'https://example.com/pull/1', context: { what: 'x', why: 'y' } });
+  assert.deepEqual([done.status, Object.keys(done.json), done.json.run.status, done.json.run.pr_url, done.json.run.summary], [200, ['run'], 'completed', '', 'Cloud delegate completed']);
+  const left = await get(`/api/tasks/${card}`);
+  assert.deepEqual([left.status, left.pr ?? ''], ['doing', '']);
+  await ended(first);
+
+  const second = await start(other);
+  const failed = await say(second, { event: 'failed', error: 'no disk left' });
+  assert.deepEqual([failed.status, Object.keys(failed.json), failed.json.run.status, failed.json.run.error], [200, ['run'], 'failed', 'no disk left']);
+  const back = await get(`/api/tasks/${other}?log=1`);
+  assert.equal(back.claimed_by, ''); assert.match(JSON.stringify(back), /\[delegate:cloud\] failed: no disk left/);
+  await ended(second);
+}));
+
+test('slack webhook: only a signed body is read, and each kind of body becomes its envelope', async () => {
+  const slack = { enabled: true, mode: 'http', workspace_id: 'T1' };
+  await withBoard({ ...TEAM, team: { ...TEAM.team, slack } }, async (root, _call, url) => {
+    putSecret(root, 'slack.json', { signing_secret: 'slack-signing-key' });
+    const sent = async (body: string, contentType: string, o: { key?: string; at?: number; actor?: string } = {}) => {
+      const ts = String(o.at ?? Math.floor(Date.now() / 1000)), sig = `v0=${createHmac('sha256', o.key ?? 'slack-signing-key').update(`v0:${ts}:${body}`).digest('hex')}`;
+      const r = await fetch(`${url}/webhooks/slack`, { method: 'POST', headers: { 'Content-Type': contentType, 'X-Slack-Request-Timestamp': ts, 'X-Slack-Signature': sig, ...(o.actor ? { 'X-Dasks-Actor': o.actor } : {}) }, body });
+      return { status: r.status, json: await r.json() };
+    };
+    const json = 'application/json', form = 'application/x-www-form-urlencoded; charset=utf-8', refused = { status: 401, json: { error: 'invalid Slack signature' } };
+    const hello = JSON.stringify({ type: 'url_verification', challenge: 'abc' });
+    assert.deepEqual(await sent(hello, json), { status: 200, json: { challenge: 'abc' } });
+    assert.deepEqual(await sent(hello, json, { actor: 'alex' }), { status: 200, json: { challenge: 'abc' } }, 'a member\'s name asks for no login here');
+    assert.deepEqual(await sent(hello, json, { key: 'other' }), refused);
+    assert.deepEqual(await sent('{', json, { at: 1 }), refused, 'an old signature is refused before the body is read');
+    for (const [body, type] of [['{', json], ['payload=%7B', form]]) assert.deepEqual(await sent(body, type), { status: 400, json: { error: 'invalid JSON' } });
+    const foreign = { status: 200, json: { ok: false, error: 'workspace_id mismatch or missing' } };
+    for (const [body, type] of [['', json], ['null', json], ['team_id=T2&command=%2Fdask', form]]) assert.deepEqual(await sent(body, type), foreign, body);
+    assert.deepEqual(await sent(JSON.stringify({ team_id: 'T1', event: { type: 'other' } }), json), { status: 200, json: { ok: true, ignored: true } });
+    // A form with a payload is a button, one without is a command: neither is taken for an event.
+    const command = await sent('team_id=T1&command=%2Fother&user_id=U9', form), button = await sent(`payload=${encodeURIComponent(JSON.stringify({ team: { id: 'T1' }, user: { id: 'U9' } }))}`, form);
+    assert.deepEqual([command.status, button.status], [200, 200]);
+    for (const [a, b] of [[command, button], [command, { ok: true, ignored: true }], [button, { ok: true, ignored: true }]] as const) assert.notDeepEqual('json' in a ? a.json : a, 'json' in b ? b.json : b);
+  }, 'enforce');
+  await withBoard(TEAM, async (_root, call) => { assert.deepEqual(await call('POST', '/webhooks/slack', {}, {}), { status: 404, json: { error: 'slack webhook disabled' } }); }, 'enforce');
+  await withBoard({}, async (_root, call) => { assert.deepEqual(await call('POST', '/api/delegates/del_000000000000/callback', {}, {}), { status: 404, json: { error: 'cloud delegates require team mode' } }); });
 });

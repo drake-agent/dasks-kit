@@ -6,13 +6,17 @@ import { DICT } from './i18n.js';
 import { askLines, choiceOf, EFFECTS, FIXED_CHOICE } from './user-ask.js';
 import { showsAnswer } from './write-replies.js';
 
-// Same language rule as the board: ?lang=, else the saved choice, else English.
+/** @import { AnswerReply, AskItem, AskShape, Lang, Session, Vars } from './board-types.ts' */
+
+/** Same language rule as the board: ?lang=, else the saved choice, else English.
+ *  @type {Lang} */
 const LANG = (() => {
   let l = new URLSearchParams(location.search).get('lang');
   if (l !== 'ko' && l !== 'en') { try { l = localStorage.getItem('dasks.lang'); } catch { l = null; } }
   return l === 'ko' ? 'ko' : 'en';
 })();
-/** UI copy for `key` in the current language ({name} filled from vars). */
+/** UI copy for `key` in the current language ({name} filled from vars).
+ *  @param {string} key @param {Vars} [vars] */
 function tr(key, vars) {
   const d = DICT[LANG];
   let s = d[key] ?? DICT.en[key] ?? key;
@@ -25,14 +29,19 @@ const heading = document.getElementById('asks-title');
 if (heading) heading.textContent = tr('nav.asks');
 
 const REFRESH_MS = 60_000;
-const main = document.getElementById('asks');
+/** The list; asks.html has it. */
+const main = /** @type {HTMLElement} */ (document.getElementById('asks'));
 const SAMPLE = new URLSearchParams(location.search).get('sample') === '1';
-const S = { doc: null, error: false, pick: new Map(), memo: new Map(), sending: new Set(), err: new Map(), done: new Map(), bgOpen: new Set() };
+/** What the page holds. By question (keyOf): the pick, the memo, a failed send's reason, the line of a done one, the open backgrounds.
+ *  @type {{ doc: { items: AskItem[] } | null, error: boolean, pick: Map<string, string>, memo: Map<string, string>, sending: Set<string>, err: Map<string, string>, done: Map<string, string>, bgOpen: Set<string>, jumped: boolean }} */
+const S = { doc: null, error: false, pick: new Map(), memo: new Map(), sending: new Set(), err: new Map(), done: new Map(), bgOpen: new Set(), jumped: false };
 /** UI state belongs to one exact question (card, ask, revision, scope): a new ask, a changed card or a new spec version
- *  starts clean, so an old pick is never sent for a new question. */
+ *  starts clean, so an old pick is never sent for a new question.
+ *  @param {AskItem} it */
 const keyOf = (it) => `${it.card}|${it.request.ask}|${it.request.revision}|${it.request.scope}`;
 
-/** Background: the card's history, folded; open stays open for the same question (keyOf) across answers and live refreshes. */
+/** Background: the card's history, folded; open stays open for the same question (keyOf) across answers and live refreshes.
+ *  @param {AskItem} it @param {HTMLElement[]} lines */
 function bgFold(it, lines) {
   const k = keyOf(it);
   const auto = SPLIT.matches && !S.bgOpen.has(k); // opened for the wide layout, not by the user: its toggle event is not remembered
@@ -45,8 +54,10 @@ function bgFold(it, lines) {
  *  in place (no redraw), so a memo being typed, the focused button and the pick all stay. */
 const SPLIT = window.matchMedia('(min-width: 1100px)');
 function syncBg() {
-  for (const d of document.querySelectorAll('details.ask-bg')) {
-    const want = SPLIT.matches || S.bgOpen.has(d.dataset.key);
+  /** @type {NodeListOf<HTMLDetailsElement>} */
+  const folds = document.querySelectorAll('details.ask-bg');
+  for (const d of folds) {
+    const want = SPLIT.matches || S.bgOpen.has(d.dataset.key ?? '');
     if (d.open !== want) { d.dataset.auto = '1'; d.open = want; }
   }
 }
@@ -54,16 +65,21 @@ SPLIT.addEventListener?.('change', syncBg);
 /** Lines that stay in front of the options; the rest of a card's context folds under Background. The labels are the
  *  fixed ones user-ask.js writes (they are part of the signed text, so they stay as they are). */
 const FRONT = new Set(['Pick', 'Recommended', 'Choices']);
+/** @typedef {Node | string | null | undefined | false} Kid */
+/** An element: `class` and `text` set those, every other attribute as named (true: bare; false or nothing: left out).
+ *  @template {keyof HTMLElementTagNameMap} K
+ *  @param {K} tag @param {Record<string, string | number | boolean | null | undefined>} attrs @param {(Kid | Kid[])[]} kids */
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v === false || v === null || v === undefined) continue;
-    if (k === 'class') el.className = v; else if (k === 'text') el.textContent = v; else el.setAttribute(k, v === true ? '' : String(v));
+    if (k === 'class') el.className = String(v); else if (k === 'text') el.textContent = String(v); else el.setAttribute(k, v === true ? '' : String(v));
   }
   for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) el.append(typeof c === 'string' ? document.createTextNode(c) : c);
   return el;
 }
 
+/** @param {string} iso */
 function ago(iso) {
   const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60_000));
   if (!Number.isFinite(m)) return '';
@@ -71,8 +87,7 @@ function ago(iso) {
   return tr('ago', { t: span });
 }
 
-
-
+/** @param {AskItem} it */
 function item(it) {
   const mine = left; // a control taken off the page can still report a click or what was typed into it
   // The recommendation starts picked (its mark filled, like a radio group's default), so the selection and the send
@@ -104,7 +119,7 @@ function item(it) {
   const send = h('button', { type: 'button', class: 'ds-button ask-send', 'data-variant': pick ? 'primary' : 'secondary', disabled: !pick || sending, text: sending ? tr('asks.sending') : chosen ? (chosen === FIXED_CHOICE.key ? tr('asks.send.none') : tr('asks.send', { c: chosen })) : pick ? tr('asks.send.rec', { c: pick }) : tr('asks.pick') });
   send.addEventListener('click', () => { if (mine === left) answer(it, pick, memo.value.trim()); });
   const err = S.err.get(keyOf(it));
-  const bg = lines.filter((l) => !FRONT.has(l.dataset.label));
+  const bg = lines.filter((l) => !FRONT.has(l.dataset.label ?? ''));
   const card = h('article', { class: 'ask-item', id: it.card, 'aria-label': tr('asks.item', { card: it.card }) },
     h('div', { class: 'ask-meta' },
       SAMPLE ? h('span', { class: 'ds-badge', 'data-tone': 'warning', text: tr('asks.sample') }) : null,
@@ -113,7 +128,7 @@ function item(it) {
     h('h2', { class: 'ask-title', text: it.title, title: it.card }),
     // The decision leads: what to pick and the recommendation stay open; what was decided before, what this input wants
     // and what the code does now fold under Background (the reasons are one tap away, not in front of the options).
-    h('dl', { class: 'ask-lines' }, lines.filter((l) => FRONT.has(l.dataset.label))),
+    h('dl', { class: 'ask-lines' }, lines.filter((l) => FRONT.has(l.dataset.label ?? ''))),
     h('div', { class: 'ask-choices', role: 'group', 'aria-label': tr('asks.choices') }, buttons),
     memo,
     send,
@@ -128,7 +143,7 @@ function render() {
   if (S.error) {
     main.dataset.state = 'error';
     const again = h('button', { type: 'button', class: 'ds-button', 'data-variant': 'secondary', text: tr('asks.retry') });
-    again.addEventListener('click', load);
+    again.addEventListener('click', () => load());
     main.append(h('div', { class: 'ask-empty' }, h('p', { text: tr('asks.loadfail') }), again));
     return;
   }
@@ -152,10 +167,11 @@ function forget() {
   render(); // now, not when the list was read again
   load();
 }
+/** @param {Session} session */
 function loggedIn({ member, csrf: token }) {
   const name = member || 'user';
   if (USER && USER !== name) forget();
-  USER = name; CSRF = token;
+  USER = name; CSRF = token ?? '';
 }
 window.addEventListener('storage', (e) => { if (e.key === 'dasks.loggedOut') forget(); }); // the board page, in another tab
 async function csrf() {
@@ -167,6 +183,8 @@ async function csrf() {
   } catch { /* asked again on 401 */ }
   return CSRF;
 }
+/** Passphrase dialog: whether the person logged in.
+ *  @returns {Promise<boolean>} */
 function login() {
   return new Promise((resolve) => {
     const input = h('input', { class: 'ds-input', type: 'password', name: 'passphrase', autocomplete: 'current-password', required: true, 'aria-label': tr('login.ph'), placeholder: tr('login.ph') });
@@ -175,12 +193,15 @@ function login() {
     const form = h('form', {}, h('h3', { text: tr('login.title') }), input, err, h('div', { class: 'actions' }, cancel, h('button', { type: 'submit', class: 'ds-button', 'data-variant': 'primary', text: tr('login.go') })));
     const d = h('dialog', { class: 'login ds-card' }, form);
     document.body.append(d);
+    /** @param {boolean} ok */
     const done = (ok) => { d.close(); d.remove(); resolve(ok); };
     cancel.addEventListener('click', () => done(false));
     d.addEventListener('cancel', (e) => { e.preventDefault(); done(false); });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      let r; let data = {};
+      let r;
+      /** @type {Session} */
+      let data = {};
       try {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: input.value }) });
         data = (await r.json().catch(() => null)) ?? {};
@@ -191,11 +212,13 @@ function login() {
     d.showModal(); input.focus();
   });
 }
-/** Send an answer, the first time or again; null, unsent, once the person who began it (`mine`) left. */
+/** Send an answer, the first time or again; null, unsent, once the person who began it (`mine`) left.
+ *  @param {string} card @param {object} body @param {number} mine */
 async function post(card, body, mine) {
   const token = await csrf();
   return mine !== left ? null : fetch(`/api/asks/${encodeURIComponent(card)}/answer`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': token }, body: JSON.stringify(body) });
 }
+/** @param {AskItem} it @param {string} choice @param {string} comment */
 async function answer(it, choice, comment) {
   if (!choice || S.sending.has(keyOf(it))) return;
   if (SAMPLE) { S.err.set(keyOf(it), tr('asks.err', { e: tr('asks.sample.nosend') })); render(); return; }
@@ -207,6 +230,7 @@ async function answer(it, choice, comment) {
     let res = await post(it.card, body, mine);
     if (res?.status === 403 && mine === left) { CSRF = ''; res = await post(it.card, body, mine); }
     if (res?.status === 401 && mine === left) { CSRF = ''; res = (await login()) ? await post(it.card, body, mine) : null; }
+    /** @type {AnswerReply} */
     const data = (res && await res.json().catch(() => null)) || {};
     if (mine !== left) why = res?.ok ? '' : tr('write.left'); // the next person reads neither the choice nor its outcome
     // Anything else is not the board's word on it: the decision may be recorded, the pick and the memo stay.
@@ -220,7 +244,8 @@ async function answer(it, choice, comment) {
   if (!why) load();
 }
 
-// A made-up example ask (the user-ask.js validateAsk shape), shown on the sample page.
+/** A made-up example ask (the user-ask.js validateAsk shape), shown on the sample page.
+ *  @satisfies {AskShape} */
 const SAMPLE_ASK = {
   kind: 'conflict', before: { quote: 'Contact form mails go to one shared inbox', date: '2026-01-15' },
   wants: 'Send each form to the team picked in a dropdown', code: { behavior: 'the form posts to one fixed address', at: 'src/contact/send.ts:12' },

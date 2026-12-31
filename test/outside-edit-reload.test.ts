@@ -113,11 +113,11 @@ test('the sweep stats only watched files and gives up past its file cap instead 
   try {
     for (const rel of ['data/decisions/ledger.jsonl', 'data/tasks/beta/t-a.md.123.tmp', 'data/digest/.last-run', 'data/.hidden/x.md'])
       { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), 'x'); }
-    const all = dataStamps(root)!;
+    const all = dataStamps(root)!.files;
     assert.ok(all.has(path.join('tasks', 'beta', 't-a.md')) && all.has(path.join('goals', 'beta.yaml')));
     assert.deepEqual([...all.keys()].filter((k) => /decisions|\.tmp$|\.last-run|\.hidden/.test(k)), []);
-    assert.equal(dataStamps(root, all.size)!.size, all.size);
-    assert.equal(dataStamps(root, all.size - 1), null, 'past the cap: no partial map');
+    assert.equal(dataStamps(root, '', all.size)!.files.size, all.size);
+    assert.equal(dataStamps(root, '', all.size - 1), null, 'past the cap: no partial map');
     assert.ok(unwatched(path.join('decisions', 'x')) && unwatched('decisions') && unwatched('a.tmp') && unwatched(path.join('digest', '.last-run')));
     assert.ok(!unwatched(path.join('tasks', 'beta', 't-a.md')));
   } finally { cleanup(); }

@@ -296,6 +296,11 @@ def by_owner(owners, hits):
     return found
 
 
+def kept_all(old, new):
+    """True for a tag that has every attribute, class and value it had, and maybe more."""
+    return old.name == new.name and old.parts <= new.parts and old.look <= new.look and old.values <= new.values
+
+
 def likeness(old, new, common=()):
     """How much an owner looks like an old one; at most 0 when nothing speaks for it. No single clue wins alone: the same
     words on a tag that lost its classes are no match for a tag that kept them. What is `common` to several says little."""
@@ -305,7 +310,9 @@ def likeness(old, new, common=()):
         return (6 if old.known == new.known else 5 if old.known & new.known else 0) + 2 * share(old.parts, new.parts) + (old.words == new.words)
     words, styled = set(old.words.split()), [owner.look or owner.values for owner in (old, new)]
     score = PARTS * share(old.parts, new.parts) + WORDS * share(words, set(new.words.split())) + bool(words and old.words == new.words)
-    score += CLASSES * share(old.look, new.look) + (AS_WRITTEN if "=" in old.says[0] and old.says[0] == new.says[0] else 0)
+    # Untouched, or styled and with new attributes only: a new class or id tells of a new tag.
+    same = "=" in old.says[0] and old.says[0] == new.says[0] or styled[0] and kept_all(old, new) and (old.look, old.known) == (new.look, new.known)
+    score += CLASSES * share(old.look, new.look) + (AS_WRITTEN if same else 0)
     if old.known and new.known:
         score += 8 if old.known == new.known else -8
     if styled[0]:
@@ -317,15 +324,15 @@ def lost_nothing(old, new):
     """True for a tag as it was written, or with more attributes, classes or words than before."""
     if old.name == RULE or old.name != new.name:
         return False
-    return old.says[0] == new.says[0] and "=" in old.says[0] or all(getattr(old, field) <= getattr(new, field) for field in (
-        "parts", "look", "values")) and set(old.words.split()) <= set(new.words.split()) and bool(old.parts or old.look)
+    return old.says[0] == new.says[0] and "=" in old.says[0] or (
+        kept_all(old, new) and set(old.words.split()) <= set(new.words.split()) and bool(old.parts or old.look))
 
 
-def same_place(found, before, after, o, n):
-    """How many neighbours old `o` and new `n` share: the nearest tag that is known above each, and the nearest below."""
+def same_place(found, before, after, old, new, o, n):
+    """How many neighbours old `o` and new `n` share: the element they are in, the nearest tag that is known above, and below."""
     i, j = bisect.bisect(before, o), bisect.bisect(after, n)
     above = (found[before[i - 1]] if i else None) == (after[j - 1] if j else None)
-    return above + ((found[before[i]] if i < len(before) else None) == (after[j] if j < len(after) else None))
+    return (found.get(old[o].around) == new[n].around) + above + ((found[before[i]] if i < len(before) else None) == (after[j] if j < len(after) else None))
 
 
 def old_look(old, new):
@@ -403,7 +410,7 @@ def same_owners(old, new):
                         close.setdefault(o, []).append(n)
                 for o in sorted(close):
                     added = has[old[o].name] > had[old[o].name]
-                    top = max(((same_place(found, *places, o, n), *(old_look(old[o], new[n]) if added else (0, 0, 0)), -n) for n in close[o] if n not in taken), default=None)
+                    top = max(((same_place(found, *places, old, new, o, n), *(old_look(old[o], new[n]) if added else (0, 0, 0)), -n) for n in close[o] if n not in taken), default=None)
                     if top and (top[1] or lost_nothing(old[o], new[-top[-1]])):
                         sure.append((o, -top[-1]))
                         taken.add(-top[-1])
