@@ -1,10 +1,11 @@
 // The fleet page (/fleet): the captain lease, every runner's last heartbeat and the captain chat. Refreshed every 10 s.
 // Chat posts go out as the logged-in human (session cookie + CSRF); every value goes in through textContent.
-import { answers, refusal } from './contracts.js';
+import { answers, loggedOutReply, refusal } from './contracts.js';
 import { DICT } from './i18n.js';
+import { get, keeping, missedLine } from './kept.js';
 import { showsMessage } from './write-replies.js';
 
-/** @import { Lang, Reply, Vars } from './board-types.ts' */
+/** @import { BoardError, Lang, Vars } from './board-types.ts' */
 
 /** @type {Lang} */
 const LANG = (() => {
@@ -50,25 +51,17 @@ let csrf = '', seq = 0;
 async function session() {
   const r = await fetch('/api/session', { credentials: 'same-origin' });
   /** @type {unknown} */
-  const d = r.ok ? await r.json().catch(() => null) : null;
-  csrf = answers('GET /api/session', d) ? d.csrf : '';
+  const d = await r.json().catch(() => null);
+  if (r.ok && answers('GET /api/session', d)) csrf = d.csrf;
+  else if (r.status === 401 && loggedOutReply(d)) csrf = ''; // anything else says nothing: who was logged in goes on
   $('login-form').hidden = !!csrf; $('chat-form').hidden = !csrf;
 }
-/** @template {string} P
- *  @param {P} path @returns {Promise<Reply<`GET ${P}`>>} */
-async function get(path) {
-  const r = await fetch(path, { credentials: 'same-origin' });
-  if (!r.ok) throw new Error(String(r.status));
-  /** @type {unknown} */
-  const answer = await r.json();
-  /** @type {string[]} */
-  const at = [];
-  if (!answers(`GET ${path}`, answer, at)) throw new Error(tr('read.unknown', { at: `${path} ${at.join('')}`.trim() }));
-  return answer;
-}
+/** That the lists on the page are the board's, and when they were read. */
+const READ = keeping();
+function showMissed() { const line = missedLine(READ.get('fleet'), tr, LANG); $('missed').textContent = line; $('missed').hidden = !line; }
 async function refresh() {
   try {
-    const [cap, fleet, chat] = await Promise.all([get('/api/captain'), get('/api/fleet'), get(`/api/captain/chat?since=${seq}`)]);
+    const [cap, fleet, chat] = await Promise.all([get('/api/captain', tr), get('/api/fleet', tr), get(`/api/captain/chat?since=${seq}`, tr)]);
     $('captain').textContent = cap.lease ? tr('fleet.captain.on', { who: cap.lease.holder, t: when(cap.lease.expires_at) }) : tr('fleet.captain.none');
     const list = $('machines');
     list.replaceChildren(...fleet.machines.map((m) => {
@@ -91,7 +84,12 @@ async function refresh() {
       ol.append(li);
     }
     seq = chat.last_seq;
-  } catch (e) { $('captain').textContent = `${tr('fleet.loadfail')} (${e instanceof Error ? e.message : e})`; }
+    READ.good('fleet', true);
+  } catch (e) {
+    const err = /** @type {BoardError} */ (e);
+    if (!READ.missed('fleet', err)) $('captain').textContent = `${tr('fleet.loadfail')} (${err.message})`;
+  }
+  showMissed();
 }
 $('chat-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();

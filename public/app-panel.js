@@ -5,15 +5,17 @@ import { baseAttrs } from './app-conflicts.js';
 import { era, formDirty, giveBack, keepForms, putBack, redraw, waitsInFull } from './app-drafts.js';
 import { evidenceHtml, handoffHtml } from './app-handoff.js';
 import { $, actorLabel, agoText, claimChip, esc, every, focused, must, pctBar, safeUrl, stamp, targetOf, toast } from './app-html.js';
-import { enumLabel, stLabel, t, tt } from './app-lang.js';
+import { LANG, enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
 import { seenCard } from './app-seen.js';
 import { AUTH, api, failure, onAuthChange, write } from './app-session.js';
 import { D, MS_STATUSES, S, STATUSES, appName, appOf, board, laneOptions } from './app-state.js';
 import { cardLead, foldLog } from './app-text.js';
+import { keeping, missedLine } from './kept.js';
 import { showsUnblocked } from './write-replies.js';
 
-/** @import { Activity, Alarm, Card, Goal, Handoff, LiveWindow, Milestone, NorthStar } from './board-types.ts' */
+/** @import { Activity, Alarm, Card, Evidence, Goal, Handoff, LiveWindow, Milestone, NorthStar, Reply } from './board-types.ts' */
+/** @import { Kept } from './kept.js' */
 
 // ---------- side panel ----------
 // One panel for every node. ≥1024px it slides in over the right edge (no scrim; the board keeps its layout and stays
@@ -257,6 +259,18 @@ export async function specUnblock(el) {
 export const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
 /** @type {Map<string, Handoff>} */
 export const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } of GET /api/tasks/:id (drawn at once, like ACTS)
+/** What else the panel's reads gave, by card id, as kept.js keeps it: the alarms (read with the activity log and the handoff),
+ *  the evidence, the cloud delegate.
+ *  @type {{ card: ReturnType<typeof keeping<Alarm[] | null>>, evidence: ReturnType<typeof keeping<Evidence | null>>, delegates: ReturnType<typeof keeping<Reply<'GET /api/delegates?card=x'>>> }} */
+const READS = { card: keeping(), evidence: keeping(), delegates: keeping() };
+/** @param {Kept<unknown> | undefined} kept */
+const missedHtml = (kept) => { const line = missedLine(kept, t, LANG); return line ? `<p class="ho-by" role="status" data-missed>${esc(line)}</p>` : ''; };
+/** The newest `n` entries of a card's log (0 = all), as last read. @param {string} id @param {number} n */
+const activityHtml = (id, n) => (ACTS.has(id) ? missedHtml(READS.card.get(id)) + actsHtml(ACTS.get(id), n) : `<p class="empty">${esc(t('loading'))}</p>`);
+/** @param {string} id */
+const evidenceSlot = (id) => { const kept = READS.evidence.get(id); return kept?.value ? evidenceHtml(kept.value) + missedHtml(kept) : ''; };
+/** The person left: the next one reads every card anew. */
+export function forgetCards() { for (const m of [ACTS, HANDOFFS, LIVES]) m.clear(); for (const r of Object.values(READS)) r.forget(); }
 /** Quick view: chip line, title, red "needs your answer" box, context, facts, PR summary, next steps, latest activity;
  *  a pinned "Open card".
  *  @param {Card} x */
@@ -271,12 +285,12 @@ export function quickPanel(x) {
     ${ctx ? `<div class="qv-glance" data-qv="glance">${ctx}</div>` : ''}
     ${qvFacts(x)}
     <div data-handoff="${esc(x.id)}">${handoffHtml(x, HANDOFFS.get(x.id))}</div>
-    <div data-evidence="${esc(x.id)}"></div>
+    <div data-evidence="${esc(x.id)}">${evidenceSlot(x.id)}</div>
     <div data-delegate="${esc(x.id)}"></div>
     <div data-live="${esc(x.id)}">${liveHtml(LIVES.get(x.id))}</div>
     ${x.pr_summary ? sec('prsum', t('kv.prsum'), `<p class="qv-text">${esc(x.pr_summary)}</p>`) : ''}
     ${next ? sec('next', t('qv.next'), `<div class="qv-text">${qvLines(next.text)}</div>`) : ''}
-    ${sec('activity', t('qv.activity'), `<div class="activity" data-activity="${esc(x.id)}">${ACTS.has(x.id) ? actsHtml(ACTS.get(x.id), QV_ACTS) : `<p class="empty">${esc(t('loading'))}</p>`}</div>`)}
+    ${sec('activity', t('qv.activity'), `<div class="activity" data-activity="${esc(x.id)}">${activityHtml(x.id, QV_ACTS)}</div>`)}
   </div>
   <div class="qv-foot" data-qv="foot"><button type="button" class="ds-button" data-variant="primary" data-action="qv-full" data-id="${esc(x.id)}">${esc(t('qv.open'))}</button><span class="mono qv-id">${esc(x.id)}</span></div>`;
 }
@@ -378,9 +392,9 @@ export function taskPanel(x) {
     ${dt('kv.updated', `${stamp(x.updated)} (${esc(agoText(x.updated))})`)}
     <dt>${esc(t('kv.file'))}</dt><dd class="mono">${esc(x.file)}</dd>
   </dl>
-  <div data-evidence="${esc(x.id)}"></div>
+  <div data-evidence="${esc(x.id)}">${evidenceSlot(x.id)}</div>
   <div data-delegate="${esc(x.id)}"></div>
-  <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}">${ACTS.has(x.id) ? actsHtml(ACTS.get(x.id), 0) : `<p class="empty">${esc(t('loading'))}</p>`}</div></section>
+  <section><h3>${esc(t('sec.activity'))}</h3><div class="activity" data-activity="${esc(x.id)}">${activityHtml(x.id, 0)}</div></section>
   <section><h3>${esc(t('sec.body'))}</h3>${cardLead(x) ? `<p class="lead">${esc(cardLead(x))}</p>` : ''}<pre class="body">${esc(foldLog(x.body).plain)}</pre>${rawToggle(x.body, `${x.id}|body`)}</section>
   <section><h3>${esc(t('sec.addnote'))}</h3><form data-form="note" data-id="${esc(x.id)}"><textarea class="ds-input" name="note" rows="2" placeholder="${esc(t('note.ph'))}"></textarea><div class="actions" style="margin-top:8px"><button class="ds-button" data-variant="secondary" type="submit">${esc(t('note.add'))}</button></div></form></section>`;
 }
@@ -411,34 +425,52 @@ function fillAlarm(id, alarms) {
 /** Fill the panel's activity list with the newest `n` entries (0 = all); the list is kept for the next redraw.
  *  @param {string} id */
 export async function fillActivity(id, n = 0) {
-  const el = document.querySelector(`[data-activity="${CSS.escape(id)}"]`);
+  const el = document.querySelector(`[data-activity="${CSS.escape(id)}"]`), mine = era;
   if (!el) return;
   try {
     const x = await api(`/api/tasks/${encodeURIComponent(id)}`);
-    if (!el.isConnected) return; // the panel was drawn again meanwhile, with a read of its own: this older one keeps out
+    if (!el.isConnected || mine !== era) return; // the panel was drawn again meanwhile, with a read of its own: this older one keeps out
     const acts = x.activity.slice().reverse();
     ACTS.set(id, acts);
     const next = { work_summary: x.work_summary, handoff_delta: x.handoff_delta };
     const news = JSON.stringify(next) !== JSON.stringify(HANDOFFS.get(id));
     HANDOFFS.set(id, next);
-    fillAlarm(id, x.alarms_unavailable ? null : x.alarms);
+    const alarms = x.alarms_unavailable ? null : x.alarms;
+    READS.card.good(id, alarms); fillAlarm(id, alarms);
     const ho = document.querySelector(`#panel [data-handoff="${CSS.escape(id)}"]`);
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
     if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x, next);
-    el.innerHTML = actsHtml(acts, n);
-  } catch (e) { el.innerHTML = `<p class="empty">${esc(failure(e).message)}</p>`; }
+    el.innerHTML = activityHtml(id, n);
+  } catch (e) {
+    if (!el.isConnected || mine !== era) return;
+    const err = failure(e), kept = READS.card.missed(id, err);
+    if (kept) fillAlarm(id, kept.value); else ACTS.delete(id);
+    el.innerHTML = kept ? activityHtml(id, n) : `<p class="empty">${esc(err.message)}</p>`;
+  }
 }
 
 /** @param {string} id */
 async function fillEvidence(id) {
-  const el = document.querySelector(`#panel [data-evidence="${CSS.escape(id)}"]`);
+  const el = document.querySelector(`#panel [data-evidence="${CSS.escape(id)}"]`), mine = era;
   if (!el) return;
   try {
     const r = await api(`/api/tasks/${encodeURIComponent(id)}/evidence`);
-    if (el.isConnected) el.innerHTML = evidenceHtml(r.evidence);
-  } catch { /* optional */ }
+    if (!el.isConnected || mine !== era) return;
+    READS.evidence.good(id, r.evidence);
+  } catch (e) {
+    if (!el.isConnected || mine !== era) return;
+    READS.evidence.missed(id, failure(e));
+  }
+  el.innerHTML = evidenceSlot(id);
 }
 
+/** A card's cloud delegate as the board says it now, or as it last did (kept.js); null when the panel moved on or nothing is known.
+ *  @param {string} id @param {Element} el */
+async function delegatesOf(id, el) {
+  const mine = era, moved = () => !el.isConnected || mine !== era;
+  try { const r = await api(`/api/delegates?card=${encodeURIComponent(id)}`); if (moved()) return null; READS.delegates.good(id, r); return r; }
+  catch (e) { return moved() ? null : READS.delegates.missed(id, failure(e))?.value ?? null; }
+}
 /** Phase 2 Cloud Delegate control & run history inside the card panel (team mode only).
  *  @param {string} id */
 export async function fillDelegate(id) {
@@ -446,8 +478,8 @@ export async function fillDelegate(id) {
   const el = $(`#panel [data-delegate="${CSS.escape(id)}"]`);
   if (!el) return;
   try {
-    const r = await api(`/api/delegates?card=${encodeURIComponent(id)}`);
-    if (!el.isConnected || (!r.enabled && !r.runs.length)) return;
+    const r = await delegatesOf(id, el);
+    if (!r || (!r.enabled && !r.runs.length)) return;
     const task = D.task(id);
     const proj = (S.data.projects || []).find((p) => p.id === task?.goal);
     const isOfficial = !proj || proj.lifecycle === 'official';
@@ -456,7 +488,7 @@ export async function fillDelegate(id) {
     const runsHtml = runs.slice(0, 3).map((run) => `<div class="del-run">
       <div><strong>${esc(run.provider_label || run.provider)}</strong> · <span class="chip">${esc(run.status)}</span> · ${esc(run.display_actor)}${run.pr_url && safeUrl(run.pr_url) ? ` · <a href="${esc(safeUrl(run.pr_url))}" target="_blank" rel="noopener noreferrer">${esc(t('kv.pr'))}</a>` : ''}${run.summary ? `<div class="muted">${esc(run.summary)}</div>` : ''}</div>
       ${(run.status === 'queued' || run.status === 'running') ? `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-delegate-cancel" data-id="${esc(run.id)}" data-card="${esc(id)}">${esc(t('team.del.cancel'))}</button>` : ''}
-    </div>`).join('');
+    </div>`).join('') + missedHtml(READS.delegates.get(id));
     let formHtml = '';
     if (r.enabled && !active && task && task.status !== 'done' && task.status !== 'cancelled' && r.providers.length) {
       formHtml = isOfficial
@@ -469,7 +501,7 @@ export async function fillDelegate(id) {
     // The answer may come while something is being typed: then only the runs change and the form stays, even next to a
     // running one, as that text is for the next run.
     if ([...el.querySelectorAll('form')].some(formDirty)) {
-      for (const run of el.querySelectorAll('.del-run')) run.remove();
+      for (const old of el.querySelectorAll('.del-run,[data-missed]')) old.remove();
       must('h3', el).insertAdjacentHTML('afterend', runsHtml);
     } else {
       redraw(el, `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`);
@@ -501,7 +533,9 @@ export function liveHtml(v) {
 /** Read the card's live window and redraw only its slot (an open file list stays open).
  *  @param {string} id */
 export async function fillLive(id) {
-  let v; try { v = await api(`/api/tasks/${encodeURIComponent(id)}/live`); } catch { return; }
+  let v; const mine = era;
+  try { v = await api(`/api/tasks/${encodeURIComponent(id)}/live`); } catch { return; } // the last one stays
+  if (mine !== era) return;
   // Two reads can cross (a reconnect and a live event): an answer older than the one shown is dropped, by the board's
   // own ordering rule (seq; a new run once the shown one ended).
   const cur = LIVES.get(id);

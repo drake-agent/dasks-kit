@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import type { Reply, ShapeOf } from '../public/board-types.ts';
-import { answers, EVENTS, type ROUTES } from '../public/contracts.js';
+import { answers, EVENTS, loggedOutReply, type ROUTES } from '../public/contracts.js';
 import { showsDecided, showsMessage, showsToken } from '../public/write-replies.js';
 import { loadUi, pageGlobals, PUBLIC_DIR, publicFiles } from './app-source.ts';
 import { task, tempRepo } from './helpers.ts';
@@ -124,6 +124,7 @@ for (const [name, settings] of Object.entries({ files: {}, sqlite: { store: {} }
     await events.cancel();
     assert.ok(EVENTS.hello(JSON.parse(/event: hello\ndata: (.*)/.exec(hello)![1])));
     await ask('POST /api/session/logout', {});
+    for (const r of [await asHuman(s.url, '/api/session'), await asHuman(s.url, '/api/session/logout', {})]) assert.deepEqual([r.status, loggedOutReply(r.json)], [401, true], 'nobody is logged in: the board says so itself');
   });
 });
 
@@ -258,6 +259,27 @@ test('a session answer that does not say who it is changes nobody and keeps what
     await read({ ...whole, member: 'mina' });
     assert.deepEqual([app.USER, app.era, app.S.commenting, heard.at(-1)], ['mina', era + 1, null, true]);
   }
+});
+
+// Real case: an access proxy answered 401 with its own page; the login behind it went on, but the page showed nobody logged in.
+test('only the board itself can say that nobody is logged in; another 401, or an error, changes nothing', async () => {
+  const { app, net } = await page();
+  let session = () => json({ logged_in: true, csrf: 'c', member: 'alex', role: 'owner', team_mode: true }), logout = session;
+  net.served = (_u, init) => (init?.method === 'POST' ? logout() : session());
+  await app.refreshAuth();
+  const good = session, proxy = [() => new Response('<!doctype html>Sign in', { status: 401 }), () => new Response('{}', { status: 401 }), () => new Response('{"error":"unauthorized"}', { status: 401 }), () => new Response('{"login":true}', { status: 503 })];
+  const heard: boolean[] = [];
+  app.onAccessChange((left: boolean) => heard.push(left));
+  app.S.commenting = 'beta.t-a';
+  for (const bad of proxy) {
+    session = bad; await app.refreshAuth();
+    assert.deepEqual([app.AUTH.in, app.AUTH.known, app.USER], [true, false, 'alex'], await bad().text());
+    session = good; logout = bad; await app.authClick();
+    assert.deepEqual([app.AUTH.in, app.USER, app.S.commenting, heard], [true, 'alex', 'beta.t-a', []], await bad().text());
+  }
+  logout = () => new Response('{"error":"login required","login":true}', { status: 401 });
+  await app.authClick();
+  assert.deepEqual([app.S.commenting, heard[0]], [null, true]);
 });
 
 // Real case: a cloud run ended just before Cancel was pressed; the board answered with the completed run, and the page said "cancelled".

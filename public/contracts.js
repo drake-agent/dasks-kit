@@ -211,6 +211,8 @@ export const cardReply = obj({
 const answerReply = obj({
   effect: text, ask: obj({ id: text, answer: obj({ effect: text, choice: text, comment: opt(text) }) }), task: obj({ id: text, version: count }),
 });
+/** The board's own word that nobody is logged in (a 401). A proxy in front of it answers 401 too, and knows nothing of the login. */
+export const loggedOutReply = obj({ login: yes, team_mode: opt(flag) });
 /** The body of an answer that is no success. */
 export const refusal = obj({
   error: opt(text), rule: opt(text), login: opt(flag), team_mode: opt(flag), decision: opt(obj({ choice: opt(text), scope_hash: opt(text) })), decision_request: opt(raw),

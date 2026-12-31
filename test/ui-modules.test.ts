@@ -106,7 +106,7 @@ test('login state: whoever draws from it hears of every read, and a failed read 
   answer = async () => { throw new Error('offline'); };
   await app.refreshAuth();
   assert.deepEqual([app.AUTH.in, app.AUTH.known], [true, false]);
-  answer = async () => new Response('{}', { status: 401 });
+  answer = async () => new Response('{"logged_in":false,"login":true,"team_mode":true}', { status: 401 });
   await app.refreshAuth();
   assert.deepEqual(heard, [true, true, false]);
 });
@@ -117,7 +117,7 @@ test('login state: a read overtaken by a later read or a logout changes nothing;
   const app = await loadUi(pageGlobals('/', { fetch: (u: string, init?: { method?: string }) => {
     if (!online) return new Promise(() => {});
     if (init?.method === 'POST') return Promise.resolve(new Response('{"ok":true}')); // the logout
-    return new Promise((r) => { answers.push((status, body = {}) => r(new Response(JSON.stringify(body), { status }))); });
+    return new Promise((r) => { answers.push((status, body = { logged_in: false, login: true, team_mode: true }) => r(new Response(JSON.stringify(body), { status }))); });
   } }));
   online = true;
   const changes: boolean[] = [];

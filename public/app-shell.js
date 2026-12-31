@@ -6,7 +6,7 @@ import { viewGoals, viewHome } from './app-home.js';
 import { $, every, must } from './app-html.js';
 import { LANG, setLanguage, t } from './app-lang.js';
 import { renderDoneTicker, renderSummary } from './app-notices.js';
-import { closePanel, renderPanel } from './app-panel.js';
+import { closePanel, forgetCards, renderPanel } from './app-panel.js';
 import { viewProject } from './app-project.js';
 import { viewReview } from './app-review.js';
 import { AUTH, api, refreshAuth, renderAuth } from './app-session.js';
@@ -110,7 +110,7 @@ export function render() {
  *  the panel, goes first, and what only they may see.
  *  @param {boolean} left */
 export function accessChanged(left) {
-  if (left) { forgetForms(); S.commenting = null; forgetTeamTools(); }
+  if (left) { forgetForms(); S.commenting = null; forgetTeamTools(); forgetCards(); }
   render();
   if (S.teamTool && AUTH.in) loadTeamToolData(S.teamTool).then(render);
 }
