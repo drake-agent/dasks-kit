@@ -64,7 +64,7 @@ function requester(req: http.IncomingMessage, p: string): { actor: string; sessi
 export async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   wantsGzip.set(res, acceptsGzip(req.headers['accept-encoding']));
   if (!hostOk(req)) return send(res, 421, { error: 'unknown Host' });
-  const url = new URL(req.url || '/', 'http://local');
+  const url = new URL(req.url || '/', 'http://local'); // pin-ok: dummy base for parsing relative request URLs, never contacted
   const p = url.pathname;
   const gate = remoteGate(req, p, url);
   if (gate) return send(res, gate.status, gate.body);
