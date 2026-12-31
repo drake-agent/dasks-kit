@@ -33,6 +33,7 @@ import { answerAsk, login, decide } from './routes/decisions.ts';
 import { readRoutes } from './routes/reads.ts';
 import { writeRoutes } from './routes/writes.ts';
 import { fieldsOf, isFields, messageOf } from './lib/unknown.ts';
+import { outcomesReady, outcomesServed } from './lib/outcome-history.ts';
 
 // Dasks server: thin HTTP API + static UI over data/, SSE live reload.
 // Per-project pages at /p/<project> (one per goal), laid out by data/views/<project>.json (agents write it via
@@ -41,6 +42,7 @@ import { fieldsOf, isFields, messageOf } from './lib/unknown.ts';
 // Binds 127.0.0.1, plus one network address only when server.listen (or --listen) names one (docs/fleet.md): then agent
 // tokens must be enforced and every request on that address needs a machine token or the human's login.
 // ---------- routes ----------
+const CARD_RE = /^\/api\/tasks\/[^/]+$/, CARD_WRITE_RE = /^\/api\/tasks\/[^/]+(?:\/|$)/;
 export async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   wantsGzip.set(res, acceptsGzip(req.headers['accept-encoding']));
   if (!hostOk(req)) return send(res, 421, { error: 'unknown Host' });
@@ -69,6 +71,8 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
     const h = requireBoardHuman(req);
     actor = TEAM_MODE ? h.member : 'user';
   }
+  // A card's page and the writes to a card ask for its outcomes. After a start the server is still going through them: only these wait.
+  if (req.method === 'GET' || req.method === 'HEAD' ? CARD_RE.test(p) : CARD_WRITE_RE.test(p)) await outcomesReady(ROOT);
   if (req.method === 'GET' || req.method === 'HEAD') {
     return readRoutes(req, res, url, sessionHumanMember);
   }
@@ -288,6 +292,7 @@ function shutdown(sig: string) {
     try { closeTeamTokensDb(ROOT); } catch { /* ignore */ }
     try { closeDelegatesDb(ROOT); } catch { /* ignore */ }
     try { closeSyncDb(ROOT); } catch { /* ignore */ }
+    outcomesServed(ROOT);
     if (tailscaleSocketPath) { try { fs.unlinkSync(tailscaleSocketPath); } catch { /* ignore */ } } // not-board: unix socket
     process.exit(0);
   };
@@ -343,6 +348,7 @@ export async function main() {
   if (NETWORK && isWildcard(listen)) await listenOn(listen, port, true);
   else await listenOn(loopback, port);
   setAllowedHosts(port);
+  void outcomesReady(ROOT);
   if (!(NETWORK && isWildcard(listen))) console.log(`dasks listening on ${SCHEME}://${loopback}:${port}`);
   if (TEAM_MODE && cfg.team.tailscale_host) {
     const sock = cfg.team.tailscale_socket ? expandHome(cfg.team.tailscale_socket) : path.join(ROOT, 'run', 'tailscale-proxy.sock');

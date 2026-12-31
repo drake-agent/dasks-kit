@@ -21,6 +21,22 @@ outcome) does not rely on that: it looks at every file first, and reads those th
 every write itself, so there both use the index; a write by another process, such as an export, reads the outcomes once
 more. A damaged outcome of any card answers 503 until it is repaired or gone.
 
+What a restart costs: the server listens first and then goes through the outcomes a few milliseconds at a time. Only a
+request that needs them (one card, a write to a card) waits for that; every other one is answered meanwhile. The few
+fields it needs of each outcome (card, job, time, state, cause; no note and no answer) are kept in
+`run/outcome-facts.json`, for your user only, and used again when the outcome is provably the same:
+
+| | First start, or the file is gone | Every later start |
+|---|---|---|
+| git store | reads and checks every outcome | asks the disk for every file's stamp (size, inode, mtime, ctime), and reads those that changed |
+| SQLite store | reads and checks every row | reads every row and compares its SHA-256, and checks those that changed |
+
+So a start still touches each outcome once. An edit made while the server was stopped, or one that sets the old mtime
+again, is found, as no program can set a ctime and a hash is of the bytes themselves. The file is derived: delete it
+whenever you like. When it is damaged, of another board or of a kit with other rules, or cannot be written, the server
+says so on stderr where it is a fault, and reads everything. A disk that gets another device number after a reboot
+costs one full read in git mode.
+
 ## The SQLite store (optional)
 
 Every write in git mode takes a lock folder, writes a journal, runs `git add` and `git commit`. On a large board that

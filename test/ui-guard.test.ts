@@ -78,3 +78,61 @@ test('a new button that takes the old words and the old colour fails when the ol
   assert.equal(r.status, 1, r.out);
   assert.match(r.out, /a\.html:3:/);
 });
+
+const styledButton = '<button style="color:#fff">Save</button>';
+
+test('Real case: a developer renames a button that has only a style and adds a plain button with the old words', (t) => {
+  const before = { 'a.html': `${styledButton}\n<hr>\n` };
+  const after = { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button>Save</button>\n` };
+  const r = guard(t, before, after);
+  passes(r);
+  assert.match(r.out, /no new UI mistakes/);
+  passes(guard(t, before, after, 'a.html'));
+});
+
+test('Real case: a developer renames and disables a button and adds another with the old words', (t) => {
+  passes(guard(t, { 'a.html': `${saveButton}<hr>\n` },
+    { 'a.html': `${renamedButton.replace(' style', ' disabled style')}<hr>\n<button type="button">Save</button>\n` }));
+});
+
+test('Real case: a developer moves the colour of a relabelled button to a new button with the old words', (t) => {
+  const r = guard(t, { 'a.html': `${saveButton}<hr>\n` },
+    { 'a.html': '<button type="submit" aria-label="Save draft">Save draft</button>\n<hr>\n<button type="button" style="color:#fff">Save</button>\n' });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /color-token: 1 new/);
+  assert.deepEqual(r.out.match(/a\.html:\d+/g), ['a.html:3']);
+});
+
+test('Real case: a developer makes the same rename and addition in two far places of a page', (t) => {
+  const edited = `${styledButton.replace('Save', 'Save draft')}\n<button>Save</button>`;
+  const between = `\n<p>${'text '.repeat(45)}</p>\n`;
+  passes(guard(t, { 'a.html': styledButton + between + styledButton }, { 'a.html': edited + between + edited }));
+});
+
+test('Real case: a developer adds a coloured button after a plain one that stays', (t) => {
+  const r = guard(t, { 'a.html': '<button>Save</button>\n' }, { 'a.html': '<button>Save</button>\n<button style="color:#fff">Go</button>\n' });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /a\.html:2:/);
+});
+
+test('Real case: a developer moves the colour from one button to another that was there before', (t) => {
+  const r = guard(t, { 'a.html': '<button style="color:#fff">Save</button>\n<hr>\n<button>Close</button>\n' },
+    { 'a.html': '<button>Save</button>\n<hr>\n<button style="color:#fff">Close</button>\n' });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /a\.html:3:/);
+});
+
+const otherDraft = '<button id="other">Save draft</button>\n';
+
+test('Real case: a developer gives a button the words of another one on the page and adds one with the old words', (t) => {
+  passes(guard(t, { 'a.html': `${styledButton}\n<hr>\n${otherDraft}` },
+    { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button>Save</button>\n${otherDraft}` }));
+});
+
+test('Real case: in that same edit the added button has its own colour, and only that one is reported', (t) => {
+  const r = guard(t, { 'a.html': `${styledButton}\n<hr>\n${otherDraft}` },
+    { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button style="color:#000">Save</button>\n${otherDraft}` });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /color-token: 1 new/);
+  assert.deepEqual(r.out.match(/a\.html:\d+/g), ['a.html:3']);
+});

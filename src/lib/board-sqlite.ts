@@ -31,7 +31,7 @@ const TABLES = ['files', 'changes', 'change_files', 'meta'];
 // HEAD before any), import_pid (the import lock), export_pid (the export lock).
 const IMPORT_META = ['root', 'branch', 'head', 'export_repo', 'export_branch', 'export_head'];
 
-interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync }
+interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; page: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync }
 export interface SqliteBoard { root: string; realRoot: string; dbPath: string; db: DatabaseSync; q: Stmts }
 let open: SqliteBoard | null = null;
 let opened = 0;
@@ -62,6 +62,7 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
     ge: db.prepare('SELECT rel FROM files WHERE rel >= ? AND rel < ? ORDER BY rel LIMIT 1'),
     dirStat: db.prepare('SELECT MAX(mtime_ms) AS m, MAX(seq) AS s, COUNT(*) AS n FROM files WHERE rel > ? AND rel < ?'),
     under: db.prepare('SELECT rel, seq FROM files WHERE rel > ? AND rel < ? ORDER BY rel'),
+    page: db.prepare('SELECT rel, content FROM files WHERE rel > ? AND rel < ? ORDER BY rel LIMIT ?'),
     put: db.prepare('INSERT INTO files (rel, content, mtime_ms, seq) VALUES (?, ?, ?, ?) ON CONFLICT(rel) DO UPDATE SET content = excluded.content, mtime_ms = excluded.mtime_ms, seq = excluded.seq'),
     keep: db.prepare('INSERT INTO change_files (seq, rel, content) VALUES (?, ?, ?)'),
     change: db.prepare('INSERT INTO changes (at, message) VALUES (?, ?)'),
@@ -201,6 +202,14 @@ export function writesSince(mark: string): string[] | null {
   if (mark === now) return [];
   const since = first < 0 ? [] : ownWrites.slice(first);
   return since.length && since.at(-1)!.to === now && since.every((w, i) => !i || w.from === since[i - 1].to) ? since.flatMap((w) => w.rels) : null;
+}
+
+/** The next files under a folder after the one named `after` ('' = from the first), at most `limit`, with their bytes. A file is no
+ *  folder, as for readDir; one that is not there has no files. */
+export function pageUnder(rel: string, after: string, limit: number): { name: string; content: Uint8Array }[] {
+  if (row(rel)) throw sysErr('ENOTDIR', -20, 'not a directory', 'scandir', rel);
+  const [lo, hi] = range(rel);
+  return (open!.q.page.all(lo + after, hi, limit) as { rel: string; content: Uint8Array }[]).map((r) => ({ name: r.rel.slice(lo.length), content: r.content }));
 }
 
 /** A write whose `expect` bytes no longer match (write.ts answers 409). */
