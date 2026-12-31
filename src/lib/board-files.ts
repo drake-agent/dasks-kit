@@ -58,6 +58,11 @@ export function statSync(p: fs.PathLike, o?: { throwIfNoEntry?: boolean }): fs.S
 /** sqlite mode for this root: the store's head (`sqlite:<seq>`, moves on every write), else null (read git as before).
  *  For the readers that read committed board files from git (spec-state.ts) and the decisions witness. */
 export function storeHead(root: string): string | null { return backend === 'sqlite' && store.storeFor(root) ? `sqlite:${store.headSeq()}` : null; }
+/** sqlite mode for this root: what a reader needs that remembers what it read. `mark` changes with every write by anyone (null inside a
+ *  transaction: remember nothing); `since` names the files written since one, null = it cannot say. null in git mode. */
+export function storeWrites(root: string): { mark: string | null; since: (mark: string) => string[] | null } | null {
+  return backend === 'sqlite' && store.storeFor(root) ? { mark: store.writeMark(), since: store.writesSince } : null;
+}
 /** Where the board's git history is: in sqlite mode the store's export repo (the checkout's data/ commits stop at the
  *  import), else `root`. For the git-history readers (digest.ts, the decisions witness). */
 export function historyRoot(root: string): string { return storeHead(root) === null ? root : store.exportRepo() ?? root; }

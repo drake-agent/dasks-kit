@@ -14,6 +14,13 @@ that names a folder sweeps that folder's files instead of reloading the whole bo
 itself off and says so in the log; the watcher and the 10-minute full reload still run. The SQLite store has neither:
 its cards are not files under `data/`.
 
+The stored outcomes of runs (`data/outcomes/`) are kept in memory by card and by job (`src/lib/outcome-index.ts`), so
+showing a card reads its own outcomes and looks at no other file. The server learns of an outside edit to one as above,
+and looks at all of them again on the 10-minute reload. A write that depends on them (a claim at the retry cap, a new
+outcome) does not rely on that: it looks at every file first, and reads those that changed. The SQLite store tells
+every write itself, so there both use the index; a write by another process, such as an export, reads the outcomes once
+more. A damaged outcome of any card answers 503 until it is repaired or gone.
+
 ## The SQLite store (optional)
 
 Every write in git mode takes a lock folder, writes a journal, runs `git add` and `git commit`. On a large board that
