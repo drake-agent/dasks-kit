@@ -110,7 +110,7 @@ function failingGit(what: string, run: () => void): void {
 
 // Real case: the server died right after a commit, and one git call of the recovery failed: the landed change was put back, and the next
 // edit committed it so.
-for (const what of ['*rev-parse*HEAD', '*rev-parse*^{commit}', '*" log "*', '*rev-parse*:data/*']) test(`recovery with a git that fails at ${what}: nothing is undone and the journal stays, until git can say that the write landed`, () => {
+for (const what of ['*rev-parse*HEAD', '*rev-parse*^{commit}', '*" log "*', '*ls-tree*']) test(`recovery with a git that fails at ${what}: nothing is undone and the journal stays, until git can say that the write landed`, () => {
   const { root, cleanup } = tempRepo(), rel = 'data/lessons/x.md', at = path.join(root, rel);
   const put = (content: string, env = {}) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `import { commitFiles, withRepoLock } from ${JSON.stringify(path.resolve('src/lib/write-commit.ts'))};
     withRepoLock(${JSON.stringify(root)}, () => commitFiles(${JSON.stringify(root)}, [{ rel: ${JSON.stringify(rel)}, content: ${JSON.stringify(content)} }], 'x'));`], { encoding: 'utf8', env: { ...process.env, ...env } });
