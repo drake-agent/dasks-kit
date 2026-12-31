@@ -4,11 +4,11 @@ import { HttpError } from './write-commit.ts';
 import { loadConfig } from './config.ts';
 import { isEvidence } from './transitions.ts';
 import { isTaskId, type Task } from './schema.ts';
-import { isFields, parseJson } from './unknown.ts';
+import { isFields, messageOf, parseJson } from './unknown.ts';
 import { hasKeyShape } from './secret-shapes.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
-import { fileCache } from './outcome-cache.ts';
+import { fileMemories } from './outcome-cache.ts';
 import { type OutcomeFiles, OutcomeIndex } from './outcome-index.ts';
 
 function isLogPath(value: string): boolean { return !!value.trim() && value.length <= 2000 && !/[\r\n\0]/.test(value); }
@@ -106,46 +106,77 @@ function isRecord(o: unknown, file: string): o is OutcomeRecord {
 export type OutcomeFacts = Pick<OutcomeRecord, 'id' | 'job' | 'at' | 'version' | 'run_id' | 'state' | 'as_state' | 'cause' | 'as_cause' | 'reset_epoch'>;
 const factsOf = ({ id, job, at, version, run_id, state, as_state, cause, as_cause, reset_epoch }: OutcomeRecord): OutcomeFacts => ({ id, job, at, version, run_id, state, as_state, cause, as_cause, reset_epoch });
 const byTime = (a: OutcomeFacts, b: OutcomeFacts) => a.at.localeCompare(b.at) || a.version - b.version;
-const remembered = fileCache<OutcomeFacts>();
+const memoryOf = fileMemories<OutcomeFacts>();
 
-function readOutcome(dir: string, file: string): OutcomeRecord {
+/** The outcome a file's text is; throws when it is none. */
+function outcomeIn(file: string, text: () => string): OutcomeRecord {
   let row: unknown;
-  try { row = parseJson(boardFiles.readFileSync(path.join(dir, file), 'utf8')); } catch { row = null; }
+  try { row = parseJson(text()); } catch { row = null; }
   if (!isRecord(row, file)) throw new HttpError(503, `card outcome ${file} is damaged; restore it from git history`, { retry_after: 5 });
   return row;
 }
+const readOutcome = (dir: string, file: string) => outcomeIn(file, () => boardFiles.readFileSync(path.join(dir, file), 'utf8'));
 const OUTCOMES = 'data/outcomes';
 /** The outcome files of a board, for an index of them: each read as it is now. */
 function looksAt(root: string): OutcomeFiles<OutcomeFacts> {
-  const dir = path.resolve(root, OUTCOMES);
-  return { list: () => (boardFiles.existsSync(dir) ? boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')) : []), read: (file) => factsOf(readOutcome(dir, file)) };
+  const dir = path.resolve(root, OUTCOMES), memory = memoryOf(dir), inStore = boardFiles.storeHead(root) !== null;
+  return {
+    list: () => (boardFiles.existsSync(dir) ? boardFiles.readdirSync(dir).filter((f) => f.endsWith('.json')) : []),
+    read(file) {
+      const at = path.join(dir, file);
+      if (!inStore) return factsOf(readOutcome(dir, file)); // just written: the next look at all remembers it
+      let bytes: Buffer | null = null;
+      try { bytes = boardFiles.readFileSync(at); } catch { /* damaged, says the next line */ }
+      return factsIn(memory, file, bytes ?? Buffer.alloc(0));
+    },
+  };
 }
-/** An index of every stored outcome. A text is read only when it was written since the last time (outcome-cache.ts). */
-function indexOf(root: string): OutcomeIndex<OutcomeFacts> {
-  const dir = path.resolve(root, OUTCOMES), now = looksAt(root), cache = remembered(dir);
-  let first = true;
-  const index = new OutcomeIndex({ list: now.list, read(file) {
+/** The facts of an outcome in the sqlite store, by its bytes. */
+const factsIn = (memory: ReturnType<typeof memoryOf>, file: string, bytes: Uint8Array): OutcomeFacts => memory.ofBytes(file, bytes, () => factsOf(outcomeIn(file, () => Buffer.from(bytes).toString('utf8'))));
+const PAGE = 200;
+/** One look at every outcome of the board, a step at a time: the index of them in the end. A text is read as an outcome only when it is
+ *  not the one it was the last time (outcome-cache.ts). Between two steps anything can be written: the caller knows of that. */
+function* lookAtAll(root: string): Generator<void, OutcomeIndex<OutcomeFacts>> {
+  const dir = path.resolve(root, OUTCOMES), memory = memoryOf(dir), files = looksAt(root), facts = new Map<string, OutcomeFacts>(), damaged = new Set<string>();
+  const take = (file: string, read: () => OutcomeFacts) => { try { facts.set(file, read()); } catch { damaged.add(file); } };
+  let page = boardFiles.storePage(root, OUTCOMES, '', PAGE);
+  if (page) for (; page?.length; page = boardFiles.storePage(root, OUTCOMES, page.at(-1)!.name, PAGE)) {
+    for (const { name, content } of page) if (name.endsWith('.json') && !name.includes('/')) take(name, () => factsIn(memory, name, content));
+    yield;
+  } else for (const [n, file] of files.list().entries()) {
     const at = path.join(dir, file);
-    return first ? cache.get(at) ?? factsOf(cache.load(at, () => readOutcome(dir, file), factsOf)) : now.read(file);
-  } });
-  first = false; cache.done();
+    take(file, () => memory.get(file, at) ?? factsOf(memory.load(file, at, () => readOutcome(dir, file), factsOf)));
+    if (n % PAGE === PAGE - 1) yield;
+  }
+  memory.keepOnly(facts);
+  const index = new OutcomeIndex(files, facts);
+  index.refresh(damaged); // says why, or that it is gone or whole by now
   return index;
+}
+function indexOf(root: string): OutcomeIndex<OutcomeFacts> {
+  restoreFacts(root);
+  const look = lookAtAll(root);
+  let step = look.next();
+  while (!step.done) step = look.next();
+  saveFacts(root);
+  return step.value;
 }
 /** The facts of every stored outcome, in no order, and the whole records of the cards `whole` names, by time. Each file is looked at,
  *  so that a damaged one of any card stops the caller. The records are the caller's own. */
 function readOutcomes(root: string, whole: (id: string) => boolean): { facts: OutcomeFacts[]; rows: OutcomeRecord[] } {
   const dir = path.resolve(root, OUTCOMES), facts = new Map<string, OutcomeFacts>(), rows: OutcomeRecord[] = [];
-  const cache = remembered(dir);
+  restoreFacts(root);
+  const memory = memoryOf(dir);
   for (const file of boardFiles.existsSync(dir) ? boardFiles.readdirSync(dir) : []) {
     if (!file.endsWith('.json')) continue;
-    const at = path.join(dir, file), hit = cache.get(at);
+    const at = path.join(dir, file), hit = memory.get(file, at);
     if (hit && !whole(hit.id)) { facts.set(file, hit); continue; }
     let row: OutcomeRecord;
-    try { row = cache.load(at, () => readOutcome(dir, file), factsOf); } catch (e) { outcomesChanged(root, null); throw e; } // this look stops half way: the served board's lookups take one of their own
+    try { row = memory.load(file, at, () => readOutcome(dir, file), factsOf); } catch (e) { outcomesChanged(root, null); throw e; } // this look stops half way: the served board's lookups take one of their own
     facts.set(file, factsOf(row));
     if (whole(row.id)) rows.push(row);
   }
-  cache.done();
+  memory.keepOnly(facts);
   // The served board's lookups know from now on what was found here, told or not.
   if (served?.root === path.resolve(root)) { served.index = new OutcomeIndex(looksAt(root), facts); served.changed.clear(); }
   return { facts: [...facts.values()], rows: rows.sort(byTime) };
@@ -153,8 +184,20 @@ function readOutcomes(root: string, whole: (id: string) => boolean): { facts: Ou
 
 // Two boards have an index: the one in the sqlite store, which says itself what was written, and the git board this process serves,
 // whose server says so (serveOutcomes). Any other reader looks at every file each time.
+// What the running server read of them stays in run/ over a restart: only the facts, never a note or an answer.
+let kept: { root: string; file: string; about: string } | null = null;
+/** Names the board, and every rule that made facts of a text: a kit with other rules reads each text again. */
+const factsAbout = (root: string) => `${path.resolve(root)}#${createHash('sha256').update([factsOf, isRecord, outcomeRel, runIdOf, ledgerRel, isTaskId, isFields].map(String).join() + [...OUTCOME_STATES, ...OUTCOME_CAUSES].join()).digest('hex').slice(0, 16)}`;
+let restored = '';
+function restoreFacts(root: string): void {
+  if (kept?.root !== path.resolve(root) || restored === kept.root) return;
+  restored = kept.root;
+  memoryOf(path.resolve(root, OUTCOMES)).restore(kept.file, kept.about);
+}
+function saveFacts(root: string): void { if (kept?.root === path.resolve(root)) memoryOf(path.resolve(root, OUTCOMES)).save(kept.file, kept.about); }
+
 let stored: { mark: string; index: OutcomeIndex<OutcomeFacts> } | null = null;
-let served: { root: string; index: OutcomeIndex<OutcomeFacts> | null; changed: Set<string> } | null = null;
+let served: { root: string; index: OutcomeIndex<OutcomeFacts> | null; changed: Set<string>; missed?: boolean } | null = null;
 const fileOf = (rel: string) => (path.posix.dirname(rel) === OUTCOMES && rel.endsWith('.json') ? path.posix.basename(rel) : '');
 
 /** The sqlite store's index, as current as reading every row; null in git mode, or inside a transaction. */
@@ -175,12 +218,52 @@ function servedIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
   changed.clear();
   return served.index = index ?? indexOf(root);
 }
-/** From here on this process tells every change it hears of in the board's files (outcomesChanged): its watcher, its sweep, its timer. */
-export function serveOutcomes(root: string): void { served = { root: path.resolve(root), index: null, changed: new Set() }; }
+/** This process serves the board from here on. It tells every change it hears of in the board's files (outcomesChanged): its watcher, its
+ *  sweep, its timer. What it reads of the outcomes is kept for its next start. */
+export function serveOutcomes(root: string): void {
+  const at = path.resolve(root);
+  if (boardFiles.storeHead(root) === null) served = { root: at, index: null, changed: new Set() };
+  kept = { root: at, file: path.join(at, 'run', 'outcome-facts.json'), about: factsAbout(root) }; restored = '';
+}
+/** The server stops: what it read since the last look at all is kept too. */
+export function outcomesServed(root: string): void { if (restored) saveFacts(root); }
+
+/** Would a lookup now have to look at every outcome first? */
+function isCold(root: string): boolean {
+  const writes = boardFiles.storeWrites(root);
+  if (writes) return writes.mark !== null && (!stored || (stored.mark !== writes.mark && !writes.since(stored.mark)));
+  return served?.root === path.resolve(root) && !served.index;
+}
+const STEP_MS = 8, TRIES = 3;
+/** Looks at all of them without holding up the server: it goes on with other requests every few milliseconds. What was written meanwhile
+ *  is looked at again; when that cannot be told, all of them are, and after a few times the next lookup does it in one go. */
+async function warm(root: string): Promise<void> {
+  restoreFacts(root);
+  for (let i = 0; i < TRIES && isCold(root); i++) {
+    const mark = boardFiles.storeWrites(root)?.mark, look = lookAtAll(root), of = served;
+    if (of) { of.changed.clear(); of.missed = false; }
+    let step: IteratorResult<void, OutcomeIndex<OutcomeFacts>>, since = performance.now();
+    while (!(step = look.next()).done) if (performance.now() - since > STEP_MS) { await new Promise((r) => setImmediate(r)); since = performance.now(); }
+    if (!isCold(root)) return; // a lookup that could not wait did it
+    if (mark) stored = { mark, index: step.value }; // storeIndex asks what was written since
+    else if (of && of === served && !of.missed) of.index = step.value; // servedIndex looks at what was told since
+  }
+  saveFacts(root);
+}
+let warming: { root: string; done: Promise<void> } | null = null;
+/** For a request that will look an outcome up: what to wait for first, null = nothing. */
+export function outcomesReady(root: string): Promise<void> | null {
+  if (!isCold(root)) return null;
+  if (warming?.root !== root) {
+    const mine = { root, done: warm(root).catch((e: unknown) => { console.error(`outcomes: ${messageOf(e)}`); }).finally(() => { if (warming === mine) warming = null; }) };
+    warming = mine;
+  }
+  return warming.done;
+}
 /** A board file (repo-relative) was written, deleted, or cannot be told; null = any may have been. Nothing is read before the next lookup. */
 export function outcomesChanged(root: string, rel: string | null): void {
   if (served?.root !== path.resolve(root)) return;
-  if (rel === null || rel === OUTCOMES || rel === 'data') { served.index = null; served.changed.clear(); } else if (fileOf(rel)) served.changed.add(fileOf(rel));
+  if (rel === null || rel === OUTCOMES || rel === 'data') { served.index = null; served.changed.clear(); served.missed = true; } else if (fileOf(rel)) served.changed.add(fileOf(rel));
 }
 /** One card's whole records, by time: only its own files are read. */
 function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string): OutcomeRecord[] {

@@ -63,6 +63,11 @@ export function storeHead(root: string): string | null { return backend === 'sql
 export function storeWrites(root: string): { mark: string | null; since: (mark: string) => string[] | null } | null {
   return backend === 'sqlite' && store.storeFor(root) ? { mark: store.writeMark(), since: store.writesSince } : null;
 }
+/** sqlite mode for this root: the files under a folder with their bytes, `limit` at a time, by name after `after`: one query a page,
+ *  and none left open between two. null in git mode. */
+export function storePage(root: string, relDir: string, after: string, limit: number): { name: string; content: Uint8Array }[] | null {
+  return backend === 'sqlite' && store.storeFor(root) ? store.pageUnder(relDir, after, limit) : null;
+}
 /** Where the board's git history is: in sqlite mode the store's export repo (the checkout's data/ commits stop at the
  *  import), else `root`. For the git-history readers (digest.ts, the decisions witness). */
 export function historyRoot(root: string): string { return storeHead(root) === null ? root : store.exportRepo() ?? root; }

@@ -1,44 +1,96 @@
-// Remembers what was read from the board files of a folder, for as long as the disk says that none was written since (changeOf). A file
-// of which it cannot say so, as any in the sqlite store, is read each time.
+// Remembers a little of what was read from each board file of a folder, for as long as the file is the very one it was read from: on
+// disk its stamp says so (changeOf), in the sqlite store only its bytes do (contentKey). It can be kept in a file of its own, so that
+// a restart reads again only what was written meanwhile. That file is no board data: it can be deleted, damaged or out of date at any
+// time, and costs then one look at every file.
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { changeOf } from './board-files.ts';
+import { codeOf, fieldsOf, isFields, messageOf, parseJson } from './unknown.ts';
 
 /** A file written less than this before it was read is read again: a disk whose clock ticks slowly can give the next write the same
  *  time. Git treats its index entries the same way ("racily clean"). */
 const SETTLED_MS = 2000;
-/** The most folders remembered (a server has one board), and files in one; a larger folder is read as if there were no cache. */
-const MAX_DIRS = 4, MAX_FILES = 50_000;
+/** The most files remembered of a folder (the others are read each time), and the largest file it is kept in. */
+const MAX_FILES = 50_000, MAX_BYTES = 32 << 20;
+/** The most folders remembered: a server has one board. */
+const MAX_DIRS = 4;
 
-interface Entry<T> { stamp: string; value: Readonly<T> }
-export interface Remembered<T> {
-  /** What was read of this file, when it is still the same one, undefined = read it. */
-  get(file: string): Readonly<T> | undefined;
-  /** Reads a file with `read`, and remembers `keep` of it when it did not change meanwhile. */
-  load<R>(file: string, read: () => R, keep: (row: R) => T): R;
-  /** Every file was seen: those that were not are forgotten. */
-  done(): void;
-}
+const sha256 = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('base64');
+
 /** Values are small frozen copies: nobody can change what the next reader gets. */
-export function fileCache<T extends object>() {
-  const dirs = new Map<string, Map<string, Entry<T>>>();
-  return (dir: string): Remembered<T> => {
-    const known = dirs.get(dir), next = new Map<string, Entry<T>>();
-    return {
-      get(file) {
-        const e = known?.get(file);
-        if (!e || changeOf(file)?.stamp !== e.stamp) return undefined;
-        next.set(file, e);
-        return e.value;
-      },
-      load(file, read, keep) {
-        const at = Date.now(), before = changeOf(file), row = read(), after = changeOf(file);
-        if (before && before.stamp === after?.stamp && at - before.changed > SETTLED_MS) next.set(file, { stamp: before.stamp, value: Object.freeze(keep(row)) });
-        return row;
-      },
-      done() {
-        dirs.delete(dir); // last used, last out
-        if (next.size && next.size <= MAX_FILES) dirs.set(dir, next);
-        if (dirs.size > MAX_DIRS) dirs.delete(dirs.keys().next().value!);
-      },
-    };
+export class FileMemory<T extends object> {
+  readonly #known = new Map<string, { key: string; value: Readonly<T> }>();
+  #saved = '';
+  #unsaved = false;
+
+  #put(name: string, key: string, value: T): Readonly<T> {
+    const kept = Object.freeze(value);
+    if (this.#known.has(name) || this.#known.size < MAX_FILES) { this.#known.set(name, { key, value: kept }); this.#unsaved = true; }
+    return kept;
+  }
+  /** What was read of this file on disk, when it is still the same one, undefined = read it. */
+  get(name: string, file: string): Readonly<T> | undefined {
+    const e = this.#known.get(name);
+    return e && changeOf(file)?.stamp === e.key ? e.value : undefined;
+  }
+  /** Reads a file on disk with `read`, and remembers `keep` of it when it did not change meanwhile. */
+  load<R>(name: string, file: string, read: () => R, keep: (row: R) => T): R {
+    const at = Date.now(), before = changeOf(file), row = read(), after = changeOf(file);
+    if (before && before.stamp === after?.stamp && at - before.changed > SETTLED_MS) this.#put(name, before.stamp, keep(row));
+    return row;
+  }
+  /** What was made of these very bytes, else `make` of them, remembered. */
+  ofBytes(name: string, bytes: Uint8Array, make: () => T): Readonly<T> {
+    const key = `sha256:${sha256(bytes)}`, e = this.#known.get(name);
+    return e?.key === key ? e.value : this.#put(name, key, make());
+  }
+  /** Forgets every file but these: they are all there are. */
+  keepOnly(names: { has(name: string): boolean }): void {
+    for (const name of this.#known.keys()) if (!names.has(name)) { this.#known.delete(name); this.#unsaved = true; }
+  }
+
+  /** Takes up what `save` left in `file`. `about` names what it is of and how it was read: of anything else, or not whole, it is
+   *  nothing. */
+  restore(file: string, about: string): void {
+    try {
+      const st = fs.lstatSync(file); // not-board: run/, derived
+      if (!st.isFile() || st.size > MAX_BYTES) return;
+      const text = fs.readFileSync(file, 'utf8'), end = text.indexOf('\n'), body = text.slice(end + 1); // not-board: run/, derived
+      const head = parseJson(text.slice(0, end));
+      if (!isFields(head) || head.about !== about || head.sha256 !== sha256(body)) return;
+      for (const [name, e] of Object.entries(fieldsOf(parseJson(body)))) {
+        if (this.#known.size >= MAX_FILES) break;
+        if (!this.#known.has(name) && Array.isArray(e) && typeof e[0] === 'string' && isFields(e[1])) this.#known.set(name, { key: e[0], value: Object.freeze(e[1] as T) });
+      }
+      this.#saved = file;
+    } catch (e) { if (codeOf(e) !== 'ENOENT') console.error(`${path.basename(file)}: not used, everything is read again (${messageOf(e).split('\n')[0]})`); }
+  }
+  /** Keeps it in `file`, when it says anything new: whole or not at all, for this user only. A failure costs the next start its time. */
+  save(file: string, about: string): void {
+    if (!this.#unsaved && this.#saved === file) return;
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      const body = JSON.stringify(Object.fromEntries([...this.#known].map(([name, e]) => [name, [e.key, e.value]])));
+      if (body.length > MAX_BYTES / 2) return;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.rmSync(tmp, { force: true }); // not-board: run/, derived
+      fs.writeFileSync(tmp, `${JSON.stringify({ about, sha256: sha256(body) })}\n${body}`, { mode: 0o600, flag: 'wx' }); // not-board: run/, derived
+      fs.renameSync(tmp, file); // not-board: run/, derived
+      this.#unsaved = false; this.#saved = file;
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* the folder cannot be written either */ } // not-board: run/, derived
+      console.error(`${path.basename(file)}: not saved, the next start reads everything again (${messageOf(e).split('\n')[0]})`);
+    }
+  }
+}
+/** One memory for each folder asked for, the last few of them. */
+export function fileMemories<T extends object>(): (dir: string) => FileMemory<T> {
+  const dirs = new Map<string, FileMemory<T>>();
+  return (dir) => {
+    const m = dirs.get(dir) ?? new FileMemory<T>();
+    dirs.delete(dir); dirs.set(dir, m); // last used, last out
+    if (dirs.size > MAX_DIRS) dirs.delete(dirs.keys().next().value!);
+    return m;
   };
 }
