@@ -249,6 +249,7 @@ RULE = "{}"
 # What each clue is worth, and how far behind the next best must be. Chosen by measuring: random everyday edits on files with
 # old mistakes, and every case a review found. One changed by itself breaks others, so measure them together.
 PARTS, WORDS, CLASSES, AS_WRITTEN = 3, 4, 3, 6
+CHANGED = 4  # taken off for an attribute with another value, when another tag kept every attribute and class of the old one
 MARGIN = 2  # how far the next best must be behind; measured: less lets copies of a fixed tag through, more blames old ones
 Owner = namedtuple("Owner", "says shape name known words parts look values start end around")
 
@@ -320,6 +321,17 @@ def likeness(old, new, common=()):
     return score - 2 * (old.name != new.name)
 
 
+def changed_part(old, new):
+    """True when an attribute of the old tag has another value in the new one: type="submit" became type="button"."""
+    names = lambda parts: {part.split("=")[0] for part in parts if "=" in part}
+    return bool(names(old.parts - new.parts) & names(new.parts))
+
+
+def kept_classes(old, new):
+    """True for a tag that has every attribute and class it had: `color:` and the like, properties of a style, may be gone."""
+    return old.parts <= new.parts and all(word.endswith(":") for word in old.look - new.look)
+
+
 def lost_nothing(old, new):
     """True for a tag as it was written, or with more attributes, classes or words than before."""
     if old.name == RULE or old.name != new.name:
@@ -384,6 +396,11 @@ def same_owners(old, new):
         for name, clue in {pair for count in counts for pair, times in count.items() if times > 1}:
             common.setdefault(name, set()).add(clue)
         scores = {(o, n): likeness(old[o], new[n], common.get(old[o].name, ())) for o in before for n in after}
+        for o in before:  # the old words and look on a tag with other attributes, while the old tag is there with its own
+            named = [n for n in after if new[n].name == old[o].name]
+            if old[o].parts and any(kept_classes(old[o], new[n]) for n in named):
+                for n in named:
+                    scores[o, n] -= CHANGED * changed_part(old[o], new[n])
         for o, n in list(scores):  # a tag in another one with the same words, a wrapper: the old one is the one that kept the old value
             outer = new[n].around
             while old[o].values and outer is not None:

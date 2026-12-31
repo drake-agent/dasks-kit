@@ -114,4 +114,32 @@ test('Real case: in that same edit the added button has its own colour, and only
   assert.match(r.out, /color-token: 1 new/);
   assert.deepEqual(r.out.match(/a\.html:\d+/g), ['a.html:3']);
 });
-// cheat-ok: assert-removed they pinned a change made to this copy alone; the shared guard lets these close calls pass
+
+const movedColour = (first: string, last: string) => ({ 'a.html': `${first}\n<hr>\n${last}\n` });
+const relabelled = '<button type="submit" aria-label="Save draft">Save draft</button>';
+const newSave = '<button type="button" style="color:#fff">Save</button>';
+
+for (const [how, after, line] of [
+  ['below it', movedColour(relabelled, newSave), 3],
+  ['above it', movedColour(newSave, relabelled), 1],
+  ['below it, and the old one got no label', movedColour('<button type="submit">Save draft</button>', newSave), 3],
+] as const) {
+  test(`Real case: a developer moves the colour of a renamed button to a new button of another type with the old words, ${how}`, (t) => {
+    const before = { 'a.html': line === 1 ? `<hr>\n${saveButton}` : `${saveButton}<hr>\n` };
+    for (const r of [guard(t, before, after), guard(t, before, after, 'a.html')]) {
+      assert.equal(r.status, 1, r.out);
+      assert.deepEqual(r.out.match(/a\.html:\d+/g), [`a.html:${line}`]);
+    }
+  });
+}
+
+test('Real case: the same colour written with a space, as formatters write it, is found on the new button too', (t) => {
+  const spaced = (html: string) => html.replace('color:#fff', 'color: #fff');
+  const r = guard(t, { 'a.html': `${spaced(saveButton)}<hr>\n` }, movedColour(relabelled, spaced(newSave)));
+  assert.equal(r.status, 1, r.out);
+  assert.deepEqual(r.out.match(/a\.html:\d+/g), ['a.html:3']);
+});
+
+test('Real case: a developer changes only the type of a coloured button and adds a plain one of the old type', (t) => {
+  passes(guard(t, { 'a.html': `${saveButton}<hr>\n` }, movedColour(newSave, '<button type="submit">Send</button>')));
+});
