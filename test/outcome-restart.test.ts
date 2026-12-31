@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { dataStamps, setBoardBackend, sightChanges, type FolderSight } from '../src/lib/board-files.ts';
+import { dataStamps, setBoardBackend, sightChanges, storeFiles, type FolderSight } from '../src/lib/board-files.ts';
 import { checkedDbCopy, closeSqliteBoard, commit, importFromDisk, openSqliteBoard, sqliteBoard } from '../src/lib/board-sqlite.ts';
 import type * as History from '../src/lib/outcome-history.ts';
 import { ledgerRel, type OutcomeRecord } from '../src/lib/outcome-history.ts';
@@ -116,7 +116,7 @@ for (const mode of ['git', 'sqlite'] as const) {
         spoil(); b.stop(); b.open(); h = await restart(b.root);
         assert.equal((await costs(t, () => h.outcomesReady(b.root))).parsed, N + 2, how);
         assert.deepEqual([jobsOf(h, b.root, A), h.failedRuns(b.root, task({ id: A }))], [['a-1'], 1], how);
-        if (how !== 'a folder') assert.equal(fs.readFileSync(b.kept, 'utf8').length, good.length, `${how}: whole again`);
+        if (how !== 'a folder') assert.equal(fs.readFileSync(b.kept, 'utf8').split('\n')[1].length, body.length, `${how}: whole again`);
       }
       fs.rmSync(b.kept); fs.chmodSync(path.dirname(b.kept), 0o555);
       h = await restart(b.root); await h.outcomesReady(b.root);
@@ -202,91 +202,103 @@ async function startAgain(b: ReturnType<typeof board>, what: string): Promise<nu
 }
 
 // Real case: a board with thousands of outcomes restarts for an update, and read every one of them to see that none had changed.
-test('sqlite: a start fetches no outcome when none was written since the last one, whatever else was', async (t) => {
+test('sqlite: a start fetches no outcome when nobody wrote to the store since the last stop', async (t) => {
   const b = board(t, 'sqlite');
   try {
     assert.equal(await startAgain(b, 'first'), N + 2);
     assert.equal(await startAgain(b, 'unchanged'), 0);
-    b.stop();
-    b.raw("UPDATE files SET content = 'x', seq = seq + 1 WHERE rel LIKE 'data/goals/%'"); b.raw("INSERT INTO files (rel, content, mtime_ms, seq) VALUES ('data/zz.md', 'x', 0, 0)"); b.raw("DELETE FROM files WHERE rel = 'data/zz.md'"); b.raw("INSERT INTO meta (k, v) VALUES ('other', 'x')");
-    assert.equal(await startAgain(b, 'other files'), 0);
-    b.stop(); b.raw(`BEGIN; DELETE FROM files WHERE rel LIKE 'data/outcomes/%'; ROLLBACK;`);
-    assert.equal(await startAgain(b, 'taken back'), 0);
-    // Its own writes are in what it keeps when it stops; when it was killed instead, the next start reads them all.
+    b.stop(); for (let i = 0; i < 2; i++) { const reader = new DatabaseSync(b.db); assert.ok(reader.prepare('SELECT COUNT(*) AS n FROM files').get()); reader.close(); }
+    assert.equal(await startAgain(b, 'read by another program'), 0);
+    // Its own writes are in what it keeps when it stops.
     b.stop(); b.open(); let h = await restart(b.root); await h.outcomesReady(b.root);
-    commit([{ rel: ledgerRel('a-2'), content: text(A, 'a-2') }], 'x'); h.outcomesServed(b.root);
+    commit([{ rel: ledgerRel('a-2'), content: text(A, 'a-2') }, { rel: 'data/zz.md', content: 'x' }], 'x'); h.outcomesServed(b.root);
     assert.equal(await startAgain(b, 'stopped'), 0);
-    b.stop(); b.open(); h = await restart(b.root); await h.outcomesReady(b.root); commit([{ rel: ledgerRel('a-3'), content: text(A, 'a-3') }], 'x');
+    // Written to between the start and the first lookup: only that is read.
+    b.stop(); b.open(); h = await restart(b.root); commit([{ rel: ledgerRel('a-3'), content: text(A, 'a-3') }], 'x');
+    assert.equal(await fetched(() => assert.deepEqual(jobsOf(h, b.root, A).sort(), ['a-1', 'a-2', 'a-3'])), 4, 'the new one, and the three to show');
+    // Killed: what it wrote since it last kept its facts is not in them.
     assert.equal(await startAgain(b, 'killed'), N + 4);
     assert.equal(await startAgain(b, 'and then'), 0);
   } finally { b.done(); }
 });
 
-test('sqlite: whatever writes an outcome while the server is stopped, the next start sees it', async (t) => {
+test('sqlite: whatever writes to the store while the server is stopped, the next start sees it', async (t) => {
   const b = board(t, 'sqlite'), rel = ledgerRel('a-1'), row = `INTO files (rel, content, mtime_ms, seq) VALUES ('${ledgerRel('a-2')}', '${text(A, 'a-2')}', 0, 0)`;
-  const triggers = () => { const db = new DatabaseSync(b.db); try { return (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger'").all() as { sql: string }[]).map((x) => x.sql); } finally { db.close(); } };
-  const without = (write: string, again: boolean) => { const made = triggers(); assert.equal(made.length, 3); b.raw(`${made.map((x) => `DROP TRIGGER ${x.split(' ')[2]};`).join('')} ${write}; ${again ? made.join(';') : ''}`); };
   const edit = (version: number) => `UPDATE files SET content = '${text(A, 'a-1', { version })}' WHERE rel = '${rel}'`;
+  /** The bytes of an outcome changed where they are, with no SQL at all: as an incremental BLOB write leaves them. */
+  const inPlace = (from: string, to: string) => {
+    assert.equal(from.length, to.length); assert.equal(fs.statSync(`${b.db}-wal`, { throwIfNoEntry: false })?.size ?? 0, 0);
+    const at = fs.readFileSync(b.db).indexOf(from); assert.ok(at > 0);
+    const f = fs.openSync(b.db, 'r+'), { atime, mtime } = fs.fstatSync(f); fs.writeSync(f, to, at); fs.futimesSync(f, atime, mtime); fs.closeSync(f);
+  };
   try {
     await startAgain(b, 'first');
-    const older = path.join(b.dir, 'older.db');
     const writes: [string, () => void][] = [
+      ['bytes changed in place', () => inPlace(text(A, 'a-1'), text(A, 'a-1', { version: 4 }))],
+      ['and back', () => inPlace(text(A, 'a-1', { version: 4 }), text(A, 'a-1'))],
       ['an edit with the same change number', () => b.raw(edit(2))],
       ['a new one', () => b.raw(`INSERT ${row}`)],
-      ['deleted', () => b.raw(`DELETE FROM files WHERE rel = '${ledgerRel('a-2')}'`)],
-      ['a new one, or ignored', () => b.raw(`INSERT OR IGNORE ${row}`)],
-      ['replaced', () => b.raw(`INSERT OR REPLACE ${row.replace(text(A, 'a-2'), text(A, 'a-2', { version: 7 }))}`)],
-      ['moved away', () => b.raw(`UPDATE OR IGNORE files SET rel = 'data/old.json' WHERE rel = '${rel}'`)],
+      ['displaced by another path that takes its rowid', () => b.raw(`INSERT OR REPLACE INTO files (rowid, rel, content, mtime_ms, seq) SELECT rowid, 'data/zz.md', 'x', 0, 0 FROM files WHERE rel = '${ledgerRel('a-2')}'`)],
+      ['moved away', () => b.raw(`UPDATE files SET rel = 'data/old.json' WHERE rel = '${rel}'`)],
       ['moved back', () => b.raw(`UPDATE files SET rel = '${rel}' WHERE rel = 'data/old.json'`)],
+      ['deleted', () => b.raw(`DELETE FROM files WHERE rel = '${ledgerRel('old-1')}'`)],
+      ['no outcome', () => b.raw("UPDATE files SET content = 'x' WHERE rel LIKE 'data/goals/%'")],
       ['damaged', () => b.raw(`UPDATE files SET content = '{' WHERE rel = '${ledgerRel('b-1')}'`)],
       ['still damaged', () => {}],
       ['repaired', () => b.raw(`UPDATE files SET content = '${text(B, 'b-1')}' WHERE rel = '${ledgerRel('b-1')}'`)],
       ['a folder in the place of one', () => b.raw(`INSERT INTO files (rel, content, mtime_ms, seq) VALUES ('${ledgerRel('z')}/x.txt', 'x', 0, 0)`)],
       ['no folder any more', () => b.raw(`DELETE FROM files WHERE rel = '${ledgerRel('z')}/x.txt'`)],
-      ['without the triggers', () => without(edit(3), false)],
-      ['without them for a while', () => without(edit(4), true)],
-      ['the seal taken away', () => b.raw(`DELETE FROM meta WHERE k = 'outcomes_seal'; ${edit(5)}`)],
-      ['left in the write-ahead log', () => { const db = new DatabaseSync(b.db); db.exec('PRAGMA wal_autocheckpoint = 0'); db.exec(edit(6)); fs.copyFileSync(b.db, older); fs.copyFileSync(`${b.db}-wal`, `${older}-wal`); db.close(); fs.renameSync(older, b.db); fs.renameSync(`${older}-wal`, `${b.db}-wal`); fs.rmSync(`${b.db}-shm`, { force: true }); }],
+      ['left in the write-ahead log', () => { // as a program that was killed leaves it: the db file itself is as it was
+        const db = new DatabaseSync(b.db), was = fs.statSync(b.db, { bigint: true }).ctimeNs; db.exec('PRAGMA wal_autocheckpoint = 0'); db.exec(edit(6));
+        const log = fs.readFileSync(`${b.db}-wal`); assert.equal(fs.statSync(b.db, { bigint: true }).ctimeNs, was); fs.linkSync(b.db, `${b.db}.kept`);
+        fs.copyFileSync(b.db, `${b.db}.was`); db.close(); fs.rmSync(`${b.db}.kept`); fs.copyFileSync(`${b.db}.was`, b.db); fs.writeFileSync(`${b.db}-wal`, log);
+      }],
     ];
     for (const [what, write] of writes) {
       b.stop(); write();
       assert.ok(await startAgain(b, what) >= N, `${what}: read again`);
       if (!/damaged|folder in/.test(what)) assert.equal(await startAgain(b, `${what}, then nothing`), 0, `${what}: and only once`);
     }
-    // An older copy of the db put back, and both written to: as many writes each, and never the same seal.
+    // An older copy of the db put back over it, with the facts of the newer one.
+    const older = path.join(b.dir, 'older.db');
     b.stop(); checkedDbCopy(b.db, older); b.raw(edit(8)); await startAgain(b, 'before the restore');
-    b.stop(); for (const side of ['', '-wal', '-shm']) fs.rmSync(b.db + side, { force: true });
-    fs.copyFileSync(older, b.db);
-    const kept = fs.readFileSync(b.kept);
+    b.stop(); fs.copyFileSync(older, b.db);
     assert.ok(await startAgain(b, 'an older copy') >= N);
-    b.stop(); fs.writeFileSync(b.kept, kept); b.raw(edit(9));
-    assert.ok(await startAgain(b, 'an older copy, written to') >= N);
   } finally { b.done(); }
 });
 
-test('sqlite: a store of an older kit gets its seal at the first start; while it cannot, each start reads them all and nobody waits', async (t) => {
-  const b = board(t, 'sqlite'), said = t.mock.method(console, 'error', () => {});
+test('sqlite: a log that is not empty counts with the db, and nothing is kept while another program is at work', async (t) => {
+  const b = board(t, 'sqlite');
   try {
-    b.stop(); b.raw("DROP TRIGGER outcomes_seal_insert; DROP TRIGGER outcomes_seal_update; DROP TRIGGER outcomes_seal_delete; DELETE FROM meta WHERE k = 'outcomes_seal'");
-    const other = new DatabaseSync(b.db); other.exec('BEGIN IMMEDIATE');
-    const at = performance.now();
-    try { for (const when of ['locked', 'still locked']) assert.equal(await startAgain(b, when), N + 2, when); } finally { other.exec('ROLLBACK'); other.close(); }
-    assert.ok(performance.now() - at < 10_000, 'the store\'s own 15 s of patience are not for this');
-    assert.equal(said.mock.calls.filter((c) => /keeps no seal of them yet.*locked/.test(String(c.arguments[0]))).length, 2);
-    assert.equal(await startAgain(b, 'free'), N + 2);
-    assert.equal(await startAgain(b, 'sealed'), 0);
+    await startAgain(b, 'first');
+    b.stop(); b.open(); let h = await restart(b.root); await h.outcomesReady(b.root);
+    const reader = new DatabaseSync(b.db); reader.exec('BEGIN'); reader.prepare('SELECT COUNT(*) AS n FROM files').get(); // the log cannot be emptied under it
+    try {
+      commit([{ rel: ledgerRel('a-2'), content: text(A, 'a-2') }], 'x');
+      const at = performance.now(); h.outcomesServed(b.root); assert.ok(performance.now() - at < 5000, 'nobody waits for it');
+      const { stamp } = storeFiles(b.root)!; assert.equal(stamp.split('|').length, 2);
+      h = await restart(b.root); assert.equal(await fetched(() => h.outcomesReady(b.root)), 0, 'the same db and the same log');
+      commit([{ rel: 'data/zz.md', content: 'x' }], 'x'); assert.notEqual(storeFiles(b.root)!.stamp, stamp);
+      h = await restart(b.root); assert.equal(await fetched(() => h.outcomesReady(b.root)), N + 3, 'more in the log');
+    } finally { reader.exec('ROLLBACK'); reader.close(); }
+    const { db } = sqliteBoard()!; db.exec('BEGIN'); assert.equal(storeFiles(b.root), null, 'inside a transaction'); db.exec('ROLLBACK');
+    // A write right after the look could get the same change time: such a stamp is not kept.
+    commit([{ rel: 'data/zz.md', content: 'y' }], 'x');
+    const written = Number(fs.statSync(`${b.db}-wal`, { bigint: true }).ctimeNs / 1_000_000n), clock = t.mock.method(Date, 'now', () => written + 10);
+    assert.equal(storeFiles(b.root)!.isSettled, false); clock.mock.mockImplementation(() => written + 60);
+    assert.equal(storeFiles(b.root)!.isSettled, true);
   } finally { b.done(); }
 });
 
-test('sqlite: kept facts whose seal was changed, or that are not all there, are read again', async (t) => {
+test('sqlite: kept facts whose stamp was changed, or that are not all there, are read again', async (t) => {
   const b = board(t, 'sqlite');
   try {
     await startAgain(b, 'first');
     b.stop(); const old = fs.readFileSync(b.kept, 'utf8'); b.put('a-1', text(A, 'a-1', { version: 2 })); await startAgain(b, 'edited');
-    const now = JSON.parse(fs.readFileSync(b.kept, 'utf8').split('\n')[0]) as { seal: string }, head = JSON.parse(old.split('\n')[0]) as { seal: string };
-    assert.ok(now.seal && head.seal && now.seal !== head.seal);
-    b.stop(); fs.writeFileSync(b.kept, `${JSON.stringify({ ...head, seal: now.seal })}\n${old.slice(old.indexOf('\n') + 1)}`);
-    assert.equal(await startAgain(b, 'the old facts under the new seal'), N + 2);
+    const now = JSON.parse(fs.readFileSync(b.kept, 'utf8').split('\n')[0]) as { stamp: string }, head = JSON.parse(old.split('\n')[0]) as { stamp: string };
+    assert.ok(now.stamp && head.stamp && now.stamp !== head.stamp);
+    b.stop(); fs.writeFileSync(b.kept, `${JSON.stringify({ ...head, stamp: now.stamp })}\n${old.slice(old.indexOf('\n') + 1)}`);
+    assert.equal(await startAgain(b, 'the old facts under the new stamp'), N + 2);
     // A look at them inside a transaction of this process sees what may never be: nothing of it is kept.
     b.stop(); b.open(); const h = await restart(b.root); await h.outcomesReady(b.root);
     const { db } = sqliteBoard()!; db.exec('BEGIN'); db.exec("DELETE FROM files WHERE rel LIKE 'data/outcomes/%'");
@@ -296,16 +308,19 @@ test('sqlite: kept facts whose seal was changed, or that are not all there, are 
   } finally { b.done(); }
 });
 
-// Real case: another program (an export, a backup mark) writes to the store all day, and each time the next card read every outcome again.
-test('sqlite: another program\'s write that is no outcome costs a running server nothing; one that is, a look at all', async (t) => {
-  const b = board(t, 'sqlite');
+// Real case: a program wrote an outcome's bytes in place, which fires no trigger, and a claim over the retry cap went through.
+test('sqlite: a write by another program makes a running server look at every row, whatever it wrote', async (t) => {
+  const b = board(t, 'sqlite'), card = task({ id: A });
   try {
+    b.put('a-2', text(A, 'a-2', { state: 'done' }));
     const h = await restart(b.root); await h.outcomesReady(b.root);
+    assert.deepEqual([h.failedRuns(b.root, card), h.retryAllowed(b.root, card)], [1, true]);
     b.raw("UPDATE files SET content = 'x' WHERE rel LIKE 'data/goals/%'");
-    assert.equal(h.outcomesReady(b.root), null);
-    assert.equal(await fetched(() => assert.deepEqual(jobsOf(h, b.root, A), ['a-1'])), 1, 'its own');
+    assert.ok(await fetched(() => assert.equal(h.failedRuns(b.root, card), 1)) >= N);
     b.put('a-2', text(A, 'a-2'));
-    assert.ok(await fetched(() => assert.deepEqual(jobsOf(h, b.root, A).sort(), ['a-1', 'a-2'])) >= N);
+    assert.deepEqual([h.failedRuns(b.root, card), h.retryAllowed(b.root, card)], [2, false]);
+    b.raw(`INSERT OR REPLACE INTO files (rowid, rel, content, mtime_ms, seq) SELECT rowid, 'data/zz.md', 'x', 0, 0 FROM files WHERE rel = '${ledgerRel('a-2')}'`);
+    assert.equal(h.failedRuns(b.root, card), 1);
   } finally { b.done(); }
 });
 

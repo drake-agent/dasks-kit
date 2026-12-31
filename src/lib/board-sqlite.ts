@@ -25,19 +25,10 @@ CREATE INDEX IF NOT EXISTS changes_pending ON changes (exported, seq);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `;
 const TABLES = ['files', 'changes', 'change_files', 'meta'];
-// The seal of the stored outcomes (meta outcomes_seal): a random word that the db itself changes with every row under data/outcomes that
-// is written, renamed or deleted, whatever program does it. So one seal stands for one state of them: a rollback or a restored copy
-// of the db brings the old outcomes back and their seal with them, and two copies written apart never share a new one. The
-// triggers only UPDATE: an INSERT would take over the OR IGNORE of the statement that fired them.
-const SEALED = ['INSERT', 'UPDATE', 'DELETE'].map((write) => {
-  const name = `outcomes_seal_${write.toLowerCase()}`, isIn = (row: string) => `(${row}.rel >= 'data/outcomes' AND ${row}.rel < 'data/outcomes0')`;
-  const rows = { INSERT: ['NEW'], UPDATE: ['OLD', 'NEW'], DELETE: ['OLD'] }[write]!;
-  return { name, sql: `CREATE TRIGGER ${name} AFTER ${write} ON files WHEN ${rows.map(isIn).join(' OR ')} BEGIN UPDATE meta SET v = lower(hex(randomblob(16))) WHERE k = 'outcomes_seal'; END` };
-});
 // meta: db_id (random, set at creation; the export's Board-Change trailer and the export repo's marker name it), root
 // (real path of the checkout the import read: the only one the store serves), branch and head (the checkout's branch and
 // HEAD at the import), export_repo, export_branch, export_head (the commit the store made last there, or the imported
-// HEAD before any), import_pid (the import lock), export_pid (the export lock), outcomes_seal (above).
+// HEAD before any), import_pid (the import lock), export_pid (the export lock).
 const IMPORT_META = ['root', 'branch', 'head', 'export_repo', 'export_branch', 'export_head'];
 
 interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; page: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync }
@@ -56,7 +47,7 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
   if (create) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new (sqliteModule().DatabaseSync)(dbPath);
   try {
-    if (create) { db.exec(SCHEMA); db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)").run(randomUUID()); sealWith(db); }
+    if (create) { db.exec(SCHEMA); db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)").run(randomUUID()); }
     else {
       const have = db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${TABLES.map(() => '?').join(', ')})`).get(...TABLES) as { n: number };
       if (Number(have.n) !== TABLES.length) {
@@ -213,33 +204,38 @@ export function writesSince(mark: string): string[] | null {
   return since.length && since.at(-1)!.to === now && since.every((w, i) => !i || w.from === since[i - 1].to) ? since.flatMap((w) => w.rels) : null;
 }
 
-/** The random word, null when a trigger is not there as it was made, or the word is gone. */
-function sealWord(db: DatabaseSync): string | null {
-  const have = new Map((db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all() as { name: string; sql: string }[]).map((t) => [t.name, t.sql]));
-  if (!SEALED.every((t) => have.get(t.name) === t.sql)) return null;
-  return (db.prepare("SELECT v FROM meta WHERE k = 'outcomes_seal'").get() as { v: string } | undefined)?.v || null;
+/** The store's files as they were at `mark`. `stamp`: two of them are the same only when no program wrote to the store in between, however
+ *  it did: no SQL says that (a BLOB written in place fires no trigger), but each write moves a change time (ctime), which no program can
+ *  set. `isSettled`: also a write that comes right after this look will move it; keep no stamp that is not. */
+export interface StoreFiles { mark: string; stamp: string; isSettled: boolean }
+/** A write this soon after another can get the same change time, by the tick of the disk's clock; or by its second, when it keeps no more. */
+const TICK_MS = 50, COARSE_MS = 2000;
+const ageOf = (changed: bigint) => Date.now() - Number(changed / 1_000_000n);
+/** The db and its write-ahead log, which counts only while it holds something: every open and close makes or removes an empty one. */
+function lookAtFiles(): fs.BigIntStats[] {
+  const db = fs.realpathSync(open!.dbPath); // not-board: the db file; SQLite keeps the log beside the real one
+  return [db, `${db}-wal`].flatMap((f) => { const s = fs.statSync(f, { bigint: true, throwIfNoEntry: false }); return s?.size ? [s] : []; }); // not-board: the db file
 }
-function sealWith(db: DatabaseSync): void {
-  if (sealWord(db)) return;
-  db.exec('BEGIN IMMEDIATE');
+/** null = it cannot be told now: inside a transaction, or when somebody writes meanwhile. */
+export function storeFiles(): StoreFiles | null {
+  const mark = writeMark();
+  if (!mark) return null;
   try {
-    for (const t of SEALED) db.exec(`DROP TRIGGER IF EXISTS ${t.name}; ${t.sql};`);
-    db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('outcomes_seal', ?)").run(randomUUID()); // new: nobody knows what was written without the triggers
-    db.exec('COMMIT');
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+    const files = lookAtFiles(), stamp = files.map((s) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':')).join('|');
+    const isSettled = files.every((s) => ageOf(s.ctimeNs) > (s.ctimeNs % 1_000_000_000n ? TICK_MS : COARSE_MS));
+    return writeMark() === mark ? { mark, stamp, isSettled } : null;
+  } catch { return null; }
 }
-/** Has the open store keep its seal, for one made by an older kit. Throws when it cannot now (read-only, or another program is writing:
- *  this does not wait for it). */
-export function sealOutcomes(): void {
+/** Before the store is closed: empties the write-ahead log into the db, as the last close would, and lets the disk's clock go on, so that
+ *  storeFiles() is settled and stays true. When another program is at work it waits for nothing, and the files just change once more. */
+export function settleStore(): void {
   const { db } = open!;
   db.exec('PRAGMA busy_timeout = 0');
-  try { sealWith(db); } finally { db.exec('PRAGMA busy_timeout = 15000'); }
-}
-/** The seal as it is now; null when the db does not keep one. With the schema's own version: triggers that were taken away for a while
- *  and put back count as another seal. */
-export function outcomesSeal(): string | null {
-  const { db } = open!, word = sealWord(db);
-  return word && `${(db.prepare('PRAGMA schema_version').get() as { schema_version: number }).schema_version}.${word}`;
+  try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* read-only, or in use */ } finally { db.exec('PRAGMA busy_timeout = 15000'); }
+  try {
+    const young = Math.min(...lookAtFiles().map((s) => ageOf(s.ctimeNs)));
+    if (young >= 0 && young <= TICK_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, TICK_MS + 1 - young);
+  } catch { /* gone: nothing is kept */ }
 }
 
 /** The next files under a folder after the one named `after` ('' = from the first), at most `limit`, with their bytes. A file is no

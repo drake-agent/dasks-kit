@@ -68,11 +68,11 @@ export function storeWrites(root: string): { mark: string | null; since: (mark: 
 export function storePage(root: string, relDir: string, after: string, limit: number): { name: string; content: Uint8Array }[] | null {
   return backend === 'sqlite' && store.storeFor(root) ? store.pageUnder(relDir, after, limit) : null;
 }
-/** sqlite mode for this root: the seal of the stored outcomes (board-sqlite.ts): the same one = the same outcomes, whoever wrote what
- *  meanwhile, also before this process. null = it cannot be told. */
-export function storeSeal(root: string): string | null { return backend === 'sqlite' && store.storeFor(root) ? store.outcomesSeal() : null; }
-/** Has the store keep that seal from here on; nothing to do in git mode, or when it does already. Throws when it cannot. */
-export function keepStoreSeal(root: string): void { if (backend === 'sqlite' && store.storeFor(root)) store.sealOutcomes(); }
+/** sqlite mode for this root: the store's files now, for a reader that wants to know after a restart whether anybody wrote to it meanwhile.
+ *  null in git mode, or when it cannot be told. */
+export function storeFiles(root: string): store.StoreFiles | null { return backend === 'sqlite' && store.storeFor(root) ? store.storeFiles() : null; }
+/** Brings the store's files to rest before the process ends, so that what storeFiles says then still holds at the next start. */
+export function settleStore(root: string): void { if (backend === 'sqlite' && store.storeFor(root)) store.settleStore(); }
 /** Where the board's git history is: in sqlite mode the store's export repo (the checkout's data/ commits stop at the
  *  import), else `root`. For the git-history readers (digest.ts, the decisions witness). */
 export function historyRoot(root: string): string { return storeHead(root) === null ? root : store.exportRepo() ?? root; }

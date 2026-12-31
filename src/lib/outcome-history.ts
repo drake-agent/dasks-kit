@@ -9,6 +9,7 @@ import { hasKeyShape } from './secret-shapes.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
 import { type FolderSight } from './board-files.ts';
+import { type StoreFiles } from './board-sqlite.ts';
 import { fileMemories } from './outcome-cache.ts';
 import { type OutcomeFiles, OutcomeIndex } from './outcome-index.ts';
 
@@ -192,53 +193,49 @@ function readOutcomes(root: string, whole: (id: string) => boolean): { facts: Ou
 // Two boards have an index: the one in the sqlite store, which says itself what was written, and the git board this process serves,
 // whose server says so (serveOutcomes). Any other reader looks at every file each time.
 // What the running server read of them stays in run/ over a restart: only the facts, never a note or an answer.
-let kept: { root: string; file: string; about: string } | null = null;
+let kept: { root: string; file: string; about: string; /** the store's files when this process began */ files: StoreFiles | null } | null = null;
 /** Names the board, and every rule that made facts of a text: a kit with other rules reads each text again. */
 const factsAbout = (root: string) => `${path.resolve(root)}#${createHash('sha256').update([factsOf, isRecord, outcomeRel, runIdOf, ledgerRel, isTaskId, isFields].map(String).join() + [...OUTCOME_STATES, ...OUTCOME_CAUSES].join()).digest('hex').slice(0, 16)}`;
 let restored = '';
-/** The seal that the restored facts stand under, until an index is made of them; '' = none. */
-let keptSeal = '';
+/** The stamp of the store's files that the restored facts are of, until an index is made of them; '' = none. */
+let keptStamp = '';
 function restoreFacts(root: string): void {
   if (kept?.root !== path.resolve(root) || restored === kept.root) return;
   restored = kept.root;
-  keptSeal = memoryOf(path.resolve(root, OUTCOMES)).restore(kept.file, kept.about);
+  keptStamp = memoryOf(path.resolve(root, OUTCOMES)).restore(kept.file, kept.about);
 }
 function saveFacts(root: string): void {
   if (kept?.root !== path.resolve(root)) return;
-  const memory = memoryOf(path.resolve(root, OUTCOMES)), all = stored?.seal ? stored.index.whole() : null;
+  const memory = memoryOf(path.resolve(root, OUTCOMES)), all = stored?.index.whole() ?? null;
   if (all) memory.keepOnly(all);
-  // Under the store's seal only when these are all the outcomes there are, and nothing was written since the seal was read.
-  const isSealed = !!all && boardFiles.storeWrites(root)?.mark === stored!.mark && memory.isJust(all);
-  memory.save(kept.file, kept.about, isSealed ? stored!.seal! : '');
+  // With the stamp of the store's files only when these are all the outcomes there are, read at the very state that the stamp is of.
+  const files = all && memory.isJust(all) ? boardFiles.storeFiles(root) : null;
+  memory.save(kept.file, kept.about, files?.isSettled && files.mark === stored?.mark ? files.stamp : '');
 }
 
-/** `mark`, `seal`: the store's, from before the index was read. */
-let stored: { mark: string; seal: string | null; index: OutcomeIndex<OutcomeFacts> } | null = null;
+/** `mark`: the store's, from before the index was read. */
+let stored: { mark: string; index: OutcomeIndex<OutcomeFacts> } | null = null;
 /** `changed`: told since the index was made, or since `sight` was: the sweep that the first index can be made from. */
 let served: { root: string; index: OutcomeIndex<OutcomeFacts> | null; changed: Set<string>; missed?: boolean; sight: FolderSight | null } | null = null;
 const fileOf = (rel: string) => (rel.startsWith(`${OUTCOMES}/`) ? outcomeOf(rel.slice(OUTCOMES.length + 1)) : '');
 
-/** The store's seal at `mark`; null = it keeps none, or something was written meanwhile. */
-function sealAt(root: string, mark: string): string | null {
-  const seal = boardFiles.storeSeal(root);
-  return boardFiles.storeWrites(root)?.mark === mark ? seal : null;
-}
-/** The index of the last run's facts, when the store's seal says that they are still all there is; null = every row must be read. */
-function keptIndex(root: string, seal: string | null): OutcomeIndex<OutcomeFacts> | null {
+/** The index of the last run's facts, when nobody wrote to the store's files since they were kept; null = every row must be read. */
+function keptIndex(root: string): typeof stored {
   restoreFacts(root);
-  const isCurrent = !!seal && seal === keptSeal;
-  keptSeal = '';
-  return isCurrent ? new OutcomeIndex(looksAt(root), memoryOf(path.resolve(root, OUTCOMES)).values()) : null;
+  const files = kept?.root === path.resolve(root) ? kept.files : null, isCurrent = !!keptStamp && files?.stamp === keptStamp;
+  keptStamp = '';
+  return files && isCurrent ? { mark: files.mark, index: new OutcomeIndex(looksAt(root), memoryOf(path.resolve(root, OUTCOMES)).values()) } : null;
 }
-/** The sqlite store's index, as current as reading every row; null in git mode, or inside a transaction. */
+/** The sqlite store's index, as current as reading every row; null in git mode, or inside a transaction. A write by anyone else means a
+ *  look at every row: only this process's own commits say what they wrote. */
 function storeIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
   const writes = boardFiles.storeWrites(root), mark = writes?.mark;
   if (!writes || !mark) return null;
+  stored ??= keptIndex(root);
   if (stored?.mark === mark) return stored.index;
-  const seal = sealAt(root, mark), rels = stored && writes.since(stored.mark);
-  if (stored && seal && stored.seal === seal) stored.mark = mark; // whatever was written, it was no outcome
-  else if (stored && rels && !rels.includes(OUTCOMES)) { stored.index.refresh(new Set(rels.map(fileOf).filter(Boolean))); stored.mark = mark; stored.seal = seal; }
-  else { stored = { mark, seal, index: keptIndex(root, seal) ?? indexOf(root) }; saveFacts(root); } // the mark is from before the read: a write meanwhile is read again
+  const rels = stored && writes.since(stored.mark);
+  if (stored && rels && !rels.includes(OUTCOMES)) { stored.index.refresh(new Set(rels.map(fileOf).filter(Boolean))); stored.mark = mark; }
+  else { stored = { mark, index: indexOf(root) }; saveFacts(root); } // the mark is from before the read: a write meanwhile is read again
   return stored.index;
 }
 /** The served git board's index: as current as the cards the server shows, which it learns of in the same way. */
@@ -255,20 +252,19 @@ function servedIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
 export function serveOutcomes(root: string, sight: FolderSight | null = null): void {
   const at = path.resolve(root);
   if (boardFiles.storeHead(root) === null) served = { root: at, index: null, changed: new Set(), sight };
-  kept = { root: at, file: path.join(at, 'run', 'outcome-facts.json'), about: factsAbout(root) }; restored = ''; keptSeal = '';
-  try { boardFiles.keepStoreSeal(root); } catch (e) { console.error(`outcomes: the store keeps no seal of them yet, so the next start reads them all (${messageOf(e)})`); }
+  kept = { root: at, file: path.join(at, 'run', 'outcome-facts.json'), about: factsAbout(root), files: boardFiles.storeFiles(root) }; restored = ''; keptStamp = '';
 }
 /** The server stops: what it read since the last look at all is kept too. */
 export function outcomesServed(root: string): void {
   if (!restored) return;
-  if (stored && !isCold(root)) storeIndex(root); // as current as it can be without reading them all
+  if (stored && !isCold(root)) { storeIndex(root); boardFiles.settleStore(root); } // as current as it can be without reading them all
   saveFacts(root);
 }
 
 /** Would a lookup now have to look at every outcome first? */
 function isCold(root: string): boolean {
   const writes = boardFiles.storeWrites(root);
-  if (writes) return writes.mark !== null && (!stored || (stored.mark !== writes.mark && !writes.since(stored.mark) && (!stored.seal || sealAt(root, writes.mark) !== stored.seal)));
+  if (writes) return writes.mark !== null && (!stored || (stored.mark !== writes.mark && !writes.since(stored.mark)));
   return served?.root === path.resolve(root) && !served.index;
 }
 const STEP_MS = 8, TRIES = 3;
@@ -276,15 +272,14 @@ const STEP_MS = 8, TRIES = 3;
  *  is looked at again; when that cannot be told, all of them are, and after a few times the next lookup does it in one go. */
 async function warm(root: string): Promise<void> {
   restoreFacts(root);
+  if (boardFiles.storeWrites(root)) stored ??= keptIndex(root);
   for (let i = 0; i < TRIES && isCold(root); i++) {
-    const mark = boardFiles.storeWrites(root)?.mark, seal = mark ? sealAt(root, mark) : null, same = mark ? keptIndex(root, seal) : null, of = served;
-    if (mark && same) { stored = { mark, seal, index: same }; continue; }
-    const look = lookAtAll(root, of?.sight);
+    const mark = boardFiles.storeWrites(root)?.mark, of = served, look = lookAtAll(root, of?.sight);
     if (of) of.missed = false;
     let step: IteratorResult<void, OutcomeIndex<OutcomeFacts>>, since = performance.now();
     while (!(step = look.next()).done) if (performance.now() - since > STEP_MS) { await new Promise((r) => setImmediate(r)); since = performance.now(); }
     if (!isCold(root)) return; // a lookup that could not wait did it
-    if (mark) stored = { mark, seal, index: step.value }; // storeIndex asks what was written since
+    if (mark) stored = { mark, index: step.value }; // storeIndex asks what was written since
     else if (of && of === served && !of.missed) { of.index = step.value; of.sight = null; } // servedIndex looks at what was told since
   }
   saveFacts(root);

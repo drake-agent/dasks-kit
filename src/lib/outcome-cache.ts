@@ -1,7 +1,7 @@
 // Remembers a little of what was read from each board file of a folder, for as long as the file is the very one it was read from: on
 // disk its stamp says so (changeOf), in the sqlite store only its bytes do (contentKey). It can be kept in a file of its own, so that
 // a restart reads again only what was written meanwhile. That file is no board data: it can be deleted, damaged or out of date at any
-// time, and costs then one look at every file. A store that can say that nothing changed (its seal) saves that look too.
+// time, and costs then one look at every file. A stamp of the whole store saves that look too.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -22,7 +22,7 @@ const sha256 = (bytes: string | Uint8Array) => createHash('sha256').update(bytes
 export class FileMemory<T extends object> {
   readonly #known = new Map<string, { key: string; value: Readonly<T> }>();
   #saved = '';
-  #seal = '';
+  #stamp = '';
   #unsaved = false;
 
   #put(name: string, key: string, value: T): Readonly<T> {
@@ -57,7 +57,7 @@ export class FileMemory<T extends object> {
   values(): Map<string, Readonly<T>> { return new Map([...this.#known].map(([name, e]) => [name, e.value])); }
 
   /** Takes up what `save` left in `file`. `about` names what it is of and how it was read: of anything else, or not whole, it is
-   *  nothing. Answers the seal it was saved under when all of it is taken up and nothing else is known, else ''. */
+   *  nothing. Answers the stamp it was saved with when all of it is taken up and nothing else is known, else ''. */
   restore(file: string, about: string): string {
     const wasEmpty = !this.#known.size;
     try {
@@ -65,29 +65,29 @@ export class FileMemory<T extends object> {
       if (!st.isFile() || st.size > MAX_BYTES) return '';
       const text = fs.readFileSync(file, 'utf8'), end = text.indexOf('\n'), body = text.slice(end + 1); // not-board: run/, derived
       const head = parseJson(text.slice(0, end));
-      if (!isFields(head) || head.about !== about || typeof head.seal !== 'string' || head.sha256 !== sha256(`${head.seal}\n${body}`)) return '';
+      if (!isFields(head) || head.about !== about || typeof head.stamp !== 'string' || head.sha256 !== sha256(`${head.stamp}\n${body}`)) return '';
       const all = Object.entries(fieldsOf(parseJson(body)));
       for (const [name, e] of all) {
         if (this.#known.size >= MAX_FILES) break;
         if (!this.#known.has(name) && Array.isArray(e) && typeof e[0] === 'string' && isFields(e[1])) this.#known.set(name, { key: e[0], value: Object.freeze(e[1] as T) });
       }
-      this.#saved = file; this.#seal = head.seal;
-      return wasEmpty && this.#known.size === all.length ? head.seal : '';
+      this.#saved = file; this.#stamp = head.stamp;
+      return wasEmpty && this.#known.size === all.length ? head.stamp : '';
     } catch (e) { if (codeOf(e) !== 'ENOENT') console.error(`${path.basename(file)}: not used, everything is read again (${messageOf(e).split('\n')[0]})`); return ''; }
   }
   /** Keeps it in `file`, when it says anything new: whole or not at all, for this user only. A failure costs the next start its time.
-   *  `seal`: what stands for all of it, unchanged; '' = nothing does. */
-  save(file: string, about: string, seal = ''): void {
-    if (!this.#unsaved && this.#saved === file && this.#seal === seal) return;
+   *  `stamp`: while the whole store has this one, each value holds; '' = look at each. */
+  save(file: string, about: string, stamp = ''): void {
+    if (!this.#unsaved && this.#saved === file && this.#stamp === stamp) return;
     const tmp = `${file}.${process.pid}.tmp`;
     try {
       const body = JSON.stringify(Object.fromEntries([...this.#known].map(([name, e]) => [name, [e.key, e.value]])));
       if (body.length > MAX_BYTES / 2) return;
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.rmSync(tmp, { force: true }); // not-board: run/, derived
-      fs.writeFileSync(tmp, `${JSON.stringify({ about, seal, sha256: sha256(`${seal}\n${body}`) })}\n${body}`, { mode: 0o600, flag: 'wx' }); // not-board: run/, derived
+      fs.writeFileSync(tmp, `${JSON.stringify({ about, stamp, sha256: sha256(`${stamp}\n${body}`) })}\n${body}`, { mode: 0o600, flag: 'wx' }); // not-board: run/, derived
       fs.renameSync(tmp, file); // not-board: run/, derived
-      this.#unsaved = false; this.#saved = file; this.#seal = seal;
+      this.#unsaved = false; this.#saved = file; this.#stamp = stamp;
     } catch (e) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* the folder cannot be written either */ } // not-board: run/, derived
       console.error(`${path.basename(file)}: not saved, the next start reads everything again (${messageOf(e).split('\n')[0]})`);
