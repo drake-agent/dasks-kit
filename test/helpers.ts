@@ -48,6 +48,11 @@ function baseTemplateRepo(): string {
 }
 
 /** Create a throwaway git repo with a minimal valid board. Caller must call cleanup(). */
+/** A shown history that has all of the card's outcomes; throws the damage for which it may not. */
+export function allShown<T>({ outcomes, lost }: { outcomes: T[]; lost?: unknown }): T[] {
+  if (lost) throw lost;
+  return outcomes;
+}
 export function tempRepo(tasks: Task[] = []): { root: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-test-'));
   fs.cpSync(baseTemplateRepo(), root, { recursive: true });

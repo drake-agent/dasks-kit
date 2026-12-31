@@ -11,7 +11,7 @@ import * as boardFiles from './board-files.ts';
 import { type FolderSight } from './board-files.ts';
 import { type StoreFiles, type Written } from './board-sqlite.ts';
 import { fileMemories } from './outcome-cache.ts';
-import { type OutcomeFiles, OutcomeIndex } from './outcome-index.ts';
+import { type OutcomeFiles, OutcomeIndex, ownerOf } from './outcome-index.ts';
 
 function isLogPath(value: string): boolean { return !!value.trim() && value.length <= 2000 && !/[\r\n\0]/.test(value); }
 
@@ -329,8 +329,10 @@ function tell(damage: unknown[]): void {
   for (const what of now) if (!told.has(what)) console.error(`outcomes: ${what} (other cards are shown meanwhile; no outcome is recorded)`);
   told = now;
 }
-/** One card's whole records, by time: only its own files are read. `toShow`: damage that is surely another card's does not matter then. */
-function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string, toShow = false): OutcomeRecord[] {
+/** One card's outcomes, by time. `lost`: why they may not be all: a damaged outcome that nobody knows the card of. */
+export interface ShownOutcomes { outcomes: OutcomeRecord[]; lost?: unknown }
+/** One card's whole records: only its own files are read. `toShow`: only damage that is surely this card's stops it then. */
+function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string, toShow = false): ShownOutcomes {
   const dir = path.resolve(root, OUTCOMES), read = new Map<string, OutcomeRecord>(), other: string[] = [];
   let damage = index.check(toShow ? id : undefined);
   for (const [file] of index.card(id)) {
@@ -341,14 +343,14 @@ function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string, toS
   // Not what the index has: damaged since, which stops here, deleted, or another card's by now. Or only that read failed.
   if (other.length) { index.refresh(other); damage = index.check(toShow ? id : undefined); }
   if (toShow) tell(damage);
-  return index.card(id).map(([file]) => read.get(file) ?? readOutcome(dir, file)).sort(byTime);
+  return { outcomes: index.card(id).map(([file]) => read.get(file) ?? readOutcome(dir, file)).sort(byTime), lost: damage.find((why) => !ownerOf(why)) };
 }
 
 export const allOutcomes = (root: string): OutcomeRecord[] => readOutcomes(root, () => true).rows;
 /** One card's outcomes, to show. What decides on a write asks outcomesFor or retryAllowed: they never trust the server's word. */
-export function taskOutcomes(root: string, id: string): OutcomeRecord[] {
+export function taskOutcomes(root: string, id: string): ShownOutcomes {
   const index = storeIndex(root) ?? servedIndex(root);
-  return index ? rowsIn(index, root, id, true) : readOutcomes(root, (o) => o.id === id).rows;
+  return index ? rowsIn(index, root, id, true) : { outcomes: readOutcomes(root, (o) => o.id === id).rows };
 }
 /** The whole outcomes that `pick` takes by their facts, by time. A damaged one of any card stops the caller. */
 export function outcomesWhere(root: string, pick: (o: OutcomeFacts) => boolean): OutcomeRecord[] {
@@ -361,7 +363,7 @@ export function outcomesWhere(root: string, pick: (o: OutcomeFacts) => boolean):
 /** One card's outcomes, and which card has a job, to decide on a write: a job belongs to the card of its first outcome. */
 export function outcomesFor(root: string, id: string): { outcomes: OutcomeRecord[]; cardOfJob: (job: string) => string | undefined } {
   const index = storeIndex(root);
-  if (index) return { outcomes: rowsIn(index, root, id), cardOfJob: (job) => index.job(job).map(([, o]) => o).sort(byTime)[0]?.id };
+  if (index) return { outcomes: rowsIn(index, root, id).outcomes, cardOfJob: (job) => index.job(job).map(([, o]) => o).sort(byTime)[0]?.id };
   const { facts, rows } = readOutcomes(root, (o) => o.id === id);
   return { outcomes: rows, cardOfJob: (job) => facts.filter((o) => o.job === job).sort(byTime)[0]?.id };
 }

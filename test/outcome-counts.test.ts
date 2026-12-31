@@ -10,7 +10,7 @@ import { recordOutcome } from '../src/lib/outcome.ts';
 import { setBoardBackend } from '../src/lib/board-files.ts';
 import { closeSqliteBoard, commit, importFromDisk, openSqliteBoard, sqliteBoard } from '../src/lib/board-sqlite.ts';
 import { HttpError, readTask } from '../src/lib/write.ts';
-import { task, tempRepo } from './helpers.ts';
+import { allShown, task, tempRepo } from './helpers.ts';
 
 const ID = 'beta.t-count', OTHER = 'beta.t-other';
 const row = (o: Partial<OutcomeRecord>): OutcomeRecord => ({ id: ID, job: 'j', actor: 'a', at: '2026-01-01T00:00:00Z', version: 1, state: 'failed', note: 'n', evidence: [], ...o });
@@ -88,11 +88,11 @@ test('on a board that did not change, retry checks of any card read no outcome, 
   try {
     assert.deepEqual(reads(t, b.root, () => retryAllowed(b.root, b.card)).seen, of('job-1', 'job-2'), 'the first check');
     for (const card of [b.card, b.other, b.card]) assert.deepEqual(reads(t, b.root, () => [retryAllowed(b.root, card), failedRuns(b.root, card), infraRuns(b.root, card)]), { value: [true, 1, 0], seen: {} });
-    const own = reads(t, b.root, () => taskOutcomes(b.root, ID));
+    const own = reads(t, b.root, () => allShown(taskOutcomes(b.root, ID)));
     assert.deepEqual([own.seen, (own.value as OutcomeRecord[]).map((o) => o.job)], [of('job-1'), ['job-1']]);
     // What a caller does to its records is its own business.
     const [mine] = own.value as OutcomeRecord[]; mine.state = 'done'; mine.evidence.push('x');
-    assert.deepEqual([failedRuns(b.root, b.card), taskOutcomes(b.root, ID)[0].state, taskOutcomes(b.root, ID)[0].evidence], [1, 'failed', []]);
+    assert.deepEqual([failedRuns(b.root, b.card), allShown(taskOutcomes(b.root, ID))[0].state, allShown(taskOutcomes(b.root, ID))[0].evidence], [1, 'failed', []]);
     // A new outcome reads its own card's, and still knows whose every job is.
     const next = reads(t, b.root, () => recordOutcome(b.root, ID, { job: 'job-3', state: 'failed', note: 'n', evidence: [] }, 'job-runner'));
     assert.equal(next.seen[path.basename(ledgerRel('job-2'))], undefined);

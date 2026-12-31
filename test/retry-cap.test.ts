@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { task, tempRepo } from './helpers.ts';
+import { allShown, task, tempRepo } from './helpers.ts';
 import { asHuman, humanSecrets, serve } from './state-support.ts';
 
 const card = '/api/tasks/beta.t-smpl';
@@ -124,7 +124,7 @@ test('run expiry uses the same ledger and cap, and a duplicate expiry replays', 
       const replay = recordRunEnd(root, run, 'expired');
       assert.equal(replay.version, first.version); assert.equal(first.status, n === 2 ? 'blocked-on-user' : 'todo');
     }
-    assert.equal(taskOutcomes(root, 'beta.t-smpl').length, 2);
+    assert.equal(allShown(taskOutcomes(root, 'beta.t-smpl')).length, 2);
     assert.equal(readTask(root, 'beta.t-smpl').lane, 'failed-terminal');
   } finally { cleanup(); }
 });

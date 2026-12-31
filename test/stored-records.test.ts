@@ -13,7 +13,7 @@ import { failedRuns, recordOutcome } from '../src/lib/outcome.ts';
 import { ledgerRel, taskOutcomes } from '../src/lib/outcome-history.ts';
 import { prepareSpecWrite, readSpec, specPaths, writeSpec } from '../src/lib/specs.ts';
 import { HttpError, readTask } from '../src/lib/write.ts';
-import { task, tempRepo } from './helpers.ts';
+import { allShown, task, tempRepo } from './helpers.ts';
 import { serve } from './state-support.ts';
 
 const ID = 'beta.t-spec', SHA = 'a'.repeat(64);
@@ -38,7 +38,7 @@ test('an outcome of a card with an empty run id reads, counts and replays by its
     for (const old of [{ ...row, run_id: '' }, without]) {
       fs.writeFileSync(at('job-1'), JSON.stringify(old));
       const before = dataOf(root);
-      assert.deepEqual([taskOutcomes(root, ID).length, failedRuns(root, first)], [1, 1]);
+      assert.deepEqual([allShown(taskOutcomes(root, ID)).length, failedRuns(root, first)], [1, 1]);
       assert.equal(recordOutcome(root, ID, input, 'job-runner').version, first.version, 'the same outcome again is a replay');
       assert.equal(errorOf(() => recordOutcome(root, ID, { ...input, note: 'another' }, 'job-runner'))?.status, 409);
       assert.deepEqual(dataOf(root), before);

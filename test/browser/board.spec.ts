@@ -60,6 +60,20 @@ test('an unavailable alarm list leaves the card open with a visible warning', as
   await expect(row).toHaveText('Could not load alarms');
 });
 
+// Real case: a run record on the board was cut off, and nobody can say which card it was of.
+test('a history that may lack a run says so, in the summary and in the full card', async ({ page }) => {
+  await page.route('**/api/tasks/beta.t-login', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), outcomes_incomplete: true } });
+  });
+  await page.goto('/#/board');
+  await cardOpener(page, 'beta.t-login').click();
+  const note = panel(page).locator('[data-outcomes="incomplete"]');
+  await expect(note).toContainText('its history is incomplete');
+  await panel(page).locator('[data-action="qv-full"]').click();
+  await expect(note).toContainText('its history is incomplete');
+});
+
 test('a card opened by its link shows on Goals', async ({ page }) => {
   await page.goto('/#/card/beta.t-login');
   await expect(page).toHaveURL(/#\/goals$/);

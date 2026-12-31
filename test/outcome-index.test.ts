@@ -12,12 +12,12 @@ import { closeSqliteBoard, commit, importFromDisk, markExported, openSqliteBoard
 import { allOutcomes, failedRuns, ledgerRel, type OutcomeRecord, outcomesChanged, outcomesFor, retryAllowed, serveOutcomes, taskOutcomes } from '../src/lib/outcome-history.ts';
 import { recordOutcome } from '../src/lib/outcome.ts';
 import { HttpError, readTask } from '../src/lib/write.ts';
-import { task, tempRepo } from './helpers.ts';
+import { allShown, task, tempRepo } from './helpers.ts';
 
 const A = 'beta.t-a', B = 'beta.t-b', NONE = 'beta.t-none';
 const text = (id: string, job: string, o: Partial<OutcomeRecord> = {}) => JSON.stringify({ id, job, actor: 'a', at: '2026-01-01T00:00:00Z', version: 1, state: 'failed', note: 'n', evidence: [], ...o });
 const damaged = (e: unknown) => e instanceof HttpError && e.status === 503 && /is damaged/.test(e.message);
-const jobs = (root: string, id: string) => taskOutcomes(root, id).map((o) => o.job);
+const jobs = (root: string, id: string) => allShown(taskOutcomes(root, id)).map((o) => o.job);
 
 /** Every call on data/outcomes or a file of it while `run` runs, as `<call> <name>`. */
 function touches(t: TestContext, root: string, run: () => unknown): string[] {
@@ -44,8 +44,8 @@ test('showing a card looks at no outcome but its own, and at none when it has no
   const b = servedBoard(), input = { job: 'a-2', state: 'failed', note: 'n', evidence: [] };
   try {
     assert.deepEqual(jobs(b.root, A), ['a-1']);
-    assert.deepEqual(touches(t, b.root, () => taskOutcomes(b.root, A)), [`readFileSync ${b.name('a-1')}`]);
-    assert.deepEqual(touches(t, b.root, () => taskOutcomes(b.root, NONE)), []);
+    assert.deepEqual(touches(t, b.root, () => allShown(taskOutcomes(b.root, A))), [`readFileSync ${b.name('a-1')}`]);
+    assert.deepEqual(touches(t, b.root, () => allShown(taskOutcomes(b.root, NONE))), []);
     // A write of this process shows at once, and costs the next reader its own files.
     recordOutcome(b.root, A, input, 'job-runner');
     const after = touches(t, b.root, () => assert.deepEqual(jobs(b.root, A), ['a-1', 'a-2']));
@@ -53,10 +53,10 @@ test('showing a card looks at no outcome but its own, and at none when it has no
     // So does what the watcher tells: that file; other files of the board, none.
     b.put('b-1', text(B, 'b-1', { state: 'done' })); b.told('b-1');
     for (const rel of ['data/tasks/beta/t-a.md', 'data/outcomes/.x.tmp', 'data/outcomes/deeper/x.json', 'data/goals']) outcomesChanged(b.root, rel);
-    assert.deepEqual(touches(t, b.root, () => taskOutcomes(b.root, NONE)), [`readFileSync ${b.name('b-1')}`]);
+    assert.deepEqual(touches(t, b.root, () => allShown(taskOutcomes(b.root, NONE))), [`readFileSync ${b.name('b-1')}`]);
     // Each caller has records of its own.
-    const [mine] = taskOutcomes(b.root, A); mine.state = 'done'; mine.evidence.push('x');
-    assert.deepEqual([taskOutcomes(b.root, A)[0].state, taskOutcomes(b.root, A)[0].evidence], ['failed', []]);
+    const [mine] = allShown(taskOutcomes(b.root, A)); mine.state = 'done'; mine.evidence.push('x');
+    assert.deepEqual([allShown(taskOutcomes(b.root, A))[0].state, allShown(taskOutcomes(b.root, A))[0].evidence], ['failed', []]);
   } finally { b.cleanup(); }
 });
 
@@ -84,7 +84,7 @@ test('what is told shows: changed, moved to another card, deleted, made again, t
   } finally { b.cleanup(); }
 });
 
-test('a damaged outcome of any card stops every lookup until it is whole or gone, whether anybody tells of the repair or not', () => {
+test('a damaged outcome of any card is told by every lookup until it is whole or gone, whether anybody tells of the repair or not', () => {
   const b = servedBoard();
   try {
     assert.deepEqual(jobs(b.root, A), ['a-1']);
@@ -94,7 +94,7 @@ test('a damaged outcome of any card stops every lookup until it is whole or gone
     };
     for (const [how, damage] of Object.entries(breaks)) for (const all of [false, true]) {
       damage(); if (all) outcomesChanged(b.root, null); else b.told('old-1');
-      for (const id of [A, NONE, A]) assert.throws(() => taskOutcomes(b.root, id), damaged, how);
+      for (const id of [A, NONE, A]) assert.throws(() => allShown(taskOutcomes(b.root, id)), damaged, how);
       fs.rmSync(b.file('old-1'), { recursive: true });
       if (!all) assert.deepEqual(jobs(b.root, A), ['a-1'], `${how}: gone`);
       b.put('old-1', text('beta.t-old1', 'old-1'));
@@ -102,13 +102,13 @@ test('a damaged outcome of any card stops every lookup until it is whole or gone
     }
     // Two at once: repairing one is not enough. And one of the card's own that nobody told of.
     b.put('old-1', 'x'); b.put('old-2', 'x'); b.told('old-1'); b.told('old-2');
-    assert.throws(() => taskOutcomes(b.root, A), damaged);
+    assert.throws(() => allShown(taskOutcomes(b.root, A)), damaged);
     b.put('old-1', text('beta.t-old1', 'old-1'));
-    assert.throws(() => taskOutcomes(b.root, A), damaged);
+    assert.throws(() => allShown(taskOutcomes(b.root, A)), damaged);
     b.put('old-2', text('beta.t-old2', 'old-2'));
     assert.deepEqual(jobs(b.root, A), ['a-1']);
     b.put('a-1', 'x');
-    for (const id of [A, NONE]) assert.throws(() => taskOutcomes(b.root, id), damaged, 'found while it was read');
+    for (const id of [A, NONE]) assert.throws(() => allShown(taskOutcomes(b.root, id)), damaged, 'found while it was read');
   } finally { b.cleanup(); }
 });
 
@@ -138,7 +138,7 @@ test('damage that a decision finds stops every lookup from then on, told or not,
       assert.deepEqual(jobs(b.root, A), ['a-1'], what);
       b.put('old-7', '{');
       assert.throws(find, damaged, what);
-      for (const id of [A, NONE]) assert.throws(() => taskOutcomes(b.root, id), damaged, what);
+      for (const id of [A, NONE]) assert.throws(() => allShown(taskOutcomes(b.root, id)), damaged, what);
       b.put('old-7', text('beta.t-old7', 'old-7'));
     }
     assert.deepEqual(jobs(b.root, A), ['a-1']);
@@ -161,7 +161,7 @@ test('a change found by one lookup or decision shows to every card, though nobod
       const was = [moved, broken].map((f) => fs.readFileSync(f, 'utf8')), row = JSON.parse(was[0]);
       fs.writeFileSync(moved, JSON.stringify({ ...row, id: B })); fs.writeFileSync(broken, '{');
       assert.throws(() => failedRuns(b.root, readTask(b.root, B)), damaged);
-      assert.throws(() => taskOutcomes(b.root, B), damaged);
+      assert.throws(() => allShown(taskOutcomes(b.root, B)), damaged);
       fs.writeFileSync(broken, was[1]);
       assert.deepEqual(jobs(b.root, B), [row.job]);
       fs.writeFileSync(moved, was[0]); outcomesChanged(b.root, null);
@@ -178,12 +178,12 @@ test('many files gone or damaged at once cost one listing of the folder, not one
     for (const j of old.slice(0, 20)) { fs.rmSync(b.file(j)); b.told(j); }
     assert.deepEqual(cost(() => assert.deepEqual(jobs(b.root, A), ['a-1'])), [1, 21]);
     for (const j of old.slice(20)) { b.put(j, '{'); b.told(j); }
-    const [lists] = cost(() => assert.throws(() => taskOutcomes(b.root, A), damaged));
+    const [lists] = cost(() => assert.throws(() => allShown(taskOutcomes(b.root, A)), damaged));
     assert.ok(lists <= 2, `${lists} listings`);
-    assert.deepEqual(cost(() => assert.throws(() => taskOutcomes(b.root, A), damaged)), [1, 1], 'the first that is still broken is enough');
+    assert.deepEqual(cost(() => assert.throws(() => allShown(taskOutcomes(b.root, A)), damaged)), [1, 21], 'each is looked at again, for one of this card');
     for (const j of old.slice(20)) fs.rmSync(b.file(j));
     assert.deepEqual(cost(() => assert.deepEqual(jobs(b.root, A), ['a-1'])), [1, 21]);
-    assert.deepEqual(cost(() => taskOutcomes(b.root, NONE)), [0, 0]);
+    assert.deepEqual(cost(() => allShown(taskOutcomes(b.root, NONE))), [0, 0]);
     for (let i = 0; i < 20; i++) b.put(`m${i}`, text(A, `m${i}`)); outcomesChanged(b.root, null); assert.equal(jobs(b.root, A).length, 21);
     for (let i = 0; i < 20; i++) fs.rmSync(b.file(`m${i}`)); // the card's own, and nobody tells
     assert.equal(cost(() => assert.deepEqual(jobs(b.root, A), ['a-1']))[0], 1);
@@ -199,7 +199,7 @@ test('a read that fails once loses no outcome; one that keeps failing is damage'
   try {
     assert.deepEqual(jobs(b.root, A), ['a-1']);
     failing(1, () => assert.deepEqual(jobs(b.root, A), ['a-1']));
-    failing(9, () => assert.throws(() => taskOutcomes(b.root, A), damaged));
+    failing(9, () => assert.throws(() => allShown(taskOutcomes(b.root, A)), damaged));
     assert.deepEqual(jobs(b.root, A), ['a-1']);
   } finally { b.cleanup(); }
 });
@@ -218,7 +218,7 @@ test('through any changes, the index answers as a look at every file does', () =
       if (rnd(40)) b.told(job); else outcomesChanged(b.root, null);
       for (const id of [A, B]) {
         const want = see(() => allOutcomes(beside).filter((o) => o.id === id));
-        assert.deepEqual(see(() => taskOutcomes(b.root, id)), want, `step ${i}`);
+        assert.deepEqual(see(() => allShown(taskOutcomes(b.root, id))), want, `step ${i}`);
         seen[!Array.isArray(want) ? 'damaged' : want.length ? 'some' : 'none']++;
       }
     }
@@ -233,13 +233,13 @@ test('sqlite: a folder in the place of an outcome, or a file in the place of all
     const b = tempRepo([card]), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-outcomes-')), told = `${rel}${primed ? ', after a lookup' : ''}`;
     try {
       openSqliteBoard(b.root, path.join(dir, 'board.db'), { create: true }); setBoardBackend('sqlite');
-      if (primed) assert.deepEqual([taskOutcomes(b.root, A), failedRuns(b.root, card)], [[], 0]);
+      if (primed) assert.deepEqual([allShown(taskOutcomes(b.root, A)), failedRuns(b.root, card)], [[], 0]);
       commit([{ rel, content: 'x' }], 'import');
-      for (const f of [() => taskOutcomes(b.root, A), () => failedRuns(b.root, card), () => outcomesFor(b.root, A), () => allOutcomes(b.root), () => taskOutcomes(b.root, NONE)]) {
+      for (const f of [() => allShown(taskOutcomes(b.root, A)), () => failedRuns(b.root, card), () => outcomesFor(b.root, A), () => allOutcomes(b.root), () => allShown(taskOutcomes(b.root, NONE))]) {
         if (stops) assert.throws(f, (e) => code(e) === stops, told); else assert.doesNotThrow(f, told);
       }
       sqliteBoard()!.db.prepare('DELETE FROM files WHERE rel = ?').run(rel);
-      assert.deepEqual([taskOutcomes(b.root, A), failedRuns(b.root, card)], [[], 0], `${told}: gone`);
+      assert.deepEqual([allShown(taskOutcomes(b.root, A)), failedRuns(b.root, card)], [[], 0], `${told}: gone`);
     } finally { setBoardBackend('git'); closeSqliteBoard(); b.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
   }
 });
@@ -267,7 +267,7 @@ test('sqlite: lookups and retry checks read one card\'s rows or none, also after
   const b = storedBoard(t), card = readTask(b.root, A);
   try {
     assert.deepEqual([jobs(b.root, A), failedRuns(b.root, card)], [['a-1'], 1]);
-    assert.deepEqual([b.queries(() => taskOutcomes(b.root, A)), b.queries(() => taskOutcomes(b.root, NONE)), b.queries(() => [retryAllowed(b.root, card), outcomesFor(b.root, NONE).cardOfJob('b-1')])], [1, 0, 0]);
+    assert.deepEqual([b.queries(() => allShown(taskOutcomes(b.root, A))), b.queries(() => allShown(taskOutcomes(b.root, NONE))), b.queries(() => [retryAllowed(b.root, card), outcomesFor(b.root, NONE).cardOfJob('b-1')])], [1, 0, 0]);
     for (let i = 0; i < 300; i++) { commit([{ rel: `data/lessons/x${i}.md`, content: 'x' }], 'another file'); if (i % 100 === 0) assert.equal(b.queries(() => failedRuns(b.root, card)), 0); }
     assert.equal(b.queries(() => failedRuns(b.root, card)), 0, '200 writes behind');
     recordOutcome(b.root, A, { job: 'a-2', state: 'failed', note: 'n', evidence: [] }, 'job-runner');
@@ -300,7 +300,7 @@ test('sqlite: every other way a row can change is seen: another connection, dire
     other.prepare('DELETE FROM files WHERE rel = ?').run(rel); assert.equal(runs(), 0);
     other.close();
     commit([{ rel: ledgerRel('old-1'), content: 'x' }], 'damage');
-    for (const f of [() => runs(), () => taskOutcomes(b.root, NONE), () => outcomesFor(b.root, B)]) assert.throws(f, damaged);
+    for (const f of [() => runs(), () => allShown(taskOutcomes(b.root, NONE)), () => outcomesFor(b.root, B)]) assert.throws(f, damaged);
     commit([{ rel: ledgerRel('old-1'), content: text('beta.t-old1', 'old-1') }], 'repair');
     assert.equal(runs(), 0);
     commit([{ rel, content: text(A, 'a-1') }], 'back'); markExported(1, 'x'); assert.equal(runs(), 1);

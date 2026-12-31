@@ -19,7 +19,7 @@ import type * as History from '../src/lib/outcome-history.ts';
 import { failedRuns, ledgerRel, type OutcomeRecord, retryAllowed } from '../src/lib/outcome-history.ts';
 import { committedSpecIndex } from '../src/lib/spec-facts.ts';
 import { HttpError, readTask, withRepoLock } from '../src/lib/write.ts';
-import { task, tempRepo } from './helpers.ts';
+import { allShown, task, tempRepo } from './helpers.ts';
 
 const A = 'beta.t-a', B = 'beta.t-b', N = 300, KIT = path.resolve(import.meta.dirname, '..');
 const text = (id: string, job: string, o: Partial<OutcomeRecord> = {}) => JSON.stringify({ id, job, actor: 'a', at: '2026-01-01T00:00:00Z', version: 1, state: 'failed', note: 'n', evidence: [], ...o });
@@ -211,7 +211,7 @@ test('outcomes of one second and version are in the order of their names, in a r
   try {
     let h = await start(b.root);
     for (const job of names) commit([{ rel: ledgerRel(job), content: ask(job) }], job);
-    const want = names.toSorted((x, y) => (ledgerRel(x) < ledgerRel(y) ? -1 : 1)), order = () => [h.outcomesWhere(b.root, isAsk), h.taskOutcomes(b.root, A).filter(isAsk), h.allOutcomes(b.root).filter(isAsk)].map((l) => l.map((o) => o.job));
+    const want = names.toSorted((x, y) => (ledgerRel(x) < ledgerRel(y) ? -1 : 1)), order = () => [h.outcomesWhere(b.root, isAsk), allShown(h.taskOutcomes(b.root, A)).filter(isAsk), h.allOutcomes(b.root).filter(isAsk)].map((l) => l.map((o) => o.job));
     assert.notDeepEqual(want, names, 'names that were not written in order');
     assert.deepEqual(order(), [want, want, want], 'warm');
     commit([{ rel: ledgerRel(want[0]), content: `${ask(want[0])} ` }], 'read again'); assert.deepEqual(order(), [want, want, want], 'after one was read again');
@@ -318,7 +318,7 @@ test('after a kill, the next start reads what the log says was written, whoever 
 });
 
 // Real case: a hand edit spoiled the time of one card's outcome, and no card of the board could be opened.
-for (const mode of ['sqlite', 'git'] as const) test(`${mode}: damage that names its card stops that card and every decision; damage that names none stops all`, async (t) => {
+for (const mode of ['sqlite', 'git'] as const) test(`${mode}: damage stops its own card and every decision, and the other cards are shown; damage that names no card is told with each`, async (t) => {
   const b = store(t), said = t.mock.method(console, 'error', () => {}); if (mode === 'git') b.close();
   const file = (rel: string) => path.join(b.root, rel);
   let h: typeof History;
@@ -330,7 +330,7 @@ for (const mode of ['sqlite', 'git'] as const) test(`${mode}: damage that names 
   const run = { id: B, job: 'job', run_id: 'run-1', attempt: 1 }, ofRun = `data/outcomes/${(await import('../src/lib/outcome-history.ts')).outcomeRel(run).split('/').at(-1)}`, rel = ledgerRel('b-1');
   try {
     put(ledgerRel('a-1'), text(A, 'a-1')); h = await start(b.root);
-    const shows = (id: string) => h.taskOutcomes(b.root, id).map((o) => o.job), card = task({ id: A });
+    const shows = (id: string) => allShown(h.taskOutcomes(b.root, id)).map((o) => o.job), card = task({ id: A });
     const decides = [() => h.failedRuns(b.root, card), () => h.retryAllowed(b.root, card), () => h.outcomesFor(b.root, A), () => h.allOutcomes(b.root), () => h.outcomesWhere(b.root, () => false)];
     for (const [where, content] of [[rel, text(B, 'b-1', { at: 'no time' })], [rel, text(B, 'b-1', { state: 'odd' as 'done' })], [ofRun, text(B, 'job', { ...run, version: -1 })]] as const) for (const again of [false, true]) {
       put(where, content); if (again) h = await start(b.root);
@@ -343,11 +343,15 @@ for (const mode of ['sqlite', 'git'] as const) test(`${mode}: damage that names 
     // Nothing sure: no JSON, no card, or one that names another job, run or attempt than its file is named after.
     for (const content of ['{', '', text(B, 'b-1').slice(0, -1), text('no card', 'b-1'), text(B, 'b-2', { at: 'x' }), text(B, 'b-1', { at: 'x', run_id: 'run-1' })]) {
       put(rel, content);
-      for (const id of [A, B, 'beta.t-none']) assert.throws(() => shows(id), damaged, content);
+      for (const [id, jobs] of [[A, ['a-1']], [B, []], ['beta.t-none', []]] as const) {
+        const { outcomes, lost } = h.taskOutcomes(b.root, id);
+        assert.deepEqual(outcomes.map((o) => o.job), jobs, content); assert.ok(damaged(lost), content);
+      }
+      for (const f of decides) assert.throws(f, damaged, content);
       put(rel, null); assert.deepEqual(shows(A), ['a-1']);
     }
-    // Two at once: one of B is no reason to pass over one that nobody knows the card of.
-    put(rel, text(B, 'b-1', { at: 'x' })); put(ledgerRel('z'), '{');
+    // Two at once: one of B is no reason to pass over one that nobody knows the card of, nor the other way round.
+    put(rel, text(B, 'b-1', { at: 'x' })); put(ledgerRel('z'), '{'); assert.throws(() => h.taskOutcomes(b.root, B), damaged);
     assert.throws(() => shows(A), damaged); put(ledgerRel('z'), null); assert.deepEqual(shows(A), ['a-1']);
   } finally { b.done(); }
 });

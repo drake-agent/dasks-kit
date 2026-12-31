@@ -425,7 +425,7 @@ export async function fillActivity(id, n = 0) {
     const ho = document.querySelector(`#panel [data-handoff="${CSS.escape(id)}"]`);
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
     if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x, next);
-    el.innerHTML = actsHtml(acts, n);
+    el.innerHTML = (x.outcomes_incomplete ? `<p class="empty" data-outcomes="incomplete">${esc(t('outcomes.incomplete'))}</p>` : '') + actsHtml(acts, n);
   } catch (e) { el.innerHTML = `<p class="empty">${esc(failure(e).message)}</p>`; }
 }
 

@@ -1,9 +1,12 @@
 // The stored outcomes of one board by card and by job, kept in memory, so that a lookup touches only the files it is about. It holds
 // what it was told of: whoever has it says which files changed (outcome-history.ts). A file that cannot be read as an outcome is kept
-// as that error, and stops every lookup until it is whole again or gone: all but the one of a card that the error's `owner` is not.
+// as that error, and stops every lookup until it is whole again or gone: all but one to show a card that the error's `owner` is not.
 
 /** `read` gives a file's facts, or throws why it is damaged; `list` names every file there is. */
 export interface OutcomeFiles<T> { list(): string[]; read(file: string): T }
+
+/** The card a damaged file is surely of, undefined when nobody can say. */
+export const ownerOf = (why: unknown): unknown => (why instanceof Error && 'owner' in why ? why.owner : undefined);
 
 export class OutcomeIndex<T extends { id: string; job: string }> {
   readonly #from: OutcomeFiles<T>;
@@ -23,14 +26,14 @@ export class OutcomeIndex<T extends { id: string; job: string }> {
     for (const file of files) { this.#drop(file); this.#take(file, isThere); }
   }
   /** Throws why a file is damaged, after another look at it: a repair counts at once, told or not. `id`: for a lookup of this card alone.
-   *  Damage that is another card's is answered then, not thrown. */
+   *  Only damage that is surely this card's is thrown then, the rest is answered: another card's, and what nobody knows the card of. */
   check(id?: string): unknown[] {
     const isThere = this.#listing(), others: unknown[] = [];
     for (const file of [...this.#damaged.keys()]) {
       this.#drop(file); this.#take(file, isThere);
       if (!this.#damaged.has(file)) continue;
-      const why = this.#damaged.get(file), owner = why instanceof Error && 'owner' in why ? why.owner : undefined;
-      if (!id || !owner || owner === id) throw why;
+      const why = this.#damaged.get(file);
+      if (!id || ownerOf(why) === id) throw why;
       others.push(why);
     }
     return others;

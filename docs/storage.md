@@ -23,10 +23,11 @@ outcome) does not rely on any of that: it looks at every file first, and reads t
 that somebody wrote to it, so there both use the index, and what was written is read again ("Writes by other programs").
 
 A damaged outcome stops every decision on any card (a claim, a new outcome, a retry count) with a 503 until it is repaired
-or gone: what it held may count. To show a card, only damage that may be this card's does. A damaged outcome is another
-card's when its text is still JSON, and the job, run and attempt in it are the ones its file is named after: then the card
+or gone: what it held may count. To show a card, only damage that is surely this card's does. A damaged outcome is surely
+some card's when its text is still JSON, and the job, run and attempt in it are the ones its file is named after: then the card
 it names is as sure as that of a whole one. The others are shown, that one answers 503, and stderr names the file. When
-the text is cut off, or names another file, nobody can say whose it is, and no card is shown.
+the text is cut off, or names another file, nobody can say whose it is: every card is shown without it, the answer has
+`outcomes_incomplete: true`, and the card's page says so above its activity.
 
 What a restart costs: the server listens first and then goes through the outcomes a few milliseconds at a time. Only a
 request that needs them (one card, a write to a card) waits for that; every other one is answered meanwhile. The few
