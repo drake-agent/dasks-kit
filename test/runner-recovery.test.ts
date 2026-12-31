@@ -535,7 +535,7 @@ for (const [whose, says] of [['the agent\'s', null], ['a later process\'s', /pro
       first.kill('SIGKILL'); await gone;
       const r: RunRecord = w.state().running[w.card]; agent = r.pid;
       assert.equal(r.phase, 'building'); assert.equal(isSameProcess(agent, r.pid_start!), true, 'its start is stored with it');
-      if (says) editRecord(w, (x) => { x.pid = bystander.pid!; if (whose.startsWith('a later')) x.pid_start! -= 60; else delete x.pid_start; });
+      if (says) editRecord(w, (x) => { x.pid = bystander.pid!; if (whose.startsWith('a later')) x.pid_start = procStartSec(bystander.pid!) - 4; else delete x.pid_start; });
       w.config((c) => { c.runner.enabled = false; });
       const next = await w.runner('--once');
       assert.deepEqual([groupAlive(agent), groupAlive(bystander.pid!), w.state().running], [!!says, true, {}], next.out);

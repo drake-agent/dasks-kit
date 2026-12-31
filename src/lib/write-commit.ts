@@ -156,10 +156,11 @@ function parseOwner(s: string): { pid: number; boot: number; start: number } {
 export function procStartSec(pid: number): number {
   try { const t = Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000, env: { ...process.env, LC_ALL: 'C' } }).trim()); return Number.isNaN(t) ? 0 : Math.round(t / 1000); } catch { return 0; }
 }
-/** Is a pid still the process that started at `start` (procStartSec)? Null when nobody can tell: no start was stored, or `ps` shows none. */
-export function isSameProcess(pid: number, start: number): boolean | null {
+/** Is a pid still the process that started at `start`? Null when nobody can tell: no start was stored, or `ps` shows none. `slack`: the
+ *  seconds two readings of one start may differ. One second when procStartSec read both; a lock's owner reads its own by its uptime. */
+export function isSameProcess(pid: number, start: number, slack = 1): boolean | null {
   const now = start > 0 ? procStartSec(pid) : 0;
-  return now > 0 ? Math.abs(now - start) <= 5 : null;
+  return now > 0 ? Math.abs(now - start) <= slack : null;
 }
 /** A lock owner that cannot be holding it any more. */
 function ownerGone(o: { pid: number; boot: number }, lock: string): boolean {
@@ -176,7 +177,7 @@ const pidReused = (o: { pid: number; start: number }, age: number) => {
   if (o.pid <= 0 || o.pid === process.pid || !o.start || age < 30_000) return false;
   const k = `${o.pid} ${o.start}`; const c = reusedSeen.get(k);
   if (c && Date.now() - c.at < 10_000) return c.reused;
-  const reused = isSameProcess(o.pid, o.start) === false;
+  const reused = isSameProcess(o.pid, o.start, 5) === false;
   reusedSeen.set(k, { at: Date.now(), reused });
   return reused;
 };
