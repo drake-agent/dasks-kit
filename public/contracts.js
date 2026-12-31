@@ -253,7 +253,8 @@ export const ROUTES = {
   'GET /api/tasks/:id/live': route(liveWindow, (r, id) => r.card === id),
   'GET /api/tasks/:id/spec': route(obj({ metadata: obj({ version: count }) })),
   'GET /api/session': route(obj({ logged_in: yes, ...session })),
-  'GET /api/asks': route(obj({ items: list(askItem) })),
+  // unavailable: open questions whose card the board could not read just now
+  'GET /api/asks': route(obj({ items: list(askItem), unavailable: opt(list(obj({ card: filled, error: text }))) })),
   'GET /api/captain': route(captain),
   'GET /api/fleet': route(fleet),
   'GET /api/captain/chat?since=:seq': route(obj({ last_seq: count, messages: list(chatMessage) })),

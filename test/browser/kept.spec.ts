@@ -261,3 +261,33 @@ test.describe('an answer that a later request overtook', () => {
     await expect(page.locator('#chat .fleet-text')).toHaveText(['Is it green?']);
   });
 });
+
+// Real case: the one open question could not be read (its spec folder was unreadable), and the page said "Nothing to decide".
+test('questions the board could not read are named, with or without others; only without any is there nothing to decide', async ({ page, server }) => {
+  expect((await ask(server, 'beta.t-login', 'Pick a colour')).status).toBe(201);
+  let unread: string[] = [], left = true;
+  await page.route('**/api/asks', async (r) => { // as src/routes/open-asks.ts says it
+    const response = await r.fetch(), doc = await response.json(), items = left ? doc.items : [];
+    await r.fulfill({ response, json: { ...doc, items, count: items.length, ...(unread.length ? { unavailable: unread.map((card) => ({ card, error: 'the spec of this card is unreadable right now' })) } : {}) } });
+  });
+  const line = page.locator('[data-unread]'), clear = page.locator('.ask-clear'), item = page.locator('.ask-item');
+  await page.goto('/asks');
+  await expect(item).toHaveCount(1);
+  await expect(line).toHaveCount(0);
+  unread = ['beta.t-ship'];
+  await lookAgain(page);
+  await expect(line).toHaveText('These decisions could not be read right now (1): beta.t-ship');
+  await expect(item).toHaveCount(1);
+  left = false; unread = ['beta.t-login', 'beta.t-ship'];
+  await lookAgain(page);
+  await expect(line).toHaveText('These decisions could not be read right now (2): beta.t-login, beta.t-ship');
+  await expect(item).toHaveCount(0);
+  await expect(clear).toHaveCount(0);
+  await page.goto('/asks?lang=ko');
+  await expect(line).toHaveText('지금 읽지 못한 결정이 2개 있어요: beta.t-login, beta.t-ship');
+  await expect(clear).toHaveCount(0);
+  unread = [];
+  await lookAgain(page);
+  await expect(clear).toBeVisible();
+  await expect(line).toHaveCount(0);
+});

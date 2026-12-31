@@ -35,7 +35,7 @@ const REFRESH_MS = 60_000;
 const main = /** @type {HTMLElement} */ (document.getElementById('asks'));
 const SAMPLE = new URLSearchParams(location.search).get('sample') === '1';
 /** What the page holds. By question (keyOf): the pick, the memo, a failed send's reason, the line of a done one, the open backgrounds.
- *  @type {{ doc: { items: AskItem[] } | null, error: boolean, pick: Map<string, string>, memo: Map<string, string>, sending: Set<string>, err: Map<string, string>, done: Map<string, string>, bgOpen: Set<string>, jumped: boolean }} */
+ *  @type {{ doc: Reply<'GET /api/asks'> | null, error: boolean, pick: Map<string, string>, memo: Map<string, string>, sending: Set<string>, err: Map<string, string>, done: Map<string, string>, bgOpen: Set<string>, jumped: boolean }} */
 const S = { doc: null, error: false, pick: new Map(), memo: new Map(), sending: new Set(), err: new Map(), done: new Map(), bgOpen: new Set(), jumped: false };
 /** That the list on the page is the board's, and when it was read. */
 const READ = keeping(), turn = inOrder();
@@ -153,11 +153,13 @@ function render() {
   }
   if (!S.doc) { main.dataset.state = 'loading'; main.append(h('div', { class: 'ask-item skeleton', 'aria-hidden': 'true' })); return; }
   const items = S.doc.items.filter((i) => !S.done.has(keyOf(i)));
-  main.dataset.state = items.length ? 'ready' : 'empty';
+  const unread = S.doc.unavailable ?? [];
+  main.dataset.state = items.length || unread.length ? 'ready' : 'empty';
   const done = [...S.done.values()].map((d) => h('p', { class: 'ask-done', role: 'status', text: d }));
   const missed = missedLine(READ.get('asks'), tr, LANG);
-  main.append(h('p', { class: 'ask-count', text: items.length ? tr('asks.count', { n: items.length }) : '' }), ...(missed ? [h('p', { class: 'ask-note', role: 'status', 'data-missed': true, text: missed })] : []), ...done);
-  if (!items.length) { main.append(h('div', { class: 'ask-empty' }, h('p', { class: 'ask-clear', text: tr('asks.clear') }), h('p', { class: 'ask-note', text: tr('asks.clear.note') }))); return; }
+  main.append(h('p', { class: 'ask-count', text: items.length ? tr('asks.count', { n: items.length }) : '' }), ...(missed ? [h('p', { class: 'ask-note', role: 'status', 'data-missed': true, text: missed })] : []),
+    ...(unread.length ? [h('p', { class: 'ask-note', role: 'status', 'data-unread': true, text: tr('asks.unread', { n: unread.length, cards: unread.map((u) => u.card).join(', ') }) })] : []), ...done);
+  if (!items.length && !unread.length) { main.append(h('div', { class: 'ask-empty' }, h('p', { class: 'ask-clear', text: tr('asks.clear') }), h('p', { class: 'ask-note', text: tr('asks.clear.note') }))); return; }
   for (const it of items) main.append(item(it));
 }
 
