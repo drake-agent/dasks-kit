@@ -45,6 +45,7 @@
  "test/incremental-reload.test.ts": 50068,
  "test/intake-limits.test.ts": 11319,
  "test/keep-work.test.ts": 22181,
+ "test/kept-repos.test.ts": 17000,
  "test/kit.test.ts": 20456,
  "test/lanes-push.test.ts": 3557,
  "test/lessons.test.ts": 12898,

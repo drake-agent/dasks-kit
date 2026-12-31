@@ -6,6 +6,7 @@ import { HttpError, commitFiles, isoLocal, withRepoLock } from './write-commit.t
 import { type Activity, MAX_ACTIVITY } from './collab.ts';
 import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf, type Fields, fieldsOf, isFields, messageOf, parseJson } from './unknown.ts';
 
 // "Ideas for later" (Dasks): one idea backlog per project, kept apart from tasks, in data/ideas/<app>.json.
 // Agents append ideas and promote one to a task through the API; humans only read them on /p/<app>.
@@ -48,35 +49,36 @@ function text(v: unknown, k: keyof typeof LIMITS): string {
 }
 
 /** Shape check for one stored idea (used on read and by `dasks check`). */
-export function ideaErrors(i: any, app: string): string[] {
+export function ideaErrors(i: unknown, app: string): string[] {
   const e: string[] = [];
-  if (!i || typeof i !== 'object' || Array.isArray(i)) return ['idea must be an object'];
+  if (!isFields(i)) return ['idea must be an object'];
   const m = IDEA_ID_RE.exec(String(i.id ?? ''));
   if (!m) e.push(`bad idea id "${i.id}" (want ${app}.i-<slug>)`);
   else if (m[1] !== app) e.push(`idea "${i.id}" does not start with "${app}."`);
   if (typeof i.title !== 'string' || !i.title.trim()) e.push(`${i.id}: title is empty`);
-  for (const k of IDEA_TEXT) if (i[k] !== undefined && (typeof i[k] !== 'string' || i[k].length > LIMITS[k])) e.push(`${i.id}: bad ${k}`);
-  if (!(IDEA_STATUSES as readonly string[]).includes(i.status)) e.push(`${i.id}: bad status "${i.status}"`);
+  for (const k of IDEA_TEXT) { const v = i[k]; if (v !== undefined && (typeof v !== 'string' || v.length > LIMITS[k])) e.push(`${i.id}: bad ${k}`); }
+  if (!(IDEA_STATUSES as readonly unknown[]).includes(i.status)) e.push(`${i.id}: bad status "${i.status}"`);
   if (i.status === 'promoted' && !/^[a-z][a-z0-9]{0,23}\.t-/.test(String(i.promoted_task_id ?? ''))) e.push(`${i.id}: promoted without promoted_task_id`);
   if (!ACTOR_RE.test(String(i.added_by ?? ''))) e.push(`${i.id}: bad added_by`);
-  if (!Number.isInteger(i.version) || i.version < 1) e.push(`${i.id}: version must be a positive integer`);
+  if (typeof i.version !== 'number' || !Number.isInteger(i.version) || i.version < 1) e.push(`${i.id}: version must be a positive integer`);
   return e;
 }
+const isIdea = (i: unknown, app: string): i is Idea => !ideaErrors(i, app).length;
 
 /** The project's ideas (empty, version 0, when the file does not exist yet). 409 for a file that cannot be read. */
 export function readIdeas(root: string, app: string): IdeaFile {
   const rel = ideasRelPath(app);
   let raw: string;
-  try { raw = boardFiles.readFileSync(path.join(root, rel), 'utf8'); } catch (e: any) {
-    if (e.code === 'ENOENT') return { app, version: 0, updated: '', updated_by: '', ideas: [] };
+  try { raw = boardFiles.readFileSync(path.join(root, rel), 'utf8'); } catch (e) {
+    if (codeOf(e) === 'ENOENT') return { app, version: 0, updated: '', updated_by: '', ideas: [] };
     throw e;
   }
-  let o: any;
-  try { o = JSON.parse(raw); } catch (e: any) { throw new HttpError(409, `${rel} is not valid JSON: ${e.message}`); }
-  if (!o || !Array.isArray(o.ideas)) throw new HttpError(409, `${rel} has no ideas list`);
-  const errs = o.ideas.flatMap((i: any) => ideaErrors(i, app));
-  if (errs.length) throw new HttpError(409, `${rel} is invalid: ${errs.slice(0, 3).join('; ')}`);
-  return { app, version: Number.isInteger(o.version) ? o.version : 0, updated: String(o.updated ?? ''), updated_by: String(o.updated_by ?? ''), ideas: o.ideas };
+  let o: Fields;
+  try { o = fieldsOf(parseJson(raw)); } catch (e) { throw new HttpError(409, `${rel} is not valid JSON: ${messageOf(e)}`); }
+  if (!Array.isArray(o.ideas)) throw new HttpError(409, `${rel} has no ideas list`);
+  const ideas = o.ideas.filter((i): i is Idea => isIdea(i, app));
+  if (ideas.length < o.ideas.length) throw new HttpError(409, `${rel} is invalid: ${o.ideas.flatMap((i) => ideaErrors(i, app)).slice(0, 3).join('; ')}`);
+  return { app, version: typeof o.version === 'number' && Number.isInteger(o.version) ? o.version : 0, updated: String(o.updated ?? ''), updated_by: String(o.updated_by ?? ''), ideas };
 }
 
 export function readIdeaActivity(root: string, app: string, limit = 20): Activity[] {
@@ -94,7 +96,7 @@ export function ideaSummaries(root: string, b: Pick<Board, 'goals'>) {
       const f = readIdeas(root, app);
       const n = (s: IdeaStatus) => f.ideas.filter((i) => i.status === s).length;
       return { app, version: f.version, open: n('open'), promoted: n('promoted'), dropped: n('dropped') };
-    } catch (e: any) { return { app, version: 0, open: 0, promoted: 0, dropped: 0, error: e.message }; }
+    } catch (e) { return { app, version: 0, open: 0, promoted: 0, dropped: 0, error: messageOf(e) }; }
   });
 }
 
@@ -168,6 +170,8 @@ export function addIdea(root: string, app: string, input: Record<string, unknown
   });
 }
 
+const TRANSLATIONS = ['title_ko', 'title_en', 'note_ko', 'note_en'] as const;
+const isTranslation = (k: string): k is typeof TRANSLATIONS[number] => (TRANSLATIONS as readonly string[]).includes(k);
 const opt = (o: Record<string, string>, keys: string[]) => Object.fromEntries(keys.filter((k) => o[k]).map((k) => [k, o[k]]));
 
 /** Change an idea's text (translations included) or drop / reopen it. Promoting goes through promoteIdea. */
@@ -180,20 +184,24 @@ export function updateIdea(root: string, app: string, id: string, patch: Record<
   return locked(root, app, actor, (f) => {
     const cur = findIdea(f, id, opts.expectedVersion);
     if (patch.status !== undefined && cur.status === 'promoted') throw new HttpError(409, `idea ${id} was promoted to ${cur.promoted_task_id}; change the task instead`);
-    const next: any = { ...cur };
+    const next: Idea = { ...cur };
     const changed: string[] = [];
     for (const [k, v] of Object.entries(patch)) {
-      const val = k === 'status' ? String(v) : text(v, k as keyof typeof LIMITS);
-      if ((cur as any)[k] === val || ((cur as any)[k] === undefined && val === '')) continue;
-      if (val === '' && ['title_ko', 'title_en', 'note_ko', 'note_en'].includes(k)) delete next[k]; else next[k] = val;
-      changed.push(k === 'status' ? `status ${cur.status} -> ${val}` : k);
+      if (k === 'status') { // open or dropped: checked above
+        if (cur.status !== v) { next.status = v === 'dropped' ? 'dropped' : 'open'; changed.push(`status ${cur.status} -> ${next.status}`); }
+        continue;
+      }
+      const field = IDEA_TEXT.find((f) => f === k)!, val = text(v, field);
+      if ((cur[field] ?? '') === val) continue;
+      if (val === '' && isTranslation(field)) delete next[field]; else next[field] = val;
+      changed.push(field);
     }
     // A new title or note without new translations: the old translations no longer match, drop them.
     for (const [src, tr] of [['title', ['title_ko', 'title_en']], ['note', ['note_ko', 'note_en']]] as const)
       if (changed.includes(src)) for (const k of tr) if (patch[k] === undefined && next[k] !== undefined) { delete next[k]; changed.push(`${k} cleared`); }
     if (!changed.length) return cur;
     const at = isoLocal(opts.now);
-    const i18nOnly = changed.every((c) => ['title_ko', 'title_en', 'note_ko', 'note_en'].includes(c));
+    const i18nOnly = changed.every(isTranslation);
     Object.assign(next, { version: cur.version + 1, updated: at, updated_by: actor });
     const file: IdeaFile = { app, version: f.version + 1, updated: at, updated_by: actor, ideas: f.ideas.map((i) => (i.id === id ? next : i)) };
     const action = patch.status === 'dropped' ? 'drop' : patch.status === 'open' && cur.status !== 'open' ? 'reopen' : i18nOnly ? 'i18n' : 'edit';

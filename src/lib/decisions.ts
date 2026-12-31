@@ -9,8 +9,9 @@ import { sameBytes } from './same-bytes.ts';
 import type { Task } from './schema.ts';
 import { CONTEXT_FIELDS, CONTEXT_LABEL, parseContext } from './collab.ts';
 import { type Head, headProblem, readHead, writeHead } from './ledger-head.ts';
-import { git } from './write.ts';
+import { git, HttpError } from './write.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf, type Fields, fieldsOf, isFields, parseJson } from './unknown.ts';
 
 export const GENESIS = '0'.repeat(64);
 // retry asks the card's owner to run the job again. An entry is verified against the scope text stored with it.
@@ -80,11 +81,23 @@ function body(e: Record<string, unknown>): string {
 const sign = (key: Buffer, e: Record<string, unknown>) => createHmac('sha256', key).update(body(e)).digest('hex');
 
 function readText(file: string): string {
-  try { return fs.readFileSync(file, 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return ''; throw e; } // not-board: the gitignored ledger
+  try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw e; } // not-board: the gitignored ledger
+}
+
+/** Validate the stored shape before a reader filters by card. Only verifyLedger establishes authenticity. */
+function isDecision(row: unknown): row is Decision {
+  return isFields(row) && row.v === 1 && Number.isSafeInteger(row.seq) && Number.isSafeInteger(row.revision)
+    && [row.at, row.who, row.session, row.card, row.choice, row.comment, row.scope, row.scope_hash, row.prev, row.hmac]
+      .every((value) => typeof value === 'string');
 }
 
 function parseLedgerEntries(text: string): Decision[] {
-  return text.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  return text.split('\n').filter(Boolean).map((line, index) => {
+    let row: unknown;
+    try { row = parseJson(line); } catch { row = null; }
+    if (!isDecision(row)) throw new HttpError(503, `decision ledger row ${index + 1} is damaged`);
+    return row;
+  });
 }
 
 /** All entries as written (not verified: use verifyLedger for that). */
@@ -120,15 +133,15 @@ function appendEntries(file: string, key: Buffer, inputs: DecisionInput[], now: 
     const problem = headProblem(readHead(headFile), key, lines);
     if (problem) throw new Error(`${file}: ${problem}; run bin/verify-decisions.ts before writing more`);
   }
-  const out: Record<string, unknown>[] = [];
+  const out: Decision[] = [];
   let last = lines.length ? lines[lines.length - 1] : '';
   for (const input of inputs) {
-    const e: Record<string, unknown> = {
+    const unsigned = {
       v: 1, seq: lines.length + out.length + 1, at: now.toISOString(), who: input.who, session: input.session, card: input.card,
       revision: input.revision, choice: input.choice, comment: input.comment, scope: input.scope, scope_hash: sha256(input.scope),
       prev: last ? sha256(last) : GENESIS,
-    };
-    e.hmac = sign(key, e);
+    } satisfies Omit<Decision, 'hmac'>;
+    const e = { ...unsigned, hmac: sign(key, unsigned) };
     out.push(e);
     last = JSON.stringify(e);
   }
@@ -143,7 +156,7 @@ function appendEntries(file: string, key: Buffer, inputs: DecisionInput[], now: 
     fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
   if (headFile) writeHead(headFile, key, lines.length + out.length, last);
-  return out as unknown as Decision[];
+  return out;
 }
 
 /** Recompute the chain and every HMAC. Any edit, deletion, reorder, insertion or reformatting fails, naming the line.
@@ -155,9 +168,9 @@ export function verifyLedger(text: string, key: Buffer, head?: Head | null): { o
   let prev = GENESIS;
   for (let i = 0; i < lines.length; i++) {
     const n = i + 1;
-    let e: any;
+    let e: unknown;
     try { e = JSON.parse(lines[i]); } catch { return { ok: false, count: i, error: 'not JSON', line: n }; }
-    if (!e || typeof e !== 'object' || Array.isArray(e)) return { ok: false, count: i, error: 'not an object', line: n };
+    if (!isFields(e)) return { ok: false, count: i, error: 'not an object', line: n };
     const keys = Object.keys(e);
     if (keys.length !== KEYS.length + 1 || ![...KEYS, 'hmac'].every((k, j) => keys[j] === k)) return { ok: false, count: i, error: 'unexpected fields', line: n };
     if (JSON.stringify(e) !== lines[i]) return { ok: false, count: i, error: 'not in canonical form', line: n };
@@ -187,8 +200,8 @@ const here = (root: string) => { let r = root; try { r = fs.realpathSync(root); 
 export const witnessContent = (seq: number, lastLine: string, root: string) => JSON.stringify({ v: 1, seq, last: sha256(lastLine), ...here(root) }) + '\n';
 /** seq of a witness written for this checkout; null when unreadable; 'other' when it is another checkout's. */
 const parseWitness = (text: string, root: string): number | null | 'other' => {
-  let w: any; try { w = JSON.parse(text); } catch { return null; }
-  if (!Number.isInteger(w?.seq) || w.seq <= 0) return null;
+  let w: Fields; try { w = fieldsOf(parseJson(text)); } catch { return null; }
+  if (typeof w.seq !== 'number' || !Number.isInteger(w.seq) || w.seq <= 0) return null;
   const h = here(root);
   return w.root === h.root ? w.seq : 'other';
 };

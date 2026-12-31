@@ -1,12 +1,11 @@
 // Goals from data files, per-project structure, ideas for later and per-language titles.
-import { appSource } from './app-source.ts';
+import { appSource, DICT, loadUi, pageGlobals } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
-import vm from 'node:vm';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import YAML from 'yaml';
 import { check } from '../src/lib/check.ts';
@@ -196,10 +195,8 @@ test('lock: nested withRepoLock in the same process runs inside the outer one', 
 });
 
 // ---------- UI dictionary ----------
-const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const APP_SRC = appSource;
 const HTML_SRC = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
-const DICT: Record<string, Record<string, string>> = vm.runInNewContext(`${DICT_SRC}; DICT`);
 
 test('dictionary: ko and en have the same keys, none empty, every key the UI asks for exists', () => {
   assert.deepEqual(Object.keys(DICT.ko).sort(), Object.keys(DICT.en).sort());
@@ -273,15 +270,15 @@ test('no hard-coded UI copy in app.js or index.html', () => {
   assert.deepEqual(htmlFound, []);
 });
 
-test('fallback: a card shows the current language title, else the original; the UI defaults to English', () => {
-  const ttSrc = /const readable = [\s\S]*?\nconst tt = .*;/.exec(APP_SRC)![0];
-  const tt = (lang: string, o: any) => vm.runInNewContext(`let LANG = ${JSON.stringify(lang)}; ${ttSrc} tt(o)`, { o });
+test('fallback: a card shows the current language title, else the original; the UI defaults to English', async () => {
+  const pages: Record<string, any> = { ko: await loadUi(pageGlobals('/?lang=ko')), en: await loadUi(pageGlobals('/?lang=en')) };
+  const tt = (lang: string, o: any) => pages[lang].tt(o);
   assert.equal(tt('ko', { title: 'Ship', title_ko: '출시', title_en: 'Ship it' }), '출시');
   assert.equal(tt('en', { title: 'Ship', title_ko: '출시', title_en: 'Ship it' }), 'Ship it');
   assert.equal(tt('en', { title: '출시', title_ko: '출시' }), '출시', 'missing English: original');
   assert.equal(tt('ko', { title: 'Ship', title_ko: '' }), 'Ship');
-  assert.match(APP_SRC, /return s === 'en' \|\| s === 'ko' \? s : 'en';/, 'default en');
-  assert.match(APP_SRC, /get\('lang'\)/, '?lang= override');
+  const lang = async (url: string, saved: string | null) => (await loadUi(pageGlobals(url, { localStorage: { getItem: (k: string) => (k === 'dasks.lang' ? saved : null), setItem() {}, removeItem() {} } }))).LANG;
+  assert.deepEqual([await lang('/', null), await lang('/', 'fr'), await lang('/', 'ko'), await lang('/?lang=en', 'ko')], ['en', 'en', 'ko', 'en'], '?lang=, else the saved choice, else English');
   assert.match(APP_SRC, /function stored\(k\) \{ try \{ return localStorage\.getItem\(k\); \} catch/, 'localStorage wrapped in try/catch');
   assert.doesNotMatch(APP_SRC.replace(/function (stored|store|forget)\(k[^\n]*/g, ''), /localStorage\./, 'every localStorage use goes through the wrappers');
 });
@@ -602,18 +599,18 @@ test('live: actor "user" only from the board page, 503 carries Retry-After and c
     const d = await fetch(url + '/api/digest?since=2000-01-01');
     assert.equal(d.status, 200); assert.match(decodeURIComponent(d.headers.get('x-dasks-warning') || ''), /7 days/);
   } finally { proc.kill(); cleanup(); }
-  // a 503 (nothing written) is retried by the client after Retry-After
+  // a 503 that says nothing was written (the lock is held) is retried by the client after Retry-After
   let hits = 0;
   const srv = (await import('node:http')).createServer((req, res) => {
     hits++;
-    if (hits === 1) { res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' }); res.end('{"error":"busy"}'); return; }
-    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"ok":true}');
+    if (hits === 1) { res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' }); res.end('{"error":"repo is busy (lock held), try again"}'); return; }
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"id":"beta.t-x"}');
   });
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
   try {
     const { client } = await import('../mcp/board-client.mjs');
     const c = client({ url: `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}`, actor: 'helper' });
-    assert.deepEqual(await c.update('beta.t-x', { note: 'n' }), { ok: true }); assert.equal(hits, 2);
+    assert.deepEqual(await c.update('beta.t-x', { note: 'n' }), { id: 'beta.t-x' }); assert.equal(hits, 2);
   } finally { srv.close(); }
 });
 

@@ -2,6 +2,7 @@
 // sending heartbeats) while git or gh is slow. The child gets its own process group, so a timeout ends it and anything
 // it started. Never throws: a missing binary is code -1 with the reason in err.
 import { spawn } from 'node:child_process';
+import { messageOf } from './unknown.ts';
 
 /** truncated: present (true) only when stdout or stderr went past maxOut and the rest was dropped; out and err then
  *  hold the first maxOut characters each. A result that was not cut has no such key. */
@@ -28,7 +29,7 @@ export function runBounded(cmd: string, args: string[], o: { cwd?: string; env?:
       return s.length < max ? s + c.slice(0, max - s.length) : s;
     };
     try { child = spawn(cmd, args, { cwd: o.cwd, env: o.env ?? process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch (e: any) { resolve({ code: -1, out: '', err: e.message, timedOut: false }); return; }
+    catch (e) { resolve({ code: -1, out: '', err: messageOf(e), timedOut: false }); return; }
     if (o.stopWithParent && child.pid) {
       withParent.add(child.pid);
       if (!exitHook) { exitHook = true; process.on('exit', () => { for (const pid of withParent) killGroup(pid); }); }

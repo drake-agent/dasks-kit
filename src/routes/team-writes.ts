@@ -8,11 +8,11 @@ import { pauseChannelSync, requestChannelSync } from '../lib/sync-store.ts';
 import { issueTeamToken } from '../lib/team-tokens.ts';
 import { isOwner } from '../lib/team.ts';
 import { readTask } from '../lib/write.ts';
-import { requireBoardHuman } from './access.ts';
+import { boardCard, cardIdOf, requireBoardHuman } from './access.ts';
 import { safeDecode, send } from './http.ts';
 import { cfg, reloadAfterWrite, revokeTokenAndDisconnect, ROOT, tailscaleProxyReq, TEAM_MODE, TLS, tokenOwnerMember } from './runtime.ts';
 import { approveProjectUnified, archiveProjectUnified, slackBridge } from './services.ts';
-import { boardCard, cardIdOf, type WriteRequest } from './write-request.ts';
+import { type WriteRequest } from './write-request.ts';
 
 /** A body field as text; undefined when it is missing or empty. */
 const textOf = (v: unknown): string | undefined => (v ? String(v) : undefined);

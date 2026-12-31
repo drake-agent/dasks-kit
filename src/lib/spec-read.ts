@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { HttpError, isoLocal, withRepoLock } from './write-commit.ts';
 import { TASK_ID_RE, isTaskId } from './schema.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf, isFields, parseJson } from './unknown.ts';
 
 // Card spec store: each card's spec as versioned text next to its task file, which stays lean (8 KB cap).
 //   data/specs/<goal>/<slug>.md                 current text (copy of the latest version)
@@ -47,11 +48,29 @@ export function currentSpecVersion(root: string, id: string): number {
   let names: string[] = [];
   let dir: string;
   try { dir = path.join(root, specPaths(id).versions); } catch { return 0; }   // a bad id has no spec
-  try { names = boardFiles.readdirSync(dir); } catch (e: any) {
-    if (e?.code === 'ENOENT') return 0;
-    throw new HttpError(503, `the spec versions folder of ${id} cannot be read (${e?.code ?? 'error'}): whether it has a spec is unknown`, { retry_after: 5 });
+  try { names = boardFiles.readdirSync(dir); } catch (e) {
+    if (codeOf(e) === 'ENOENT') return 0;
+    throw new HttpError(503, `the spec versions folder of ${id} cannot be read (${codeOf(e) ?? 'error'}): whether it has a spec is unknown`, { retry_after: 5 });
   }
   return names.reduce((n, f) => { const m = /^([1-9]\d{0,8})\.json$/.exec(f); return m ? Math.max(n, Number(m[1])) : n; }, 0);
+}
+
+/** A stored version that cannot be used: 503 as for an unreadable folder, never "no spec" and never written over. */
+const damaged = (id: string, n: number, why: string) => new HttpError(503, `version ${n} of the spec of ${id} is damaged (${why}); restore its files in ${specPaths(id).versions} from git history`, { retry_after: 5 });
+
+const isText = (v: unknown): v is string => typeof v === 'string';
+const isHash = (v: unknown): v is string => isText(v) && /^[0-9a-f]{64}$/.test(v);
+const isAuthor = (v: unknown): v is SectionAuthor => v === null || (isFields(v) && isText(v.by) && v.by !== '' && isHash(v.sha256));
+/** The record of version `n` as stored, or why it is none. Its text may be another than `sha256` names: people and older kits
+ *  put a text in place by hand. */
+function versionRecord(v: unknown, n: number): VersionRecord | string {
+  if (!isFields(v)) return 'its record is no object';
+  const { version, by, at, note, sha256: hash, section_authors: authors, warnings = [] } = v;
+  if (version !== n) return 'its record is of another version';
+  if (!isText(by) || !by || !isText(at) || !Number.isFinite(Date.parse(at)) || !isText(note) || !isHash(hash)) return 'its record lacks who wrote it, when, the note or the hash';
+  if (!isFields(authors) || !isAuthor(authors.acceptance_tests) || !isAuthor(authors.oracle)) return 'its record lacks the section authors';
+  if (!Array.isArray(warnings) || !warnings.every(isText)) return 'its warnings are no list';
+  return { version, by, at, note, sha256: hash, section_authors: { acceptance_tests: authors.acceptance_tests, oracle: authors.oracle }, warnings };
 }
 
 export function view(text: string, r: VersionRecord): SpecView {
@@ -71,14 +90,31 @@ export function readSpecUnlocked(root: string, id: string, version?: number): Sp
   if (!cur) throw new HttpError(404, `${id} has no spec yet`, { current_spec_version: 0 });
   const n = version ?? cur;
   if (n > cur) throw new HttpError(404, `${id} has no spec version ${n}`, { current_spec_version: cur });
-  const p = specPaths(id);
-  try {
-    const rec = JSON.parse(boardFiles.readFileSync(path.join(root, p.meta(n)), 'utf8')) as VersionRecord;
-    return view(boardFiles.readFileSync(path.join(root, p.text(n)), 'utf8'), rec);
-  } catch (e: any) {
-    if (e.code === 'ENOENT') throw new HttpError(404, `${id} has no spec version ${n}`, { current_spec_version: cur });
-    throw e;
+  let raw: string;
+  try { raw = boardFiles.readFileSync(path.join(root, specPaths(id).meta(n)), 'utf8'); } catch (e) {
+    if (codeOf(e) === 'ENOENT') throw new HttpError(404, `${id} has no spec version ${n}`, { current_spec_version: cur });
+    throw damaged(id, n, codeOf(e) ?? 'its record cannot be read');
   }
+  return view(specText(root, id, n), parseSpecRecord(raw, id, n));
+}
+/** Both the committed card index and the detail endpoint must accept the same spec record. */
+export function parseSpecRecord(raw: string, id: string, n: number): VersionRecord {
+  let stored: unknown;
+  try { stored = parseJson(raw); } catch { throw damaged(id, n, 'its record is not JSON'); }
+  const rec = versionRecord(stored, n);
+  if (typeof rec === 'string') throw damaged(id, n, rec);
+  return rec;
+}
+/** The text of stored version `n`, whatever its record says. */
+export function specText(root: string, id: string, n: number): string {
+  try { return boardFiles.readFileSync(path.join(root, specPaths(id).text(n)), 'utf8'); }
+  catch (e) { throw damaged(id, n, codeOf(e) === 'ENOENT' ? 'its text is missing' : codeOf(e) ?? 'its text cannot be read'); }
+}
+/** Refuses to store version `n` where a file of it is left, or a first one where a current text is: its record is lost, and
+ *  the write would replace what remains. */
+export function assertSpecSlotFree(root: string, id: string, n: number): void {
+  const p = specPaths(id), left = [p.text(n), ...(n === 1 ? [p.current] : [])].find((rel) => boardFiles.existsSync(path.join(root, rel)));
+  if (left) throw damaged(id, n, `its record is missing, but ${left} is there`);
 }
 
 /** `?version=`: absent → latest; else a positive integer (400 otherwise). */

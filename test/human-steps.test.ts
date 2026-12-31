@@ -1,16 +1,12 @@
 // Steps only the human can do: the line form, the prompts that carry the rule, and the daily summary's list (the data,
 // the text and the page in English and Korean). The run itself is in test/runner.test.ts (e2e human step).
-import { appSource } from './app-source.ts';
+import { loadUi, pageGlobals, stubElement } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
 import { HUMAN_STEP_RULE, humanStepLine, humanStepsOf, mergeHumanSteps, parseHumanStep } from '../src/lib/human-steps.ts';
 import { continuePrompt, fixPrompt, reviewPrompt, runnerRules } from '../src/lib/runner-prompts.ts';
 import { buildSummary, type SummaryInput } from '../src/lib/summary.ts';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
 const NOW = new Date('2026-11-03T08:30:00Z'), SINCE = new Date('2026-11-02T08:30:00Z');
 const IN_WINDOW = '2026-11-03T01:00:00Z', BEFORE = '2026-10-20T01:00:00Z', AFTER = '2026-11-03T09:00:00Z';
 const NOTE = 'HUMAN-STEP: Sign the release build -- needs your signing certificate';
@@ -93,31 +89,17 @@ test('summary text: more than 10 steps are cut with a count', () => {
   assert.match(s.text, / {2}… 2 more/);
 });
 
-/** public/app.js in a vm with a stub DOM: renderSummary into #day-summary in one language. */
-function page(lang: string) {
-  const el = (): any => new Proxy({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, {
-    get(o: any, k) { if (k in o) return o[k]; if (k === 'querySelectorAll') return () => []; if (k === 'querySelector' || k === 'closest') return () => null; return typeof k === 'string' && /^(add|remove|set|get|focus|blur|scroll|contains|matches|append)/.test(k) ? () => null : undefined; },
-    set(o, k, v) { o[k] = v; return true; },
-  });
-  const box = el();
-  const document = { documentElement: el(), body: el(), hidden: false, activeElement: null, querySelector: (q: string) => (q === '#day-summary' ? box : el()), querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
-  const ctx: any = {
-    document, window: { innerWidth: 1440, scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
-    location: { pathname: '/', search: '', hash: '', href: 'http://x/' }, history: { ['replace' + 'State']() {} },
-    localStorage: { getItem: (k: string) => (k === 'dasks.lang' ? lang : null), setItem() {} }, CSS: { escape: (s: string) => s }, URLSearchParams, URL, console,
-    fetch: () => new Promise(() => {}), EventSource: class {}, setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, requestAnimationFrame: () => 0,
-    getComputedStyle: () => ({ transitionDuration: '0s', transitionDelay: '0s' }),
-  };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8'), ctx);
-  const app = vm.runInContext(`${appSource}\n;({ S, SUM, renderSummary })`, ctx);
+/** The board page modules with a stub DOM: renderSummary into #day-summary in one language. */
+async function page(lang: string) {
+  const box = stubElement(), globals = pageGlobals(`/?lang=${lang}`);
+  globals.document.querySelector = (q: string) => (q === '#day-summary' ? box : stubElement());
+  const app = await loadUi(globals);
   return (s: unknown) => { app.S.summary = s; app.SUM.open = true; app.renderSummary(); return String(box.innerHTML); };
 }
 
-test('page: the list and its count in English and Korean; a row opens its card; text is escaped', () => {
+test('page: the list and its count in English and Korean; a row opens its card; text is escaped', async () => {
   const s = summary([card('web.t-a', 'review', [{ at: IN_WINDOW, note: 'HUMAN-STEP: Sign <b>it</b> -- needs your certificate' }])]);
-  const en = page('en')(s), ko = page('ko')(s);
+  const en = (await page('en'))(s), ko = (await page('ko'))(s);
   assert.match(en, /1 skipped for you/);
   assert.match(en, /<h3>Skipped steps, left for you · 1<\/h3>/);
   assert.match(ko, /1개 건너뜀/);
@@ -128,8 +110,8 @@ test('page: the list and its count in English and Korean; a row opens its card; 
   }
 });
 
-test('page: no steps, or a summary written before this field, shows no section', () => {
+test('page: no steps, or a summary written before this field, shows no section', async () => {
   const s = summary([card('web.t-a', 'review', [])]);
   const { skipped: _skipped, ...old } = s;
-  for (const lang of ['en', 'ko']) for (const x of [s, old]) assert.doesNotMatch(page(lang)(x), /sum-skip|skipped|건너/);
+  for (const lang of ['en', 'ko']) for (const x of [s, old]) assert.doesNotMatch((await page(lang))(x), /sum-skip|skipped|건너/);
 });

@@ -46,16 +46,45 @@ jobs:
       - run: npm ci --no-audit --no-fund --prefer-offline
       - run: npm test -- --shard=${{ matrix.shard }}/4
 
+  browser:
+    # The board in a real Chromium, desktop and phone size, each test on its own throwaway board server.
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund --prefer-offline
+      - run: npx playwright install --only-shell chromium
+      - run: npm run test:browser
+      - name: Keep the screenshots and traces of failed tests
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-results
+          path: dist/browser-results/
+          retention-days: 7
+
+  swift:
+    # dasks-secret (Keychain and Touch ID) ships as source and is built on each Mac.
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd secret && swift test
+
   test:
-    # Keeps the exact required check name `test` while running typecheck and sharded macOS tests in parallel.
+    # The required check, by this exact name: green only when every job above succeeded (skipped or cancelled is not enough).
     runs-on: ubuntu-latest
-    needs: [typecheck, test-shard]
+    needs: [typecheck, test-shard, browser, swift]
     if: always()
     timeout-minutes: 5
     steps:
       - name: Check all verification jobs passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          if [ "${{ needs.typecheck.result }}" != "success" ] || [ "${{ needs.test-shard.result }}" != "success" ]; then
-            echo "typecheck=${{ needs.typecheck.result }} test-shard=${{ needs.test-shard.result }}" >&2
-            exit 1
-          fi
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key)=\(.value.result)"'
+          echo "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null

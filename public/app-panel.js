@@ -1,12 +1,22 @@
-'use strict';
+// The side panel: a card (quick view and full card), goal, milestone, north star or link, with its live window and forms.
+import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
+import { era, formChanges, formDirty, giveBack, holds, keepForms, putBack, redraw, waitsInFull } from './app-drafts.js';
+import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
+import { enumLabel, stLabel, t, tt } from './app-lang.js';
+import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
+import { seenCard } from './app-seen.js';
+import { AUTH, api, onAuthChange, write } from './app-session.js';
+import { D, MS_STATUSES, S, STATUSES, appName, appOf, laneOptions } from './app-state.js';
+import { cardLead, foldLog } from './app-text.js';
+import { norm, showsNode, showsUnblocked } from './write-replies.js';
 
 // ---------- side panel ----------
 // One panel for every node. ≥1024px it slides in over the right edge (no scrim; the board keeps its layout and stays
 // clickable); below 1024px it is a full-height bottom sheet over a scrim (modal: focus stays in it). Only transform and
 // opacity animate. A task opens in quick view; "Open card" turns the same panel into FULL mode (taskPanel).
 // Live reloads redraw the content in place: no new animation, same scroll spot, same focus.
-const SHEET_MQ = window.matchMedia('(max-width: 1023.98px)');
-function openPanel(id) { if (S.selected !== id) S.panelMode = 'quick'; seenCard(id); S.selected = id; S.link = null; renderPanel(); }
+export const SHEET_MQ = window.matchMedia('(max-width: 1023.98px)');
+export function openPanel(id) { if (S.selected !== id) S.panelMode = waitsInFull(id) ? 'full' : 'quick'; seenCard(id); S.selected = id; S.link = null; renderPanel(); }
 /** Longest transition on `el` in ms (0 with reduced motion: the design-system durations are 0 there). */
 function motionMs(el) {
   const cs = getComputedStyle(el);
@@ -23,10 +33,11 @@ function afterMotion(el, fn) {
   el.addEventListener('transitionend', end);
   timer = setTimeout(end, ms + 80);
 }
-function closePanel(clear = true) {
+export function closePanel(clear = true) {
   if (clear) { S.selected = null; S.link = null; S.panelMode = 'quick'; }
   const p = $('#panel'), s = $('#scrim');
   if (p.hidden || !p.classList.contains('open')) { if (clear) returnFocus(); return; } // closed, or already on its way out
+  keepForms(p);
   p.classList.remove('open'); s.classList.remove('open'); document.body.classList.remove('panel-open');
   if (clear) returnFocus();
   afterMotion(p, () => { if (p.classList.contains('open')) return; p.hidden = true; s.hidden = true; p.innerHTML = ''; delete p.dataset.id; delete p.dataset.mode; });
@@ -44,14 +55,16 @@ function returnFocus() {
 }
 const focusKey = (el) => el && `${el.dataset.action || ''}|${el.dataset.id || ''}|${el.dataset.lane || ''}|${el.getAttribute('href') || ''}|${el.name || ''}`;
 /** Show `inner` in the panel. `key` + `mode` name what it shows: the same key and mode again = a live update, drawn in place. */
-function showPanel(inner, key, mode = 'node') {
+export function showPanel(inner, key, mode = 'node') {
   const p = $('#panel'), s = $('#scrim');
   const open = !p.hidden && p.classList.contains('open');
   const same = open && p.dataset.id === key && p.dataset.mode === mode;
   const body = $('.qv-body', p);
   const keepScroll = same && body ? body.scrollTop : 0;
   const had = p.contains(document.activeElement) ? focusKey(document.activeElement) : null;
+  keepForms(p);
   p.innerHTML = `<div class="qv-grab" aria-hidden="true"></div><button type="button" class="ds-button close" data-variant="ghost" data-size="icon" data-action="close-panel" aria-label="${esc(t('close'))}">✕</button>${mode === 'node' ? `<div class="qv-bar"></div><div class="qv-body">${inner}</div>` : inner}`;
+  giveBack(p);
   p.dataset.id = key; p.dataset.mode = mode;
   if ($('#panel-title', p)) p.setAttribute('aria-labelledby', 'panel-title'); else p.removeAttribute('aria-labelledby');
   sheetMode();
@@ -69,16 +82,24 @@ function showPanel(inner, key, mode = 'node') {
 }
 /** Phone/tablet sheet = modal (scrim, focus trap); desktop side panel = not modal (the board stays usable). */
 function sheetMode() { $('#panel').setAttribute('aria-modal', String(SHEET_MQ.matches)); }
-SHEET_MQ.addEventListener?.('change', sheetMode);
+/** Hook the panel to the page, once: sheet or side panel by width, folds the reader opened, the Spec button by login. */
+export function bindPanel() {
+  SHEET_MQ.addEventListener?.('change', sheetMode);
+  document.addEventListener('toggle', (e) => {
+    const k = e.target?.dataset?.fold;
+    if (k) { if (e.target.open) OPEN_FOLDS.add(k); else OPEN_FOLDS.delete(k); }
+  }, true);
+  onAuthChange(syncSpecButtons); // in place: an unsaved form stays as typed
+}
 
-function renderPanel() {
+export function renderPanel() {
   const id = S.selected;
   const n = D.node(id);
   if (!n) { closePanel(); return; }
   const p = $('#panel');
   const mode = n.kind === 'task' ? (S.panelMode === 'full' ? 'full' : 'quick') : 'node';
   // Don't clobber a form the user is typing in, or has changed and not saved yet, when a live update arrives.
-  if (!p.hidden && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
+  if (p.classList.contains('open') && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
   if (n.kind === 'task') {
     showPanel(mode === 'full' ? fullPanel(n.obj) : quickPanel(n.obj), id, mode); fillActivity(id, mode === 'quick' ? QV_ACTS : 0); fillEvidence(id); fillDelegate(id);
     if (mode === 'quick') fillLive(id);
@@ -90,7 +111,7 @@ function renderPanel() {
 }
 
 // ---------- quick view: the key facts first ----------
-const QV_ACTS = 3; // latest activity entries in the quick view
+export const QV_ACTS = 3; // latest activity entries in the quick view
 /** Body sections that say what comes next, in this order of preference. */
 const QV_NEXT = ['Next', 'Done criteria'];
 /** The ask in the red box: only when the card is your turn (isTurn), from needs_user, else the Context "Do" line (the
@@ -176,30 +197,32 @@ function syncSpecButtons() {
   }
 }
 /** Tap on the lift button: read the current spec version (404 = 0), confirm what is lifted, then POST /spec/unblock as
- *  the logged-in user with the card version this screen drew. 200 = the board reloads; a refusal leaves the card as drawn. */
-async function specUnblock(el) {
+ *  the logged-in user with the card version this screen drew. True = lifted, the caller reloads the board; a refusal
+ *  leaves the card as drawn. */
+export async function specUnblock(el) {
   const id = el.dataset.id;
   if (!id || SB_INFLIGHT.has(id)) return;
   const expected = Number(el.dataset.version); // the card as drawn, never re-read
   const d = el.closest('[data-qv="specblock"]')?.dataset || {};
   SB_INFLIGHT.add(id); el.disabled = true;
-  let lifted = false;
+  let lifted = false; const owner = era;
   try {
     let sv = 0;
     try { sv = Number((await api(`/api/tasks/${encodeURIComponent(id)}/spec`)).metadata.version) || 0; }
     catch (e) { if (e.status !== 404) throw e; }
     if (!window.confirm(t('sb.confirm', { note: d.note, by: d.by, at: String(d.at || '').slice(0, 16).replace('T', ' '), bv: d.bv, cv: sv }))) return;
-    await api(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv });
+    await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => showsUnblocked(r, id, expected), owner);
     lifted = true;
   } catch (e) {
-    toast(e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
+    toast(e.unconfirmed || e.left ? e.message : e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
   } finally {
     SB_INFLIGHT.delete(id);
     for (const b of document.querySelectorAll(`[data-action="spec-unblock"][data-id="${CSS.escape(id)}"]`)) b.disabled = false;
   }
-  if (lifted) { toast(t('sb.done')); await load(); }
+  if (lifted) toast(t('sb.done'));
+  return lifted;
 }
-const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
+export const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
 /** A person of this board: `user`, or in team mode an owner or member (/api/board sends their handles). */
 const isPersonActor = (a) => a === 'user' || !!(S.data?.team_mode && [...(S.data.owners || []), ...(S.data.members || [])].includes(a));
 /** Good news that names a failure: "0 failed", "no errors", "errors: 0", "오류 없음", "0건 실패". Dropped from a note before
@@ -226,7 +249,7 @@ const ACT_WORDS = [
 ];
 /** What an entry is to a person reading the log: ask, answer, decision, blocker, failure, human, or '' for the rest.
  *  Anything but '' always keeps its own line. */
-function actSignal(a) {
+export function actSignal(a) {
   if (a.action === 'ask' || /^user decision k\d+ /.test(a.note || '') || /^\s*HUMAN-STEP:/i.test(a.note || '')) return 'ask';
   if (a.action === 'answer') return 'answer';
   const note = ACT_FINE.reduce((s, re) => s.replace(re, ' '), String(a.note || ''));
@@ -244,7 +267,7 @@ const actKey = (a) => (a && a.action === 'note' && a.note
   ? ((/\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/.exec(a.note) || [])[0] || String(a.note).replace(/\d+/g, '#').trim()) : null);
 /** Pure: activity newest first -> groups, every entry in exactly one, order kept. Adjacent routine agent steps share a
  *  group; any other entry is alone in its own. `key`: set while the whole group is the same news. */
-function foldActs(acts) {
+export function foldActs(acts) {
   const out = [];
   for (const a of acts || []) {
     const routine = isRoutine(a), key = routine ? actKey(a) : null, last = out[out.length - 1];
@@ -263,10 +286,6 @@ const actLine = (a) => `<span class="when" title="${esc(a.at || '')}">${actWhen(
 const actItem = (a) => { const sig = actSignal(a); return `<li${sig ? ` class="act-sig" data-sig="${sig}"` : ''}>${actLine(a)}</li>`; };
 /** Folds the reader opened, by key: a live redraw keeps them open. */
 const OPEN_FOLDS = new Set();
-document.addEventListener('toggle', (e) => {
-  const k = e.target?.dataset?.fold;
-  if (k) { if (e.target.open) OPEN_FOLDS.add(k); else OPEN_FOLDS.delete(k); }
-}, true);
 const foldAttrs = (k) => ` data-fold="${esc(k)}"${OPEN_FOLDS.has(k) ? ' open' : ''}`;
 /** One fold: time span, who, how many, the latest entry; opened, every entry in full. New entries join at the newest end,
  *  so its key is the oldest one. */
@@ -280,7 +299,7 @@ function actFold(g) {
   return `<li class="act-fold"><details${foldAttrs(`act|${oldest.at}|${oldest.actor}|${oldest.action}`)}><summary><span class="when">${span}</span> <b>${esc(people)}</b> ${esc(t(g.key ? 'act.fold' : 'act.routine', { n: g.items.length }))}<div class="note">${esc(latest)}</div></summary>
       <ol class="acts">${g.items.map(actItem).join('')}</ol></details></li>`;
 }
-function actsHtml(acts, n) {
+export function actsHtml(acts, n) {
   const groups = foldActs(acts);
   const list = n ? groups.slice(0, n) : groups;
   return list.length ? `<ol class="acts">${list.map((g) => (g.items.length === 1 ? actItem(g.items[0]) : actFold(g))).join('')}</ol>`
@@ -288,7 +307,7 @@ function actsHtml(acts, n) {
 }
 
 // ---------- handoff (work_summary and handoff_delta of GET /api/tasks/:id, src/lib/card-handoff.ts) ----------
-const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } (drawn at once, like ACTS)
+export const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } (drawn at once, like ACTS)
 /** v0 is a version; null is one nobody recorded. */
 const verText = (v) => (v === null || v === undefined ? t('ho.ver.unknown') : `v${v}`);
 const badge = (tone, text) => `<span class="ds-badge"${tone ? ` data-tone="${tone}"` : ''}>${esc(text)}</span>`;
@@ -372,7 +391,7 @@ function handoffDeltaHtml(x, d) {
 const handoffHtml = (x) => { const h = HANDOFFS.get(x.id); return workSummaryHtml(x, h?.work_summary) + handoffDeltaHtml(x, h?.handoff_delta); };
 /** Quick view: chip line, title, red "needs your answer" box, context, facts, PR summary, next steps, latest activity;
  *  a pinned "Open card". */
-function quickPanel(x) {
+export function quickPanel(x) {
   const ask = qvAsk(x); const next = qvNext(x); const ctx = ctxHtml(x);
   const sec = (k, title, html) => `<section class="qv-sec" data-qv="${k}"><h3>${esc(title)}</h3>${html}</section>`;
   return `<div class="qv-bar" data-qv="head"><span class="chip app">${esc(appName(x.goal))}</span><span class="chip">${esc(x.priority)}</span><span class="chip">${esc(enumLabel('kind', x.kind))}</span></div>
@@ -400,24 +419,72 @@ function fullPanel(x) {
 const field = (label, html) => `<label>${esc(label)}${html}</label>`;
 /** A form remembers what it showed (data-base) and the version it was rendered from (data-version): a save sends only the
  *  fields the user changed, measured against that, never against data a live reload brought in meanwhile. */
-const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? '')]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
-function formChanges(f) {
-  let base = {}; try { base = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
-  const changed = {};
-  const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
-  for (const [k, v] of new FormData(f)) if (Object.hasOwn(base, k) && norm(k, v) !== norm(k, base[k])) changed[k] = String(v);
-  return { base, changed };
-}
+const valueOf = (o, k) => (k === 'done_criteria' ? (o[k] || []).join('\n') : String(o[k] ?? ''));
+const baseAttrs = (o, keys, version) => `data-base="${esc(JSON.stringify(Object.fromEntries(keys.map((k) => [k, valueOf(o, k)]))))}"${version !== undefined ? ` data-version="${esc(version)}"` : ''}`;
 /** After a successful save the baseline becomes what was sent (normalized like the server stores it): anything typed
  *  while the request was on its way still differs from it, so it stays an unsaved edit. */
-function rebase(f, sent, version) {
-  let old = {}; try { old = JSON.parse(f.dataset.base || '{}'); } catch { /* none */ }
-  const norm = (k, v) => (k === 'done_criteria' ? String(v).split('\n').map((x) => x.trim()).filter(Boolean).join('\n') : String(v));
-  for (const [k, v] of Object.entries(sent)) if (Object.hasOwn(old, k)) old[k] = norm(k, v);
-  f.dataset.base = JSON.stringify(old);
-  if (version !== undefined) f.dataset.version = String(version);
+export function rebase(f, sent, version) {
+  const { base } = formChanges(f);
+  for (const [k, v] of Object.entries(sent)) if (Object.hasOwn(base, k)) base[k] = norm(k, v);
+  setBase(f, base, version);
 }
-const formDirty = (f) => (f.dataset.base ? Object.keys(formChanges(f).changed).length > 0 : [...f.querySelectorAll('textarea,input')].some((el) => el.value.trim()));
+/** Measure the form against `base` from now on; the values in it stay. */
+function setBase(f, base, version) {
+  f.dataset.base = JSON.stringify(base); delete f.dataset.doubt;
+  if (version !== undefined) f.dataset.version = String(version);
+  for (const el of f.elements) if (Object.hasOwn(base, el.name)) { // what a reset goes back to, too
+    const v = el.value;
+    if (el.matches('select')) for (const o of el.options) o.defaultSelected = o.value === base[el.name]; else el.defaultValue = base[el.name];
+    el.value = v;
+  }
+}
+
+// ---------- a save refused because the board had moved on ----------
+const nodeIn = (b, id) => (id === 'north' ? b.northstar : b.goals.flatMap((g) => [g, ...g.milestones]).find((x) => x.id === id));
+/** The card, goal or milestone as the board has it now. */
+async function currentOf(form, id) {
+  if (form === 'task') return api(`/api/tasks/${encodeURIComponent(id)}`);
+  return nodeIn(await api('/api/board'), id);
+}
+/** Whether the board, read again now, has the fields `sent` on this goal, milestone or north star (showsNode); no when it cannot be read. */
+export async function nodeHas(id, sent, since) {
+  try { const b = await api('/api/board'); return showsNode(b, nodeIn(b, id), sent, since); } catch { return false; }
+}
+/** A save of `f` got a 409: nothing was written. The form keeps every edit, later ones too, and shows what the board says
+ *  now; nothing else on the page is touched. A form that left the screen waits (keepForms) until its panel is drawn again;
+ *  one whose edits were discarded meanwhile, also while the board is asked here, gets nothing. */
+export async function saveRefused(f, draft, err) {
+  const { id, form, version } = f.dataset, { base } = formChanges(f);
+  const o = await currentOf(form, id);
+  if (!holds(f, draft)) return;
+  const now = o && Object.fromEntries(Object.keys(base).map((k) => [k, valueOf(o, k)]));
+  const moved = now ? Object.keys(base).filter((k) => norm(k, now[k]) !== norm(k, base[k])) : [];
+  if (!moved.length && (!o || String(o.version ?? 0) === String(version ?? 0))) { toast(err.message, true); return; } // refused for another reason
+  const shown = (k) => { const el = f.elements.namedItem(k); return (el.matches('select') && [...el.options].find((x) => x.value === now[k])?.textContent) || now[k] || '—'; };
+  f.querySelector('.form-conflict')?.remove();
+  f.querySelector('.actions').insertAdjacentHTML('beforebegin', `<div class="ds-banner form-conflict" data-tone="warning" role="alert" data-now="${esc(JSON.stringify({ now, version: o.version }))}"><div class="ds-banner-body"><div class="ds-banner-title">${esc(t(moved.length ? 'conflict.fields' : 'conflict.other'))}</div>
+    <dl>${moved.map((k) => `<dt>${esc(t(`f.${{ needs_user: 'needs', done_criteria: 'criteria' }[k] ?? k}`))}</dt><dd>${esc(shown(k))}</dd>`).join('')}</dl>
+    <div class="actions"><button type="button" class="ds-button" data-variant="secondary" data-size="sm" data-action="conflict-mine">${esc(t('conflict.mine'))}</button><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="conflict-theirs">${esc(t('conflict.theirs'))}</button></div></div></div>`);
+  if (f.isConnected) {
+    // A previous sign-in or save notice can still cover the choice on a phone.
+    $('#toast').hidden = true;
+    f.querySelector('.form-conflict').scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  toast(t('conflict.waiting', { title: tt(o) }), true);
+}
+/** The reader chose, having seen the board's values. `mine`: their edits stay and every other field takes the board's value;
+ *  else all fields do. Either way the next save names the version they saw, so a change after it is refused again. */
+export function resolveConflict(f, mine) {
+  const note = f.querySelector('.form-conflict'), { now, version } = JSON.parse(note.dataset.now), { changed } = formChanges(f);
+  for (const el of f.elements) if (Object.hasOwn(now, el.name) && !(mine && Object.hasOwn(changed, el.name))) {
+    if (el.matches('select') && ![...el.options].some((o) => o.value === now[el.name])) el.add(new Option(now[el.name], now[el.name]));
+    el.value = now[el.name];
+  }
+  setBase(f, now, version); note.remove();
+  f.querySelector('[type=submit]').focus({ preventScroll: true });
+  renderPanel(); // nothing unsaved left in the panel: draw it fresh
+}
 const saveBtn = () => `<div class="actions"><button class="ds-button" data-variant="primary" type="submit">${esc(t('save'))}</button></div>`;
 
 function nsPanel(ns) {
@@ -462,7 +529,7 @@ function milestonePanel(m) {
   <section><h3>${esc(t('sec.tasks'))}</h3>${tasks.length ? tasks.map(taskRow).join('') : `<p class="empty">${esc(t('notasks'))}</p>`}</section>`;
 }
 
-function taskPanel(x) {
+export function taskPanel(x) {
   const pr = safeUrl(x.pr);
   const opt = (list, v, label) => list.map((s) => `<option value="${esc(s)}" ${s === v ? 'selected' : ''}>${esc(label ? label(s) : s)}</option>`).join('');
   const dt = (k, html) => `<dt>${esc(t(k))}</dt><dd>${html}</dd>`;
@@ -512,6 +579,12 @@ function taskPanel(x) {
 function fillAlarm(id, alarms) {
   const dd = document.querySelector(`[data-alarm="${CSS.escape(id)}"]`), dtEl = document.querySelector(`[data-alarm-dt="${CSS.escape(id)}"]`);
   if (!dd || !dtEl) return;
+  dd.removeAttribute('title');
+  if (alarms === null) {
+    dd.hidden = dtEl.hidden = false;
+    dd.textContent = t('alarm.unavailable');
+    return;
+  }
   const pending = alarms.filter((a) => a.state === 'pending');
   const next = pending[0];
   dd.hidden = dtEl.hidden = !next;
@@ -525,7 +598,7 @@ function fillAlarm(id, alarms) {
 
 // ---------- activity log (GET /api/tasks/:id carries the last 50 entries) ----------
 /** Fill the panel's activity list with the newest `n` entries (0 = all); the list is kept for the next redraw. */
-async function fillActivity(id, n = 0) {
+export async function fillActivity(id, n = 0) {
   const el = document.querySelector(`[data-activity="${CSS.escape(id)}"]`);
   if (!el) return;
   try {
@@ -536,7 +609,7 @@ async function fillActivity(id, n = 0) {
     const next = { work_summary: x.work_summary, handoff_delta: x.handoff_delta };
     const news = JSON.stringify(next) !== JSON.stringify(HANDOFFS.get(id));
     HANDOFFS.set(id, next);
-    fillAlarm(id, x.alarms || []);
+    fillAlarm(id, x.alarms_unavailable ? null : x.alarms || []);
     const ho = document.querySelector(`#panel [data-handoff="${CSS.escape(id)}"]`);
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
     if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x);
@@ -566,7 +639,7 @@ async function fillEvidence(id) {
 }
 
 /** Phase 2 Cloud Delegate control & run history inside the card panel (team mode only). */
-async function fillDelegate(id) {
+export async function fillDelegate(id) {
   if (!S.data?.team_mode) return;
   const el = document.querySelector(`#panel [data-delegate="${CSS.escape(id)}"]`);
   if (!el) return;
@@ -585,20 +658,28 @@ async function fillDelegate(id) {
     let formHtml = '';
     if (r.enabled && !active && task && task.status !== 'done' && task.status !== 'cancelled' && (r.providers || []).length) {
       formHtml = isOfficial
-        ? `<form class="team-tool-form" data-form="team-delegate" data-id="${esc(id)}"><div class="grid2">
+        ? `<form class="team-tool-form" data-form="team-delegate" data-id="${esc(id)}" ${baseAttrs({ provider: r.providers[0].id }, ['provider', 'prompt'])}><div class="grid2">
             <label>${esc(t('team.del.provider'))}<select class="ds-select" name="provider">${r.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select></label>
             <label>${esc(t('team.del.prompt'))}<input class="ds-input" name="prompt" placeholder="..."></label>
           </div><div class="actions"><button type="submit" class="ds-button" data-variant="secondary" data-size="sm">${esc(t('team.del.launch'))}</button></div></form>`
         : `<p class="empty">${esc(t('team.del.need_official'))}</p>`;
     }
-    el.innerHTML = `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`;
+    // The answer may come while something is being typed: then only the runs change and the form stays, even next to a
+    // running one, as that text is for the next run.
+    if ([...el.querySelectorAll('form')].some(formDirty)) {
+      for (const run of el.querySelectorAll('.del-run')) run.remove();
+      el.querySelector('h3').insertAdjacentHTML('afterend', runsHtml);
+    } else {
+      redraw(el, `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`);
+      if (!el.querySelector('form')) putBack(el.firstElementChild, 'team-delegate', id);
+    }
   } catch { /* optional */ }
 }
 
 // ---------- live window (GET /api/tasks/:id/live; SSE `live` says it changed) ----------
-const LIVES = new Map(); // task id -> its last live window
+export const LIVES = new Map(); // task id -> its last live window
 /** What the runner's agent is doing now and its diff so far; '' when the card has no live data. */
-function liveHtml(v) {
+export function liveHtml(v) {
   if (!v || !v.run_id) return '';
   const state = v.ended ? t('qv.live.ended') : v.phase ? t(`qv.live.p.${v.phase}`) : '';
   const steps = (v.steps || []).slice(-8).reverse();
@@ -614,7 +695,7 @@ function liveHtml(v) {
   </section>`;
 }
 /** Read the card's live window and redraw only its slot (an open file list stays open). */
-async function fillLive(id) {
+export async function fillLive(id) {
   let v; try { v = await api(`/api/tasks/${encodeURIComponent(id)}/live`); } catch { return; }
   // Two reads can cross (a reconnect and a live event): an answer older than the one shown is dropped, by the board's
   // own ordering rule (seq; a new run once the shown one ended).
@@ -626,23 +707,4 @@ async function fillLive(id) {
   const open = el.querySelector('details')?.open;
   el.innerHTML = liveHtml(v);
   if (open) el.querySelector('details')?.setAttribute('open', '');
-}
-
-// ---------- Context block: the "## Context" section of the task body, "Label: text" lines in any language ----------
-function ctxOf(x) {
-  const m = /(^|\n)## Context[ \t]*\n([\s\S]*?)(?=\n## |$)/.exec(x.body || '');
-  if (!m) return null;
-  const out = { rows: [] };
-  for (const line of m[2].split('\n')) {
-    const k = /^([^:]{1,10}):\s*(.*)$/.exec(line.trim());
-    if (!k) { if (line.trim() && out.rows.length) out.rows[out.rows.length - 1][1] += ' ' + line.trim(); continue; }
-    out.rows.push([k[1], k[2]]);
-  }
-  return out;
-}
-const ctxLabel = (k) => (Object.hasOwn(DICT.en, `ctx.${k}`) ? t(`ctx.${k}`) : k);
-function ctxHtml(x) {
-  const c = ctxOf(x);
-  if (!c || !c.rows.length) return '';
-  return `<dl class="ctx">${c.rows.map(([k, v]) => `<dt class="${k === 'Recommend' ? 'rec' : ''}">${esc(ctxLabel(k))}</dt><dd class="${k === 'Recommend' ? 'rec' : ''}">${esc(v)}</dd>`).join('')}</dl>`;
 }

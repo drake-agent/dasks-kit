@@ -2,7 +2,9 @@
 // the fixed shape from /user-ask.js. A tap picks one choice; Send posts exactly the snapshot on screen
 // (POST /api/asks/<card>/answer {ask, revision, scope, choice, comment?}). Every value goes in through textContent /
 // setAttribute, never as HTML. ?sample=1 shows one made-up decision, marked as an example, and never sends anything.
-import { askLines, FIXED_CHOICE } from '/user-ask.js';
+import { DICT } from './i18n.js';
+import { askLines, choiceOf, EFFECTS, FIXED_CHOICE } from './user-ask.js';
+import { showsAnswer } from './write-replies.js';
 
 // Same language rule as the board: ?lang=, else the saved choice, else English.
 const LANG = (() => {
@@ -12,8 +14,8 @@ const LANG = (() => {
 })();
 /** UI copy for `key` in the current language ({name} filled from vars). */
 function tr(key, vars) {
-  const d = (typeof DICT === 'object' && (DICT[LANG] || DICT.en)) || {};
-  let s = d[key] ?? DICT?.en?.[key] ?? key;
+  const d = DICT[LANG];
+  let s = d[key] ?? DICT.en[key] ?? key;
   if (vars) s = s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] !== undefined ? String(vars[k]) : m));
   return s;
 }
@@ -72,6 +74,7 @@ function ago(iso) {
 
 
 function item(it) {
+  const mine = left; // a control taken off the page can still report a click or what was typed into it
   // The recommendation starts picked (its mark filled, like a radio group's default), so the selection and the send
   // label ("Send the recommended A") always agree; a tap picks another option.
   const chosen = S.pick.get(keyOf(it)) ?? '';
@@ -86,20 +89,20 @@ function item(it) {
     // One layout per option: the mark, the text (its own column, so long options wrap inside it), then one right slot
     // with the recommended badge over what the choice does.
     const rec = !fixed && o.key === it.rec?.key ? h('span', { class: 'ds-badge ask-recbadge', 'data-tone': 'info', text: tr('asks.rec') }) : null;
-    const effect = ['proceed', 'respec', 'cancel'].includes(o.effect) ? tr(`asks.effect.${o.effect}`) : '';
+    const effect = EFFECTS.includes(o.effect) ? tr(`asks.effect.${o.effect}`) : '';
     const eff = !fixed && effect ? h('span', { class: 'ask-eff' }, h('span', { class: 'ico ico-arrow', 'aria-hidden': 'true' }), h('span', { text: effect })) : null;
     const b = h('button', { type: 'button', class: `ds-button ask-choice${fixed ? ' quiet' : ''}`, 'data-variant': fixed ? 'ghost' : 'secondary', // picked = filled mark + accent edge (asks.css); the send button is the one primary
       'aria-pressed': on ? 'true' : 'false', disabled: sending, 'data-choice': o.key },
       h('span', { class: 'ask-opt', text: fixed ? tr('asks.none') : `${o.key} · ${o.text}` }), rec || eff ? h('span', { class: 'ask-side' }, rec, eff) : null);
-    b.addEventListener('click', () => { S.pick.set(keyOf(it), o.key); S.err.delete(keyOf(it)); render(); });
+    b.addEventListener('click', () => { if (mine !== left) return; S.pick.set(keyOf(it), o.key); S.err.delete(keyOf(it)); render(); });
     return b;
   });
   const memo = h('input', { class: 'ds-input ask-memo', type: 'text', maxlength: 200, placeholder: tr('asks.memo.ph'), 'aria-label': tr('asks.memo'), disabled: sending });
   memo.value = S.memo.get(keyOf(it)) ?? '';
-  memo.addEventListener('input', () => { S.memo.set(keyOf(it), memo.value); });
+  memo.addEventListener('input', () => { if (mine === left) S.memo.set(keyOf(it), memo.value); });
   // The send button is filled only once there is something to send.
   const send = h('button', { type: 'button', class: 'ds-button ask-send', 'data-variant': pick ? 'primary' : 'secondary', disabled: !pick || sending, text: sending ? tr('asks.sending') : chosen ? (chosen === FIXED_CHOICE.key ? tr('asks.send.none') : tr('asks.send', { c: chosen })) : pick ? tr('asks.send.rec', { c: pick }) : tr('asks.pick') });
-  send.addEventListener('click', () => answer(it, pick, memo.value.trim()));
+  send.addEventListener('click', () => { if (mine === left) answer(it, pick, memo.value.trim()); });
   const err = S.err.get(keyOf(it));
   const bg = lines.filter((l) => !FRONT.has(l.dataset.label));
   const card = h('article', { class: 'ask-item', id: it.card, 'aria-label': tr('asks.item', { card: it.card }) },
@@ -114,7 +117,7 @@ function item(it) {
     h('div', { class: 'ask-choices', role: 'group', 'aria-label': tr('asks.choices') }, buttons),
     memo,
     send,
-    err ? h('p', { class: 'ask-err', role: 'alert', text: tr('asks.err', { e: err }) }) : null);
+    err ? h('p', { class: 'ask-err', role: 'alert', text: err }) : null);
   // One structure on every width: the card, then its background. Wide screens lay them side by side (background open
   // beside the card); narrow ones stack them, background folded under the card (asks.css).
   return h('div', { class: 'ask-split' }, card, bg.length ? h('aside', { class: 'ask-aside', 'aria-label': tr('asks.bg') }, bgFold(it, bg)) : null);
@@ -140,9 +143,28 @@ function render() {
 
 // ---------- answering ----------
 let CSRF = '';
+let USER = ''; // the last person seen logged in; a lapsed session leaves it, so the same person logs in again and goes on
+let left = 0; // how often the person at this page logged out or gave way to another: an answer begun before is not sent
+/** That person is gone: their picks, memos and answers go from the page at once, whatever was on its way. */
+function forget() {
+  left++; CSRF = ''; USER = '';
+  for (const m of [S.pick, S.memo, S.err, S.done, S.sending]) m.clear();
+  render(); // now, not when the list was read again
+  load();
+}
+function loggedIn({ member, csrf: token }) {
+  const name = member || 'user';
+  if (USER && USER !== name) forget();
+  USER = name; CSRF = token;
+}
+window.addEventListener('storage', (e) => { if (e.key === 'dasks.loggedOut') forget(); }); // the board page, in another tab
 async function csrf() {
   if (CSRF) return CSRF;
-  try { const r = await fetch('/api/session', { credentials: 'same-origin' }); if (r.ok) CSRF = (await r.json()).csrf || ''; } catch { /* asked again on 401 */ }
+  const mine = left;
+  try {
+    const r = await fetch('/api/session', { credentials: 'same-origin' }), d = r.ok ? await r.json() : null;
+    if (d?.csrf && mine === left) loggedIn(d);
+  } catch { /* asked again on 401 */ }
   return CSRF;
 }
 function login() {
@@ -161,36 +183,40 @@ function login() {
       let r; let data = {};
       try {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: input.value }) });
-        data = await r.json().catch(() => ({}));
+        data = (await r.json().catch(() => null)) ?? {};
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok) { CSRF = data.csrf || ''; return done(true); }
-      err.textContent = r.status === 401 ? tr('login.bad') : (data.error || tr('asks.offline')); err.hidden = false; input.value = ''; input.focus();
+      if (r.ok && data.ok === true && data.csrf) { loggedIn(data); return done(true); }
+      err.textContent = r.status === 401 ? tr('login.bad') : r.ok ? tr('login.failed') : (data.error || tr('asks.offline')); err.hidden = false; input.value = ''; input.focus();
     });
     d.showModal(); input.focus();
   });
 }
-async function post(card, body) {
-  return fetch(`/api/asks/${encodeURIComponent(card)}/answer`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': await csrf() }, body: JSON.stringify(body) });
+/** Send an answer, the first time or again; null, unsent, once the person who began it (`mine`) left. */
+async function post(card, body, mine) {
+  const token = await csrf();
+  return mine !== left ? null : fetch(`/api/asks/${encodeURIComponent(card)}/answer`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': token }, body: JSON.stringify(body) });
 }
 async function answer(it, choice, comment) {
   if (!choice || S.sending.has(keyOf(it))) return;
-  if (SAMPLE) { S.err.set(keyOf(it), tr('asks.sample.nosend')); render(); return; }
+  if (SAMPLE) { S.err.set(keyOf(it), tr('asks.err', { e: tr('asks.sample.nosend') })); render(); return; }
   const { ask, revision, scope } = it.request;
   const body = { ask, revision, scope, choice, ...(comment ? { comment } : {}) };
   S.sending.add(keyOf(it)); S.err.delete(keyOf(it)); render();
-  let why = '';
+  let why = ''; const mine = left;
   try {
-    let res = await post(it.card, body);
-    if (res.status === 403) { CSRF = ''; res = await post(it.card, body); }
-    if (res.status === 401) { CSRF = ''; res = (await login()) ? await post(it.card, body) : null; }
-    const data = res ? await res.json().catch(() => ({})) : {};
-    const eff = ['proceed', 'respec', 'cancel'].includes(data.effect) ? tr(`asks.eff.${data.effect}`) : tr('asks.eff.done');
-    if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: eff })); S.pick.delete(keyOf(it)); }
-    else why = res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin');
-  } catch { why = tr('asks.offline'); }
-  S.sending.delete(keyOf(it));
-  if (why) S.err.set(keyOf(it), why);
-  render();
+    let res = await post(it.card, body, mine);
+    if (res?.status === 403 && mine === left) { CSRF = ''; res = await post(it.card, body, mine); }
+    if (res?.status === 401 && mine === left) { CSRF = ''; res = (await login()) ? await post(it.card, body, mine) : null; }
+    const data = (res && await res.json().catch(() => null)) || {};
+    if (mine !== left) why = res?.ok ? '' : tr('write.left'); // the next person reads neither the choice nor its outcome
+    // Anything else is not the board's word on it: the decision may be recorded, the pick and the memo stay.
+    else if (res?.ok && !showsAnswer(data, it.card, body, EFFECTS.find((e) => e === choiceOf(it, choice)?.effect))) why = tr('write.unknown');
+    else if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: tr(`asks.eff.${data.effect}`) })); S.pick.delete(keyOf(it)); }
+    else why = tr('asks.err', { e: res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin') });
+  } catch { why = tr('asks.err', { e: tr('asks.offline') }); }
+  if (mine === left) S.sending.delete(keyOf(it));
+  if (why && !S.sending.has(keyOf(it))) S.err.set(keyOf(it), why); // the next person may be sending theirs
+  if (mine === left || !typing()) render();
   if (!why) load();
 }
 
@@ -227,6 +253,7 @@ async function load(background = false) {
 }
 render();
 load();
+if (!SAMPLE) csrf(); // whose page this is, before anything is typed
 // Not while a memo is being typed: render() rebuilds the list and the field would lose focus mid-word.
 setInterval(() => { if (!document.hidden && !S.sending.size && !typing()) load(true); }, REFRESH_MS);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.sending.size) load(true); });

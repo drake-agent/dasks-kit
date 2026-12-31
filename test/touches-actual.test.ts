@@ -154,5 +154,15 @@ esac`);
     assert.deepEqual(calls[1].body, { touches_actual: '' }, 'a list from an older head is dropped, so the plan holds');
     await recordPrFiles(env, 'beta.t-one', 'https://example.invalid/pr/1');
     assert.equal(calls.length, 2, 'not a GitHub PR: nothing read');
+    process.env.FAKE_COUNT = '[2]';
+    await recordPrFiles(env, 'beta.t-one', PR);
+    assert.deepEqual(calls[2].body, { touches_actual: '' }, 'a list containing the count is not a file count');
+    fs.writeFileSync(path.join(gh.dir, 'gh'), `#!/bin/bash
+case "$1" in
+  pr) echo '{"headRefOid":["${SHA}"],"changedFiles":1}' ;;
+  api) echo 'src/new.ts' ;;
+esac`);
+    await recordPrFiles(env, 'beta.t-one', PR);
+    assert.deepEqual(calls[3].body, { touches_actual: '' }, 'a list containing the head is not a commit id');
   } finally { delete process.env.FAKE_COUNT; gh.restore(); }
 });

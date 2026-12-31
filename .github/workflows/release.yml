@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,10 +36,13 @@ jobs:
             exit 1
           fi
 
-      - name: Install and run full verification (typecheck + tests)
+      - name: Install and run full verification (typecheck, tests, browser, Swift)
         run: |
           npm ci --no-audit --no-fund --prefer-offline
           npm run verify
+          npx playwright install --only-shell chromium
+          npm run test:browser
+          (cd secret && swift test)
 
       - name: Build release tarball, checksum, and changelog notes
         run: |

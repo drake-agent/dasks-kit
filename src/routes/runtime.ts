@@ -4,32 +4,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadBoard, loadGoals, reloadTaskFiles } from '../lib/load.ts';
 import { boardRoot, expandHome, intakeConfigErrors, isLoopback, loadConfig } from '../lib/config.ts';
-import { openRethinkTargets, replacedByRethink } from '../lib/rethink.ts';
-import { createHash, randomBytes } from 'node:crypto';
-import { git, HttpError, isOwnEcho, lastCommitted, committedSinceReload, recoverRepo } from '../lib/write.ts';
-import { readActivity } from '../lib/collab.ts';
-import { holderSeenAt } from '../lib/lease.ts';
-import { stageStall } from '../lib/stage.ts'; // card stage (docs/cards.md "Stage")
-import { type Board, type Task, goalIdsOf, isClosedStatus } from '../lib/schema.ts';
-import { readLessons, relevantLessons, taskFiles } from '../lib/lessons.ts';
+import { randomBytes } from 'node:crypto';
+import { git, HttpError, isOwnEcho, lastCommitted, committedSinceReload, recoverRepo } from '../lib/write-commit.ts';
+import { type Board, goalIdsOf, isClosedStatus } from '../lib/schema.ts';
 import {
   type Authenticator, LoginLimiter, loadKey, PassphraseAuth, passphraseFile, secretsDir, Sessions, sessionTtlMs,
   UNSAFE_OWN_PASSPHRASE,
 } from '../lib/auth.ts';
-import { type Decision, decisionRequest, ledgerPath, verifiedEntries, WITNESS_REL, witnessProblem } from '../lib/decisions.ts';
+import { type Decision, ledgerPath, verifiedEntries, WITNESS_REL, witnessProblem } from '../lib/decisions.ts';
 import { isMember, isTeamMode } from '../lib/team.ts';
 import { checkTeamToken, isTeamTokenLive, revokeTeamToken, type TeamTokenCheck } from '../lib/team-tokens.ts';
 import { approvalsLedgerPath } from '../lib/team-approvals.ts';
 import { LiveStore } from '../lib/live-window.ts';
 import { committedSpecIndex, headSha, type SpecIndex } from '../lib/spec-state.ts';
-import { type Ask, askLive, askRequest, openAsks, readAsks } from '../lib/asks.ts';
-import { askLines, askText, askTitle } from '../../public/user-ask.js';
 import { migrateBoard, SchemaTooNew } from '../lib/migrate.ts';
 import { nodeProblem } from '../lib/node-floor.ts';
-import { handsOffOn, personOnly } from '../lib/hands-off.ts';
 import * as boardFiles from '../lib/board-files.ts';
 import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
+import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
 
 export const ROOT = boardRoot();
 export const NODE_PROBLEM = nodeProblem(process.versions.node);
@@ -43,7 +36,7 @@ export const tokenIdOf = new WeakMap<http.IncomingMessage, string>();
 export const tokenExpiresMs = new WeakMap<http.IncomingMessage, number | null>();
 export const APPROVALS_LEDGER = approvalsLedgerPath(ROOT);
 export const approvalsHead = () => path.join(secretsDir(), 'approvals.head');
-const STORE_MODE = openBoardStore(ROOT, cfg); // git or sqlite (docs/storage.md)
+export const STORE_MODE = openBoardStore(ROOT, cfg); // git or sqlite (docs/storage.md)
 {
   const i = process.argv.indexOf('--listen');
   const listen = i > 0 ? process.argv[i + 1] : process.env.DASKS_LISTEN;
@@ -68,7 +61,7 @@ if (!isLoopback(cfg.server.listen) && !cfg.server.tls && !cfg.server.allow_plain
 export const TLS = (() => {
   if (!cfg.server.tls) return null;
   try { return { cert: fs.readFileSync(expandHome(cfg.server.tls.cert)), key: fs.readFileSync(expandHome(cfg.server.tls.key)) }; } // not-board: TLS files
-  catch (e: any) { console.error(`refusing to start: server.tls: ${e.code === 'ENOENT' ? `no file ${e.path}` : e.message}`); process.exit(1); }
+  catch (e) { console.error(`refusing to start: server.tls: ${codeOf(e) === 'ENOENT' ? `no file ${fieldsOf(e).path}` : messageOf(e)}`); process.exit(1); }
 })();
 export const SCHEME = TLS ? 'https' : 'http';
 // intake.goal_limits keys must be goals of this board (data/goals): refused at startup like any other config error.
@@ -87,7 +80,7 @@ export function humanSecrets(): { sessions: Sessions; ledgerKey: Buffer } | null
   if (secrets) return secrets;
   try {
     secrets = { sessions: new Sessions(sessionTtlMs()), ledgerKey: loadKey(secretsDir(), 'ledger.key') };
-  } catch (e: any) { console.error(`human login unavailable: ${e.message}`); }
+  } catch (e) { console.error(`human login unavailable: ${messageOf(e)}`); }
   return secrets;
 }
 export const sessionsOrNull = () => humanSecrets()?.sessions ?? null;
@@ -108,9 +101,9 @@ export let schemaProblem = '';
 try {
   const m = migrateBoard(ROOT);
   if (m.applied.length) console.error(`migrate: board schema ${m.from} -> ${m.to} (${m.applied.join('; ')}); backup before it: ${m.backup}`);
-} catch (e: any) {
-  if (e instanceof SchemaTooNew) { console.error(`dasks: ${e.message}`); process.exit(1); }
-  schemaProblem = String(e.message).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
+} catch (e) {
+  if (e instanceof SchemaTooNew) { console.error(`dasks: ${messageOf(e)}`); process.exit(1); }
+  schemaProblem = messageOf(e).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
 /** data/ as the stat sweep last saw it (lib/board-files.ts; git store only), taken before the first load so an edit
  *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
 let dataSeen: Map<string, string> | null = STORE_MODE === 'git' ? dataStamps(ROOT) : null;
@@ -134,8 +127,8 @@ export function refreshSpecIndex(force = false): boolean {
   else if (!force && head === lastTriedHead && Date.now() < nextRetryAt) return false;
   lastTriedHead = head; specIndexAttempts++;
   try { specIndex = committedSpecIndex(ROOT, head); specIndexFailed = ''; nextRetryAt = 0; return true; }
-  catch (e: any) {
-    const why = String(e?.message ?? e).split('\n')[0];
+  catch (e) {
+    const why = messageOf(e).split('\n')[0];
     if (why !== specIndexFailed) console.error(`spec index rebuild failed (serving the last good index for reads): ${why}`);
     specIndexFailed = why; nextRetryAt = Date.now() + 1000; return false;
   }
@@ -396,7 +389,7 @@ function sweepData(): boolean {
     } else if (sweepCapSaid) reload(); // back under the cap after it was off: one full reload, then compare from here
     dataSeen = now;
     return true;
-  } catch (e: any) { console.error(`data sweep: ${e?.message ?? e}`); return false; }
+  } catch (e) { console.error(`data sweep: ${messageOf(e)}`); return false; }
 }
 /** A file the watcher named: note its stamp so the next sweep does not report it again. false = it is there with the
  *  stamp already seen, so its content did not change: macOS also reports a mode or extended-attribute change and can
@@ -450,149 +443,6 @@ setInterval(() => {
     }
   }
 }, 25_000).unref();
-
-// ---------- helpers ----------
-/** When the card last moved to done (its activity log), or null. */
-export function lastDone(id: string): number | null {
-  const acts = readActivity(ROOT, id);
-  for (let i = acts.length - 1; i >= 0; i--) if (acts[i].to === 'done') { const ms = Date.parse(acts[i].at); return Number.isFinite(ms) ? ms : null; }
-  return null;
-}
-
-/** The lessons a task read carries: its project's live lessons, the ones on the Handoff `files:` first.
- *  A broken lessons file must not break task reads: it reads as none (`dasks check` reports the file). */
-export function lessonsForTask(app: string, handoff: string) {
-  try { return relevantLessons(readLessons(ROOT, app), taskFiles(handoff)); } catch { return []; }
-}
-
-
-const SPEC_FIELDS = ['spec_state', 'blocked_by', 'blocked_at', 'block_note', 'blocked_spec_version', 'spec_review'];
-/** Keys a served card leaves out: the file name and size, the loader's markers, the stored spec fields. */
-const PUBLIC_SKIP = new Set(['file', 'bytes', '__present', '__unknown', ...SPEC_FIELDS]);
-export function publicTask(t: Task) {
-  // The card's own fields in their order (one plain copy: a rest spread plus deletes made every served card a slow
-  // dictionary object), then the spec fields as committed (specIndex), never a value another process wrote and may still
-  // roll back.
-  const out: Record<string, any> = {};
-  for (const k of Object.keys(t)) if (!PUBLIC_SKIP.has(k)) out[k] = (t as any)[k];
-  const facts = specIndex.facts.get(t.id);
-  Object.assign(out, facts?.fields ?? {});
-  // A card that asks the human carries its question (revision + exact scope text): the board UI signs this snapshot,
-  // the one it displays, never a newer one fetched at tap time (the server then refuses a scope that moved on).
-  // A card waiting on a user decision (an open ask) is answered only in the decision queue (/asks): no approve/reject.
-  const live = liveAsk(t);
-  const asks = live ? null : askOf(t);
-  // Assigned in the order a spread would put them: a key the card already has keeps its place.
-  out.version = Number(t.version || 0); out.claimed_by = t.claimed_by || ''; out.claimed_at = t.claimed_at || '';
-  out.spec_state = facts?.spec_state ?? 'none'; out.file = t.file;
-  if (asks) out.decision_request = asks;
-  if (live) out.user_ask = { id: live.id, kind: live.kind };
-  // The card stage held too long (src/lib/stage.ts), computed at read, with the holder's last sign of life. Its minutes
-  // are part of readKey (stallTag), so the shared build and every reply keyed on it move with the clock.
-  const stall = stageStall(t, new Date(), cfg.stage.stall_min);
-  if (stall !== null) { out.stage_stall_min = stall; out.holder_seen = new Date(holderSeenAt(t, readActivity(ROOT, t.id)) || Date.parse(t.claimed_at || '') || 0).toISOString(); }
-  return out;
-}
-
-/** What a served card depends on beyond the board, its spec index and its asks (all of which move `version`): the
- *  hands-off switch (a quiet review card asks nothing) and a failed spec index (a replaced card asks again). */
-const readInputs = () => `${handsOffOn(ROOT) ? 'h' : '-'}${specIndexFailed ? 'f' : '-'}`;
-let seenInputs = '';
-/** Top of every request: a read input that changed without a board write moves `version` too (and tells the pages), so
- *  the list ETag and every cache keyed on the version see it. */
-export function noteReadInputs() {
-  const k = readInputs();
-  if (k === seenInputs) return;
-  if (seenInputs) { publishChange(); }
-  seenInputs = k;
-}
-/** The key of everything built from served cards: the version, the read inputs (checked again, not only through the
- *  version), the store mode and which cards show stage_stall_min now (that moves with the clock, not the version). */
-export const readKey = () => `${BOOT}-${version}|${readInputs()}|${STORE_MODE}|${stallKey()}`;
-export let servedCache: { key: string; cards: Map<Task, ReturnType<typeof publicTask>> } | null = null;
-/** publicTask of every card, built once per readKey: /api/board and the whole-list /api/tasks share it. Callers only read
- *  the cards; one that adds a field copies first. */
-export function servedCards(): Map<Task, ReturnType<typeof publicTask>> {
-  const key = readKey();
-  if (servedCache?.key === key) return servedCache.cards;
-  const cards = new Map(board.tasks.map((t) => [t, publicTask(t)]));
-  if (readKey() === key) servedCache = { key, cards }; // kept only when no input moved while it was built
-  return cards;
-}
-/** publicTask(t) from the shared build when t is a card of the current board. */
-export const servedCard = (t: Task, cards = servedCards()) => cards.get(t) ?? publicTask(t);
-let doneAtCache: { version: number; at: Map<string, number | null> } | null = null;
-/** lastDone, read once per board version (an activity row is only ever written with a board write). */
-export function lastDoneCached(id: string): number | null {
-  if (doneAtCache?.version !== version) doneAtCache = { version, at: new Map() };
-  if (!doneAtCache.at.has(id)) doneAtCache.at.set(id, lastDone(id));
-  return doneAtCache.at.get(id)!;
-}
-/** Which cards show stage_stall_min now, and their minutes: part of the list and board cache keys, so a stall shows
- *  without a write. '' while no card is stalled. */
-const stallTag = () => board.tasks.map((t) => { const m = stageStall(t, new Date(), cfg.stage.stall_min); return m === null ? '' : `${t.id}:${m}`; }).filter(Boolean).join(',');
-/** stallTag as a short hash ('' while no card is stalled), worked out at most once per board version and second. */
-let stallMemo = { at: '', key: '' };
-export function stallKey(): string {
-  const at = `${version}|${Math.floor(Date.now() / 1000)}|${board.tasks.length}`;
-  if (stallMemo.at !== at) { const tag = stallTag(); stallMemo = { at, key: tag ? createHash('sha1').update(tag).digest('hex').slice(0, 12) : '' }; }
-  return stallMemo.key;
-}
-// ---------- user decisions ----------
-let askCache: { key: number; map: Map<string, Ask> } | null = null;
-/** The open asks as committed now (cached per board version; every ask write is a board write). */
-const askMap = () => { if (askCache?.key !== version) askCache = { key: version, map: openAsks(ROOT) }; return askCache.map; };
-/** The card's live ask (open, and the card still waits on the user), or null. fresh = from disk, not the cache. */
-export function liveAsk(t: Task, fresh = false): Ask | null {
-  const a = fresh ? readAsks(ROOT, t.id)?.open ?? null : askMap().get(t.id) ?? null;
-  return askLive(ROOT, t, a) ? a : null;
-}
-let rethinkCache: { key: number; tasks: Task[]; targets: Set<string> | null } | null = null;
-/** An open rethink card replaces the card (src/lib/rethink.ts replacedByRethink), so it asks the user nothing. Spec facts
- *  as committed; a spec index that failed to rebuild, or any error, keeps the card asking. */
-export function replaced(t: Task): boolean {
-  if (specIndexFailed) return false;
-  try {
-    if (rethinkCache?.key !== version || rethinkCache.tasks !== board.tasks) rethinkCache = { key: version, tasks: board.tasks, targets: openRethinkTargets(board.tasks) };
-    return replacedByRethink(t, specIndex.facts.get(t.id), rethinkCache.targets);
-  } catch { return false; }
-}
-/** The approve/reject question a card asks (decisions.ts), unless an open rethink card replaces it. */
-const askOf = (t: Task) => (replaced(t) || quietReview(t) ? null : decisionRequest(t));
-/** Hands-off mode: a review card asks the person nothing (no approve/reject) unless its question is person-only. */
-const quietReview = (t: Task) => t.status === 'review' && handsOffOn(ROOT) && !personOnly(t.needs_user ?? '');
-/** The approve/reject question a card asks on the board, unless it waits on a user decision instead. fresh (the write
- *  checks and POST /api/decisions, read from disk): the rethink card's state is only cached, so a replaced card still
- *  asks there; it is left out of the lists only. */
-export const boardDecision = (t: Task, fresh = false) => (liveAsk(t, fresh) || quietReview(t) ? null : fresh ? decisionRequest(t) : askOf(t));
-
-/** GET /api/asks: the open user decisions, newest first. */
-export function asksDoc() {
-  const tasks = new Map(board.tasks.map((t) => [t.id, t]));
-  // A card whose facts cannot be read right now (an unreadable spec folder: 503) is listed under `unavailable` with the
-  // reason; every other card's decision is still served.
-  const unavailable: { card: string; error: string }[] = [];
-  const items = [...askMap()].flatMap(([card, a]) => {
-    const t = tasks.get(card);
-    try {
-      if (!t || !askLive(ROOT, t, a)) return [];
-      return [{ card, title: askTitle(t), app: t.goal, kind: a.kind, asked_at: a.asked_at, asked_by: a.asked_by, text: askText(a), lines: askLines(a),
-        options: a.options, rec: a.rec, request: askRequest(ROOT, t, a) }];
-    } catch (e) {
-      if (!(e instanceof HttpError && e.status === 503)) throw e;
-      unavailable.push({ card, error: e.message });
-      return [];
-    }
-  }).sort((x, y) => (x.asked_at < y.asked_at ? 1 : x.asked_at > y.asked_at ? -1 : x.card.localeCompare(y.card)));
-  return { format: 'dasks-asks/1', now: new Date().toISOString(), count: items.length, items, ...(unavailable.length ? { unavailable } : {}) };
-}
-export function asksMarkdown(d: ReturnType<typeof asksDoc>): string {
-  const out = ['# Decisions', `now: ${d.now}`, `count: ${d.count}`, ''];
-  if (!d.items.length) out.push('_none_', '');
-  for (const i of d.items) out.push(`## ${i.card}`, `- title: ${i.title}`, `- kind: ${i.kind}`, `- asked: ${i.asked_at} by ${i.asked_by}`, '', i.text, `choices: ${i.request.choices.join(' / ')}`, '');
-  for (const u of d.unavailable ?? []) out.push(`## ${u.card}`, `- unavailable: ${u.error}`, '');
-  return out.join('\n');
-}
 
 // ---------- verified ledger (merge OK reads, decisions) ----------
 /** The ledger's entries when it verifies (chain, HMACs, head, git witness), else null. No ledger file = no decisions yet,

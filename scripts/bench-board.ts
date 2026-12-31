@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
 import { serializeTask } from '../src/lib/write.ts';
+import { sha256 } from '../src/lib/spec-read.ts';
 import { type Task } from '../src/lib/schema.ts';
 import { schemaContent, SCHEMA_REL, SCHEMA_VERSION } from '../src/lib/migrate.ts';
 
@@ -69,11 +70,13 @@ export function writeBenchBoard(n: number, now: Date, dir = fs.mkdtempSync(path.
       const text = `# ${t.title}\n\n## Acceptance tests\n- works\n`;
       w(`data/specs/${goal}/${slug}.md`, text);
       w(`data/specs/${goal}/${slug}/versions/1.md`, text);
-      w(`data/specs/${goal}/${slug}/versions/1.json`, JSON.stringify({ version: 1, by: 'bench', at: t.updated, note: '', sha256: '', section_authors: {}, warnings: [] }) + '\n');
+      w(`data/specs/${goal}/${slug}/versions/1.json`, JSON.stringify({ version: 1, by: 'bench', at: t.updated, note: '', sha256: sha256(text), section_authors: { acceptance_tests: { by: 'bench', sha256: sha256('## Acceptance tests\n- works\n') }, oracle: null }, warnings: [] }) + '\n');
     }
   }
   const g = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { stdio: 'pipe' });
   g('init', '-q', '-b', 'main'); g('config', 'user.name', 'bench'); g('config', 'user.email', 'bench@example.invalid');
+  // A detached repack can race the explicit gc below or recreate .git/objects during fixture cleanup.
+  g('config', 'maintenance.auto', 'false');
   g('add', '-A'); g('commit', '-qm', 'bench board'); g('gc', '-q'); // packed: a local clone (the store import) then copies one pack
   return dir;
 }

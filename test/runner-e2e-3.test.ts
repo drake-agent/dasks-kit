@@ -177,3 +177,52 @@ test('e2e continue: the next run, from another clone, starts on the saved branch
   } finally { await w.stop(); }
 });
 });
+
+test('e2e: files the build left uncommitted beside its commits are set aside when the PR is open', async () => {
+  const w = await world({ FAKE_AGENT: 'leftover' });
+  try {
+    const r = await w.runner('--once');
+    assert.equal((await w.get()).status, 'review', r.out);
+    const trees = path.join(w.home, '.dasks/worktrees'), left = fs.readdirSync(trees).filter((n) => n.startsWith(w.card));
+    assert.equal(left.length, 1, r.out);
+    assert.match(left[0], /\.kept-\d+$/);
+    assert.equal(fs.readFileSync(path.join(trees, left[0], 'notes.txt'), 'utf8'), 'later\n');
+    assert.match(r.out, /notes\.txt is in no commit/);
+    const { outcome, detail, pr } = w.state().history.at(-1);
+    assert.deepEqual([outcome, pr], ['review', 'https://github.com/example/proj/pull/7']);
+    assert.match(detail, /^built src\/a\/built\.txt and more .* The worktree was not removed: /);
+    assert.ok(detail.length > 300, 'longer than a detail alone may be, and whole');
+    assert.ok(detail.endsWith(` at ${fs.realpathSync(path.join(trees, left[0]))}.`), detail);
+  } finally { await w.stop(); }
+});
+
+for (const stuck of [false, true]) test(`e2e: a new run never deletes what an earlier one left in its worktree: ${stuck ? 'it cannot be set aside, so no build starts' : 'it is set aside and the build goes on'}`, async () => {
+  const w = await world();
+  const trees = path.join(w.home, '.dasks/worktrees'), dir = path.join(trees, w.card);
+  try {
+    fs.mkdirSync(trees, { recursive: true });
+    fs.writeFileSync(path.join(w.home, '.dasks/worktrees/.metadata_never_index'), '');
+    w.g(w.proj, 'worktree', 'add', '-q', '-b', `dasks/${w.card}`, dir, 'origin/main');
+    if (stuck) {
+      // A locked worktree needs repair after a filesystem move. Simulate Git refusing that repair.
+      w.g(w.proj, 'worktree', 'lock', dir);
+      fs.writeFileSync(path.join(w.fake, 'git'), `#!/bin/sh
+if [ "$1 $2" = "worktree repair" ]; then echo "repair unavailable" >&2; exit 1; fi
+PATH="\${PATH#*:}" exec git "$@"
+`, { mode: 0o755 });
+      fs.writeFileSync(path.join(dir, 'half.txt'), 'staged version');
+      w.g(dir, 'add', 'half.txt');
+    }
+    fs.writeFileSync(path.join(dir, 'half.txt'), 'half done');
+    const r = await w.runner('--once'), t = await w.get();
+    assert.equal(t.status, stuck ? 'todo' : 'review', r.out);
+    const at = stuck ? w.card : fs.readdirSync(trees).find((n) => n.startsWith(`${w.card}.kept-`));
+    assert.equal(fs.readFileSync(path.join(trees, at!, 'half.txt'), 'utf8'), 'half done');
+    if (stuck) {
+      assert.match(t.body, /could not set up the worktree/);
+      assert.match(r.out, /repair unavailable/);
+      assert.equal(w.g(dir, 'show', ':half.txt'), 'staged version');
+      assert.equal(w.read('claude.args'), '', 'no agent ran');
+    }
+  } finally { await w.stop(); }
+});

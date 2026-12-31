@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { buildTriage, triageItem, type TriageCard } from '../src/lib/triage.ts';
-import { ciOf, parsePrView, type PrStatus } from '../src/lib/pr-status.ts';
+import { ciOf, parsePrView, prReady, type PrStatus, PrStatusCache } from '../src/lib/pr-status.ts';
 import { task, tempRepo } from './helpers.ts';
 import { serve, until } from './state-support.ts';
 
@@ -57,6 +57,81 @@ test('gh answers: checks to one word, a pr view to a status', () => {
   const ok = parsePrView(JSON.stringify({ state: 'OPEN', headRefOid: HEAD, statusCheckRollup: [], updatedAt: 'x' }), 'now');
   assert.deepEqual(ok, { ok: true, at: 'now', state: 'OPEN', head: HEAD, ci: 'none', updated_at: 'x' });
   assert.equal(parsePrView('nope', 'now').ok, false);
+});
+
+test('gh answers of another shape: never a state, a head or a pass by looking like one', () => {
+  const check = { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' }, view = { state: 'OPEN', headRefOid: HEAD, statusCheckRollup: [check], updatedAt: '2026-11-03T09:00:00Z' };
+  const read = (over: object) => parsePrView(JSON.stringify({ ...view, ...over }), 'now');
+  const ci = (over: object) => { const r = read(over); return r.ok ? r.ci : r.error; };
+  assert.equal(ci({}), 'green');
+  assert.equal(parsePrView('{"state":["OPEN"],"headRefOid":"","statusCheckRollup":[{"status":["COMPLETED"],"conclusion":["SUCCESS"]}]}', 'now').ok, false);
+  for (const over of [{ state: ['OPEN'] }, { state: null }, { state: 'DRAFT' }, { state: { OPEN: 1 } }, { headRefOid: '' }, { headRefOid: [HEAD] }, { headRefOid: 'main' }, { headRefOid: null }]) assert.match(ci(over), /without state or head/, JSON.stringify(over));
+  for (const over of [{ statusCheckRollup: undefined }, { statusCheckRollup: {} }, { statusCheckRollup: 'SUCCESS' }]) assert.match(ci(over), /without the checks/, JSON.stringify(over));
+  for (const none of [null, []]) assert.equal(ci({ statusCheckRollup: none }), 'none', 'a PR without checks');
+  for (const odd of [{ ...check, __typename: ['CheckRun'] }, { ...check, status: ['COMPLETED'] }, { ...check, conclusion: ['SUCCESS'] }, { __typename: 'StatusContext', state: ['SUCCESS'] }, null, 'SUCCESS', [check], {}]) {
+    assert.equal(ci({ statusCheckRollup: [check, odd] }), 'pending', JSON.stringify(odd));
+    assert.equal(ci({ statusCheckRollup: [odd, { ...check, conclusion: 'FAILURE' }] }), 'red', 'a real failure still shows');
+  }
+  assert.deepEqual([ciOf(undefined), ciOf({}), ciOf('x')], ['pending', 'pending', 'pending']);
+  assert.deepEqual(read({ state: 'merged', headRefOid: 'c'.repeat(64), updatedAt: 7 }), { ok: true, at: 'now', state: 'MERGED', head: 'c'.repeat(64), ci: 'green', updated_at: '' });
+  for (const other of ['null', '[]', '"OPEN"', '1']) assert.equal(parsePrView(other, 'now').ok, false, other);
+});
+
+test('prReady: only gh\'s own words for an open PR that is no draft', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-ready-gh-')), gh = path.join(dir, 'gh');
+  try {
+    for (const [answer, want] of [['{"state":"OPEN","isDraft":false}', 'ready'], ['{"state":"OPEN","isDraft":true}', 'not'], ['{"state":"MERGED","isDraft":false}', 'not'], ['{"state":["OPEN"],"isDraft":false}', 'unknown'],
+      ['{"state":"OPEN","isDraft":"false"}', 'unknown'], ['{"state":"OPEN"}', 'unknown'], ['[]', 'unknown'], ['null', 'unknown'], ['<html>', 'unknown']]) {
+      fs.writeFileSync(gh, `#!/bin/sh\necho '${answer}'\n`, { mode: 0o755 });
+      assert.equal(await prReady('https://github.com/o/r/pull/1', gh), want, answer);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('stored PR status: what the cache wrote is read back; an entry of another shape is dropped and read again', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-pr-cache-')), file = path.join(root, 'run/pr-status.json'), gh = path.join(root, 'gh'), calls = path.join(root, 'calls');
+  const url = (n: number) => `https://github.com/o/r/pull/${n}`, at = new Date().toISOString();
+  const good = { ok: true, at, state: 'OPEN', head: HEAD, ci: 'green', updated_at: '2026-11-03T09:00:00Z' };
+  const store = (entries: unknown) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof entries === 'string' ? entries : JSON.stringify(entries)); return new PrStatusCache(root, () => gh); };
+  fs.writeFileSync(gh, `#!/bin/sh\necho "$3" >> "${calls}"\necho '{"state":"OPEN","headRefOid":"${HEAD}","updatedAt":"x","statusCheckRollup":[{"__typename":"CheckRun","status":"QUEUED"}]}'\n`, { mode: 0o755 });
+  try {
+    const failed = { ok: false, at, error: 'gh is not installed' };
+    const kept = store({ [url(1)]: good, [url(2)]: failed, [url(3)]: { ...good, state: 'MERGED', ci: 'none', updated_at: '' }, 'https://example.com/1': good });
+    assert.deepEqual([kept.get(url(1)), kept.get(url(2)), kept.get(url(3))?.ok, kept.get('https://example.com/1')], [good, failed, true, undefined]);
+    await kept.refresh([url(1), url(2)]);
+    assert.equal(fs.existsSync(calls), false, 'still fresh: gh is not asked');
+
+    const odd = [{ ...good, state: ['OPEN'] }, { ...good, state: 'open' }, { ...good, ci: ['green'] }, { ...good, ci: 'passed' }, { ...good, head: '' }, { ...good, head: [HEAD] }, { ...good, updated_at: 1 }, { ...good, ok: 'true' }, { ...good, ok: undefined },
+      { ...good, at: 1 }, { ...good, at: 'soon' }, { ...good, at: '2999-01-01T00:00:00Z' }, { ok: false, at }, { ok: false, at, error: ['x'] }, [good], null, 'green'];
+    const cache = store(Object.fromEntries(odd.map((v, i) => [url(i + 1), v])));
+    odd.forEach((v, i) => assert.equal(cache.get(url(i + 1)), undefined, JSON.stringify(v)));
+    await cache.refresh([url(1), url(2)]);
+    assert.equal(fs.readFileSync(calls, 'utf8').trim().split('\n').length, 2);
+    for (const n of [1, 2]) { const s = new PrStatusCache(root, () => null).get(url(n)); assert.equal(s?.ok && s.ci, 'pending', 'written and read back'); }
+    for (const whole of ['[]', 'null', '"x"', '{"cut', '']) assert.equal(store(whole).get(url(1)), undefined);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('server: a stored status and a gh answer of another shape never put a card with a clean review in ready', async () => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-triage-odd-')), now = new Date().toISOString(), url = (n: number) => `https://github.com/o/r/pull/${n}`;
+  // PR 1: a list where the words belong; PR 2: no checks in the answer; PR 3: as gh answers.
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\ncase "$3" in\n  */pull/1) echo '{"state":["OPEN"],"headRefOid":"${HEAD}","statusCheckRollup":[{"status":["COMPLETED"],"conclusion":["SUCCESS"]}]}';;\n  */pull/2) echo '{"state":"OPEN","headRefOid":"${HEAD}"}';;\n  *) echo '{"state":"OPEN","headRefOid":"${HEAD}","updatedAt":"${now}","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]}';;\nesac\n`, { mode: 0o755 });
+  const rv = (id: string, n: number) => task({ id, status: 'review', pr: url(n), updated: now, body: '\n## Context\nx\n' });
+  const { root, cleanup } = tempRepo([rv('beta.t-lists', 1), rv('beta.t-nochk', 2), rv('beta.t-green', 3)]);
+  fs.mkdirSync(path.join(root, 'data/review-runs/beta'), { recursive: true }); fs.mkdirSync(path.join(root, 'run'), { recursive: true });
+  for (const slug of ['t-lists', 't-nochk', 't-green']) fs.writeFileSync(path.join(root, `data/review-runs/beta/${slug}.jsonl`), JSON.stringify({ pass: 1, head: HEAD, verdict: 'clean', open: 0, ts: now }) + '\n');
+  execFileSync('git', ['-C', root, 'add', 'data']); execFileSync('git', ['-C', root, 'commit', '-qm', 'reviews']);
+  const stored = { ok: true, at: now, state: 'OPEN', head: HEAD, ci: 'green', updated_at: now };
+  fs.writeFileSync(path.join(root, 'run/pr-status.json'), JSON.stringify({ [url(1)]: { ...stored, state: ['MERGED'] }, [url(2)]: { ...stored, ci: ['green'] }, [url(3)]: stored }));
+  const srv = await serve(root, { DASKS_GH: path.join(bin, 'gh') });
+  try {
+    const read = async () => (await (await fetch(srv.url + '/api/review-triage')).json()).buckets as Record<string, { id: string; why: string }[]>;
+    const first = await read();
+    assert.deepEqual([first.ready.map((x) => x.id), first.ci.map((x) => x.id).sort()], [['beta.t-green'], ['beta.t-lists', 'beta.t-nochk']], 'a good stored status is used at once');
+    let b = first;
+    await until(async () => { b = await read(); return b.ci.length === 2 && b.ci.every((x) => /PR status unknown/.test(x.why)); }, 15000);
+    assert.deepEqual(b.ready.map((x) => x.id), ['beta.t-green']);
+  } finally { await srv.stop(); cleanup(); fs.rmSync(bin, { recursive: true, force: true }); }
 });
 
 test('server: GET /api/review-triage buckets review cards from gh (server side, cached) and the review records', async () => {

@@ -57,7 +57,7 @@ function putSpec(root: string, id: string, text: string) {
   const dir = path.join(root, 'data', 'specs', goal, slug);
   fs.mkdirSync(path.join(dir, 'versions'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'versions', '1.md'), text);
-  fs.writeFileSync(path.join(dir, 'versions', '1.json'), JSON.stringify({ version: 1, by: 'spec', at: '2026-10-29T10:00:00+09:00', note: '', sha256: 'x', section_authors: { acceptance_tests: null, oracle: null }, warnings: [] }));
+  fs.writeFileSync(path.join(dir, 'versions', '1.json'), JSON.stringify({ version: 1, by: 'spec', at: '2026-10-29T10:00:00+09:00', note: '', sha256: 'a'.repeat(64), section_authors: { acceptance_tests: null, oracle: null }, warnings: [] }));
   fs.writeFileSync(`${dir}.md`, text);
   git(root, ['add', '-A']); git(root, ['commit', '-qm', 'spec fixture']);
 }

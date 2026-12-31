@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { codeOf, messageOf } from './unknown.ts';
 
 // node:sqlite is loaded only when a store is opened: git mode never needs it (a Node without it still runs the board).
 const sqliteModule = () => createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
@@ -217,7 +218,7 @@ export function meta(k: string): string | null { return (open!.db.prepare('SELEC
 const setMeta = (k: string, v: string) => open!.db.prepare('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)').run(k, v);
 export function fileCount(): number { return Number((open!.db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n); }
 
-const alive = (pid: number) => { try { process.kill(pid, 0); return pid > 0; } catch (k: any) { return k?.code === 'EPERM'; } };
+const alive = (pid: number) => { try { process.kill(pid, 0); return pid > 0; } catch (k) { return codeOf(k) === 'EPERM'; } };
 /** Fill an empty store with the data repo's committed data/ files (`files`: HEAD's blob bytes, so the store starts
  *  from exactly what git holds, whatever the working tree's line-ending filters do), after making the store's export
  *  repo (`<db folder>/export.git`). Under the import lock (meta import_pid, claimed in the transaction that checks the
@@ -369,9 +370,9 @@ export function checkedDbCopy(src: DatabaseSync | string, dest: string, o: CopyO
     if (!board) throw new Error('the copy is not a board store (no board tables, store id, import record or files)');
     for (const s of SIDE_FILES) fs.rmSync(tmp + s, { force: true }); // not-board: db copy
     fs.renameSync(tmp, dest); // not-board: db copy
-  } catch (e: any) {
+  } catch (e) {
     drop();
-    throw new Error(`the copy of ${typeof src === 'string' ? src : 'the board db'} failed (${String(e?.message ?? e).split('\n')[0]}); nothing kept`);
+    throw new Error(`the copy of ${typeof src === 'string' ? src : 'the board db'} failed (${messageOf(e).split('\n')[0]}); nothing kept`);
   }
 }
 

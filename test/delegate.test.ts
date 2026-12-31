@@ -284,13 +284,24 @@ test('end-to-end cloud delegate: official gate, HMAC dispatch, card-scoped token
     });
     assert.ok(botDel.status === 401 || botDel.status === 403);
 
+    // A client's name for its request is checked before anything starts.
+    const requestId = '0123456789abcdef'.repeat(2);
+    for (const bad of ['', 'abc', requestId.toUpperCase(), `${requestId}0`, `${requestId}\n`, 7, null, [requestId]]) {
+      const refused = await fetch(`${BASE}/api/tasks/${card1.id}/delegate`, { method: 'POST', headers: minaH, body: JSON.stringify({ provider: 'cloud_codex', client_request_id: bad }) });
+      assert.equal(refused.status, 400, JSON.stringify(bad));
+      assert.deepEqual(await refused.json(), { error: 'client_request_id must be 32 lower-case hex digits' });
+    }
+    assert.equal(received.length, 0, 'no runner was asked');
+    assert.equal((await (await fetch(`${BASE}/api/tasks/${card1.id}`)).json()).status, 'todo');
+
     // 4. Human Mina delegates card1 -> 201 + signed webhook received with single-use card-scoped token + lease_id
     const del1Res = await fetch(`${BASE}/api/tasks/${card1.id}/delegate`, {
       method: 'POST', headers: minaH,
       body: JSON.stringify({ provider: 'cloud_codex', prompt: 'Implement PKCE flow with unit tests' }),
     });
     assert.equal(del1Res.status, 201);
-    const { run } = await del1Res.json();
+    const del1 = await del1Res.json(), { run } = del1;
+    assert.deepEqual(Object.keys(del1), ['run'], 'a request without a name gets the answer it always got');
     assert.equal(run.status, 'running');
     assert.equal(run.external_ref, 'job_1');
     assert.equal(run.display_actor, 'cloud_codex via mina');
@@ -304,10 +315,12 @@ test('end-to-end cloud delegate: official gate, HMAC dispatch, card-scoped token
     // 5. Concurrency cap (max_concurrent_per_member: 1) blocks a 2nd concurrent run for Mina with 429!
     const capRes = await fetch(`${BASE}/api/tasks/${card2.id}/delegate`, {
       method: 'POST', headers: minaH,
-      body: JSON.stringify({ provider: 'cloud_codex' }),
+      body: JSON.stringify({ provider: 'cloud_codex', client_request_id: requestId }),
     });
     assert.equal(capRes.status, 429);
-    assert.equal((await capRes.json()).rule, 'delegate_concurrency_cap');
+    const capped = await capRes.json();
+    assert.equal(capped.rule, 'delegate_concurrency_cap');
+    assert.ok(!('client_request_id' in capped), 'only a started run is answered with it');
 
     // 6. Single-use delegate token CANNOT touch or read other cards or whole-board GETs (403 scope-denied),
     //    but CAN read its own card (200)!
@@ -383,10 +396,14 @@ test('end-to-end cloud delegate: official gate, HMAC dispatch, card-scoped token
     // 9. Launch on card2, then cancel -> revokes token, releases lease, notifies /cancel, rejects late callback!
     const del2Res = await fetch(`${BASE}/api/tasks/${card2.id}/delegate`, {
       method: 'POST', headers: minaH,
-      body: JSON.stringify({ provider: 'cloud_codex', prompt: 'Add timeout test' }),
+      body: JSON.stringify({ provider: 'cloud_codex', prompt: 'Add timeout test', client_request_id: requestId }),
     });
     assert.equal(del2Res.status, 201);
-    const { run: run2 } = await del2Res.json();
+    const del2 = await del2Res.json(), { run: run2 } = del2;
+    assert.deepEqual([Object.keys(del2), del2.client_request_id, run2.card_id, run2.provider], [['run', 'client_request_id'], requestId, card2.id, 'cloud_codex']);
+    const told = [received[1].body, run2, await (await fetch(`${BASE}/api/delegates?card=${card2.id}`, { headers: minaH })).json(), await (await fetch(`${BASE}/api/tasks/${card2.id}`)).json()];
+    assert.ok(told[2].runs.length === 1 && !JSON.stringify(told).includes(requestId), 'neither the runner nor the board keeps it');
+    assert.ok(!fs.readdirSync(path.join(root, 'run')).some((f) => fs.readFileSync(path.join(root, 'run', f)).includes(requestId)), 'nor any store');
     const cancelRes = await fetch(`${BASE}/api/delegates/${run2.id}/cancel`, { method: 'POST', headers: alexH, body: '{}' });
     assert.equal(cancelRes.status, 200);
     assert.equal((await cancelRes.json()).run.status, 'cancelled');

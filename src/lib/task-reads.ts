@@ -12,6 +12,7 @@ export const MAX_LIMIT = 1000;
 /** A comma list: trimmed tokens, empty ones dropped. */
 const tokens = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
 
+const FILTERS = ['status', 'lane', 'goal', 'milestone', 'kind', 'owner', 'project'] as const;
 /** The task filter (status, lane, goal, milestone, kind, owner, project; first value wins; `status=` = no filter, only empty
  *  tokens = nothing), plus the status keywords: open = OPEN_STATUSES, all = no status filter. */
 export function filterTaskList(tasks: Task[], q: URLSearchParams): Task[] {
@@ -19,10 +20,10 @@ export function filterTaskList(tasks: Task[], q: URLSearchParams): Task[] {
   let status = multi('status');
   if (status?.includes('all')) status = null;
   else if (status?.includes('open')) status = [...new Set(status.flatMap((s) => (s === 'open' ? OPEN_STATUSES : [s])))];
-  const f: Record<string, string[] | null> = { status, lane: multi('lane'), goal: multi('goal'), milestone: multi('milestone'), kind: multi('kind'), owner: multi('owner'), project: multi('project') };
+  const f = { status, lane: multi('lane'), goal: multi('goal'), milestone: multi('milestone'), kind: multi('kind'), owner: multi('owner'), project: multi('project') };
   // A project name may hold a comma: the whole value matches too, not only its comma-separated parts.
   const whole = q.get('project')?.trim();
-  return tasks.filter((t) => Object.entries(f).every(([k, v]) => !v || v.includes((t as any)[k] ?? '') || (k === 'project' && !!whole && t.project === whole)));
+  return tasks.filter((t) => FILTERS.every((k) => { const want = f[k]; return !want || want.includes(t[k] ?? '') || (k === 'project' && !!whole && t.project === whole); }));
 }
 
 /** `?goal=` values that name no goal of the board (an unknown value is a 400 that lists the goals, not an empty list). */

@@ -23,7 +23,9 @@ flowchart LR
 
 1. **Read the real code.** The run fetches the project (`projects[].repo` in `config.json`) and opens a read-only view of
    the remote default branch (`origin/<default>`): a detached worktree under `~/.dasks/spec-views/` with every file
-   write-protected, removed afterwards. Never your working tree, which may be dirty or on another branch. A project
+   write-protected, removed afterwards. A view stays, writable again, when a hook put a Git repo in it or a submodule of it
+   has work that is in no commit; the output and the runner's history then say where it is and why.
+   Never your working tree, which may be dirty or on another branch. A project
    whose `repo` is a GitHub `owner/name` instead of a folder is cloned shallow with `gh` into `~/.dasks/cache/` (and
    fetched again next time).
 2. **Draft.** One harness reads the card and the code and prints the whole spec (the method is the `spec-writer` skill):
@@ -119,5 +121,10 @@ done_at: pr        # or: live
   `dask spec <card> --file F` stores your own draft (written with the `spec-writer` skill) as the first version and
   reviews it. It refuses a card someone holds and never claims it (a claim would bar you from writing its answer key).
   `--repo PATH|owner/name` overrides the project's repo; without one it reads the checkout you are in. Exit 0 = ready,
-  3 = still draft (the note says why). Ctrl-C or SIGTERM stops the agent and removes the view; a view left by a run that
-  was killed hard is removed by the next `dask spec`.
+  3 = still draft (the note says why). Ctrl-C or SIGTERM stops the agent and tries to remove the view.
+  Git keeps its part of every view locked until cleanup, so a `git worktree prune` never deletes it. `dask spec` also notes
+  each view in `~/.dasks/spec-view-records/` before making it, and removes the note with the view. After a hard kill, the
+  next `dask spec` finds the view by its folder or, when that is gone too, by the note, and checks Git's worktree metadata
+  before cleanup.
+  It reports and leaves unmarked views from older versions, missing registrations and replacement checkouts alone.
+  Check the reported path and recover any work there before removing it manually.

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { runBounded, why } from './proc.ts';
 import { type Config, configFile, storeDbPath } from './config.ts';
 import { checkedDbCopy, type CopyOpts, pruneCopies } from './board-sqlite.ts';
+import { codeOf, messageOf } from './unknown.ts';
 
 export type UpdatePlan =
   | { action: 'none'; reason: string }
@@ -73,21 +74,21 @@ export function boardDbCopy(root: string, now = new Date(), o: CopyOpts = {}): {
   // Only a missing config or db means nothing to copy; any other error (no permission, bad JSON) holds the update.
   let store: { mode?: unknown; sqlite_path?: unknown } | undefined;
   let text: string;
-  try { text = fs.readFileSync(configFile(root), 'utf8'); } catch (e: any) { // not-board: config.json
-    return e?.code === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot read the board config ${configFile(root)} (${e?.code ?? e?.message})` };
+  try { text = fs.readFileSync(configFile(root), 'utf8'); } catch (e) { // not-board: config.json
+    return codeOf(e) === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot read the board config ${configFile(root)} (${codeOf(e) ?? messageOf(e)})` };
   }
-  try { store = JSON.parse(text)?.store; } catch (e: any) { return { copy: null, error: `the board config ${configFile(root)} is not JSON (${e?.message})` }; }
+  try { store = JSON.parse(text)?.store; } catch (e) { return { copy: null, error: `the board config ${configFile(root)} is not JSON (${messageOf(e)})` }; }
   if (store?.mode !== 'sqlite') return { copy: null };
   const db = storeDbPath({ store: { mode: 'sqlite', sqlite_path: typeof store.sqlite_path === 'string' ? store.sqlite_path : '' } } as Pick<Config, 'store'>);
-  try { fs.statSync(db); } catch (e: any) { // not-board: the db file
-    return e?.code === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot reach the board db ${db} (${e?.code ?? e?.message})` };
+  try { fs.statSync(db); } catch (e) { // not-board: the db file
+    return codeOf(e) === 'ENOENT' ? { copy: null } : { copy: null, error: `cannot reach the board db ${db} (${codeOf(e) ?? messageOf(e)})` };
   }
   const dir = path.join(path.dirname(db), 'backups');
   const dest = path.join(dir, `${now.toISOString().replace(/[:.]/g, '-')}-pre-update.db`);
   try {
     fs.mkdirSync(dir, { recursive: true }); // not-board: backups folder
     checkedDbCopy(db, dest, o);
-  } catch (e: any) { return { copy: null, error: String(e?.message ?? e) }; }
+  } catch (e) { return { copy: null, error: messageOf(e) }; }
   pruneCopies(dir, PRE_UPDATE_RE, PRE_UPDATE_KEPT, path.basename(dest));
   return { copy: dest };
 }
@@ -125,12 +126,12 @@ export async function applyUpdate(kit: string, plan: Extract<UpdatePlan, { actio
     try {
       if (had) rename(mods, old);
       rename(path.join(stage, 'node_modules'), mods);
-    } catch (e: any) {
-      const why1 = e.code || e.message;
+    } catch (e) {
+      const why1 = codeOf(e) || messageOf(e);
       if (had && !fs.existsSync(mods)) {
-        try { rename(old, mods); } catch (r: any) {
+        try { rename(old, mods); } catch (r) {
           keep = true;
-          return { ok: false, deps, stuck: true, reason: `could not swap node_modules (${why1}) nor put the old one back (${r.code || r.message}): dependencies missing: restore by hand from ${old} (mv it to ${mods}); updates held until then` };
+          return { ok: false, deps, stuck: true, reason: `could not swap node_modules (${why1}) nor put the old one back (${codeOf(r) || messageOf(r)}): dependencies missing: restore by hand from ${old} (mv it to ${mods}); updates held until then` };
         }
       }
       const back = await git(kit, ['reset', '--keep', '-q', plan.from]);

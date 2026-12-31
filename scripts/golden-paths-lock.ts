@@ -15,11 +15,12 @@ export interface GoldenPathEntry {
 export interface GoldenPathsContract {
   version: number;
   paths: GoldenPathEntry[];
+  /** Owner file -> its digest, named with the algorithm it was made with: `sha256:<64 hex>`. */
   ownerHashes: Record<string, string>;
 }
 
-export function sha256File(absPath: string): string {
-  return createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+export function digestOf(absPath: string): string {
+  return `sha256:${createHash('sha256').update(fs.readFileSync(absPath)).digest('hex')}`;
 }
 
 export function collectOwnerFiles(contract: GoldenPathsContract): string[] {
@@ -57,8 +58,9 @@ export function verifyGoldenPathsLock(root: string, contractRel = 'contract/gold
   for (const rel of owners) {
     const abs = path.join(root, rel);
     const expected = contract.ownerHashes[rel] ?? null;
-    const actual = fs.existsSync(abs) ? sha256File(abs) : null;
-    if (expected !== actual) drifted.push({ file: rel, expected, actual, paths: pathsByFile.get(rel) ?? [] });
+    const actual = fs.existsSync(abs) ? digestOf(abs) : null;
+    // A missing file never passes, also without a digest. A digest without its algorithm, or of another, differs too.
+    if (actual === null || expected !== actual) drifted.push({ file: rel, expected, actual, paths: pathsByFile.get(rel) ?? [] });
   }
   const stale = Object.keys(contract.ownerHashes).filter((k) => !ownerSet.has(k)).sort();
   return { ok: drifted.length === 0 && stale.length === 0 && missingTargets.length === 0, drifted, stale, missingTargets };
@@ -71,7 +73,7 @@ export function updateGoldenPathsLock(root: string, contractRel = 'contract/gold
   for (const rel of collectOwnerFiles(contract)) {
     const abs = path.join(root, rel);
     if (!fs.existsSync(abs)) throw new Error(`owner file not found: ${rel}`);
-    nextHashes[rel] = sha256File(abs);
+    nextHashes[rel] = digestOf(abs);
   }
   contract.ownerHashes = nextHashes;
   fs.writeFileSync(contractAbs, JSON.stringify(contract, null, 2) + '\n');

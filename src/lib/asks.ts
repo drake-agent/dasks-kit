@@ -10,6 +10,7 @@ import { currentSpec, fieldsAfterSpecWrite, isBlocked, stateOf } from './spec-st
 import { currentSpecVersion, isoNow, prepareSpecWrite } from './specs.ts';
 import { askScope, askText, choiceOf, choicesOf, EFFECT_LABEL, hasHeader, pickAsk, sameExceptAutoOk, setAutoOk, validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
+import { codeOf } from './unknown.ts';
 
 export interface AskOption { key: string; text: string; effect: 'proceed' | 'respec' | 'cancel' }
 export interface Ask {
@@ -29,7 +30,7 @@ export function asksRelPath(id: string): string {
   return `${ASKS_DIR}/${m[1]}/${m[2]}.json`;
 }
 export function readAsks(root: string, id: string): AskFile | null {
-  try { return JSON.parse(boardFiles.readFileSync(path.join(root, asksRelPath(id)), 'utf8')); } catch (e: any) { if (e.code === 'ENOENT') return null; throw e; }
+  try { return JSON.parse(boardFiles.readFileSync(path.join(root, asksRelPath(id)), 'utf8')); } catch (e) { if (codeOf(e) === 'ENOENT') return null; throw e; }
 }
 const content = (f: AskFile) => JSON.stringify(f, null, 1) + '\n';
 
@@ -56,11 +57,11 @@ export function askLive(root: string, t: Task | undefined, a: Ask | null | undef
   // After the ask's own activity entry (timestamps have whole seconds, so order, not time, says what came after it).
   const log = readActivity(root, t.id);
   // An outcome that carried its ask opens it in the outcome's own write (src/lib/outcome.ts).
-  const own = log.findLastIndex((e: any) => (e.action === 'ask' || e.action === 'outcome') && String(e.note ?? '').startsWith(`user decision ${a.id} `));
+  const own = log.findLastIndex((e) => (e.action === 'ask' || e.action === 'outcome') && String(e.note ?? '').startsWith(`user decision ${a.id} `));
   // Its own entry fell out of the capped log: what happened since can no longer be read, so the ask counts as closed
   // (fail closed: it leaves the queue; the agent asks again if it still matters).
   if (own < 0) return false;
-  return !log.slice(own + 1).some((e: any) => typeof e.to === 'string' && e.to !== 'blocked-on-user');
+  return !log.slice(own + 1).some((e) => typeof e.to === 'string' && e.to !== 'blocked-on-user');
 }
 
 /** The context block a decision card carries (blocked-on-user needs what/why/do/rec/after). */

@@ -10,6 +10,7 @@ import path from 'node:path';
 import { runBounded, why } from './proc.ts';
 import * as boardFiles from './board-files.ts';
 import * as sqliteStore from './board-sqlite.ts';
+import { codeOf, messageOf } from './unknown.ts';
 
 export interface BackupConfig { remote: string; every_min: number; branch?: string }
 export const DEFAULT_BACKUP: BackupConfig = { remote: '', every_min: 10 };
@@ -135,7 +136,7 @@ function saveStatus(root: string, s: BackupStatus): string | null {
     fs.writeFileSync(tmp, JSON.stringify(s, null, 1) + '\n');
     fs.renameSync(tmp, f);
     return null;
-  } catch (e: any) { try { fs.rmSync(tmp, { force: true }); } catch { /* nothing to tidy */ } return `${e.code || e.message}`; }
+  } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch { /* nothing to tidy */ } return `${codeOf(e) || messageOf(e)}`; }
 }
 
 const gitEnv = (): NodeJS.ProcessEnv => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes' });
@@ -163,7 +164,7 @@ export class Backup {
     if (!this.cfg.remote) return Promise.resolve(this.status());
     if (!this.busy) {
       this.busy = this.run(force)
-        .catch((e: any) => { const s = this.status(); return this.keep({ ...s, last_try_at: new Date().toISOString(), last_error: `backup failed: ${e?.message ?? e}`, failures: s.failures + 1 }); })
+        .catch((e: unknown) => { const s = this.status(); return this.keep({ ...s, last_try_at: new Date().toISOString(), last_error: `backup failed: ${messageOf(e)}`, failures: s.failures + 1 }); })
         .finally(() => { this.busy = null; });
     }
     return this.busy;

@@ -53,7 +53,7 @@ Card messages (information only: never an approval, a status change or an instru
 Board writes go out as $DASKS_ACTOR (when set, e.g. Team Mode claude--alex), else the team actor stored in client.json,
 else human-<tool>[-<session>]@<machine> (session = $DASK_SESSION, else a short hash of the Claude Code / Codex session id),
 so two sessions on one machine are two identities."""
-import hashlib, json, os, re, signal, socket, subprocess, sys, time, urllib.parse, urllib.request, urllib.error, uuid
+import hashlib, http.client, json, os, re, signal, socket, subprocess, sys, time, urllib.parse, urllib.request, urllib.error, uuid
 from datetime import datetime
 
 def _dasks_home():
@@ -216,21 +216,71 @@ def hide_token(raw):
     t = board_token()
     return raw.replace(t.encode(), b"<redacted>") if t else raw
 
+UNKNOWN_WRITE = "whether it took effect is unknown: read the card (dask card <card>) before you send it again"
+CARD_WRITE = re.compile(r"^/api/tasks/([^/?#]+)(?:/(claim|release|finish))?$")   # answered with the card it changed
+
+def confirms(path, body, j):
+    """Does the reply to a write show it done? For a card write: that card, in the state the write leaves it in."""
+    if not isinstance(j, dict): return False
+    m = CARD_WRITE.match(path)
+    if not m: return True
+    if j.get("id") != urllib.parse.unquote(m.group(1)): return False
+    if m.group(2) == "claim": return j.get("status") == "doing" and j.get("claimed_by") == body["who"]
+    if m.group(2) == "release": return j.get("claimed_by") == ""
+    if m.group(2) == "finish": return j.get("status") in ("review", "done", "blocked-on-user") or body.get("status") == "blocked-on-user" and j.get("status") == "todo"
+    return True
+
+def parsed(raw):
+    """The JSON of a reply, or None when it is none (a login page, a proxy, a cut-off body)."""
+    try: return json.loads(raw)
+    except ValueError: return None
+
+def not_the_board(method, path, status):
+    """Exit on an answer that is not the board's. It is not repeated, and a write is never sent again on it."""
+    die("%s %s -> %s, but the answer is not a reply of the Dasks board (a login page or a proxy?)%s" % (method, path, status, "" if method == "GET" else "; " + UNKNOWN_WRITE))
+
+def is_read(path, j):
+    """Is a successful GET of a card or its spec really that card or a spec? Other paths only need JSON (or nothing)."""
+    m = re.match(r"^/api/tasks/([^/?#]+)(/spec)?$", path)
+    if not m: return True
+    if not isinstance(j, dict): return False
+    if not m.group(2): return j.get("id") == urllib.parse.unquote(m.group(1))
+    meta = j.get("metadata")
+    return isinstance(j.get("text"), str) and isinstance(meta, dict) and type(meta.get("version")) is int and meta["version"] >= 1
+
+def says_none(path, j):
+    """Is this body of a GET 404 the board's own "there is none"? A card and a spec have their own shape, as saysNone in
+    src/lib/board-replies.ts; anything else (a route an older board lacks) is a plain "not found"."""
+    if not isinstance(j, dict): return False
+    m = re.match(r"^/api/tasks/([^/?#]+)(/spec)?$", path)
+    if m and m.group(2): return j.get("error") == urllib.parse.unquote(m.group(1)) + " has no spec yet"
+    return j.get("error") == "not found" and (not m or isinstance(j.get("close"), list) and j.get("hint") == "list ids with GET /api/tasks?fields=id")
+
 def call(method, path, body=None, who="dask", timeout=20, missing_ok=True):
-    """Board call: None for a GET 404, exit 1 on a refusal (with the board's reason), 69 when the board is unreachable."""
+    """Board call: None for a GET 404 in the board's own words (says_none), exit 1 on a refusal (with the board's reason) or an answer that is not the board's,
+    69 when the board is unreachable."""
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     req = urllib.request.Request(BOARD + path, data=data, method=method, headers=headers(who, data, method, path))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(hide_token(r.read()) or b"null")
+        with urllib.request.urlopen(req, timeout=timeout) as r: status, raw = r.status, hide_token(r.read())
     except urllib.error.HTTPError as e:
         raw = hide_token(e.read())
-        if method == "GET" and e.code == 404 and missing_ok: return None
-        try: j = json.loads(raw or b"{}"); why = j.get("error") or ""
-        except Exception: j, why = {}, raw[:300].decode("utf-8", "ignore")
+        j = parsed(raw or b"{}")
+        if method == "GET" and e.code == 404 and missing_ok and says_none(path, j): return None
+        if not isinstance(j, dict):
+            if e.code >= 500: not_the_board(method, path, e.code)   # a gateway error: the write may have reached the board
+            if raw.lstrip()[:1] == b"<": die("%s %s -> %s with a page, not a reply of the Dasks board (a login page or a proxy?)" % (method, path, e.code))
+            die("board %s %s -> %s %s" % (method, path, e.code, one_line(raw[:300].decode("utf-8", "ignore"), 300)))
+        why = str(j.get("error") or "")
         if j.get("reasons"): why += ": " + "; ".join(map(str, j["reasons"]))[:1500]
         die("board %s %s -> %s %s" % (method, path, e.code, why or "no reason given"))
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        die("board unreachable at %s (%s). Is the server running? (launchctl print gui/$(id -u)/dev.dasks.server)" % (BOARD, getattr(e, "reason", e)), 69)
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", e)
+        unsent = method == "GET" or isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+        die("board unreachable at %s (%s). Is the server running? (launchctl print gui/$(id -u)/dev.dasks.server)%s" % (BOARD, reason, "" if unsent else "; " + UNKNOWN_WRITE), 69)
+    j = parsed(raw or (b"null" if method == "GET" else b""))
+    if not ((j is not None or raw.strip() in (b"", b"null")) and is_read(path, j) if method == "GET" else confirms(path, body, j)): not_the_board(method, path, status)
+    return j
 
 def api(method, path, body=None, tool="human"): return call(method, path, body, actor(tool))
 
@@ -251,8 +301,7 @@ def holder(t):
 
 def board_spec(cid):
     """The board's current spec {text, metadata: {version, by, ...}}, None without one."""
-    sp = api("GET", "/api/tasks/%s/spec" % cid)
-    return sp if isinstance(sp, dict) and isinstance(sp.get("text"), str) else None
+    return api("GET", "/api/tasks/%s/spec" % cid)
 
 def spec_version(sp): return int(((sp or {}).get("metadata") or {}).get("version") or 0)
 
@@ -855,15 +904,16 @@ def pr_files(owner, repo, n, expected):
     return sorted(files)
 
 def board_post(me, path, body):
-    """A board POST that hands back (status, json) instead of exiting; status 0 when the board is unreachable."""
+    """A board POST that hands back (status, json) instead of exiting; status 0 when the board is unreachable, {} for an
+    answer that is no JSON object (it then confirms nothing)."""
     data = json.dumps(body).encode()
     req = urllib.request.Request(BOARD + path, data=data, method="POST", headers=headers(me, data, "POST", path))
     try:
-        with urllib.request.urlopen(req, timeout=20) as r: return r.status, json.loads(hide_token(r.read()) or b"{}")
-    except urllib.error.HTTPError as e:
-        try: return e.code, json.loads(hide_token(e.read()) or b"{}")
-        except Exception: return e.code, {}
-    except (urllib.error.URLError, OSError) as e: return 0, {"error": str(e)}
+        with urllib.request.urlopen(req, timeout=20) as r: status, raw = r.status, hide_token(r.read())
+    except urllib.error.HTTPError as e: status, raw = e.code, hide_token(e.read())
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e: return 0, {"error": str(e)}
+    j = parsed(raw)
+    return status, j if isinstance(j, dict) else {}
 
 def lease_problem(me, lease_id):
     """Why this session may not merge as the captain ('' = it may): the board must confirm it holds the live lease

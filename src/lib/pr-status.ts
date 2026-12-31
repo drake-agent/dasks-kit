@@ -4,10 +4,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runBounded, why } from './proc.ts';
+import { codeOf, fieldsOf, isFields, messageOf, parseJson } from './unknown.ts';
 
+const STATES = ['OPEN', 'MERGED', 'CLOSED'] as const, CI = ['green', 'red', 'pending', 'none'] as const;
+type PrState = typeof STATES[number];
+type Ci = typeof CI[number];
 export type PrStatus =
-  | { ok: true; at: string; state: 'OPEN' | 'MERGED' | 'CLOSED'; head: string; ci: 'green' | 'red' | 'pending' | 'none'; updated_at: string }
+  | { ok: true; at: string; state: PrState; head: string; ci: Ci; updated_at: string }
   | { ok: false; at: string; error: string };
+
+/** A word of gh's, in upper case; '' for anything that is no text (a list of one word is not that word). */
+const wordOf = (v: unknown): string => (typeof v === 'string' ? v.toUpperCase() : '');
+const stateOf = (v: unknown): PrState | undefined => STATES.find((s) => s === wordOf(v));
+const isHead = (v: unknown): v is string => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 
 export const PR_TTL_MS = 5 * 60_000;
 export const PR_TIMEOUT_MS = 20_000;
@@ -41,10 +50,9 @@ export async function prReady(pr: string, gh: string | null, timeoutMs = PR_READ
   const r = await runBounded(gh, ['pr', 'view', url, '--json', 'state,isDraft'], { timeoutMs, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
   if (r.code !== 0) return 'unknown';
   try {
-    const j = JSON.parse(r.out);
-    const state = String(j?.state ?? '').toUpperCase();
-    if (!['OPEN', 'MERGED', 'CLOSED'].includes(state) || typeof j?.isDraft !== 'boolean') return 'unknown';
-    return state === 'OPEN' && j.isDraft === false ? 'ready' : 'not';
+    const { state: said, isDraft } = fieldsOf(parseJson(r.out)), state = stateOf(said);
+    if (!state || typeof isDraft !== 'boolean') return 'unknown';
+    return state === 'OPEN' && !isDraft ? 'ready' : 'not';
   } catch { return 'unknown'; }
 }
 
@@ -52,26 +60,38 @@ const RED = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'ST
 /** The only conclusions that count as passed; anything else (STALE: expired, run it again) keeps the PR waiting. */
 const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 
-/** The checks of `gh pr view --json statusCheckRollup` as one word. */
-export function ciOf(rollup: unknown): 'green' | 'red' | 'pending' | 'none' {
-  const checks = Array.isArray(rollup) ? rollup : [];
-  if (!checks.length) return 'none';
+/** The checks of `gh pr view --json statusCheckRollup` as one word. Null or an empty list is a PR without checks. A
+ *  check that cannot be read has not passed: it keeps the PR waiting. */
+export function ciOf(rollup: unknown): Ci {
+  if (rollup === null) return 'none';
+  if (!Array.isArray(rollup)) return 'pending';
+  if (!rollup.length) return 'none';
   let pending = false;
-  for (const c of checks) {
-    const conclusion = String(c?.conclusion ?? '').toUpperCase(), state = String(c?.state ?? '').toUpperCase(), status = String(c?.status ?? '').toUpperCase();
+  for (const c of rollup.map(fieldsOf)) {
+    const conclusion = wordOf(c.conclusion), state = wordOf(c.state), status = wordOf(c.status);
     if (RED.has(conclusion) || RED.has(state)) return 'red';
-    if (c?.__typename === 'StatusContext' ? state !== 'SUCCESS' : status !== 'COMPLETED' || !PASSED.has(conclusion)) pending = true;
+    if (c.__typename === 'StatusContext' ? state !== 'SUCCESS' : c.__typename !== 'CheckRun' || status !== 'COMPLETED' || !PASSED.has(conclusion)) pending = true;
   }
   return pending ? 'pending' : 'green';
 }
 
 /** One `gh pr view` answer as a status (pure). */
 export function parsePrView(json: string, at: string): PrStatus {
-  let j: any;
-  try { j = JSON.parse(json); } catch { return { ok: false, at, error: 'gh answered something that is not JSON' }; }
-  const state = String(j?.state ?? '').toUpperCase();
-  if (!['OPEN', 'MERGED', 'CLOSED'].includes(state) || typeof j?.headRefOid !== 'string') return { ok: false, at, error: 'gh answered without state or head' };
-  return { ok: true, at, state: state as 'OPEN', head: j.headRefOid, ci: ciOf(j.statusCheckRollup), updated_at: String(j.updatedAt ?? '') };
+  let j: unknown;
+  try { j = parseJson(json); } catch { return { ok: false, at, error: 'gh answered something that is not JSON' }; }
+  const { state: said, headRefOid: head, statusCheckRollup: checks, updatedAt } = fieldsOf(j), state = stateOf(said);
+  if (!state || !isHead(head)) return { ok: false, at, error: 'gh answered without state or head' };
+  if (checks !== null && !Array.isArray(checks)) return { ok: false, at, error: 'gh answered without the checks' };
+  return { ok: true, at, state, head, ci: ciOf(checks), updated_at: typeof updatedAt === 'string' ? updatedAt : '' };
+}
+
+/** A status as this cache stores it, or null: read again then. One from the future (a clock set back) would never be. */
+function storedStatus(v: unknown, now: number): PrStatus | null {
+  if (!isFields(v) || typeof v.at !== 'string' || !(Date.parse(v.at) <= now)) return null;
+  const { at, error, head, updated_at } = v;
+  if (v.ok === false) return typeof error === 'string' ? { ok: false, at, error } : null;
+  const state = STATES.find((s) => s === v.state), ci = CI.find((c) => c === v.ci);
+  return v.ok === true && state && ci && isHead(head) && typeof updated_at === 'string' ? { ok: true, at, state, head, ci, updated_at } : null;
 }
 
 export class PrStatusCache {
@@ -82,7 +102,12 @@ export class PrStatusCache {
   constructor(root: string, gh: () => string | null) {
     this.gh = gh;
     this.file = path.join(root, 'run', 'pr-status.json');
-    try { const j = JSON.parse(fs.readFileSync(this.file, 'utf8')); for (const [k, v] of Object.entries(j ?? {})) if (PR_URL_RE.test(k) && v && typeof v === 'object') this.map.set(k, v as PrStatus); } catch { /* none yet */ }
+    try {
+      for (const [k, v] of Object.entries(fieldsOf(parseJson(fs.readFileSync(this.file, 'utf8'))))) {
+        const status = PR_URL_RE.test(k) ? storedStatus(v, Date.now()) : null;
+        if (status) this.map.set(k, status);
+      }
+    } catch { /* none yet */ }
   }
   get(pr: string): PrStatus | undefined { return this.map.get(pr); }
 
@@ -114,6 +139,6 @@ export class PrStatusCache {
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.map)) + '\n');
       fs.renameSync(tmp, this.file);
-    } catch (e: any) { console.error(`pr status: could not save ${this.file} (${e.code || e.message})`); }
+    } catch (e) { console.error(`pr status: could not save ${this.file} (${codeOf(e) || messageOf(e)})`); }
   }
 }

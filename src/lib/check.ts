@@ -1,9 +1,10 @@
 // `dasks check`: schema, unknown ids, dangling links, one goal per app (plus any extra goals under the north star).
 import path from 'node:path';
-import { APPROVALS, type Board, DATE_RE, GOAL_ID_RE, REQUIRED_GOAL_IDS, type Issue, MAX_TITLE_LEN, KINDS, LINK_TYPES, ALL_STATUSES, MAX_RESULT_LINES, MAX_SUMMARY_LINES, MAX_SUMMARY_LINE, MAX_SUMMARY_CHARS, MAX_NOW_CHARS, STAGES, MAX_TASK_BYTES, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, MAX_ID_LEN, ACTOR_RE, SECRET_LABEL_RE, MAX_SECRETS, SPEC_STATES, isFamily, VERDICTS, MAX_BLOCK_NOTE_BYTES, MAX_PROJECT_CHARS } from './schema.ts';
+import { ACTOR_RE, ALL_STATUSES, APPROVALS, type Board, DATE_RE, GOAL_ID_RE, isFamily, type Issue, KINDS, LINK_TYPES, MAX_BLOCK_NOTE_BYTES, MAX_ID_LEN, MAX_NOW_CHARS, MAX_PROJECT_CHARS, MAX_RESULT_LINES, MAX_SECRETS, MAX_SUMMARY_CHARS, MAX_SUMMARY_LINE, MAX_SUMMARY_LINES, MAX_TASK_BYTES, MAX_TITLE_LEN, MILESTONE_ID_RE, MILESTONE_STATUSES, NORTHSTAR_ID, PRIORITIES, REQUIRED_GOAL_IDS, SECRET_LABEL_RE, SPEC_STATES, type SpecFields, STAGES, STARTED_BY, type Task, TASK_FIELDS, TASK_ID_RE, VERDICTS } from './schema.ts';
 import { isAllowedLane } from './lanes.ts';
 import { parsePush } from './push.ts';
 import { cleanStoredProfile } from './profile.ts';
+import { isFields, messageOf } from './unknown.ts';
 
 export interface CheckResult { errors: Issue[]; warnings: Issue[] }
 
@@ -134,7 +135,7 @@ export function blockNoteError(v: unknown): string | null {
 function specFieldErrors(t: Task, present: ReadonlySet<string>): string[] {
   const e: string[] = [];
   // Present means checked, null included; only spec_review may be null (= no review).
-  const has = (k: string) => present.has(k) && (t as any)[k] !== undefined && !(k === 'spec_review' && (t as any)[k] === null);
+  const has = (k: keyof SpecFields) => present.has(k) && t[k] !== undefined && !(k === 'spec_review' && t[k] === null);
   const s = (v: unknown) => String(typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 40);
   if (has('spec_state') && !SPEC_STATES_SET.has(t.spec_state)) e.push(`bad spec_state "${s(t.spec_state)}" (want ${SPEC_STATES.join('|')})`);
   if (has('blocked_by') && !(typeof t.blocked_by === 'string' && ACTOR_RE.test(t.blocked_by))) e.push(`bad blocked_by "${s(t.blocked_by)}"`);
@@ -142,10 +143,10 @@ function specFieldErrors(t: Task, present: ReadonlySet<string>): string[] {
   if (has('block_note')) { const ne = blockNoteError(t.block_note); if (ne) e.push(ne); } // cleared = undefined, never ''
   const bsv = t.blocked_spec_version;
   if (has('blocked_spec_version') && !(typeof bsv === 'number' && Number.isSafeInteger(bsv) && bsv >= 0)) e.push('blocked_spec_version must be an integer ≥ 0');
-  const r = t.spec_review as any;
+  const r = t.spec_review;
   if (has('spec_review')) {
     const keys = ['spec_version', 'by', 'family', 'verdict', 'at'];
-    if (typeof r !== 'object' || Array.isArray(r)) e.push('spec_review must be null or a mapping {spec_version, by, family, verdict, at}');
+    if (!isFields(r)) e.push('spec_review must be null or a mapping {spec_version, by, family, verdict, at}');
     else {
       const extra = Object.keys(r).filter((k) => !keys.includes(k)), missing = keys.filter((k) => !(k in r));
       if (extra.length || missing.length) e.push(`spec_review: ${[...missing.map((k) => `missing ${k}`), ...extra.map((k) => `unknown ${k}`)].join(', ')}`);
@@ -188,7 +189,7 @@ export function check(b: Board): CheckResult {
       if (v !== undefined && (v.length > MAX_TITLE_LEN || /[\r\n]/.test(v))) err(g.file, `${n.id}: ${k} must be one line of at most ${MAX_TITLE_LEN} characters`);
     }
     if (!g.owner.trim()) err(g.file, 'owner is empty');
-    if (g.profile !== undefined) try { cleanStoredProfile(g.profile); } catch (e: any) { err(g.file, e.message); }
+    if (g.profile !== undefined) try { cleanStoredProfile(g.profile); } catch (e) { err(g.file, messageOf(e)); }
     goalCount.set(g.id, (goalCount.get(g.id) ?? 0) + 1);
     if (ids.has(g.id)) err(g.file, `duplicate id "${g.id}" (also in ${ids.get(g.id)})`);
     ids.set(g.id, g.file);

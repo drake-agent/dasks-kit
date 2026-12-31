@@ -7,10 +7,11 @@ import { parseFrontmatter, taskFromParsed } from './load.ts';
 import { familyFor, TASK_ID_RE, type Family, type SpecFields, type SpecReview, type SpecState, type Task } from './schema.ts';
 import { readActivity } from './collab.ts';
 import { checkCard } from './contract.ts';
-import { currentSpecVersion, readSpecUnlocked, sectionOf, SECTIONS, specPaths, type SpecView } from './spec-read.ts';
+import { currentSpecVersion, parseSpecRecord, readSpecUnlocked, sectionOf, SECTIONS, specPaths, type SpecView } from './spec-read.ts';
 import { sameExceptAutoOk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
+import { codeOf, messageOf } from './unknown.ts';
 
 // Spec state, Spec blocks and the ready rules (docs/cards.md "Spec review"): "blocked for Spec" lives on the board, the
 // implementer can't write its own answer key, and every card (any size) needs a cross-family review of the card text.
@@ -60,7 +61,7 @@ export function currentSpec(root: string, id: string): SpecView | null {
 interface SpecSource { version: number; meta: () => { sha256?: string; by?: string }; text: () => string; textKey?: string }
 function workingSpec(root: string, id: string): SpecSource {
   const v = currentSpecVersion(root, id); const p = specPaths(id);
-  return { version: v, meta: () => JSON.parse(boardFiles.readFileSync(path.join(root, p.meta(v)), 'utf8')), text: () => boardFiles.readFileSync(path.join(root, p.text(v)), 'utf8') };
+  return { version: v, meta: () => parseSpecRecord(boardFiles.readFileSync(path.join(root, p.meta(v)), 'utf8'), id, v), text: () => boardFiles.readFileSync(path.join(root, p.text(v)), 'utf8') };
 }
 const derived = new Map<string, { key: string; state: SpecState }>();
 /** The stored field, else blocked, else derived from the spec (cached by the version's hash, not its number: a
@@ -185,7 +186,7 @@ export function committedSpecIndex(root: string, head = headSha(root)): SpecInde
     const blob = blobs.get(taskBlob.get(id)!);
     if (!blob) throw new MissingObjectError(`git object ${taskBlob.get(id)} (${id}) is missing`);
     const text = blob.toString('utf8');
-    try { parsed.set(id, taskFromParsed(parseFrontmatter(text), '', text.length)); } catch (e: any) { parsed.set(id, e instanceof Error ? e : new Error(String(e))); }
+    try { parsed.set(id, taskFromParsed(parseFrontmatter(text), '', text.length)); } catch (e) { parsed.set(id, e instanceof Error ? e : new Error(String(e))); }
   }
   // A second batch for the spec texts a state has to be derived from (no stored state or block on the task).
   const needText = todo.filter((id) => { const t = parsed.get(id); return specs.get(id)?.text && !(t instanceof Error) && !(t!.spec_state) && !isBlocked(t!); });
@@ -204,14 +205,15 @@ export function committedSpecIndex(root: string, head = headSha(root)): SpecInde
       const sp = specs.get(id);
       const metaBlob = sp?.meta ? blobs.get(sp.meta) : undefined;
       if (sp?.meta && !metaBlob) throw new MissingObjectError(`git object ${sp.meta} (${id} spec) is missing`);
-      const meta = metaBlob ? JSON.parse(metaBlob.toString('utf8')) : {};
-      const src: SpecSource = { version: sp?.meta ? sp.v : 0, meta: () => meta, textKey: sp?.text, text: () => (sp?.text ? (blobs.get(sp.text) ?? catBlobs(root, [sp.text]).get(sp.text)!).toString('utf8') : '') };
-      const fields = Object.fromEntries(SPEC_FIELD_NAMES.map((k) => [k, (t as any)[k]]).filter(([, v]) => v !== undefined));
-      f = { spec_state: stateFrom(t, src), spec_by: src.version ? meta.by ?? null : null, fields };
-    } catch (e: any) {
+      if (sp && (!metaBlob || !sp.text)) throw new Error(`incomplete spec version ${sp.v}`);
+      const meta = sp && metaBlob ? parseSpecRecord(metaBlob.toString('utf8'), id, sp.v) : undefined;
+      const src: SpecSource = { version: sp?.v ?? 0, meta: () => meta ?? {}, textKey: sp?.text, text: () => (sp?.text ? (blobs.get(sp.text) ?? catBlobs(root, [sp.text]).get(sp.text)!).toString('utf8') : '') };
+      const fields = Object.fromEntries(SPEC_FIELD_NAMES.map((k) => [k, t[k]]).filter(([, v]) => v !== undefined));
+      f = { spec_state: stateFrom(t, src), spec_by: meta?.by ?? null, fields };
+    } catch (e) {
       if (e instanceof MissingObjectError) throw e;
       // A committed card that doesn't parse shows as none (never ready) and is tried again on the next build.
-      console.error(`spec index ${id}: ${String(e?.message ?? e).split('\n')[0]}`); cache = false;
+      console.error(`spec index ${id}: ${messageOf(e).split('\n')[0]}`); cache = false;
     }
     if (cache) fresh.set(id, { key, facts: f });
     facts.set(id, f);
@@ -230,7 +232,7 @@ export function claimsRelPath(id: string): string {
 /** The stored history; null for a task without one (its first claim seeds it). */
 export function readClaimHistory(root: string, id: string): ClaimHistory | null {
   try { const h = JSON.parse(boardFiles.readFileSync(path.join(root, claimsRelPath(id)), 'utf8')); return { partial: !!h.partial, who: Array.isArray(h.who) ? h.who.map(String) : [] }; }
-  catch (e: any) { if (e.code === 'ENOENT') return null; throw new HttpError(500, `claim history of ${id} is unreadable: ${e.message}`); }
+  catch (e) { if (codeOf(e) === 'ENOENT') return null; throw new HttpError(500, `claim history of ${id} is unreadable: ${messageOf(e)}`); }
 }
 const historyContent = (h: ClaimHistory) => JSON.stringify(h, null, 1) + '\n';
 /** A new task's empty, complete history (in its create commit). */

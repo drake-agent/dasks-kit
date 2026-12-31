@@ -74,5 +74,5 @@ test('board UI and MCP expose reset-attempts for a capped card', () => {
   for (const k of ['btn.reset', 'prompt.reset', 'toast.reset']) assert.equal(i18n.split(`'${k}'`).length - 1, 2, k);
   const mcp = fs.readFileSync(path.resolve('mcp/dasks-mcp.mjs'), 'utf8');
   assert.match(mcp, /name: 'reset_attempts'/);
-  assert.match(fs.readFileSync(path.resolve('mcp/board-client.mjs'), 'utf8'), /resetAttempts: \(id, o = \{\}\) => req\('POST', `\/api\/tasks\/\$\{enc\(id\)\}\/reset-attempts`/);
+  assert.match(fs.readFileSync(path.resolve('mcp/board-client.mjs'), 'utf8'), /resetAttempts: \(id, o = \{\}\) => cardWrite\(id, '\/reset-attempts', o\)/);
 });

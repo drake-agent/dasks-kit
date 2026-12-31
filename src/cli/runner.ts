@@ -17,7 +17,7 @@ import { isTool, type Tool } from '../lib/agent-command.ts';
 import { countAllOpenPrs, prHolds, type PrCount } from '../lib/open-pr-count.ts';
 import { cardTouches, isMainFix, pickCards, pickSpecCards, type Candidate, type SpecCandidate } from '../lib/runner-schedule.ts';
 import { projectRepos, runnerConfig, type RunnerConfig } from '../lib/runner-settings.ts';
-import { emptyState, startedToday, type RunnerState } from '../lib/runner-state.ts';
+import { emptyState, parseRunnerState, type RunnerState, startedToday } from '../lib/runner-state.ts';
 import { parkStatus, readParkKey } from '../lib/skip-park.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, FENCED, handBack, resumeCard, routeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
@@ -34,6 +34,9 @@ import { isHeavyCard } from '../lib/build-queue.ts';
 import { ensureNoIndex } from '../lib/worktree-hygiene.ts';
 import type { ResolvedRunnerPolicy } from '../lib/runner-config.ts';
 import { execFileSync, spawn } from 'node:child_process';
+import { codeOf, fieldsOf, messageOf, parseJson } from '../lib/unknown.ts';
+import { answerOf, cardReply, readSpec, readyReply, refusalOf } from '../lib/board-replies.ts';
+import { policyReply } from '../lib/runner-config.ts';
 
 const KIT = path.resolve(import.meta.dirname, '../..');
 const HOME = dasksHome();
@@ -58,7 +61,7 @@ function runnerConfigFile(): string {
 }
 function configDoc(): Record<string, unknown> {
   const f = runnerConfigFile();
-  try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e: any) { if (e.code === 'ENOENT') return {}; throw new Error(`config ${f}: ${e.message}`); }
+  try { return fieldsOf(parseJson(fs.readFileSync(f, 'utf8'))); } catch (e) { if (codeOf(e) === 'ENOENT') return {}; throw new Error(`config ${f}: ${messageOf(e)}`); }
 }
 const VERSION = (() => { try { return JSON.parse(fs.readFileSync(path.join(KIT, 'package.json'), 'utf8')).version as string; } catch { return ''; } })();
 /** The kit's commit, so `dasks fleet` can tell who is behind ('' outside a git clone). */
@@ -76,30 +79,41 @@ async function heartbeat(): Promise<void> {
     await env.api('POST', '/api/fleet/heartbeat', { machine: env.machine, harnesses: (['claude', 'codex'] as Tool[]).filter((t) => which(t)), slots: cfg.max_parallel,
       cards: Object.keys(loadState().running).sort(), version: COMMIT ? `${VERSION}+${COMMIT}` : VERSION, enabled: cfg.enabled, ...(updateNote ? { update: updateNote } : {}) });
     beatSaid = '';
-  } catch (e: any) {
+  } catch (e) {
     const why = e instanceof BoardError ? `${e.status}` : 'unreachable';
-    if (beatSaid !== why) log(`heartbeat not taken (${oneLine(e.message, 200)})`);
+    if (beatSaid !== why) log(`heartbeat not taken (${oneLine(messageOf(e), 200)})`);
     beatSaid = why;
   }
 }
 
 // ---------- state + lock ----------
-/** The runner's records. Missing = a fresh start. Unreadable = moved aside to state.json.corrupt-<time>, never dropped:
- *  it may name agents still running and cards still claimed. While such a file is there the runner starts no card
- *  (stateHold) until a human has looked at it and removed it. */
-function loadState(): RunnerState {
+/** The runner's records as stored, and what in them cannot be read ('' = nothing). Missing = a fresh start. Reads only. */
+function readState(): { state: RunnerState; damage: string } {
   let text: string;
-  try { text = fs.readFileSync(STATE_FILE, 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return emptyState(); throw e; }
-  try {
-    const j = JSON.parse(text);
-    if (!j || typeof j !== 'object' || Array.isArray(j) || (j.running !== undefined && (typeof j.running !== 'object' || j.running === null || Array.isArray(j.running)))) throw new Error('not a state object');
-    return { ...emptyState(), ...j };
-  } catch (e: any) {
-    const aside = `${STATE_FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-    try { fs.renameSync(STATE_FILE, aside); log(`runner state ${STATE_FILE} is unreadable (${oneLine(e.message, 120)}): kept as ${aside}; no new cards until it is resolved`); }
-    catch (r: any) { if (r.code !== 'ENOENT') throw r; } // another reader moved it a moment ago
-    return emptyState();
-  }
+  try { text = fs.readFileSync(STATE_FILE, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return { state: emptyState(), damage: '' }; throw e; }
+  let stored: unknown;
+  try { stored = parseJson(text); } catch (e) { return { state: emptyState(), damage: messageOf(e) }; }
+  const { state, problems } = parseRunnerState(stored);
+  return { state, damage: problems.join('; ') };
+}
+/** The records, for the runner itself. A damaged file is first copied to state.json.corrupt-<time>, as it was found: it may
+ *  name agents still running and cards still claimed. The records that can be read stay in use, so their cards are still
+ *  given back. While such a copy is there the runner starts no card (stateHold) until a human has looked at it and
+ *  removed it. */
+function loadState(): RunnerState {
+  const { state, damage } = readState();
+  if (!damage) return state;
+  const aside = `${STATE_FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  fs.copyFileSync(STATE_FILE, aside, fs.constants.COPYFILE_EXCL);
+  writeState(state);
+  log(`runner state ${STATE_FILE} is damaged (${oneLine(damage, 200)}): kept as ${aside}; no new cards until it is resolved`);
+  return state;
+}
+function writeState(s: RunnerState): void {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = STATE_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(s, null, 1) + '\n');
+  fs.renameSync(tmp, STATE_FILE);
 }
 /** Corrupt state files kept aside, and what to do about them ('' = none: the runner may start cards). */
 function stateHold(): string {
@@ -111,14 +125,11 @@ function stateHold(): string {
 function update(fn: (s: RunnerState) => void): RunnerState {
   const s = loadState();
   fn(s);
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  const tmp = STATE_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(s, null, 1) + '\n');
-  fs.renameSync(tmp, STATE_FILE);
+  writeState(s);
   return s;
 }
 
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === 'EPERM'; } };
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return codeOf(e) === 'EPERM'; } };
 function lockHolder(): number | null {
   try { const pid = Number(fs.readFileSync(LOCK_FILE, 'utf8').trim()); return pid > 0 && alive(pid) ? pid : null; } catch { return null; }
 }
@@ -126,8 +137,8 @@ function takeLock(): void {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   for (let i = 0; i < 2; i++) {
     try { const fd = fs.openSync(LOCK_FILE, 'wx'); fs.writeSync(fd, String(process.pid)); fs.closeSync(fd); return; }
-    catch (e: any) {
-      if (e.code !== 'EEXIST') throw e;
+    catch (e) {
+      if (codeOf(e) !== 'EEXIST') throw e;
       const pid = lockHolder();
       if (pid) { console.error(`dasks-runner: another runner is running on this machine (pid ${pid}); stop it first`); process.exit(1); }
       fs.rmSync(LOCK_FILE, { force: true });
@@ -160,10 +171,11 @@ function flowEnv(cfg: RunnerConfig, policy?: ResolvedRunnerPolicy | null): FlowE
       // A board that stops answering must not hold up the look or the heartbeat forever.
       const r = await fetch(url + route, { method, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS), headers: { 'X-Dasks-Actor': as ?? actor, ...authHeader(), ...(run ? { 'X-Dasks-Run': run } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
       const text = await r.text();
-      let j: any = text; try { j = JSON.parse(text); } catch { /* text */ }
-      if (run && r.status === 409 && j?.rule === 'stale-run') fenceRun(card, run);
-      if (!r.ok) throw new BoardError(r.status, `${method} ${route} -> ${r.status} ${oneLine(j?.error ?? text, 300)}${j?.reasons ? ': ' + oneLine(j.reasons.join('; '), 500) : ''}`, j);
-      return j;
+      try { return answerOf(`${method} ${route}`, r.status, text); }
+      catch (e) {
+        if (run && e instanceof BoardError && e.status === 409 && refusalOf(e.body).rule === 'stale-run') fenceRun(card, run);
+        throw e;
+      }
     },
     update, log, which,
     tickMs: Number(process.env.DASKS_RUNNER_TICK_MS || 1000),
@@ -188,8 +200,9 @@ function flowEnv(cfg: RunnerConfig, policy?: ResolvedRunnerPolicy | null): FlowE
       elapsedMs,
       threshold: breakerThreshold,
       getFingerprint: async () => {
-        const t = await env.api('GET', `/api/tasks/${card}?log=0`).catch(() => null);
+        const t = cardReply(await env.api('GET', `/api/tasks/${card}?log=0`).catch(() => null));
         const info = await cardInfo(env, card);
+        if (!info) throw new Error('the card or its spec could not be read');
         return cardFingerprint({
           status: t?.status,
           lane: t?.lane,
@@ -235,7 +248,7 @@ function parkerFor(cfg: RunnerConfig) {
   return alarmParker({
     api: (method, route, body) => env.api(method, route, body), actor: env.actor, machine: env.machine, file: PARKED_FILE, log,
     live: () => new Set([...working.keys(), ...Object.keys(loadState().running)]),
-    free: () => (stopping || !cfg.enabled ? 0 : Math.max(0, cfg.max_parallel - Object.keys(loadState().running).length)),
+    free: () => (stopping || !cfg.enabled || stateHold() ? 0 : Math.max(0, cfg.max_parallel - Object.keys(loadState().running).length)),
     start: (p, prompt) => {
       const job = resumeCard(flowEnv(cfg), { card: p.card, record: p.record, session: p.session, prompt, resumes: p.resumes }, cfg, p.title)
         .catch((e) => log(`${p.card}: resumed run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
@@ -246,17 +259,15 @@ function parkerFor(cfg: RunnerConfig) {
   });
 }
 
-/** A card's text (its spec, else the board body) and its answer key's authors (Acceptance tests, Oracle). */
-async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; authors: string[]; hasSpec: boolean }> {
+/** A card's text (its spec, else, when the board says that it has none, the board body) and its answer key's authors (Acceptance
+ *  tests, Oracle). Null when the board cannot say: without them its paths and the answer key's rule would be a guess. */
+async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; authors: string[]; hasSpec: boolean } | null> {
   try {
-    const sp = await env.api('GET', `/api/tasks/${id}/spec`);
-    if (sp && typeof sp.text === 'string') return { text: sp.text, authors: [sp.section_authors?.acceptance_tests?.by, sp.section_authors?.oracle?.by].filter((x): x is string => typeof x === 'string' && !!x), hasSpec: true };
-  } catch { /* no spec */ }
-  return { text: await cardText(env, id), authors: [], hasSpec: false };
-}
-async function cardText(env: FlowEnv, id: string): Promise<string> {
-  try { const sp = await env.api('GET', `/api/tasks/${id}/spec`); if (sp && typeof sp.text === 'string') return sp.text; } catch { /* no spec */ }
-  try { return (await env.api('GET', `/api/tasks/${id}?log=0`))?.body ?? ''; } catch { return ''; }
+    const sp = await readSpec(env.api, id);
+    if (sp) return { text: sp.text, authors: sp.keyAuthors, hasSpec: true };
+    const { id: of, body } = fieldsOf(await env.api('GET', `/api/tasks/${id}?log=0`));
+    return of === id && typeof body === 'string' ? { text: body, authors: [], hasSpec: false } : null;
+  } catch { return null; }
 }
 
 // ---------- the loop ----------
@@ -285,7 +296,7 @@ const closeSaid = new Set<string>();
 const rethinksFinished = new Set<string>();
 async function supersede(env: FlowEnv): Promise<void> {
   let lines: string[];
-  try { lines = await closeSuperseded(env, ghIo(which('gh')), rethinksFinished); } catch (e: any) { lines = [`rethink close pass skipped (${oneLine(e.message, 200)})`]; }
+  try { lines = await closeSuperseded(env, ghIo(which('gh')), rethinksFinished); } catch (e) { lines = [`rethink close pass skipped (${oneLine(messageOf(e), 200)})`]; }
   for (const l of lines) if (!closeSaid.has(l)) log(l);
   closeSaid.clear(); for (const l of lines) closeSaid.add(l);
 }
@@ -311,10 +322,8 @@ async function prFirst(cfg: RunnerConfig, cands: Candidate[], repos: Map<string,
 
 async function fetchRemotePolicy(env: FlowEnv): Promise<ResolvedRunnerPolicy | null> {
   try {
-    const res = await env.api('GET', `/api/runner-config?host=${encodeURIComponent(env.machine)}`);
-    if (res && typeof res === 'object' && typeof res.hold_import_overlap === 'boolean') return res as ResolvedRunnerPolicy;
-  } catch {}
-  return null;
+    return policyReply(await env.api('GET', `/api/runner-config?host=${encodeURIComponent(env.machine)}`));
+  } catch { return null; }
 }
 
 async function look(): Promise<void> {
@@ -335,28 +344,30 @@ async function look(): Promise<void> {
   if (!cfg.enabled) { if (!disabledSaid) log('runner is off (config.json runner.enabled is false); nothing to do'); disabledSaid = true; return; }
   disabledSaid = false;
   if (cfg.rethinks > 0) await supersede(env);
-  const repos = projectRepos(doc);
+  // Without links in them, as they are recorded with a run and compared: a link can be gone when its worktree is cleaned up.
+  const repos = new Map([...projectRepos(doc)].map(([id, r]) => [id, path.isAbsolute(r) && fs.existsSync(r) ? fs.realpathSync(r) : r]));
   void codemap.refresh([...new Set(repos.values())].filter((r) => fs.existsSync(path.join(r, '.git'))));   // background, never awaited
   // The whole queue (open, unclaimed, deps done): ready specs are built, the rest may get a spec (runner.spec).
-  const queue: any[] = (await env.api('GET', '/api/ready?all=1')).ready ?? [];
+  const queue = readyReply(await env.api('GET', '/api/ready?all=1'));
   const ready = queue.filter((r) => r.spec_state === 'ready');
-  const parked = await checkParks(env, new Set(queue.map((r) => String(r.id))));
+  const parked = await checkParks(env, new Set(queue.map((r) => r.id)));
   const breakerState = breakerEnabled ? loadBreaker(BREAKER_FILE) : null;
   const nowMs = Date.now();
   const tools = new Set<Tool>((['claude', 'codex'] as Tool[]).filter((t) => which(t)));
   const cands: Candidate[] = [];
   const titles = new Map<string, string>();
   for (const r of ready) {
-    titles.set(r.id, r.title ?? '');
+    titles.set(r.id, r.title);
     const eligible = isTool(r.lane) && repos.has(r.goal);
     const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [], hasSpec: false };
+    if (!info) { const why = 'the card or its spec could not be read'; if (lastSkip.get(r.id) !== why) { lastSkip.set(r.id, why); log(`${r.id}: skipped: ${why}`); } continue; }
     const touches = eligible ? cardTouches(info.text) : [];
     let breakerWhy: string | undefined;
     if (eligible && breakerState) {
       const entry = breakerState.entries[r.id];
       if (entry?.tripped) {
         const fp = cardFingerprint({
-          status: r.status ?? 'todo',
+          status: r.status || 'todo',
           lane: r.lane,
           title: r.title,
           specText: info.hasSpec ? info.text : undefined,
@@ -370,7 +381,7 @@ async function look(): Promise<void> {
       }
     }
     const heavy = eligible ? isHeavyCard({ touches, text: info.text }) : false;
-    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by ?? null, answer_key_by: info.authors, kind: r.kind, pushed: !!r.pushed, milestone: r.milestone, version_target: r.version_target, touches,
+    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by, answer_key_by: info.authors, kind: r.kind, pushed: r.pushed, milestone: r.milestone, version_target: r.version_target, touches,
       ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}), ...(breakerWhy ? { breaker: breakerWhy } : {}), ...(heavy ? { heavy: true } : {}) });
   }
   const specQueue = cfg.spec ? queue.filter((r) => (r.spec_state === 'none' || r.spec_state === 'draft') && isTool(r.lane) && repos.has(r.goal)) : [];
@@ -411,17 +422,18 @@ async function look(): Promise<void> {
   for (const r of specNow) {
     let reviewed = false, authorFamily: string | null = null, hash = '';
     try {
-      const t = await env.api('GET', `/api/tasks/${r.id}?log=0`);
-      const sp = r.spec_state === 'draft' ? await env.api('GET', `/api/tasks/${r.id}/spec`) : null;
+      const t = cardReply(await env.api('GET', `/api/tasks/${r.id}?log=0`));
+      const sp = r.spec_state === 'draft' ? await readSpec(env.api, r.id) : null;
+      if (r.spec_state === 'draft' && !sp) continue; // gone since the queue was read
       if (sp) {
-        reviewed = !!t?.spec_review && Number(t.spec_review.spec_version) === Number(sp?.metadata?.version);
-        const by = sp.section_authors?.acceptance_tests?.by ?? sp.metadata?.by ?? '';
+        reviewed = !!t?.spec_review && t.spec_review.spec_version === sp.version;
+        const by = sp.testsBy || sp.by;
         authorFamily = by ? familyOf(by, families) : null;
       }
-      hash = cardHash(t?.title ?? '', t?.body ?? '', Number(sp?.metadata?.version ?? 0));
+      hash = cardHash(t?.title ?? '', t?.body ?? '', sp?.version ?? 0);
     } catch { continue; }
     const failed = state.spec_failures?.[r.id];
-    titles.set(r.id, r.title ?? '');
+    titles.set(r.id, r.title);
     specCands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, reviewed, authorFamily, hash, failures: failed && failed.hash === hash ? failed.count : 0, milestone: r.milestone, version_target: r.version_target, ...(isMainFix(r) ? { main_fix: true } : {}) });
   }
   const after = loadState();
@@ -475,7 +487,7 @@ async function selfUpdate(cfg: RunnerConfig): Promise<boolean> {
   if (!mayUpdate({ update: cfg.update, joined: joined(), busy: busy(), stopping })) return false;
   if (updateStuck) return false;
   let schema: number | null = null;
-  try { const r = await fetch(boardUrl() + '/api/health', { signal: AbortSignal.timeout(BOARD_TIMEOUT_MS) }); schema = Number(((await r.json()) as any)?.schema?.version); if (!Number.isInteger(schema)) schema = null; } catch { schema = null; }
+  try { const r = await fetch(boardUrl() + '/api/health', { signal: AbortSignal.timeout(BOARD_TIMEOUT_MS) }); const v = fieldsOf(fieldsOf(await r.json()).schema).version; schema = typeof v === 'number' && Number.isInteger(v) ? v : null; } catch { schema = null; }
   const plan = await planUpdate(KIT, schema);
   const note = (n: string) => {
     updateNote = n.slice(0, 280);
@@ -525,8 +537,8 @@ async function recover(): Promise<void> {
 
 function status(): void {
   let cfg: RunnerConfig | null = null, err = '';
-  try { cfg = runnerConfig(configDoc()); } catch (e: any) { err = e.message; }
-  const s = loadState(), pid = lockHolder(), now = new Date();
+  try { cfg = runnerConfig(configDoc()); } catch (e) { err = messageOf(e); }
+  const { state: s, damage } = readState(), pid = lockHolder(), now = new Date(); // reads only: a running runner owns the file
   console.log(`runner: ${cfg ? (cfg.enabled ? 'on' : 'off') : `config error: ${err}`}; process: ${pid ? `running (pid ${pid})` : 'not running'}; acts as runner@${cfg?.machine || machineName()}; board ${boardUrl()}; settings ${runnerConfigFile()}`);
   const run = Object.entries(s.running);
   console.log(`current: ${run.length ? run.map(([c, r]) => `${c} (${r.tool}, ${r.phase}${r.pending ? ', release pending' : ''}, since ${r.since}, log ${r.log})`).join('; ') : 'none'}`);
@@ -536,9 +548,10 @@ function status(): void {
   const held = Object.values(s.held ?? {});
   console.log(`held: ${held.length ? held.join('; ') : 'none'}`);
   let parked: string;
-  try { parked = readParked(PARKED_FILE).map((p) => `${p.card} (alarm ${p.alarm}, ${p.state}, ${p.resumes} resume(s))`).join('; ') || 'none'; } catch (e: any) { parked = `unreadable: ${oneLine(e.message, 120)}`; }
+  try { parked = readParked(PARKED_FILE).map((p) => `${p.card} (alarm ${p.alarm}, ${p.state}, ${p.resumes} resume(s))`).join('; ') || 'none'; } catch (e) { parked = `unreadable: ${oneLine(messageOf(e), 120)}`; }
   console.log(`parked on a card alarm: ${parked}`);
   const hold = stateHold();
+  if (damage) console.log(`DAMAGED: ${STATE_FILE}: ${oneLine(damage, 300)}. The runner keeps a copy at its next step and starts no card until a human has looked at it.`);
   if (hold) console.log(`STOPPED: ${hold}`);
   console.log(`kit: ${VERSION}${COMMIT ? ` (${COMMIT})` : ''}; self-update ${cfg ? (updateOn(cfg) ? 'on' : 'off') : '?'}${s.update?.note ? `; held: ${s.update.note} (${s.update.at})` : ''}`);
   console.log('last results:');
@@ -584,13 +597,13 @@ async function main(): Promise<void> {
   const alarms = alarmMs ? setInterval(() => {
     if (stopping || alarmBusy) return;
     let cfg: RunnerConfig;
-    try { cfg = runnerConfig(configDoc()); } catch (e: any) { log(`alarm step skipped (${oneLine(e.message, 200)})`); return; }
+    try { cfg = runnerConfig(configDoc()); } catch (e) { log(`alarm step skipped (${oneLine(messageOf(e), 200)})`); return; }
     alarmBusy = true;
     parkerFor(cfg).tick().catch((e) => log(`alarm step failed (${oneLine(e?.message ?? e, 200)})`)).finally(() => { alarmBusy = false; });
   }, alarmMs) : null;
   alarms?.unref();
   while (!stopping) {
-    try { await look(); } catch (e: any) { log(`look failed: ${e.message}`); }
+    try { await look(); } catch (e) { log(`look failed: ${messageOf(e)}`); }
     const cfg = (() => { try { return runnerConfig(configDoc()); } catch { return null; } })();
     if (cfg && await selfUpdate(cfg).catch((e) => { log(`self-update failed: ${e?.message || e}`); return false; })) { clearInterval(beats); restart(); }
     // A referenced timer: an idle runner must stay alive until its next look (a SIGTERM wakes it early).

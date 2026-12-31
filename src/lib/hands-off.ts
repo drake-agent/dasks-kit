@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import { configFile } from './config.ts';
 import type { Task } from './schema.ts';
 import { isHumanActor } from './team.ts';
+import { codeOf } from './unknown.ts';
 
 let cache: { key: string; on: boolean } | null = null;
 /** Is hands-off mode on? Read from config.json when the file changed (mtime and size); an unreadable or broken file keeps
@@ -22,7 +23,7 @@ export function handsOffOn(root: string): boolean {
   if (cache?.key === key) return cache.on;
   let on = cache?.on ?? false;
   try { on = JSON.parse(fs.readFileSync(file, 'utf8'))?.hands_off?.enabled === true; }
-  catch (e: any) { if (e.code === 'ENOENT') on = false; }
+  catch (e) { if (codeOf(e) === 'ENOENT') on = false; }
   cache = { key, on };
   return on;
 }

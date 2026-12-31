@@ -226,7 +226,7 @@ test('MCP: card_who, card_msg, card_inbox, card_wait', async () => {
 test('no gate reads messages: gate modules and the write path never import or call them', () => {
   const lib = path.resolve(import.meta.dirname, '../src/lib');
   // Every module that decides a status, a claim, a launch, a review, a merge or a human decision.
-  const GATES = ['transitions.ts', 'write.ts', 'decisions.ts', 'outcome.ts', 'job-outcome.ts', 'ready.ts', 'auth.ts', 'collab.ts', 'check.ts', 'lanes.ts'];
+  const GATES = ['transitions.ts', 'write.ts', 'card-update.ts', 'decisions.ts', 'outcome.ts', 'job-outcome.ts', 'ready.ts', 'auth.ts', 'collab.ts', 'check.ts', 'lanes.ts'];
   for (const f of GATES) {
     const src = fs.readFileSync(path.join(lib, f), 'utf8');
     assert.doesNotMatch(src, /messages\.ts|\/messages\b|readMessages|filterMessages|waitMessages/, `${f} must not read card messages`);

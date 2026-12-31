@@ -8,6 +8,7 @@ import { ACTOR_RE, isFamily, GOAL_ID_RE, LANE_RE, setProjects } from './schema.t
 import { dasksHome } from './connection.mjs';
 import { backupConfigErrors, DEFAULT_BACKUP, type BackupConfig } from './backup.ts';
 import { DEFAULT_DELEGATES, DEFAULT_SLACK, DEFAULT_TEAM, setTeamConfig, teamConfigErrors, type TeamConfig } from './team.ts';
+import { codeOf, type Fields, fieldsOf, messageOf, parseJson } from './unknown.ts';
 
 export interface StuckConfig {
   doing_hours: number;
@@ -197,36 +198,34 @@ export const configFile = (root: string) => process.env.DASKS_CONFIG || path.joi
 
 export function loadConfig(root: string): Config {
   const file = configFile(root);
-  let user: any = {};
-  try { user = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e: any) { if (e.code !== 'ENOENT') throw new Error(`config ${file}: ${e.message}`); } // not-board: config.json
+  let user: Fields = {};
+  try { user = fieldsOf(parseJson(fs.readFileSync(file, 'utf8'))); } catch (e) { if (codeOf(e) !== 'ENOENT') throw new Error(`config ${file}: ${messageOf(e)}`); } // not-board: config.json
+  const team = fieldsOf(user.team), { providers, ...delegates } = fieldsOf(team.delegates);
+  // Each section over its defaults; a section that is no object counts as absent. validateConfig then checks the values.
   const cfg: Config = {
     ...DEFAULT_CONFIG, ...user,
-    server: { ...DEFAULT_CONFIG.server, ...(user.server ?? {}) },
-    auth: { ...DEFAULT_CONFIG.auth, ...(user.auth ?? {}) },
-    intake: { ...DEFAULT_INTAKE, ...(user.intake ?? {}) },
-    stuck: { ...DEFAULT_STUCK, ...(user.stuck ?? {}) },
-    fleet: { ...DEFAULT_FLEET, ...(user.fleet ?? {}) },
-    captain: { ...DEFAULT_CAPTAIN, ...(user.captain ?? {}) },
-    backup: { ...DEFAULT_BACKUP, ...(user.backup ?? {}) },
-    store: { ...DEFAULT_CONFIG.store, ...(user.store ?? {}) },
-    summary: { ...DEFAULT_SUMMARY, ...(user.summary ?? {}) },
-    review: { ...DEFAULT_REVIEW, ...(user.review ?? {}) },
-    hands_off: { ...DEFAULT_HANDS_OFF, ...(user.hands_off ?? {}) },
-    alarms: { ...DEFAULT_ALARMS, ...(user.alarms ?? {}) },
-    stage: { ...DEFAULT_STAGE, ...(user.stage ?? {}) },
-    milestones: { ...DEFAULT_MILESTONES, ...(user.milestones ?? {}) },
+    server: { ...DEFAULT_CONFIG.server, ...fieldsOf(user.server) },
+    auth: { ...DEFAULT_CONFIG.auth, ...fieldsOf(user.auth) },
+    intake: { ...DEFAULT_INTAKE, ...fieldsOf(user.intake) },
+    stuck: { ...DEFAULT_STUCK, ...fieldsOf(user.stuck) },
+    fleet: { ...DEFAULT_FLEET, ...fieldsOf(user.fleet) },
+    captain: { ...DEFAULT_CAPTAIN, ...fieldsOf(user.captain) },
+    backup: { ...DEFAULT_BACKUP, ...fieldsOf(user.backup) },
+    store: { ...DEFAULT_CONFIG.store, ...fieldsOf(user.store) },
+    summary: { ...DEFAULT_SUMMARY, ...fieldsOf(user.summary) },
+    review: { ...DEFAULT_REVIEW, ...fieldsOf(user.review) },
+    hands_off: { ...DEFAULT_HANDS_OFF, ...fieldsOf(user.hands_off) },
+    alarms: { ...DEFAULT_ALARMS, ...fieldsOf(user.alarms) },
+    stage: { ...DEFAULT_STAGE, ...fieldsOf(user.stage) },
+    milestones: { ...DEFAULT_MILESTONES, ...fieldsOf(user.milestones) },
     team: {
       ...DEFAULT_TEAM,
-      ...(user.team ?? {}),
-      slack: { ...DEFAULT_SLACK, ...(user.team?.slack ?? {}) },
-      delegates: {
-        ...DEFAULT_DELEGATES,
-        ...(user.team?.delegates ?? {}),
-        providers: { ...(user.team?.delegates?.providers ?? {}) },
-      },
+      ...team,
+      slack: { ...DEFAULT_SLACK, ...fieldsOf(team.slack) },
+      delegates: { ...DEFAULT_DELEGATES, ...delegates, ...fieldsOf(providers === null || providers === undefined ? {} : { providers }) },
     },
   };
-  if (cfg.team.mode === 'team' && user.store?.mode === undefined) {
+  if (cfg.team.mode === 'team' && fieldsOf(user.store).mode === undefined) {
     cfg.store.mode = 'sqlite';
   }
   for (const e of backupConfigErrors(user.backup)) throw new Error(`config: ${e}`);

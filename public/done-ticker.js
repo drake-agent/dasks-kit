@@ -1,5 +1,5 @@
 // Done ticker: which finished cards the one line at the top of the board lists. Pure: no DOM, no fetch, no clock, no
-// storage; app.js passes now and this browser's mark and draws what this returns. test/done-ticker.test.ts imports it.
+// storage; app-notices.js passes now and this browser's mark and draws what this returns. test/done-ticker.test.ts imports it.
 // Only people read the line: no MCP tool, CLI command or server route carries it.
 //   cards with status done whose done time is after max(mark, now - 7 days); no mark yet = the last 24 hours
 //   done time = done_at from /api/board (the move to done), else `updated`
@@ -54,8 +54,4 @@ export function tickerShown(items, expanded) {
 export function markAfter(items, mark) {
   const prev = Number.isFinite(mark) ? mark : 0;
   return Math.max(prev, ...(Array.isArray(items) ? items : []).map((i) => i.at));
-}
-
-if (typeof window !== 'undefined') {
-  window.DoneTicker = { TOP, FIRST_MS, WINDOW_MS, doneTime, prRef, sinceOf, tickerItems, tickerShown, markAfter };
 }

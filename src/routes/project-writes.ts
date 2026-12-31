@@ -7,8 +7,9 @@ import { addGoal, addMilestone } from '../lib/node-add.ts';
 import { writeView } from '../lib/views.ts';
 import { updateNode } from '../lib/write.ts';
 import { bool } from './access.ts';
+import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
-import { cfg, publicTask, reloadAfterWrite, ROOT, tokenOwnerMember } from './runtime.ts';
+import { cfg, reloadAfterWrite, ROOT, tokenOwnerMember } from './runtime.ts';
 import { versioned, type WriteRequest } from './write-request.ts';
 
 /** PUT (or POST, for clients that only POST) /api/views/<app>: the whole view {title?, tagline?, structure?, widgets},

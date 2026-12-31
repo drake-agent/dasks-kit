@@ -70,7 +70,7 @@ test('skipped: a run that ends "RESULT: skipped <why>" with no commits is its ow
 });
 
 test('skipped: the park key is the spec version; a write by anyone but a runner since the run started unparks', async () => {
-  assert.equal(parkKey({ metadata: { version: 2 } }), 'v2');
+  assert.equal(parkKey({ version: 2 }), 'v2');
   assert.equal(parkKey(null), 'v0', 'no spec');
   const park = { key: 'v2', why: 'the change is already on main', at: NOW.toISOString() };
   assert.equal(parkStatus(park, 'v2'), 'parked');
@@ -80,15 +80,15 @@ test('skipped: the park key is the spec version; a write by anyone but a runner 
   assert.equal(parkStatus(undefined, 'v2'), 'none');
   const since = '2026-11-02T12:00:00.700Z';
   const world = (activity: any[], spec: any = null) => async (_m: string, r: string) => {
-    if (r.endsWith('/spec')) { if (!spec) throw new BoardError(404, 'no spec'); return spec; }
+    if (r.endsWith('/spec')) { if (!spec) throw new BoardError(404, 'no spec', { error: `${r.split('/')[3]} has no spec yet`, current_spec_version: 0 }); return spec; }
     return { version: '9', activity };
   };
   const runners = [{ at: '2026-11-02T12:00:00Z', actor: 'runner@mac-1', action: 'claim' }, { at: '2026-11-02T12:05:00Z', actor: 'claude@mac-2', action: 'release' }, { at: '2026-11-02T11:00:00Z', actor: 'web-lead', action: 'note' }];
-  assert.equal(await readParkKey(world(runners, { metadata: { version: 2, at: '2026-11-02T10:00:00Z' } }), 'web.t-a', since), 'v2',
+  assert.equal(await readParkKey(world(runners, { text: 'x', metadata: { version: 2, at: '2026-11-02T10:00:00Z' } }), 'web.t-a', since), 'v2',
     "another runner's claim and release (it skipped the card too) are no change, nor a note from before the run");
   assert.equal(await readParkKey(world([{ at: '2026-11-02T12:00:00Z', actor: 'web-lead', action: 'note' }]), 'web.t-a', since), 'changed',
     'a note in the same second the run started counts');
-  assert.equal(await readParkKey(world([], { metadata: { version: 3, at: '2026-11-02T12:01:00Z' } }), 'web.t-a', since), 'changed', 'a spec written since');
+  assert.equal(await readParkKey(world([], { text: 'x', metadata: { version: 3, at: '2026-11-02T12:01:00Z' } }), 'web.t-a', since), 'changed', 'a spec written since');
   assert.equal(await readParkKey(async () => { throw new BoardError(503, 'down'); }, 'web.t-a', since), null);
 });
 
@@ -165,7 +165,7 @@ test('fileRethink: reads the stored review rows; an unreadable list files the ca
     let made: any = null;
     const api = async (m: string, r: string, b?: any) => {
       if (m === 'GET' && r.endsWith('/review-runs')) return runs();
-      if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec');
+      if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec', { error: `${r.split('/')[3]} has no spec yet`, current_spec_version: 0 });
       if (m === 'GET') return old;
       if (m === 'POST' && r === '/api/tasks') { made = b; return b; }
       return {};

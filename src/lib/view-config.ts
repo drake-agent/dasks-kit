@@ -1,4 +1,5 @@
 import { isValidDate } from './check.ts';
+import { isFields } from './unknown.ts';
 
 export const MAX_VIEW_BYTES = 16 * 1024;
 export const MAX_WIDGETS = 12;
@@ -117,23 +118,23 @@ function param(kind: Kind, v: unknown, where: string, ms: MilestoneIndex): unkno
     }
     case 'nodes': {
       if (!Array.isArray(v) || !v.length || v.length > 24) throw new Error(`${where} must be a list of 1-24 nodes`);
-      return v.map((n, i) => {
+      return v.map((n: unknown, i) => {
         const w = `${where}[${i}]`;
-        if (!n || typeof n !== 'object' || Array.isArray(n)) throw new Error(`${w} must be an object {label, milestone?, match?, rest?}`);
+        if (!isFields(n)) throw new Error(`${w} must be an object {label, milestone?, match?, rest?}`);
         const bad = Object.keys(n).filter((k) => !['label', 'label_ko', 'label_en', 'milestone', 'match', 'rest'].includes(k));
         if (bad.length) throw new Error(`${w}: unknown field(s) ${bad.join(', ')}`);
-        const out: MapNode = { label: str((n as any).label, 40, `${w}.label`) };
+        const out: MapNode = { label: str(n.label, 40, `${w}.label`) };
         if (!out.label) throw new Error(`${w}.label is empty`);
-        for (const k of ['label_ko', 'label_en'] as const) if ((n as any)[k] !== undefined) { const l = str((n as any)[k], 40, `${w}.${k}`); if (l) out[k] = l; }
-        if ((n as any).milestone !== undefined) {
-          const m = (n as any).milestone;
+        for (const k of ['label_ko', 'label_en'] as const) if (n[k] !== undefined) { const l = str(n[k], 40, `${w}.${k}`); if (l) out[k] = l; }
+        if (n.milestone !== undefined) {
+          const m = n.milestone;
           if (typeof m !== 'string' || (ms && !ms.has(m))) throw new Error(`${w}.milestone: unknown milestone "${m}" for this project`);
           out.milestone = m;
         }
-        if ((n as any).match !== undefined) out.match = param('strs', (n as any).match, `${w}.match`, ms) as string[];
-        if ((n as any).rest !== undefined) {
-          if (typeof (n as any).rest !== 'boolean') throw new Error(`${w}.rest must be true or false`);
-          out.rest = (n as any).rest;
+        if (n.match !== undefined) out.match = param('strs', n.match, `${w}.match`, ms) as string[];
+        if (n.rest !== undefined) {
+          if (typeof n.rest !== 'boolean') throw new Error(`${w}.rest must be true or false`);
+          out.rest = n.rest;
         }
         if (!out.milestone && !out.match) throw new Error(`${w} needs a milestone or match`);
         if (out.rest && out.match) throw new Error(`${w}: rest collects the unmatched tasks, so it takes no match`);
@@ -145,8 +146,8 @@ function param(kind: Kind, v: unknown, where: string, ms: MilestoneIndex): unkno
 
 export function validateWidget(w: unknown, i: number, ms: MilestoneIndex): Widget {
   const where = `widgets[${i}]`;
-  if (!w || typeof w !== 'object' || Array.isArray(w)) throw new Error(`${where} must be an object with a "type"`);
-  const type = (w as any).type;
+  if (!isFields(w)) throw new Error(`${where} must be an object with a "type"`);
+  const { type } = w;
   if (typeof type !== 'string' || !Object.hasOwn(WIDGETS, type)) throw new Error(`${where}: unknown type "${type}" (allowed: ${Object.keys(WIDGETS).join(', ')})`);
   const spec = { ...COMMON, ...WIDGETS[type] };
   const out: Widget = { type };

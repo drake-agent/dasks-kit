@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { writeBenchBoard } from './bench-board.ts';
+import { stopChild } from './stop-child.ts';
 
 const USAGE = 'usage: node scripts/board-read-bench.ts [--cards 2000] [--n 7] [--store git|sqlite] [--code <checkout>] [paths...]\n';
 const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { cards: { type: 'string', default: '2000' }, n: { type: 'string', default: '7' }, store: { type: 'string', default: 'git' }, code: { type: 'string' } } });
@@ -38,6 +39,7 @@ try {
   const server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(code, 'src/server.ts')], { env, stdio: ['ignore', 'ignore', 'pipe'] });
   srv = server;
   let err = ''; server.stderr!.on('data', (d) => { err = (err + d).slice(-4000); });
+  server.once('error', (e) => { err = e.message; }); // it never started: the health loop reports it
   const get = async (p: string) => { const r = await fetch(url + p, { headers: { 'Accept-Encoding': 'gzip' } }); const b = await r.arrayBuffer(); if (!r.ok) throw new Error(`${p}: HTTP ${r.status}`); return b.byteLength; };
   const write = async (i: number) => {
     const w = await fetch(`${url}/api/tasks/alpha.t-c00000`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'bench@local' }, body: JSON.stringify({ note: `bench note ${i}` }) });
@@ -61,6 +63,6 @@ try {
   for (let i = 0; i < n; i++) { const a = performance.now(); await write(w++); wt.push(performance.now() - a); }
   console.log(JSON.stringify({ store, cards, path: 'POST note', ...stats(wt) }));
 } finally {
-  srv?.kill('SIGTERM');
+  await stopChild(srv);
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

@@ -11,11 +11,12 @@ import { blockSpec, reviewSpec, unblockSpec } from '../lib/spec-state.ts';
 import { assertSpecSize, parseSpecPut, writeSpec } from '../lib/specs.ts';
 import { isHumanActor } from '../lib/team.ts';
 import { readTask, updateTask, withRepoLock } from '../lib/write.ts';
-import { rawActor, tokenMachine } from './access.ts';
+import { boardCard, cardIdOf, rawActor, tokenMachine } from './access.ts';
+import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
-import { broadcast, cfg, liveWindows, publicTask, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
+import { broadcast, cfg, liveWindows, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
 import { slackBridge } from './services.ts';
-import { boardCard, cardIdOf, namedWriter, type WriteRequest } from './write-request.ts';
+import { namedWriter, type WriteRequest } from './write-request.ts';
 
 /** PUT /api/tasks/:id/spec {text, expected_spec_version, note?}: shape 400 → task 404 → size 413 → version 409 →
  *  contract 422 → a new version. */

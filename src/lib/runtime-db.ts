@@ -1,7 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
+
+/** A row as SQLite returns it: a column is null, a number, text or bytes, whatever the schema says. */
+export type Row = Record<string, SQLOutputValue>;
+/** The row a write just stored, read back. */
+export function stored(row: Row | undefined): Row {
+  if (!row) throw new Error('a row just written is not in the database');
+  return row;
+}
 
 export function runtimeDb(name: string, schema: string, migrate?: (db: DatabaseSync) => void) {
   const dbs = new Map<string, DatabaseSync>();

@@ -9,6 +9,7 @@ import YAML from 'yaml';
 import { commitFiles, git, gitCommonDir, withRepoLock } from './write.ts';
 import * as boardFiles from './board-files.ts';
 import { type CopyOpts, pruneCopies, snapshotDb } from './board-sqlite.ts';
+import { codeOf, messageOf } from './unknown.ts';
 
 export const SCHEMA_REL = 'data/schema.json';
 
@@ -76,7 +77,7 @@ export const schemaContent = (v: number) => JSON.stringify({ schema: v }) + '\n'
 /** The board's schema version: 0 without the file. An unreadable file throws: guessing could migrate a board twice. */
 export function boardSchema(root: string): number {
   let text: string;
-  try { text = boardFiles.readFileSync(path.join(root, SCHEMA_REL), 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return 0; throw e; }
+  try { text = boardFiles.readFileSync(path.join(root, SCHEMA_REL), 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return 0; throw e; }
   let v: unknown;
   try { v = JSON.parse(text)?.schema; } catch { v = undefined; }
   if (!Number.isInteger(v) || (v as number) < 1) throw new Error(`${SCHEMA_REL} is unreadable (want {"schema": <version>}); fix it by hand from git history`);
@@ -105,7 +106,7 @@ export function migrateBoard(root: string, now = new Date(), o: CopyOpts = {}): 
     const sqlite = boardFiles.storeHead(root) !== null;
     const backup = path.join(dir, `${now.toISOString().replace(/[:.]/g, '-')}-schema-${from}.${sqlite ? 'db' : 'bundle'}`);
     if (sqlite) {
-      try { snapshotDb(backup, o); } catch (e: any) { throw new Error(`${e.message}: the board was not migrated`); }
+      try { snapshotDb(backup, o); } catch (e) { throw new Error(`${messageOf(e)}: the board was not migrated`); }
       pruneCopies(dir, SCHEMA_COPY_RE, SCHEMA_COPIES_KEPT, path.basename(backup));
     } else git(root, ['bundle', 'create', '-q', backup, '--all']);
     const applied: string[] = [];

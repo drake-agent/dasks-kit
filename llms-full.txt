@@ -204,8 +204,14 @@ dask ready --all          # or 'dask ready' for spec-reviewed cards only
 dask begin web.t-contact-form --tool claude
 dask submit web.t-contact-form --summary "Add contact form"
 
-# Run the full test suite and typecheck
+# Typecheck and the Node test suite (not the browser or Swift tests below)
 npm ci && npm run verify
+
+# Drive the board in a real browser, desktop and phone size (a throwaway board, never yours)
+npx playwright install --only-shell chromium && npm run test:browser
+
+# Test the Keychain and Touch ID helper (needs Xcode)
+(cd secret && swift test)
 
 # Build a release tarball
 ./scripts/package.sh

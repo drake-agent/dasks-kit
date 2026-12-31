@@ -107,10 +107,11 @@ say "Checking prerequisites"
 command -v git >/dev/null || fail "git is missing. Fix: xcode-select --install"
 command -v python3 >/dev/null || fail "python3 is missing. Fix: xcode-select --install   (or: brew install python)"
 NODE=$(command -v node || true)
-[ -n "$NODE" ] || fail "node is missing. Fix: brew install node   (Node 22.18 or newer)"
+[ -n "$NODE" ] || fail "node is missing. Fix: brew install node   (Node 22.23.4 or newer)"
 NODE_V=$("$NODE" -p 'process.versions.node')
+# Below 22.18 node cannot run the TypeScript floor check that follows, so this one only gets it that far.
 "$NODE" -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=18)?0:1)' \
-  || fail "node $NODE_V is too old (need 22.18+). Fix: brew upgrade node"
+  || fail "node $NODE_V is too old (need 22.23.4 or newer). Fix: brew upgrade node"
 if ! "$NODE" "$KIT/src/lib/node-floor.ts"; then
   [ "${DASKS_ALLOW_UNPATCHED_NODE:-}" = 1 ] || fail "update node first, then run the installer again (DASKS_ALLOW_UNPATCHED_NODE=1 installs anyway)"
   say "installing on a node without its security fixes (DASKS_ALLOW_UNPATCHED_NODE=1)"

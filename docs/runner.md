@@ -30,7 +30,22 @@ flowchart LR
   and the runner stops the agent at once: nothing is pushed, no PR is opened and no attempt is counted.
 - **Recovery record.** Saved in `~/.dasks/runner/state.json` right after the claim. If the runner dies, the next start
   stops what it left running and gives the card back. A record goes away only after the board confirmed the release or
-  the hand-back.
+  the hand-back. A state file with a part that cannot be read is copied to `state.json.corrupt-<time>`; the records that
+  can be read are still given back, and no card starts until you have looked at the copy and deleted it.
+- **An answer that is not the board's** (a login page or a proxy, whatever its HTTP status, or a lost connection) is
+  neither a success nor a refusal, and neither is "not now" (`408`, `425`, `429`), also as JSON. After a claim the runner starts no work: it reads the card, and gives the claim back only
+  while the card's log shows it as the newest entry. A finish or a release counts once the card shows it. Until then the
+  record stays, also after a `401`, `403` or `404` while the card is still the run's own; the next look reads the card first and sends only what is still missing. The Spec block,
+  the rethink card and the message at the review limit are held to the same rule: the claim is given back only after all of them. Review passes that cannot be read
+  start no review, and a card whose spec cannot be read is not started.
+- **Your edits during a hand-back stay.** Before the first try the runner stores what the card says (PR, PR summary,
+  result, summary and the context lines), and it writes with `expected_version`, so an edit in between is never overwritten
+  unseen. A later try moves the card to review but keeps every field edited since, and a PR or summary you cleared stays
+  cleared; its note names the runner's own draft PR. (The result, the context and the summary of a linked PR are filled again:
+  a card in review must have them.) A reply without the card's version or fields is no read: the runner writes nothing and
+  looks again. A card that already moved on (another status, or another PR in review) is left as it is and only the claim is given
+  back. When nothing was stored before the first try (the card could not be read, or an older runner wrote the record), every
+  field filled at the next read counts as an edit, and what it says then is stored.
 - **Success** means: the agent exited 0, was not stopped, ended with `RESULT: built …` and made commits after the
   branch tip it started from. Anything else is a failed attempt, and its work is saved for the next one (below).
 - **Giving a card back:** the work is saved first (below), then the failed attempt's outcome is recorded for that run (it
@@ -39,6 +54,14 @@ flowchart LR
 - **Files the WIP commit cannot take** (unresolved conflicts, an oversized change, secret-shaped names) are not deleted:
   the worktree moves to `<worktree>.kept-<time>` on that Mac, off the branch, and the card's note says where. Delete it
   when you are done with it.
+- **Worktree cleanup** checks both the files on disk and the versions staged in Git after a release, after the PR opens
+  and before a new build. If either has unsaved changes, the runner keeps the worktree with its index. If Git cannot
+  repair the link after a move, the runner tries to move the folder back. A folder still occupying the original path
+  stops the next build on that machine. Git-ignored files are excluded unless explicitly added to the index.
+- **A Git repo inside the worktree** (a dependency cloned into `vendor/`, a bare cache, a checkout of another repo) keeps
+  the whole worktree in place, even when it is clean and ignored: it can be the only copy of a commit, or have its checkout
+  in another folder. The card's note names the repo. Move it out, or delete it once nothing needs it, and the next cleanup
+  removes the worktree. Submodules, and a repo whose every file the project tracks as test data, do not count.
 - **Limits** count from the card's start, across build, review and fix: never stopped before `timeout_min`. Past it, a
   run that is still writing is kept: new log output or a change in its worktree (an edit, a new file, a commit; checked
   every 30 s, without blocking the runner; a worktree that cannot be read in time counts as activity) counts. A run

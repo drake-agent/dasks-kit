@@ -7,7 +7,7 @@ import { gatesDue, makeGate } from '../lib/write.ts';
 import { deadRunnerCards, Fleet, kitCommitOf } from '../lib/fleet.ts';
 import { Backup, backupView } from '../lib/backup.ts';
 import { buildSummary, readSummary, saveSummary, summaryDue } from '../lib/summary.ts';
-import { buildTriage } from '../lib/triage.ts';
+import { buildTriage, type TriageReview } from '../lib/triage.ts';
 import { cardPr, PrStatusCache, prReady } from '../lib/pr-status.ts';
 import { machineName } from '../lib/connection.mjs';
 import { execFileSync } from 'node:child_process';
@@ -23,16 +23,19 @@ import { releaseLease, sweepExpiredLeases } from '../lib/leases-store.ts';
 import { sha256 } from '../lib/decisions.ts';
 import { isOwner } from '../lib/team.ts';
 import {
-  approvalEntryId, commitPreparedApproval, prepareTeamApproval, recordTeamApproval, verifyApprovalsLedger, withLedgerLock,
+  approvalEntryId, commitPreparedApproval, type PreparedApproval, prepareTeamApproval, recordTeamApproval, verifyApprovalsLedger, withLedgerLock,
 } from '../lib/team-approvals.ts';
 import { approveProject, archiveProject, projectPromoteScope, readProject } from '../lib/projects.ts';
 import { sweepExpiredDelegateRuns } from '../lib/delegate.ts';
 import { SlackBridge } from '../lib/slack.ts';
-import { readReviewRuns } from '../lib/review-runs.ts';
+import { readReviewRuns, type ReviewRow } from '../lib/review-runs.ts';
 import {
   ROOT, cfg, TEAM_MODE, APPROVALS_LEDGER, approvalsHead, CODE, humanSecrets, board, disconnectTokenListeners,
-  revokeTokenAndDisconnect, reloadAfterWrite, lastDone, liveAsk, replaced, boardDecision, stopping, publishChange,
+  revokeTokenAndDisconnect, reloadAfterWrite, stopping, publishChange,
 } from './runtime.ts';
+import { lastDone } from './card-view.ts';
+import { boardDecision, liveAsk, replaced } from './open-asks.ts';
+import { messageOf } from '../lib/unknown.ts';
 
 // ---------- fleet and captain (docs/fleet.md, docs/captain.md) ----------
 export const fleet = new Fleet(ROOT);
@@ -40,13 +43,13 @@ export const lease = new CaptainLease(ROOT);
 export const chat = new CaptainChat(ROOT);
 export const leaseSweepTimer = setInterval(() => {
   if (stopping) return;
-  try { sweepExpiredLeases(ROOT); } catch (e: any) { console.error(`leases: sweep failed (${e?.message ?? e})`); }
+  try { sweepExpiredLeases(ROOT); } catch (e) { console.error(`leases: sweep failed (${messageOf(e)})`); }
   if (TEAM_MODE) {
     try {
       for (const stale of sweepExpiredDelegateRuns(ROOT)) {
         cleanupDelegateRun(stale, `expired cloud delegate ${stale.id}`);
       }
-    } catch (e: any) { console.error(`delegates: sweep failed (${e?.message ?? e})`); }
+    } catch (e) { console.error(`delegates: sweep failed (${messageOf(e)})`); }
   }
 }, 60_000);
 leaseSweepTimer.unref();
@@ -81,7 +84,7 @@ async function releaseDeadRunners() {
         appendNote: `claim: released by the board: runner@${machine} sent no heartbeat for ${cfg.fleet.dead_min} min (last seen ${seen}); the card is free for another machine`, warnings: [], staleHours: cfg.stale_hours }));
       console.error(`fleet: ${machine} is quiet; released ${id}`);
       changed = true;
-    } catch (e: any) { console.error(`fleet: could not release ${id} of quiet ${machine}: ${e.message}`); }
+    } catch (e) { console.error(`fleet: could not release ${id} of quiet ${machine}: ${messageOf(e)}`); }
   } } finally { releasingDead = false; }
   if (changed) reloadAfterWrite();
 }
@@ -128,9 +131,11 @@ export const prStatus = new PrStatusCache(ROOT, ghBin);
 export const reviewPrs = () => board.tasks.flatMap((t) => { const pr = t.status === 'review' ? cardPr(t.pr) : null; return pr ? [pr] : []; });
 setInterval(() => { if (!stopping) void prStatus.refresh(reviewPrs()); }, 5 * 60_000).unref();
 setTimeout(() => { if (!stopping) void prStatus.refresh(reviewPrs()); }, 2000).unref();
+const textOf = (v: unknown) => (typeof v === 'string' ? v : undefined);
+const triageReview = (r: ReviewRow): TriageReview => ({ head: textOf(r.head) ?? '', verdict: textOf(r.verdict) ?? '', open: Number(r.open ?? 0), at: textOf(r.at), ts: textOf(r.ts) });
 export function reviewTriage() {
   return buildTriage(board.tasks.filter((t) => t.status === 'review' && !replaced(t)).map((t) => ({ id: t.id, title: t.title, goal: t.goal, priority: t.priority, updated: t.updated, pr: t.pr ?? '' })),
-    (pr) => prStatus.get(pr), (id) => { try { return readReviewRuns(ROOT, id) as any[]; } catch { return []; } }, new Date(), cfg.review.stale_days);
+    (pr) => prStatus.get(pr), (id) => { try { return readReviewRuns(ROOT, id).map(triageReview); } catch { return []; } }, new Date(), cfg.review.stale_days);
 }
 
 /** Only these cards' activity is read for the summary: open cards, and done cards changed since the last one. */
@@ -152,7 +157,7 @@ function summaryTick(now = new Date()) {
       milestones: milestonesView(board, rollup(board, now), cfg.milestones.criteria, now) });
     saveSummary(ROOT, s);
     publishChange();
-  } catch (e: any) { console.error(`summary: not written (${e.message})`); }
+  } catch (e) { console.error(`summary: not written (${messageOf(e)})`); }
 }
 const SUMMARY_TICK_MS = Number(process.env.DASKS_SUMMARY_TICK_MS) || 60_000;
 setInterval(() => summaryTick(), SUMMARY_TICK_MS).unref(); // the first check a tick after start: a board that was off writes it then
@@ -168,8 +173,8 @@ function versionTick() {
       const t = makeGate(ROOT, s.goal);
       if (t) { console.error(`version: ${s.milestone} is ready; made ${t.id}`); changed = true; }
       gateSaid.delete(s.goal);
-    } catch (e: any) {
-      if (gateSaid.get(s.goal) !== e.message) { gateSaid.set(s.goal, e.message); console.error(`version: no gate card for ${s.milestone}: ${e.message}`); }
+    } catch (e) {
+      if (gateSaid.get(s.goal) !== messageOf(e)) { gateSaid.set(s.goal, messageOf(e)); console.error(`version: no gate card for ${s.milestone}: ${messageOf(e)}`); }
     }
   }
   if (changed) reloadAfterWrite();
@@ -194,8 +199,7 @@ export function approveProjectUnified(
   if (!isOwner(ownerHandle, cfg.team)) throw new HttpError(403, 'only an Owner of Dasks may approve a proposed project');
   const key = humanSecrets()?.ledgerKey;
   if (!key) throw new HttpError(503, 'approvals ledger unavailable (secrets dir unreadable)');
-  let recordedEntry: any = null;
-  let recordedDup = false;
+  const recorded: { entry: PreparedApproval['entry'] | null; duplicate: boolean } = { entry: null, duplicate: false };
   const project = approveProject(ROOT, projectId, ownerHandle, cfg.team, {
     expectedVersion: opts.expectedVersion,
     slackChannel: opts.slackChannel,
@@ -229,13 +233,13 @@ export function approveProjectUnified(
         }, approvalsHead());
         commitDoc(approvalEntryId(prepared.entry));
         commitPreparedApproval(APPROVALS_LEDGER, prepared, approvalsHead());
-        recordedEntry = prepared.entry;
-        recordedDup = prepared.duplicate;
+        recorded.entry = prepared.entry;
+        recorded.duplicate = prepared.duplicate;
       });
     },
   });
   reloadAfterWrite();
-  return { project, approval: recordedEntry, duplicate: recordedDup };
+  return { project, approval: recorded.entry, duplicate: recorded.duplicate };
 }
 
 export function archiveProjectUnified(

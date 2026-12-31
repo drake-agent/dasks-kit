@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import { codeOf, messageOf } from './unknown.ts';
 
 export interface Limits { timeout_min: number; idle_min: number; max_min: number }
 
@@ -71,7 +72,7 @@ export async function worktreeStamp(dir: string, o: { timeoutMs?: number; budget
   return h.digest('hex');
 }
 
-const groupAlive = (pid: number) => { try { process.kill(-pid, 0); return true; } catch (e: any) { return e.code === 'EPERM'; } };
+const groupAlive = (pid: number) => { try { process.kill(-pid, 0); return true; } catch (e) { return codeOf(e) === 'EPERM'; } };
 function signalGroup(pid: number, sig: NodeJS.Signals) {
   try { process.kill(-pid, sig); } catch { /* gone */ }
   try { process.kill(pid, sig); } catch { /* gone */ }
@@ -96,9 +97,9 @@ export function supervise(s: ProcSpec): Supervised {
   let child;
   try {
     child = spawn(s.cmd, s.args, { cwd: s.cwd, detached: true, stdio: ['ignore', fd, fd], env: s.env });
-  } catch (e: any) {
+  } catch (e) {
     fs.closeSync(fd);
-    return { pid: 0, stop: () => {}, done: Promise.resolve({ code: 127, stopped: '', raw: `could not start ${s.cmd}: ${e.message}` }) };
+    return { pid: 0, stop: () => {}, done: Promise.resolve({ code: 127, stopped: '', raw: `could not start ${s.cmd}: ${messageOf(e)}` }) };
   }
   const pid = child.pid ?? 0;
   if (pid) s.onStart?.(pid);

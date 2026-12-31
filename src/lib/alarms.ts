@@ -17,6 +17,7 @@ import { isClosedStatus, type Task } from './schema.ts';
 import { writesAsHolder } from './lease.ts';
 import { isHumanActor } from './team.ts';
 import { ALARM_ID_RE, alarmsFile, readAlarms, type Alarm } from './alarm-store.ts';
+import { codeOf, messageOf, statusOf } from './unknown.ts';
 
 export { ALARM_ID_RE, readAlarms, type Alarm };
 export const ALARM_ACTOR = 'board-alarm';
@@ -38,7 +39,7 @@ function saveAlarms(root: string, alarms: Alarm[]): void {
 const soonestFirst = (a: Alarm, b: Alarm) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id);
 /** The card as it is on disk now (not the server's cached board); null when it is gone. */
 function cardNow(root: string, card: string): Task | null {
-  try { return readTaskFile(root, taskRelPath(card)); } catch (e: any) { if (e?.code === 'ENOENT' || e?.status === 404) return null; throw e; }
+  try { return readTaskFile(root, taskRelPath(card)); } catch (e) { if (codeOf(e) === 'ENOENT' || statusOf(e) === 404) return null; throw e; }
 }
 
 /** When the alarm rings (ms), from `{in}` (`<1-1440>m`, `<1-24>h`) or `{at}` (an ISO time with an offset or Z, 1 minute
@@ -96,7 +97,7 @@ export function createAlarm(root: string, card: string, body: Record<string, unk
   do id = `a-${randomBytes(4).toString('hex')}`; while (all.some((a) => a.id === id));
   const alarm: Alarm = { id, card, at: new Date(at).toISOString(), prompt, by: t.claimed_by, created_at: now.toISOString(), state: 'pending' };
   saveAlarms(root, [...all, alarm]);
-  try { activityNote(root, card, `alarm ${id} set by ${actor} for ${alarm.at}`, now); } catch (e: any) { console.error(`alarms: note for ${id} not written (${String(e?.message ?? e).split('\n')[0]})`); }
+  try { activityNote(root, card, `alarm ${id} set by ${actor} for ${alarm.at}`, now); } catch (e) { console.error(`alarms: note for ${id} not written (${messageOf(e).split('\n')[0]})`); }
   return alarm;
 }
 
@@ -175,7 +176,7 @@ export function alarmTick(root: string, io: AlarmIo, now = new Date()): TickResu
       updateTask(root, a.card, {}, ALARM_ACTOR, { expectedVersion: Number(t.version || 0), appendNote: `alarm ${a.id} fired`, beat: true, now });
       markFired(root, a.id, now);
       out.fired.push(a.id);
-    } catch (e: any) { out.errors.push(`${a.id}: ${String(e?.message ?? e).split('\n')[0]}`); }
+    } catch (e) { out.errors.push(`${a.id}: ${messageOf(e).split('\n')[0]}`); }
   }
   return out;
 }
@@ -195,9 +196,9 @@ export function ringAlarms(root: string, card: string, reason: string, io: Alarm
         markFired(root, a.id, now);
         out.push(a.id);
         try { activityNote(root, card, `alarm ${a.id} rang early: ${reason}`, now); } catch { /* the message is the record */ }
-      } catch (e: any) { console.error(`alarms: ${a.id} did not ring (${String(e?.message ?? e).split('\n')[0]})`); }
+      } catch (e) { console.error(`alarms: ${a.id} did not ring (${messageOf(e).split('\n')[0]})`); }
     }
-  } catch (e: any) { console.error(`alarms: ${card}: ${String(e?.message ?? e).split('\n')[0]}`); }
+  } catch (e) { console.error(`alarms: ${card}: ${messageOf(e).split('\n')[0]}`); }
   return out;
 }
 
@@ -206,7 +207,7 @@ export function startAlarmTick(root: string, io: AlarmIo, reload: () => void, in
   if (!intervalMs) return () => {};
   const timer = setInterval(() => {
     let r: TickResult;
-    try { r = alarmTick(root, io); } catch (e: any) { console.error(`alarms: ${e?.message ?? e}`); return; }
+    try { r = alarmTick(root, io); } catch (e) { console.error(`alarms: ${messageOf(e)}`); return; }
     if (r.fired.length || r.dropped.length || r.expired.length) reload();
     if (r.fired.length) console.log(`alarms: fired ${r.fired.join(', ')}`);
     for (const e of r.errors) console.error(`alarms: ${e}`);

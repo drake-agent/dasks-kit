@@ -8,9 +8,9 @@ import { SPEC_MAX_BODY } from '../lib/specs.ts';
 import { isHumanActor } from '../lib/team.ts';
 import { extractTokenTarget, requireBoardHuman, tokenCardScope, tokenProjectScope } from './access.ts';
 import { cancelDelegate, startDelegate } from './delegate-writes.ts';
-import { MAX_BODY, originOk, readJson, send } from './http.ts';
+import { MAX_BODY, originOk, readJson, REVIEW_RUNS_PATH, send, SPEC_PATH } from './http.ts';
 import { board } from './runtime.ts';
-import { REVIEW_RUNS_PATH, SPEC_PATH, taskWrites } from './task-writes.ts';
+import { taskWrites } from './task-writes.ts';
 import { addEvidence, createProject, createTeamToken, decideProject, decideSync, requestSync, revokeToken } from './team-writes.ts';
 import { type WriteRequest } from './write-request.ts';
 

@@ -85,7 +85,7 @@ export function assertLeaseHeld(root: string, kind: LeaseKind, key: string, hold
   }
   const db = openLeasesDb(root, false);
   if (!db) throw new HttpError(409, `no active lease for ${kind}:${key}`, { rule: 'lease-fencing' });
-  const row = db.prepare('SELECT kind, key, holder, lease_id, acquired_ms, expires_ms, meta_json FROM leases WHERE kind = ? AND key = ?').get(kind, key) as any;
+  const row = db.prepare('SELECT kind, key, holder, lease_id, acquired_ms, expires_ms, meta_json FROM leases WHERE kind = ? AND key = ?').get(kind, key);
   if (!row || Number(row.expires_ms) <= nowMs) {
     throw new HttpError(409, `lease expired for ${kind}:${key}; re-claim before writing`, { rule: 'lease-expired' });
   }
@@ -95,10 +95,8 @@ export function assertLeaseHeld(root: string, kind: LeaseKind, key: string, hold
   let meta: Record<string, unknown> | undefined;
   if (row.meta_json) { try { meta = JSON.parse(String(row.meta_json)); } catch { /* ignore */ } }
   return {
-    kind: row.kind,
-    key: row.key,
-    holder: row.holder,
-    lease_id: row.lease_id,
+    kind, key, holder,
+    lease_id: leaseId,
     acquired_at: new Date(Number(row.acquired_ms)).toISOString(),
     expires_at: new Date(Number(row.expires_ms)).toISOString(),
     ...(meta ? { meta } : {}),

@@ -1,40 +1,18 @@
-// The card panel's live window (public/app.js liveHtml in a vm with a stub DOM).
-import { appSource } from './app-source.ts';
+// The card panel's live window (the board page modules with a stub DOM).
+import { loadUi, pageGlobals } from './app-source.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
-const APP = appSource;
-const DICT_SRC = fs.readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8');
 const NOW = Date.parse('2026-10-23T12:00:00+09:00');
 
-/** app.js in a sandbox, page language ko; `fetched` lists every fetch URL, `sources` every EventSource. */
-function loadApp(answer: (u: string) => Promise<unknown> = () => new Promise(() => {})) {
+/** The board page in a sandbox, page language ko; `fetched` lists every fetch URL, `sources` every EventSource. */
+async function loadApp(answer: (u: string) => Promise<unknown> = () => new Promise(() => {})) {
   const fetched: string[] = [], sources: any[] = [];
-  const el = (): any => new Proxy({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, {
-    get(t: any, k) { if (k in t) return t[k]; if (k === 'querySelectorAll') return () => []; if (k === 'querySelector' || k === 'closest') return () => null; return typeof k === 'string' && /^(add|remove|set|get|focus|blur|scroll|contains|matches|append)/.test(k) ? () => null : undefined; },
-    set(t, k, v) { t[k] = v; return true; },
-  });
-  const document = { documentElement: el(), body: el(), hidden: false, activeElement: null, querySelector: () => el(), querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
-  const ctx: any = {
-    document, window: { innerWidth: 1440, scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }) },
-    location: { pathname: '/', search: '?lang=ko', hash: '', href: 'http://x/' }, history: { ['replace' + 'State']() {} },
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    CSS: { escape: (s: string) => s }, URLSearchParams, URL, console,
+  const app = await loadUi(pageGlobals('/?lang=ko', {
     fetch: (u: string) => { fetched.push(String(u)); return answer(String(u)); },
     EventSource: class { on: Record<string, (e: any) => void> = {}; constructor() { sources.push(this); } addEventListener(k: string, f: (e: any) => void) { this.on[k] = f; } },
-    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, requestAnimationFrame: () => 0,
-    getComputedStyle: () => ({ transitionDuration: '0s', transitionDelay: '0s' }),
-    Date: Object.assign(function (...a: any[]) { return a.length ? new (Date as any)(...a) : new Date(NOW); }, { now: () => NOW, parse: Date.parse, UTC: Date.UTC }),
-  };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(DICT_SRC, ctx);
-  vm.runInContext(`${APP}\n;globalThis.__live = liveHtml; globalThis.__connect = connect; globalThis.__S = S; globalThis.__fill = fillLive; globalThis.__LIVES = LIVES;`, ctx);
-  return { liveHtml: ctx.__live as (v: unknown) => string, DICT: vm.runInContext('DICT', ctx), connect: ctx.__connect as () => void, S: ctx.__S, fetched, sources, fillLive: ctx.__fill as (id: string) => Promise<void>, LIVES: ctx.__LIVES as Map<string, any> };
+  }, NOW));
+  return { liveHtml: app.liveHtml as (v: unknown) => string, DICT: app.DICT, connect: app.connect as () => void, S: app.S, fetched, sources, fillLive: app.fillLive as (id: string) => Promise<void>, LIVES: app.LIVES as Map<string, any> };
 }
 
 const WIN = {
@@ -44,14 +22,14 @@ const WIN = {
   diff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new', diff_truncated: true,
 };
 
-test('nothing is drawn without live data', () => {
-  const { liveHtml } = loadApp();
+test('nothing is drawn without live data', async () => {
+  const { liveHtml } = await loadApp();
   assert.equal(liveHtml(undefined), '');
   assert.equal(liveHtml({ ...WIN, run_id: null, steps: [] }), '');
 });
 
-test('steps newest first (8 at most, escaped), phase, files, a coloured diff and the cut note', () => {
-  const { liveHtml } = loadApp();
+test('steps newest first (8 at most, escaped), phase, files, a coloured diff and the cut note', async () => {
+  const { liveHtml } = await loadApp();
   const h = liveHtml(WIN);
   assert.match(h, /data-qv="live"/);
   assert.ok(h.includes('만드는 중'), 'phase in the page language (ko)');
@@ -66,15 +44,15 @@ test('steps newest first (8 at most, escaped), phase, files, a coloured diff and
   assert.ok(liveHtml({ ...WIN, ended: true }).includes('마지막 상태'), 'an ended run says it shows the last state');
 });
 
-test('every live string exists in both languages', () => {
-  const { DICT } = loadApp();
+test('every live string exists in both languages', async () => {
+  const { DICT } = await loadApp();
   const keys = (l: string) => Object.keys(DICT[l]).filter((k) => k.startsWith('qv.live')).sort();
   assert.deepEqual(keys('ko'), keys('en'));
   assert.equal(keys('en').length, 7);
 });
 
-test('a reconnect reads the open card live window again (a live update does not move the board version)', () => {
-  const { connect, S, fetched, sources } = loadApp();
+test('a reconnect reads the open card live window again (a live update does not move the board version)', async () => {
+  const { connect, S, fetched, sources } = await loadApp();
   S.data = { version: 3, tasks: [{ id: 'beta.t-a', goal: 'beta', status: 'doing' }], goals: [] };
   S.selected = 'beta.t-a';
   connect();
@@ -90,7 +68,7 @@ test('a reconnect reads the open card live window again (a live update does not 
 test('a slower, older read never paints over a newer one', async () => {
   const waits: ((v: unknown) => void)[] = [];
   const reply = (body: unknown) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body });
-  const { fillLive, LIVES } = loadApp((u) => new Promise((r) => { if (u.endsWith('/live')) waits.push(r); }));
+  const { fillLive, LIVES } = await loadApp((u) => new Promise((r) => { if (u.endsWith('/live')) waits.push(r); }));
   const older = fillLive('beta.t-a');   // e.g. the read after a reconnect
   const newer = fillLive('beta.t-a');   // the read after a live event
   waits[1](reply({ ...WIN, seq: 9, phase: 'reviewing', ended: true }));

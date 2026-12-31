@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { configFile } from './config.ts';
 import { HttpError } from './write.ts';
 import { PROVEN_REVIEW_MODES, type ProvenReviewMode } from './proven-findings.ts';
+import { codeOf, messageOf } from './unknown.ts';
 
 export interface BreakerPolicy {
   enabled: boolean;
@@ -106,6 +107,13 @@ function mergePolicy(base: RunnerPolicy, patch: Partial<RunnerPolicy>): RunnerPo
   };
 }
 
+/** GET /api/runner-config as a runner reads it: null from a board that serves no policy; a value it does not know is the
+ *  default. */
+export function policyReply(v: unknown): ResolvedRunnerPolicy | null {
+  if (!isPlainObject(v) || typeof v.hold_import_overlap !== 'boolean') return null;
+  return { ...mergePolicy(DEFAULT_RUNNER_POLICY, sanitizePolicyPatch(v)), host: String(v.host ?? ''), source: v.source === 'host' ? 'host' : 'default' };
+}
+
 export function resolveRunnerConfig(root: string, hostParam?: string | null): ResolvedRunnerPolicy {
   const host = normalizeHost(hostParam);
   const file = configFile(root);
@@ -114,9 +122,9 @@ export function resolveRunnerConfig(root: string, hostParam?: string | null): Re
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!isPlainObject(parsed)) throw new Error('config.json root must be a JSON object');
     doc = parsed;
-  } catch (e: any) {
-    if (e?.code !== 'ENOENT') {
-      throw new HttpError(503, `runner config unavailable: ${file} is unreadable (${e?.message ?? e})`);
+  } catch (e) {
+    if (codeOf(e) !== 'ENOENT') {
+      throw new HttpError(503, `runner config unavailable: ${file} is unreadable (${messageOf(e)})`);
     }
   }
 

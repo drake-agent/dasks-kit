@@ -27,7 +27,7 @@ function fakeApi(tasks: Record<string, any>, over: (m: string, r: string, b: any
     calls.push([m, r, b]);
     const o = over(m, r, b); if (o !== undefined) { if (o instanceof Error) throw o; return o; }
     const id = /^\/api\/tasks\/([^/?]+)/.exec(r)?.[1];
-    if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec');
+    if (m === 'GET' && r.endsWith('/spec')) throw new BoardError(404, 'no spec', { error: `${r.split('/')[3]} has no spec yet`, current_spec_version: 0 });
     if (m === 'GET' && id) { if (!tasks[id]) throw new BoardError(404, 'not found'); return tasks[id]; }
     if (m === 'POST' && r === '/api/tasks') { if (tasks[b.id]) throw new BoardError(409, `task "${b.id}" already exists`); tasks[b.id] = b; return b; }
     return {};
@@ -60,6 +60,13 @@ test('file: the third rethink is the last one; off at 0; a retried create finds 
   assert.match((await fileRethink(idea, 'web.t-login', '', [], 3)).why, /todo limit.*idea-7/);
   const down = fakeApi({ 'web.t-login': { ...old, id: 'web.t-login' } }, (m, r) => (m === 'POST' && r === '/api/tasks' ? new BoardError(503, 'down') : undefined));
   await assert.rejects(fileRethink(down, 'web.t-login', '', [], 3), /down/);
+  // An answer that may be a proxy's decides nothing: at the create, at the read of the card, its spec, or the card that is there.
+  const web = { ...old, id: 'web.t-login' }, filed = 'web.t-login-rethink-1', no = (status: number) => new BoardError(status, 'proxy', { error: 'no route' });
+  const odd: [string, any][] = [['POST /api/tasks', no(401)], ['POST /api/tasks', no(403)], ['POST /api/tasks', no(404)], ['POST /api/tasks', no(407)], ['POST /api/tasks', {}], ['GET /api/tasks/web.t-login?log=0', {}],
+    ['GET /api/tasks/web.t-login?log=0', { ...web, id: 'web.t-other' }], ['GET /api/tasks/web.t-login/spec', no(404)], ['GET /api/tasks/web.t-login/spec', no(403)], ['GET /api/tasks/web.t-login/spec', { text: 1 }]];
+  for (const [call, answer] of odd) await assert.rejects(fileRethink(fakeApi({ 'web.t-login': web }, (m, r) => (`${m} ${r}` === call ? answer : undefined)), 'web.t-login', '', [], 3), Error, `${call} ${JSON.stringify(answer)}`);
+  for (const there of [no(404), {}]) await assert.rejects(fileRethink(fakeApi({ 'web.t-login': web, [filed]: { ...old, id: filed } }, (m, r) => (m === 'GET' && r.startsWith(`/api/tasks/${filed}`) ? there : undefined)), 'web.t-login', '', [], 3), /unknown|no card/);
+  assert.match((await fileRethink(fakeApi({ 'web.t-login': web }, (m, r) => (m === 'POST' && r === '/api/tasks' ? new BoardError(422, 'too long', { error: 'too long' }) : undefined)), 'web.t-login', '', [], 3)).why, /refused the rethink card: too long/);
 });
 
 function closeWorld(old: any, pr: { state: string; comments?: string[] } | null, extra: any[] = [], o: { done?: any; post?: (route: string, body: any) => any } = {}) {
@@ -75,7 +82,7 @@ function closeWorld(old: any, pr: { state: string; comments?: string[] } | null,
   const { api, calls } = fakeApi({}, (m, route, b) => {
     if (m === 'GET' && route.startsWith('/api/tasks?status=done')) return [r];
     if (m === 'GET' && route.startsWith('/api/tasks?status=all')) return all;
-    if (m === 'POST') return o.post?.(route, b) ?? { version: String(Number(b.expected_version) + 1) };
+    if (m === 'POST') return o.post?.(route, b) ?? { id: route.split('/').pop(), status: b.status ?? 'todo', version: String(Number(b.expected_version) + 1) };
     return undefined;
   });
   return { env: { api }, io, gh, writes: () => calls.filter(([m]) => m === 'POST') };
@@ -110,6 +117,16 @@ test('close: a card changed since the read (the cancel gets 409) keeps its PR op
   assert.ok(!w.gh.some((l) => /^(comment|close)/.test(l)), w.gh.join('\n'));
   assert.match(lines.join('\n'), /not finished yet: version conflict/);
   assert.ok(!finished.has('web.t-login-rethink-1'), 'tried again next look');
+});
+
+test('close: a cancel the board does not confirm closes no PR', async () => {
+  const old = { id: 'web.t-login', status: 'review', spec_state: 'blocked', pr: 'https://github.com/o/r/pull/1', version: '7' };
+  for (const reply of [{}, { id: 'web.t-login', status: 'review' }, { id: 'web.t-other', status: 'cancelled' }]) {
+    const w = closeWorld(old, { state: 'OPEN' }, [], { post: () => reply }), finished = new Set<string>();
+    assert.match((await closeSuperseded(w.env, w.io, finished)).join('\n'), /did not confirm the cancel/);
+    assert.ok(!w.gh.some((l) => /^(comment|close)/.test(l)), w.gh.join('\n'));
+    assert.equal(finished.size, 0, 'tried again next look');
+  }
 });
 
 test('close: a done second rethink finishes every card above it in the line, and their dependents move to it', async () => {

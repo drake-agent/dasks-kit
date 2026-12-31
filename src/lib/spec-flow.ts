@@ -10,8 +10,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
+import { folderOf, lockOf, realFolder, registeredSide, sideNamedBy, viewHolds } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
 import { familyOf } from './spec-state.ts';
+import { messageOf, statusOf } from './unknown.ts';
+import { type BoardCall, readSpec, refusalOf, specHead } from './board-replies.ts';
+import { BoardError } from './flow-env.ts';
 
 const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
@@ -30,7 +34,7 @@ export function repoSource(repo: string | undefined): RepoSource | null {
   return { kind: 'local', path: r };
 }
 
-export interface RepoView { dir: string; repo: string; base: string; sha: string; label: string; note: string; /** git facts read ahead (the agents get no shell) */ facts: string }
+export interface RepoView { dir: string; repo: string; base: string; sha: string; label: string; note: string; /** git facts read ahead (the agents get no shell) */ facts: string; /** where a `dask spec` view is noted for a later run (ViewRecord), '' for the runner's */ record: string }
 
 function git(cwd: string, ...args: string[]): { ok: boolean; out: string; err: string } {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 180_000 });
@@ -48,10 +52,19 @@ export function defaultBranch(repo: string): string {
 /** Every file and folder of the view without write permission (and back, before it is removed). */
 const setWritable = (dir: string, on: boolean) => { if (fs.existsSync(dir)) spawnSync('chmod', ['-R', on ? 'u+w' : 'a-w', dir], { timeout: 120_000 }); };
 
+const VIEW_LOCK = 'dasks spec: this view is still needed';
+/** The views of `dask spec`, by the process that made them; the runner has its own in its state file. */
+const CLI_VIEW_RE = /^cli-(\d+)-/;
+/** What `dask spec` notes of a view before it makes it, beside the views folder and not in it: that whole folder can go while
+ *  a run is killed. side: where git will keep its part of it. Gone with the view; else a later run goes by it. */
+interface ViewRecord { repo: string; side: string; dir: string }
+const recordPath = (viewsDir: string, name: string) => path.join(path.dirname(path.resolve(viewsDir)), 'spec-view-records', `${name}.json`);
+
 /** A read-only view of the project at its default branch: `git fetch`, then a detached worktree of origin/<default> under
  *  viewsDir with every file read-only. Never the user's working tree (which may be dirty or on another branch). A GitHub
- *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). */
-export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = ''): RepoView {
+ *  project is cloned shallow with gh into cacheDir first (fetched again on later runs). `noted` is told where the view will be
+ *  before git knows of it, for a caller that keeps that itself: this can end or be stopped with the view half made. */
+export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string, card: string, gh: string | null, prefix = '', noted?: (at: { repo: string; dir: string }) => void): RepoView {
   let repo: string, note = '';
   if (src.kind === 'github') {
     repo = path.join(cacheDir, ...src.name.split('/'));
@@ -70,14 +83,29 @@ export function openRepoView(src: RepoSource, viewsDir: string, cacheDir: string
     const f = git(repo, 'fetch', '-q', 'origin');
     if (!f.ok) note = `git fetch failed (${oneLine(f.err, 120)}); read the last fetched ${'origin'} state`;
   }
-  const base = defaultBranch(repo);
+  const label = src.kind === 'github' ? src.name : repo, base = defaultBranch(repo);
   const sha = git(repo, 'rev-parse', base).out;
   fs.mkdirSync(viewsDir, { recursive: true });
-  const dir = path.join(viewsDir, `${prefix}${card}-${randomUUID().slice(0, 8)}`);
-  const w = git(repo, 'worktree', 'add', '-q', '--detach', dir, sha);
-  if (!w.ok) throw new Error(`could not make the read-only view: ${oneLine(w.err, 200)}`);
+  // Without links in them: these paths are what is left to find git's part of the view by when a link on the way is gone or leads elsewhere.
+  repo = fs.realpathSync(repo);
+  const dir = path.join(fs.realpathSync(viewsDir), `${prefix}${card}-${randomUUID().slice(0, 8)}`);
+  // Noted before git knows of it, and locked from the moment git does: a hook can put work in git's part of a view while its
+  // files come, and once the folder is gone a prune would delete that and nobody would know where to look.
+  const side = path.join(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').out, 'worktrees', path.basename(dir));
+  const record = CLI_VIEW_RE.test(path.basename(dir)) ? recordPath(viewsDir, path.basename(dir)) : '';
+  if (record) { fs.mkdirSync(path.dirname(record), { recursive: true }); fs.writeFileSync(record, JSON.stringify({ repo, side, dir } satisfies ViewRecord) + '\n', { flag: 'wx' }); }
+  noted?.({ repo, dir });
+  // Marked as ours before its files come, which can take a while: a run killed meanwhile leaves one that the next can remove.
+  let w = git(repo, 'worktree', 'add', '-q', '--no-checkout', '--lock', '--reason', VIEW_LOCK, '--detach', dir, sha);
+  if (!w.ok && record && !fs.existsSync(side) && !fs.existsSync(dir)) fs.rmSync(record);
+  if (w.ok) {
+    fs.writeFileSync(markOf(sideNamedBy(dir)), `${dir}\n`);
+    w = git(dir, 'checkout', '-q', '-f', '--detach', 'HEAD');
+  }
+  // Not removed here: a hook of the project may have failed after it put something there.
+  if (!w.ok) throw new Error(`could not make the read-only view: ${oneLine(w.err, 200)}${fs.existsSync(dir) ? `; what there is of it is at ${dir}` : ''}`);
   setWritable(dir, false);
-  return { dir, repo, base, sha, label: src.kind === 'github' ? src.name : repo, note, facts: repoFacts(dir) };
+  return { dir, repo, base, sha, label, note, facts: repoFacts(dir), record };
 }
 
 const FACT_FILES = 400;
@@ -89,29 +117,109 @@ export function repoFacts(dir: string): string {
     'Recent commits:', ...log.split('\n').filter(Boolean).map((l) => '  ' + l)].join('\n');
 }
 
-/** Remove a view (also one a crashed run left behind). */
-export function closeRepoView(repo: string, dir: string): void {
+/** Remove a view (also one a crashed run left behind, or whose folder is gone), and only it: never `git worktree prune`, which
+ *  could delete the git side of a card's worktree that is being set aside (src/lib/keep-work.ts forgetLost). It stays while a
+ *  checkout or repo is tied to it (a hook sets up submodules and clones in it too), another folder is in its place, it has what no
+ *  commit has, or nothing can say so. A folder that git has as a worktree is touched only when it is marked as ours there (openRepoView):
+ *  somebody can have made another one at that path, of the same repo too. `repo` '' = the one its `.git` file names. `record`: its note, which goes with it. Answers why it stays and where, '' = it is gone. Never throws. */
+export async function closeRepoView(repo: string, dir: string, record = ''): Promise<string> {
+  try {
+    const kept = await close(repo, dir);
+    if (!kept && record) fs.rmSync(record, { force: true });
+    return kept;
+  } catch (e) { return `The view at ${dir} was not removed: ${oneLine(messageOf(e), 200)}.`; }
+}
+/** The file in git's part of a view that says we made it, and where. Git leaves it alone, and takes it away with the rest. */
+const markOf = (side: string) => path.join(side, 'dasks-view');
+const isMarked = (side: string, at: string) => fs.statSync(markOf(side), { throwIfNoEntry: false })?.isFile() === true && fs.readFileSync(markOf(side), 'utf8') === `${at}\n`;
+async function close(repo: string, dir: string): Promise<string> {
+  const stays = (why: string) => `The view at ${dir} was not removed: ${why}.`;
+  const named = sideNamedBy(dir); // what the folder itself says it is: git's note of a path can outlive the folder it was made for
+  let common = '';
+  if (repo) {
+    const r = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+    if (!r.ok) return stays(`git could not read ${repo} (${oneLine(r.err, 160)})`);
+    common = r.out;
+  } else if (named) common = path.resolve(named, fs.readFileSync(path.join(named, 'commondir'), 'utf8').trim());
+  else return stays('nothing in it shows that dask spec made it, as it has no .git file that leads to git\'s part of a view; delete it once nobody needs it');
+  const side = common && registeredSide(common, dir), lock = side ? lockOf(side) : null;
+  const known = realFolder(dir); // git finds a worktree whose parent folder is gone only by the path it noted
+  let other = '';
+  if (named && (!side || named !== fs.realpathSync(side))) {
+    let back = '';
+    try { back = folderOf(named); } catch { /* it leads nowhere */ }
+    // Its .git file leads to a git side that does not lead back: git takes that one for lost, and what it has is only there.
+    if (back !== known) return `WARNING: git no longer knows where this view is, so a git worktree prune can delete git's part of it at ${named}. ${stays(`run git worktree repair ${known} in ${path.resolve(named, '../../..')} first`)}`;
+    other = `a worktree of another repo is in its place (${named}); remove that one with git worktree remove first`;
+    if (!side) return stays(other);
+  }
+  if (side && !other && fs.existsSync(dir) && !isMarked(side, known)) return stays(`nothing shows that dask spec made it: it can be somebody's worktree (${side}); if nobody needs it, run git worktree remove ${known} in ${path.dirname(common)}`);
+  if (lock !== null && lock !== VIEW_LOCK) return stays(`it is locked (${oneLine(lock, 120)}); git's part of it is at ${side}`);
+  const holds = other || await viewHolds(dir, side, common).catch((e: unknown) => `git could not read it (${oneLine(messageOf(e), 160)})`);
+  // A retained view can be used again. Never chmod a different checkout that now occupies its path.
+  if (holds && named && side && !other) setWritable(dir, true);
+  if (holds && !side) return stays(holds);
+  if (holds) {
+    const err = lock === null ? git(common, 'worktree', 'lock', '--reason', VIEW_LOCK, known).err : '';
+    if (lockOf(side) === VIEW_LOCK) return `${stays(holds)} Git keeps its part of it, locked, at ${side}.`;
+    return `WARNING: it could not be locked (${oneLine(err, 160)}), so a git worktree prune can delete git's part of it at ${side}. ${stays(holds)}`;
+  }
+  if (lock !== null) { const free = git(common, 'worktree', 'unlock', known); if (!free.ok) return stays(`it could not be unlocked (${oneLine(free.err, 160)})`); }
   setWritable(dir, true);
-  if (repo && fs.existsSync(dir)) git(repo, 'worktree', 'remove', '--force', dir);
+  const forget = () => git(common, 'worktree', 'remove', '--force', known);
+  const forgotten = !!side && forget().ok;
   fs.rmSync(dir, { recursive: true, force: true });
-  if (repo) git(repo, 'worktree', 'prune');
+  if (side && !forgotten) { // git removes one without a folder too
+    const gone = forget();
+    if (!gone.ok && fs.existsSync(side)) return `The view at ${dir} is gone, but git does not forget it: ${oneLine(gone.err, 160)}.`;
+  }
+  return '';
 }
 
 /** Views a `dask spec` process left when it was killed hard (named cli-<pid>-…): removed when that pid is gone. The
- *  runner's own views are recovered from its state file, never here. */
-export function cleanStaleCliViews(viewsDir: string, alive: (pid: number) => boolean): string[] {
-  const gone: string[] = [];
-  let names: string[] = [];
-  try { names = fs.readdirSync(viewsDir); } catch { return gone; }
-  for (const n of names) {
-    const m = /^cli-(\d+)-/.exec(n);
+ *  runner's own views are recovered from its state file, never here. One whose folder is gone too is found by its record.
+ *  `kept`: why others stay, and where. */
+export async function cleanStaleCliViews(viewsDir: string, alive: (pid: number) => boolean): Promise<{ gone: string[]; kept: string[] }> {
+  const gone: string[] = [], kept: string[] = [];
+  const list = (dir: string) => { try { return fs.readdirSync(dir); } catch { return []; } };
+  const noted = list(path.dirname(recordPath(viewsDir, ''))).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length));
+  for (const n of new Set([...list(viewsDir), ...noted])) {
+    const m = CLI_VIEW_RE.exec(n);
     if (!m || alive(Number(m[1]))) continue;
-    const dir = path.join(viewsDir, n);
-    const common = git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir');
-    closeRepoView(common.ok ? path.dirname(common.out) : '', dir);
-    gone.push(dir);
+    const { dir, note } = await closeStale(viewsDir, n);
+    if (note) kept.push(note); else if (dir) gone.push(dir);
   }
-  return gone;
+  return { gone, kept };
+}
+/** Closes the view `name` of a run that is gone. Without its folder, git's part that the record names is closed, and only while
+ *  that still says it is that view's. dir '' = the run ended before it made one. */
+async function closeStale(viewsDir: string, name: string): Promise<{ dir: string; note: string }> {
+  const record = recordPath(viewsDir, name), here = path.join(viewsDir, name);
+  try {
+    const text = fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : '', noted = text ? readRecord(text, name) : null;
+    const isThere = !!fs.lstatSync(here, { throwIfNoEntry: false });
+    if (!isThere && !text) { fs.rmSync(record, { force: true }); return { dir: '', note: '' }; } // stopped while it was being noted
+    const unclear = (why: string) => `The view ${name} was not cleaned up: ${why}. It is noted in ${record}; delete that file once nothing of the view is needed.`;
+    if (!isThere && !noted) return { dir: here, note: unclear('its record cannot be read') };
+    if (isThere) { // what is there may be somebody else's by now, so only its own .git file tells, never the record
+      const dir = realFolder(here), note = await closeRepoView('', dir), side = noted && fs.existsSync(noted.side) ? noted.side : '';
+      if (!note && !side) fs.rmSync(record, { force: true });
+      return { dir, note: note && side && !note.includes(side) ? `${note} Git's part of the view that was there is at ${side}.` : note };
+    }
+    const { repo, side, dir } = noted!, common = path.resolve(side, '../..');
+    if (fs.existsSync(side) && registeredSide(common, dir) === side && isMarked(side, dir)) return { dir, note: await closeRepoView(common, dir, record) };
+    if (!fs.existsSync(common)) return { dir, note: unclear(`its folder ${dir} is gone, and so is the repo it was made from (${repo}); git's part of it was at ${side}`) };
+    if (!fs.existsSync(side)) return { dir, note: unclear(`its folder ${dir} is gone, and git has nothing of it at ${side}: it was removed, or another repo is there now`) };
+    return { dir, note: unclear(`its folder ${dir} is gone, and nothing shows that what git has at ${side} is still that view's`) };
+  } catch (e) { return { dir: here, note: `The view at ${here} was not removed: ${oneLine(messageOf(e), 200)}.` }; }
+}
+/** A record as openRepoView writes it for this view, or null for anything else. */
+function readRecord(text: string, name: string): ViewRecord | null {
+  try {
+    const { repo, side, dir } = JSON.parse(text) as Partial<Record<keyof ViewRecord, unknown>>;
+    const isPath = (p: unknown): p is string => typeof p === 'string' && path.isAbsolute(p);
+    return isPath(repo) && isPath(side) && isPath(dir) && path.basename(dir) === name && path.basename(path.dirname(side)) === 'worktrees' ? { repo, side, dir } : null;
+  } catch { return null; }
 }
 
 // ---------- prompts ----------
@@ -247,24 +355,19 @@ export interface SpecLoopEnv {
   preset?: string;
   maxRounds?: number;
   run: (tool: Tool, prompt: string, label: string) => Promise<AgentRun>;
-  api: (method: string, route: string, body?: unknown, as?: string) => Promise<any>;
+  api: BoardCall;
   log: (line: string) => void;
 }
 export interface SpecOutcome { state: 'ready' | 'draft' | 'unchanged'; version: number; rounds: number; note: string; why: string; /** a version was stored or a review recorded */ progressed: boolean }
-
-/** A board refusal with its status and body (thrown by the env's api). */
-const status = (e: any): number => Number(e?.status ?? 0);
 
 export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
   const maxRounds = x.maxRounds ?? SPEC_REVIEW_PASSES;
   let previous: string[] = [];
   const lines: string[] = [];
   let progressed = false;
-  let current: { text: string; version: number; authors: any } | null = null;
-  try {
-    const sp = await x.api('GET', `/api/tasks/${x.card}/spec`);
-    if (sp && typeof sp.text === 'string') current = { text: sp.text, version: Number(sp.metadata?.version ?? 0), authors: sp.section_authors };
-  } catch (e: any) { if (status(e) !== 404) throw e; }
+  let current: { text: string; version: number; authors: string[] } | null = null;
+  const stored = await readSpec(x.api, x.card);
+  if (stored) current = { text: stored.text, version: stored.version, authors: stored.keyAuthors };
   const done = (state: SpecOutcome['state'], rounds: number, why: string): SpecOutcome => {
     const note = oneLine([`spec ${state === 'ready' ? 'ready' : state === 'draft' ? 'left as draft' : 'not changed'}: ${why}`, ...lines].join(' | '), 1800);
     return { state, version: current?.version ?? 0, rounds, note, why, progressed };
@@ -283,14 +386,15 @@ export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
         if (!text) return `${TOOL_NAME[x.drafter]} printed no spec (exit ${r.code}${/RESULT:/.test(r.text) ? `, ${oneLine(r.text.split('\n').filter((l) => l.startsWith('RESULT:')).pop() ?? '', 200)}` : ''})`;
       }
       try {
-        const put = await x.api('PUT', `/api/tasks/${x.card}/spec`, { text, expected_spec_version: current?.version ?? 0, note: findings?.length || refused?.length ? `revised after review (${x.drafter})` : `drafted by ${x.drafter}` }, x.author);
-        current = { text, version: Number(put?.metadata?.version ?? (current?.version ?? 0) + 1), authors: put?.section_authors };
+        const put = specHead(await x.api('PUT', `/api/tasks/${x.card}/spec`, { text, expected_spec_version: current?.version ?? 0, note: findings?.length || refused?.length ? `revised after review (${x.drafter})` : `drafted by ${x.drafter}` }, x.author));
+        current = { text, version: put.version || (current?.version ?? 0) + 1, authors: put.keyAuthors };
         progressed = true;
         x.log(`${x.card}: spec v${current.version} stored by ${x.author}`);
         return '';
-      } catch (e: any) {
-        if (status(e) === 422 && attempt === 0) { refused = Array.isArray(e.body?.reasons) ? e.body.reasons.map(String) : [oneLine(e.message, 300)]; findings = undefined; continue; }
-        return `the board refused the spec: ${oneLine(e.body?.reasons?.join('; ') || e.message, 400)}`;
+      } catch (e) {
+        const { reasons } = refusalOf(e instanceof BoardError ? e.body : null);
+        if (statusOf(e) === 422 && attempt === 0) { refused = reasons.length ? reasons : [oneLine(messageOf(e), 300)]; findings = undefined; continue; }
+        return `the board refused the spec: ${oneLine(reasons.join('; ') || messageOf(e), 400)}`;
       }
     }
     return 'the board refused the spec twice';
@@ -304,9 +408,8 @@ export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
 
   for (let round = 1; round <= maxRounds; round++) {
     // The board refuses a reviewer of an answer-key author's family; say it before running anyone.
-    const authors = [current!.authors?.acceptance_tests?.by, current!.authors?.oracle?.by].filter(Boolean) as string[];
     const fam = familyOf(x.reviewer.actor, x.families);
-    const clash = authors.find((a) => !fam || familyOf(a, x.families) === fam);
+    const clash = current!.authors.find((a) => !fam || familyOf(a, x.families) === fam);
     if (clash) return done('draft', round - 1, `v${current!.version} not reviewed: ${x.reviewer.actor} is the same model family as the answer-key author ${clash}`);
     // Passes 1 and 2 are full; pass 3 is narrow, on the pass-2 findings only.
     const rv = await x.run(x.reviewer.tool, reviewSpecPrompt(x.card, current!.text, x.drafter, x.view, round === 3 ? previous : undefined), `review${round}`);
@@ -315,7 +418,7 @@ export async function specLoop(x: SpecLoopEnv): Promise<SpecOutcome> {
     if (rv.code !== 0 || !read.finished) return done('draft', round - 1, `the ${TOOL_NAME[x.reviewer.tool]} review did not finish (exit ${rv.code}${read.finished ? '' : ', its last line is not VERDICT: pass|fail'}); nothing recorded`);
     try {
       await x.api('POST', `/api/tasks/${x.card}/spec/review`, { spec_version: current!.version, verdict: read.pass ? 'pass' : 'fail' }, x.reviewer.actor);
-    } catch (e: any) { return done('draft', round, `the board refused the review: ${oneLine(e.message, 300)}`); }
+    } catch (e) { return done('draft', round, `the board refused the review: ${oneLine(messageOf(e), 300)}`); }
     progressed = true;
     x.log(`${x.card}: spec v${current!.version} review ${round} by ${x.reviewer.actor}: ${read.pass ? 'pass' : `${read.blockers.length} blocker(s)`}`);
     lines.splice(0, lines.length, ...read.implementerDecides);

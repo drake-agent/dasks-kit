@@ -10,6 +10,7 @@ import { looksLikeToken } from './outcome.ts';
 import { isEvidence } from './transitions.ts';
 import { readSpecUnlocked } from './specs.ts';
 import * as boardFiles from './board-files.ts';
+import { codeOf, isFields } from './unknown.ts';
 
 export const ITEM_STATES = ['open', 'done', 'failed'] as const;
 export type ItemState = typeof ITEM_STATES[number];
@@ -162,21 +163,21 @@ export function checkEvidence(v: unknown, host: string): Evidence[] {
 }
 
 // ---------- store ----------
-function validStore(o: any): o is ItemsFile {
-  if (!o || typeof o !== 'object' || Array.isArray(o)) return false;
+function validStore(o: unknown): o is ItemsFile {
+  if (!isFields(o) || typeof o.version !== 'number') return false;
   if (!Number.isInteger(o.version) || o.version < 1 || !Array.isArray(o.items) || !Array.isArray(o.events)) return false;
-  const evOk = (e: any) => e && typeof e === 'object' && typeof e.kind === 'string' && typeof e.ref === 'string';
-  if (!o.items.every((i: any) => i && typeof i === 'object' && Number.isInteger(i.n) && typeof i.text === 'string'
-    && (ITEM_STATES as readonly string[]).includes(i.state) && typeof i.result === 'string' && Array.isArray(i.evidence) && i.evidence.every(evOk))) return false;
-  return o.events.every((e: any) => e && typeof e === 'object' && (e.type === 'seed' || e.type === 'report') && Number.isInteger(e.version));
+  const evOk = (e: unknown) => isFields(e) && typeof e.kind === 'string' && typeof e.ref === 'string';
+  if (!o.items.every((i: unknown) => isFields(i) && Number.isInteger(i.n) && typeof i.text === 'string'
+    && (ITEM_STATES as readonly unknown[]).includes(i.state) && typeof i.result === 'string' && Array.isArray(i.evidence) && i.evidence.every(evOk))) return false;
+  return o.events.every((e: unknown) => isFields(e) && (e.type === 'seed' || e.type === 'report') && Number.isInteger(e.version));
 }
 
 /** The stored file, null when never seeded; 500 `items store unreadable` when it does not parse or has the wrong shape. */
 function readStore(root: string, id: string): ItemsFile | null {
   let raw: string;
-  try { raw = boardFiles.readFileSync(path.join(root, itemsRelPath(id)), 'utf8'); } catch (e: any) {
-    if (e.code === 'ENOENT') return null;
-    throw new HttpError(500, `items store unreadable (${e.code ?? 'error'})`);
+  try { raw = boardFiles.readFileSync(path.join(root, itemsRelPath(id)), 'utf8'); } catch (e) {
+    if (codeOf(e) === 'ENOENT') return null;
+    throw new HttpError(500, `items store unreadable (${codeOf(e) ?? 'error'})`);
   }
   let o: unknown;
   try { o = JSON.parse(raw); } catch { throw new HttpError(500, 'items store unreadable (not JSON)'); }

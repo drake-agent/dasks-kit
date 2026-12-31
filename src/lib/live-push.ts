@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { cleanText, MAX_FILES, MAX_STEP_CHARS, sanitizeDiff, type LiveFile } from './live-window.ts';
+import { fieldsOf, type Fields, listOf, parseJson, statusOf } from './unknown.ts';
 
 const GIT_TIMEOUT_MS = 10_000;
 /** How long a live POST is waited for, and how long stop() waits in all: a slow board never holds up the run. */
@@ -27,8 +28,8 @@ export interface LivePushOptions {
 type StepIn = { kind: 'tool' | 'note'; text: string };
 
 /** What a tool call is about: the description the agent gave it, else its command, file or pattern. */
-function toolText(name: string, input: any): string {
-  const d = input && typeof input === 'object' ? input.description ?? input.command ?? input.file_path ?? input.path ?? input.pattern ?? '' : '';
+function toolText(name: string, input: unknown): string {
+  const i = fieldsOf(input), d = i.description ?? i.command ?? i.file_path ?? i.path ?? i.pattern ?? '';
   return d ? `${name}: ${String(d)}` : name;
 }
 
@@ -39,11 +40,11 @@ export function stepsOf(lines: string[]): StepIn[] {
     const l = line.trim();
     if (!l) continue;
     if (!l.startsWith('{')) { out.push({ kind: 'note', text: l }); continue; }
-    let j: any; try { j = JSON.parse(l); } catch { continue; }
-    if (j?.type !== 'assistant' || !Array.isArray(j.message?.content)) continue;
-    for (const c of j.message.content) {
-      if (c?.type === 'tool_use' && typeof c.name === 'string') out.push({ kind: 'tool', text: toolText(c.name, c.input) });
-      else if (c?.type === 'text' && typeof c.text === 'string' && c.text.trim()) out.push({ kind: 'note', text: c.text.trim().split('\n')[0] });
+    let j: Fields; try { j = fieldsOf(parseJson(l)); } catch { continue; }
+    if (j.type !== 'assistant') continue;
+    for (const c of listOf(fieldsOf(j.message).content).map(fieldsOf)) {
+      if (c.type === 'tool_use' && typeof c.name === 'string') out.push({ kind: 'tool', text: toolText(c.name, c.input) });
+      else if (c.type === 'text' && typeof c.text === 'string' && c.text.trim()) out.push({ kind: 'note', text: c.text.trim().split('\n')[0] });
     }
   }
   return out.slice(-STEPS_PER_TICK).map((s) => ({ kind: s.kind, text: cleanText(s.text, MAX_STEP_CHARS) })).filter((s) => s.text);
@@ -123,7 +124,7 @@ export function livePusher(o: LivePushOptions): LivePusher {
     const body = { run_id: o.runId, seq: nextSeq(), phase: o.phase, ...(steps.length ? { steps } : {}), ...(wt ?? {}), ...(ended ? { ended } : {}) };
     const key = JSON.stringify({ ...body, seq: undefined, steps: undefined });
     if (!ended && !steps.length && key === last) return false;
-    return o.api('POST', route, body).then(() => { last = key; return true; }, (e: any) => { if (e?.status === 404) off = true; return false; });
+    return o.api('POST', route, body).then(() => { last = key; return true; }, (e: unknown) => { if (statusOf(e) === 404) off = true; return false; });
   }
   /** At most one send at a time: a call while one runs is dropped (its log lines wait for the next). The caller waits at
    *  most postWait for the answer. */

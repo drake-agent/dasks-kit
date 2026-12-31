@@ -6,6 +6,7 @@ import path from 'node:path';
 import { HttpError } from './write-commit.ts';
 import { loadConfig } from './config.ts';
 import { type Task } from './schema.ts';
+import { codeOf, isFields } from './unknown.ts';
 
 export const ALARM_ID_RE = /^a-[0-9a-f]{8}$/;
 export const DEFAULT_GRACE_MINUTES = 15;
@@ -15,14 +16,14 @@ export interface Alarm { id: string; card: string; at: string; prompt: string; b
 
 export const alarmsFile = (root: string) => path.join(root, 'run', 'alarms.json');
 
-const validAlarm = (a: any): a is Alarm => !!a && typeof a === 'object' && ALARM_ID_RE.test(a.id) && typeof a.card === 'string' && typeof a.prompt === 'string'
-  && typeof a.by === 'string' && Number.isFinite(Date.parse(a.at)) && (a.state === 'pending' || a.state === 'fired');
+const validAlarm = (a: unknown): a is Alarm => isFields(a) && typeof a.id === 'string' && ALARM_ID_RE.test(a.id) && typeof a.card === 'string' && typeof a.prompt === 'string'
+  && typeof a.by === 'string' && typeof a.at === 'string' && Number.isFinite(Date.parse(a.at)) && (a.state === 'pending' || a.state === 'fired');
 
 /** Every alarm on the board. No file = none. A file that does not parse is a 503: nothing reads or writes past it. */
 export function readAlarms(root: string): Alarm[] {
   let raw: string;
   try { raw = fs.readFileSync(alarmsFile(root), 'utf8'); } // not-board: run/ state
-  catch (e: any) { if (e?.code === 'ENOENT') return []; throw new HttpError(503, 'card alarms are unreadable right now (see run/alarms.json)'); }
+  catch (e) { if (codeOf(e) === 'ENOENT') return []; throw new HttpError(503, 'card alarms are unreadable right now (see run/alarms.json)'); }
   try {
     const j = JSON.parse(raw);
     if (!Array.isArray(j?.alarms) || !j.alarms.every(validAlarm)) throw new Error('bad shape');
