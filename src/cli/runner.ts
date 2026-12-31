@@ -21,16 +21,17 @@ import { emptyState, parseRunnerState, type RunnerState, type RunRecord, started
 import { parkStatus, readParkKey } from '../lib/skip-park.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, type FlowEnv } from '../lib/flow-env.ts';
-import { handBack } from '../lib/hand-back.ts';
 import { oneLine } from '../lib/proc.ts';
 import { FENCED, routeCard } from '../lib/run-claim.ts';
 import { settle } from '../lib/run-end.ts';
+import { endRecord } from '../lib/run-record.ts';
+import { finishRun, staysParked } from '../lib/run-recovery.ts';
 import { resumeCard, runCard } from '../lib/run-flow.ts';
 import { runSpecCard, type SpecRunEnv } from '../lib/run-spec.ts';
-import { alarmParker, alarmPollMs, parkedCards, parkedRunFor, readParked } from '../lib/alarm-park.ts';
+import { alarmParker, alarmPollMs, dropParked, parkedCards, parkedRunFor, readParked } from '../lib/alarm-park.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
-import { endGroup, type Supervised } from '../lib/supervise.ts';
+import { type Supervised } from '../lib/supervise.ts';
 import { secretGate } from '../lib/secret-gate.ts';
 import { versionHolds } from '../lib/version-mode.ts';
 import { applyUpdate, boardDbCopy, mayUpdate, planUpdate } from '../lib/self-update.ts';
@@ -266,7 +267,15 @@ function parkerFor(cfg: RunnerConfig) {
         .catch((e) => log(`${p.card}: resumed run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
       working.set(p.card, job);
     },
-    release: async (p, note) => { await settle(env, p.card, p.record, note, false); },
+    // Among the running records first, with what is decided: from there it is tried again until the board confirms it (retryPending),
+    // as any other release, so the parked entry may go whatever comes of this try.
+    release: async (p, note) => {
+      const r: RunRecord = { ...p.record, pid: 0 };
+      update((s) => { s.running[p.card] = r; });
+      const job = settle(env, p.card, r, note, false).then(() => {}, (e) => log(`${p.card}: not given back yet (${oneLine(messageOf(e), 200)}); will retry`)).finally(() => working.delete(p.card));
+      working.set(p.card, job);
+      await job;
+    },
     exists: (p) => fs.existsSync(p.record.dir),
   });
 }
@@ -299,14 +308,15 @@ let onceMode = false;
 let disabledSaid = false;
 let holdSaid = '';
 
-/** Tell the board what it has not confirmed yet of a run that is over: its hand-back, else its release. */
-const giveBack = (env: FlowEnv, card: string, r: RunRecord): Promise<boolean> => (r.handback
-  ? handBack(env, card, r, r.handback)
-  : settle(env, card, r, r.pending?.reason ?? 'the runner restarted mid-run', r.pending?.count ?? false));
-/** Records whose release or hand-back the board has not confirmed yet (and no run of ours is working them). */
-async function retryPending(env: FlowEnv): Promise<void> {
-  for (const [card, r] of Object.entries(loadState().running)) {
-    if (!working.has(card) && (r.pending || r.handback)) await giveBack(env, card, r);
+/** Go on with every recorded run that nobody works (src/lib/run-recovery.ts): one that waited for the board, gh or origin, or whose
+ *  run failed on the way. One that fails again does not hold up the others. */
+async function retryPending(env: FlowEnv, said = ''): Promise<void> {
+  for (const card of Object.keys(loadState().running)) {
+    const r = loadState().running[card];
+    if (!r || working.has(card) || stopping) continue;
+    const job = finishRun(env, card, r).then((over) => { if (over && said) log(`${card}: ${said}`); }, (e) => log(`${card}: not finished yet (${oneLine(messageOf(e), 200)}); will retry`)).finally(() => working.delete(card));
+    working.set(card, job);
+    await job;
   }
 }
 
@@ -554,14 +564,17 @@ function restart(): never {
   process.exit(0);
 }
 
-/** A previous runner that died left records: stop what it started and give those cards back (or finish the hand-back). */
+/** A previous runner that died left records: each run in one place, then go on with those nobody works. */
 async function recover(): Promise<void> {
-  const cfg = runnerConfig(configDoc());
-  const env = flowEnv(cfg);
-  for (const [card, r] of Object.entries(loadState().running)) {
-    if (r.pid > 0) await endGroup(r.pid, env.graceMs);
-    if (await giveBack(env, card, r)) log(`${card}: recovered after a runner restart`);
-  }
+  const env = flowEnv(runnerConfig(configDoc()));
+  try {
+    for (const p of readParked(PARKED_FILE)) {
+      const r = loadState().running[p.card];
+      if (r?.run_id !== p.record.run_id) continue;
+      if (staysParked(p, r)) endRecord(env, p.card, r, 'parked', `waits for alarm ${p.alarm}`); else dropParked(PARKED_FILE, p.card);
+    }
+  } catch (e) { log(`parked builds not checked (${oneLine(messageOf(e), 200)})`); }
+  await retryPending(env, 'recovered after a runner restart');
 }
 
 function status(): void {

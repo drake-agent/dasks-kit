@@ -82,6 +82,9 @@ function writeParked(file: string, all: Parked[]): void {
   fs.renameSync(tmp, file); // not-board: runner files
 }
 
+/** Take a card's entry out. */
+export const dropParked = (file: string, card: string): void => writeParked(file, readParked(file).filter((p) => p.card !== card));
+
 export interface ParkIo {
   /** A board call as this runner (throws on a refusal or a board that does not answer). */
   api: BoardCall;
@@ -96,7 +99,8 @@ export interface ParkIo {
   free: () => number;
   /** Start the resumed run (the caller puts it back in its running records first). */
   start: (p: Parked, prompt: string) => void;
-  /** Give the card back through its run (the run's release names the run, so it never touches a later holder). */
+  /** Give the card back through its run (the run's release names the run, so it never touches a later holder). Once this resolves the
+   *  release is done, or recorded among the runner's own runs to be tried again: the entry here goes either way. */
   release: (p: Parked, note: string) => Promise<void>;
   /** Whether the run's worktree is still there to resume in. */
   exists: (p: Parked) => boolean;
@@ -106,7 +110,7 @@ export interface ParkIo {
 export function alarmParker(io: ParkIo) {
   const update = (fn: (all: Parked[]) => Parked[]) => writeParked(io.file, fn(readParked(io.file)));
   const same = (a: Pick<Parked, 'card'>, b: Pick<Parked, 'card'>) => a.card === b.card;
-  const forget = (p: Parked) => update((all) => all.filter((x) => !same(x, p)));
+  const forget = (p: Parked) => dropParked(io.file, p.card);
   const enc = encodeURIComponent;
   const cardList = async (card: string): Promise<BoardAlarm[]> => alarmsReply(await io.api('GET', `/api/tasks/${enc(card)}/alarms`));
 
@@ -133,7 +137,7 @@ export function alarmParker(io: ParkIo) {
 
   async function giveBack(p: Parked, note: string) {
     // The release (which saves the work and removes the worktree) first, then the entry: while the entry is there the
-    // runner starts no new run of the card in that worktree, and a release that throws is tried again next pass.
+    // runner starts no new run of the card in that worktree, and a release that could not even be recorded is tried again next pass.
     await io.release(p, note);
     forget(p);
     io.log(`${p.card}: parked session ${p.session} given back (${note})`);

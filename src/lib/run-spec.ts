@@ -8,9 +8,9 @@ import { cardReply } from './board-replies.ts';
 import { type FlowEnv } from './flow-env.ts';
 import { oneLine } from './proc.ts';
 import { agentPhase } from './run-agent.ts';
-import { claim, releaseRun } from './run-claim.ts';
-import { dropWorktree, settle, stoppedStop } from './run-end.ts';
-import { backOff, endRecord, logStamp, saveRecord, startRecord } from './run-record.ts';
+import { claim } from './run-claim.ts';
+import { settle, stoppedStop } from './run-end.ts';
+import { backOff, logStamp, saveRecord, startRecord } from './run-record.ts';
 import { SPEC_RETRIES, type SpecPicked } from './runner-schedule.ts';
 import { type RunnerConfig } from './runner-settings.ts';
 import { type RunRecord } from './runner-state.ts';
@@ -86,9 +86,5 @@ export async function runSpecCard(env: SpecRunEnv, p: SpecPicked, cfg: RunnerCon
     out.note += ` Spec run failed on card text ${(p.hash ?? '').slice(0, 8)}; after ${SPEC_RETRIES} such runs it waits until the card changes.`;
   } else if (out.progressed) env.update((s) => { if (s.spec_failures) delete s.spec_failures[card]; });
   fs.appendFileSync(logFile, `# ${out.note}\n`);
-  save({ phase: 'releasing', pending: { reason: out.note, count: false } });
-  if (!await releaseRun(env, card, r, `claim: #${job} closed (runner spec). ${out.note} Log: ${logFile}`, false)) return;
-  const kept = await dropWorktree(env, card, r);
-  env.log(`${card}: ${out.note}`);
-  endRecord(env, card, r, out.state === 'ready' ? 'spec-ready' : 'spec-draft', out.note, '', kept);
+  await settle(env, card, r, out.note, false, { outcome: out.state === 'ready' ? 'spec-ready' : 'spec-draft', note: `claim: #${job} closed (runner spec). ${out.note} Log: ${logFile}` });
 }

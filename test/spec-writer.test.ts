@@ -244,7 +244,7 @@ printf '%s\\n' "$*" >> "$FAKE_DIR/gh.args"
 case "$1 $2" in
   "repo clone") git clone -q "file://$FAKE_BARE" "$4" ;;
   "pr view") exit 1 ;;
-  "pr list") echo "\${FAKE_PRS:-0}" ;;
+  "pr list") case "$*" in *--head*) echo "[]" ;; *) echo "\${FAKE_PRS:-0}" ;; esac ;;
   "pr create") echo "https://github.com/example/proj/pull/7" ;;
   *) exit 1 ;;
 esac

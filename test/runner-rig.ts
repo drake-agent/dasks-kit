@@ -59,16 +59,50 @@ esac
 const FAKE_GH = `#!/bin/bash
 printf '%s\\n' "$*" >> "$FAKE_DIR/gh.args"
 case "$1 $2" in
-  "pr view") case "$*" in *url,state*) [ -n "\${FAKE_PR_OPEN:-}" ] && [ "\${FAKE_PR_STATE:-OPEN}" = OPEN ] && echo "https://github.com/example/proj/pull/7"; exit 0 ;; esac
-    case "$*" in *state,comments*) echo "{\\"state\\":\\"$(cat "$FAKE_DIR/prstate" 2>/dev/null || echo OPEN)\\",\\"comments\\":[]}"; exit 0 ;; esac
-    if [ -n "\${FAKE_PR_OPEN:-}" ]; then case "$*" in *body*) echo "From the last attempt" ;; *) echo "https://github.com/example/proj/pull/7" ;; esac; else exit 1; fi ;;
-  "pr ready") [ -z "\${FAKE_UNDO_FAIL:-}" ] ;;
-  "pr edit"|"pr comment") exit 0 ;;
+  "pr view") case "$*" in *state,comments*) echo "{\\"state\\":\\"$(cat "$FAKE_DIR/prstate" 2>/dev/null || echo OPEN)\\",\\"comments\\":[]}"; exit 0 ;; esac
+    exit 1 ;;
+  "pr ready") [ -z "\${FAKE_UNDO_FAIL:-}" ] && exec node "$FAKE_DIR/prs.mjs" "$@" ;;
+  "pr edit"|"pr create") exec node "$FAKE_DIR/prs.mjs" "$@" ;;
+  "pr comment") exit 0 ;;
   "pr close") echo CLOSED > "$FAKE_DIR/prstate" ;;
-  "pr list") case "\${FAKE_PRS:-0}" in fail) echo "HTTP 401: Bad credentials" >&2; exit 1 ;; *) echo "\${FAKE_PRS:-0}" ;; esac ;;
-  "pr create") echo "Creating draft pull request"; echo "https://github.com/example/proj/pull/7" ;;
+  "pr list") case "$*" in *--head*) exec node "$FAKE_DIR/prs.mjs" "$@" ;; esac
+    case "\${FAKE_PRS:-0}" in fail) echo "HTTP 401: Bad credentials" >&2; exit 1 ;; *) echo "\${FAKE_PRS:-0}" ;; esac ;;
   *) exit 1 ;;
 esac
+`;
+/** The PRs of the fake GitHub, kept in prs.json as gh lists them. As GitHub does, it refuses a second open PR of one head and base.
+ *  `ghfault` holds what goes wrong, a line `<verb> <what>` for each call: `kill` ends the runner (kill -9) before the call does anything,
+ *  `killed` right after it did, `lost` does it and answers with an error, `down` only answers with one;
+ *  `gone` does it, and from then on nothing answers. */
+const FAKE_PRS_STORE = `import fs from 'node:fs';
+import path from 'node:path';
+const dir = process.env.FAKE_DIR, file = path.join(dir, 'prs.json'), args = process.argv.slice(2), verb = args[1];
+const opt = (name) => { const i = args.indexOf(name); return i < 0 ? '' : args[i + 1]; };
+const read = (f) => { try { return fs.readFileSync(path.join(dir, f), 'utf8').trim(); } catch { return ''; } };
+const fault = read('ghfault').split('\\n').find((l) => l.startsWith(verb + ' '))?.split(' ')[1] ?? '';
+const die = () => { fs.rmSync(path.join(dir, 'ghfault')); process.kill(Number(fs.readFileSync(path.join(process.env.HOME, '.dasks/runner/lock'), 'utf8')), 'SIGKILL'); };
+const fail = (why) => { console.error(why); process.exit(1); };
+if (fault === 'down') fail('error connecting to api.github.com');
+if (fault === 'kill') { die(); process.exit(1); }
+const here = { headRepository: { name: 'proj' }, headRepositoryOwner: { login: 'example' } };
+const earlier = process.env.FAKE_PR_OPEN ? [{ url: 'https://github.com/example/proj/pull/7', state: process.env.FAKE_PR_STATE || 'OPEN', isDraft: false, body: 'From the last attempt\\n\\nCard: beta.t-build (Dasks)\\nReview: clean.', baseRefName: 'main', headRefName: 'dasks/beta.t-build', ...here }] : [];
+const prs = read('prs.json') ? JSON.parse(read('prs.json')) : earlier;
+const pr = prs.find((x) => x.url === args[2]);
+let answer = '';
+if (verb === 'list') answer = JSON.stringify(prs.filter((x) => x.headRefName === opt('--head') && (opt('--state') === 'all' || x.state === 'OPEN')));
+if (verb === 'ready') pr.isDraft = args.includes('--undo');
+if (verb === 'edit') pr.body = opt('--body');
+if (verb === 'create') {
+  if (prs.some((x) => x.state === 'OPEN' && x.headRepositoryOwner.login === 'example' && x.headRefName === opt('--head') && x.baseRefName === opt('--base'))) fail('a pull request for branch "' + opt('--head') + '" into branch "' + opt('--base') + '" already exists');
+  const url = 'https://github.com/example/proj/pull/' + (7 + prs.length);
+  prs.push({ url, state: 'OPEN', isDraft: args.includes('--draft'), body: opt('--body'), baseRefName: opt('--base'), headRefName: opt('--head'), ...here });
+  answer = 'Creating draft pull request\\n' + url;
+}
+if (verb !== 'list') fs.writeFileSync(file, JSON.stringify(prs, null, 1));
+if (fault === 'killed') die();
+if (fault === 'gone') fs.writeFileSync(path.join(dir, 'ghfault'), 'list down\\ncreate down');
+if (fault === 'lost' || fault === 'gone') fail('unexpected EOF');
+if (answer) console.log(answer);
 `;
 
 let cachedWorldRepos: { dir: string; mainBefore: string } | null = null;
@@ -101,6 +135,7 @@ export async function world(env: Record<string, string> = {}) {
   const mainBefore = tpl.mainBefore;
   for (const t of ['claude', 'codex']) fs.writeFileSync(path.join(fake, t), FAKE_AGENT, { mode: 0o755 });
   fs.writeFileSync(path.join(fake, 'gh'), FAKE_GH, { mode: 0o755 });
+  fs.writeFileSync(path.join(fake, 'prs.mjs'), FAKE_PRS_STORE);
   if (env.NO_GITLEAKS !== '1') fs.writeFileSync(path.join(fake, 'gitleaks'), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$FAKE_DIR/gitleaks.args"\n[ -x "$FAKE_DIR/onscan" ] && "$FAKE_DIR/onscan"\n[ -f "$FAKE_DIR/leak" ] && exit 1\n[ -f "$FAKE_DIR/noscan" ] && { echo "ERR [git] fatal: bad revision" >&2; echo "INF 0 commits scanned." >&2; exit 0; }\necho "INF 1 commits scanned." >&2\nexit 0\n', { mode: 0o755 });
 
   const card = 'beta.t-build';

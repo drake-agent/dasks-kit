@@ -368,7 +368,7 @@ test('publish: when the board cannot say who holds the card, nothing leaves this
       const env = { actor: 'runner@box', stopping: () => false, update: (fn: (x: typeof state) => void) => { fn(state); return state; }, log: () => {}, which: () => path.join(w.tmp, 'gitleaks'),
         api: async (method: string) => { if (method !== 'GET') return { id: CARD, status: 'todo', claimed_by: '' }; if (reads++) return held; if (!first) throw new Error('board down'); return first; } } as unknown as FlowEnv;
       const review = { note: '', open: [], followUps: [], blocked: false, fixTexts: [] };
-      assert.equal(await publish(env, CARD, r, { title: 'T', built: 'it', review, humanSteps: [] }), null);
+      assert.equal(await publish(env, CARD, r, { title: 'T', built: 'it', review, humanSteps: [] }), true, 'the run is over');
       assert.equal(w.onOrigin(), '', 'neither the build nor the save of its work is pushed');
       assert.ok(w.g(w.repo, 'rev-parse', BRANCH), 'the commits stay on the local branch');
       assert.match(state.history.at(-1)!.detail, reason);
