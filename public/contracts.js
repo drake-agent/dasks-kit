@@ -67,6 +67,15 @@ const obj = (fields) => {
   return fits;
 };
 
+/** The shape, and a rule between its fields; `place` names what breaks the rule.
+ *  @template T
+ *  @param {Shape<T>} shape @param {(v: T) => boolean} rule @param {string} place @returns {Shape<T>} */
+const where = (shape, rule, place) => {
+  /** @type {Shape<T>} */
+  const fits = (v, at) => shape(v, at) && (rule(v) || no(at, place));
+  return fits;
+};
+
 // ---------- the board ----------
 /** A title in one or two languages. */
 const titles = { title: text, title_ko: opt(text), title_en: opt(text) };
@@ -87,7 +96,7 @@ const cardFields = {
   stage_stall_min: opt(num), holder_seen: opt(text),
 };
 /** A card as served: its version is a number and what the board works out for each read is added. */
-export const card = obj(cardFields);
+export const card = where(obj(cardFields), (c) => !c.decision_request || c.decision_request.card === c.id, '.decision_request.card');
 export const milestone = obj({ id: text, ...titles, done_criteria: orNull(list(text)), due: text, status: text });
 export const goal = obj({ id: text, ...titles, why: text, owner: text, repo: opt(text), profile: opt(raw), milestones: list(milestone) });
 export const northstar = obj({ ...titles, why: text, horizon: text });
@@ -112,7 +121,7 @@ export const board = obj({
 // ---------- one card's own reads ----------
 const activityFields = { at: text, actor: text, action: text, from: opt(text), to: opt(text), note: opt(text) };
 export const activity = obj(activityFields);
-export const alarm = obj({ at: text, prompt: text, state: text });
+export const alarm = obj({ card: text, at: text, prompt: text, state: text });
 /** The reference one row of the handoff's evidence points at; each kind fills its own fields. */
 export const coverageRef = obj({
   sha: opt(text), pass: opt(num), verdict: opt(text), open: opt(num), head: opt(text), id: opt(text), choice: opt(text), who: opt(text), revision: opt(orNull(num)),
@@ -133,9 +142,11 @@ export const handoffDelta = obj({
   changes_since_last_agent: list(handoffChange), changes_omitted: count, last_agent_changes: list(handoffChange),
   blockers: list(handoffBlocker), questions: list(handoffQuestion), next_responsible: obj({ actor: orNull(text), role: text, code: text }),
 });
-export const cardRead = obj({ ...cardFields, activity: list(activity), alarms: list(alarm), alarms_unavailable: opt(flag), work_summary: workSummary, handoff_delta: handoffDelta });
+export const cardRead = where(
+  obj({ ...cardFields, activity: list(activity), alarms: list(alarm), alarms_unavailable: opt(flag), work_summary: workSummary, handoff_delta: handoffDelta }),
+  (c) => (!c.decision_request || c.decision_request.card === c.id) && c.alarms.every((a) => a.card === c.id), ' (a part of another card)');
 export const evidence = obj({
-  ci_sha: opt(text), summary: opt(text), recorded_by: opt(text), recorded_at: opt(text),
+  card: text, ci_sha: opt(text), summary: opt(text), recorded_by: opt(text), recorded_at: opt(text),
   checks: opt(list(obj({ name: text, status: text, detail: opt(text) }))), artifacts: opt(list(obj({ label: text, url: text }))),
 });
 export const liveWindow = obj({
@@ -174,7 +185,9 @@ export const triage = obj({ stale_days: num, total: count, order: list(text), bu
 // ---------- team tools, session, fleet, asks ----------
 export const teamToken = obj({ id: text, display_actor: text, project_scope: text, note: text, expires_at: orNull(text), revoked_at: orNull(text), listening: flag });
 export const slackSync = obj({ id: filled, project_id: text, slack_channel: text, state: text });
-const person = { member: opt(text), role: opt(text), team_mode: opt(flag), expires_at: opt(text) };
+/** Who is logged in, whole: the board names the person (`user` on a board of one) and the token of the session each time. One
+ *  that lacks a part would read as another person, and what the first one typed would go. */
+const session = { member: filled, role: filled, team_mode: flag, csrf: filled, expires_at: opt(text) };
 export const fleet = obj({
   dead_min: num,
   machines: list(obj({
@@ -184,10 +197,10 @@ export const fleet = obj({
 export const captain = obj({ lease: orNull(obj({ holder: text, expires_at: text })) });
 const chatMessage = obj({ seq: count, from: text, at: text, text });
 /** One open question as the /asks queue lists it. `effect`: one of user-ask.js EFFECTS. */
-export const askItem = obj({
+export const askItem = where(obj({
   card: filled, title: text, app: text, kind: text, asked_at: text, lines: list(obj({ label: text, value: text })), options: list(obj({ key: text, text, effect: text })),
-  rec: opt(orNull(obj({ key: text, why: text }))), request: obj({ ask: text, revision: count, scope: text }),
-});
+  rec: opt(orNull(obj({ key: text, why: text }))), request: obj({ card: opt(text), ask: text, revision: count, scope: text }),
+}), (i) => i.request.card === undefined || i.request.card === i.card, '.request.card');
 
 // ---------- answers to writes ----------
 /** The card a write came back with, as far as its confirmation reads it (write-replies.js): any field may be missing, and then
@@ -203,6 +216,8 @@ export const refusal = obj({
   error: opt(text), rule: opt(text), login: opt(flag), team_mode: opt(flag), decision: opt(obj({ choice: opt(text), scope_hash: opt(text) })), decision_request: opt(raw),
 });
 
+/** Where a cloud run has ended; `queued` and `running` have not. */
+const ENDED = ['completed', 'failed', 'cancelled'];
 /** `of`: whether the answer is about what the path names (its parts in order): a cache or a proxy can answer with another card's.
  *  @template T
  *  @param {Shape<T>} shape @param {(reply: T, ...parts: string[]) => boolean} [of] @returns {Route<T>} */
@@ -212,44 +227,47 @@ const route = (shape, of = () => true) => {
   return fits;
 };
 const editedCard = route(cardReply, (r, id) => r.id === id);
-const decidedProject = route(obj({ ok: yes, project: opt(obj({ id: text })) }), (r, id) => !r.project || r.project.id === id);
+/** A project's approval or archiving, shown by where the project stands now.
+ *  @param {string} lifecycle */
+const decidedProject = (lifecycle) => route(obj({ ok: yes, project: obj({ id: text, lifecycle: text }) }), (r, id) => r.project.id === id && r.project.lifecycle === lifecycle);
 /** Every request a page makes, by method and path (`:name` is one part), with what the board answers when it says yes. */
 export const ROUTES = {
   'GET /api/board': route(board),
   'GET /api/summary': route(obj({ summary: orNull(summary) })),
   'GET /api/review-triage': route(triage, (r) => r.order.every((b) => Object.hasOwn(r.buckets, b))),
   'GET /api/views/:app': route(view, (r, app) => r.app === app),
-  'GET /api/ideas/:app': route(obj({ app: text, ideas: list(idea) }), (r, app) => r.app === app),
+  'GET /api/ideas/:app': route(obj({ app: text, ideas: list(idea) }), (r, app) => r.app === app && r.ideas.every((i) => i.id.startsWith(`${app}.`))),
   'GET /api/team/tokens': route(obj({ tokens: list(teamToken) })),
   'GET /api/slack/syncs': route(obj({ syncs: list(slackSync) })),
   'GET /api/delegates?card=:id': route(delegates, (r, id) => r.runs.every((run) => run.card_id === id)),
   'GET /api/tasks/:id': route(cardRead, (r, id) => r.id === id),
-  'GET /api/tasks/:id/evidence': route(obj({ card: text, evidence: orNull(evidence) }), (r, id) => r.card === id),
+  'GET /api/tasks/:id/evidence': route(obj({ card: text, evidence: orNull(evidence) }), (r, id) => r.card === id && (!r.evidence || r.evidence.card === id)),
   'GET /api/tasks/:id/live': route(liveWindow, (r, id) => r.card === id),
   'GET /api/tasks/:id/spec': route(obj({ metadata: obj({ version: count }) })),
-  'GET /api/session': route(obj({ logged_in: yes, csrf: opt(text), ...person })),
+  'GET /api/session': route(obj({ logged_in: yes, ...session })),
   'GET /api/asks': route(obj({ items: list(askItem) })),
   'GET /api/captain': route(captain),
   'GET /api/fleet': route(fleet),
   'GET /api/captain/chat?since=:seq': route(obj({ last_seq: count, messages: list(chatMessage) })),
 
-  'POST /api/session': route(obj({ ok: yes, csrf: filled, ...person })),
+  'POST /api/session': route(obj({ ok: yes, ...session })),
   'POST /api/session/logout': route(obj({ ok: yes })),
   'POST /api/tasks/:id': editedCard,
   'POST /api/tasks/:id/reset-attempts': editedCard,
   'POST /api/tasks/:id/spec/unblock': editedCard,
   'POST /api/tasks/:id/delegate': route(obj({ run: obj({ id: filled, card_id: text, provider: text }), client_request_id: opt(text) }), (r, id) => r.run.card_id === id),
-  'POST /api/delegates/:id/cancel': route(obj({ run: obj({ id: text }) }), (r, id) => r.run.id === id),
+  // a run that ended by itself just before says so here, and is not cancelled
+  'POST /api/delegates/:id/cancel': route(obj({ run: obj({ id: text, status: text }) }), (r, id) => r.run.id === id && ENDED.includes(r.run.status)),
   'POST /api/nodes/:id': route(obj({ ok: yes })),
   'POST /api/decisions': route(obj({ card: text, choice: text })),
   'POST /api/asks/:card/answer': route(answerReply, (r, id) => r.task.id === id),
   'POST /api/projects': route(obj({ project: obj({ id: filled, title: text, why: text, repo: opt(text) }) })),
-  'POST /api/projects/:id/approve': decidedProject,
-  'POST /api/projects/:id/archive': decidedProject,
+  'POST /api/projects/:id/approve': decidedProject('official'),
+  'POST /api/projects/:id/archive': decidedProject('archived'),
   'POST /api/team/tokens': route(obj({ token: filled, connect_prompt: text })),
-  'POST /api/team/tokens/:id/revoke': route(obj({ id: text, disconnected: count }), (r, id) => r.id === id),
+  'POST /api/team/tokens/:id/revoke': route(obj({ id: text, revoked_at: orNull(text), disconnected: count }), (r, id) => r.id === id && !!r.revoked_at),
   'POST /api/slack/syncs': route(obj({ sync: slackSync, accept_command: filled })),
-  'POST /api/slack/syncs/:id/stop': route(obj({ sync: obj({ id: text }) }), (r, id) => r.sync.id === id),
+  'POST /api/slack/syncs/:id/stop': route(obj({ sync: obj({ id: text, state: text }) }), (r, id) => r.sync.id === id && r.sync.state === 'paused'),
   'POST /api/captain/chat': route(chatMessage),
 };
 /** What the event stream (GET /api/events) says: the server's boot id and board version, or the card whose live window moved. */

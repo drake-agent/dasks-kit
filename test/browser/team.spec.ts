@@ -301,3 +301,19 @@ test('a runner picked for a card stays picked through live changes; an untouched
   expect(sent).toEqual({ provider: 'second', prompt: '', client_request_id: expect.stringMatching(/^[0-9a-f]{32}$/) });
   await expect(panel(page).locator('#panel-title')).toHaveText('Build the log-in page');
 });
+
+// Real case: a run ended just before Cancel was pressed, and the page said that it was cancelled.
+for (const [status, said] of [['completed', 'Not cancelled: the run had already ended (completed)'], ['cancelled', 'Cloud delegate cancelled']])
+  test(`Cancel on a run that is ${status} by then says so, and the panel shows it`, async ({ page }) => {
+    const run = (now: string) => ({ id: 'del_1', card_id: 'beta.t-login', provider: 'first', provider_label: 'First', status: now, display_actor: 'first via alex', pr_url: '', summary: '' });
+    let now = 'running';
+    await page.route('**/api/delegates?*', (route) => route.fulfill({ json: { enabled: true, runs: [run(now)], providers: [{ id: 'first', label: 'First' }] } }));
+    await page.route('**/api/delegates/del_1/cancel', (route) => { now = status; return route.fulfill({ json: { run: run(now), ...(status === 'completed' ? { already_finished: true } : {}) } }); });
+    await page.goto('/#/board');
+    await logInFromMenu(page);
+    await cardOpener(page, 'beta.t-login').click();
+    await panel(page).locator('[data-action="team-delegate-cancel"]').click();
+    await expect(page.locator('#toast')).toHaveText(said);
+    await expect(panel(page).locator('.del-run .chip')).toHaveText(status);
+    await expect(panel(page).locator('[data-action="team-delegate-cancel"]')).toHaveCount(0);
+  });

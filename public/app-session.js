@@ -123,8 +123,8 @@ export async function refreshAuth() {
     const d = await r.json().catch(() => null);
     if (r.ok) {
       if (!answers('GET /api/session', d)) throw new Error('not an answer of the board'); // says nothing: what was known stays
-      next = { known: true, in: true, until: d.expires_at || '', member: d.member || '', role: d.role || '', teamMode: d.team_mode === true };
-      csrf = d.csrf ?? '';
+      next = { known: true, in: true, until: d.expires_at || '', member: d.member, role: d.role, teamMode: d.team_mode };
+      csrf = d.csrf;
     } else next = { known: true, in: false, until: '', member: '', role: '', teamMode: refusal(d) && d.team_mode === true };
   } catch { next = { ...AUTH, known: false }; }
   if (mine <= settled) return;
@@ -185,7 +185,7 @@ function login() {
         data = await r.json().catch(() => null);
       } catch { r = { ok: false, status: 0 }; }
       // Only the board's own yes, with the session's token, is a login: a proxy's page answers 200 too.
-      if (r.ok && answers('POST /api/session', data)) { settled = asked; CSRF = data.csrf; setAuth({ known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', teamMode: !!data.team_mode }); return done(true); }
+      if (r.ok && answers('POST /api/session', data)) { settled = asked; CSRF = data.csrf; setAuth({ known: true, in: true, until: data.expires_at || '', member: data.member, role: data.role, teamMode: data.team_mode }); return done(true); }
       err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : ((!r.ok && refusal(data) && data.error) || t('login.failed'));
       err.hidden = false; form.passphrase.value = ''; form.passphrase.focus();
     });

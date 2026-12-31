@@ -50,7 +50,7 @@ async function session() {
   const r = await fetch('/api/session', { credentials: 'same-origin' });
   /** @type {unknown} */
   const d = r.ok ? await r.json().catch(() => null) : null;
-  csrf = (answers('GET /api/session', d) && d.csrf) || '';
+  csrf = answers('GET /api/session', d) ? d.csrf : '';
   $('login-form').hidden = !!csrf; $('chat-form').hidden = !csrf;
 }
 /** @template {string} P

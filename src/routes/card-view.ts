@@ -4,7 +4,7 @@ import { readActivity } from '../lib/collab.ts';
 import { handsOffOn } from '../lib/hands-off.ts';
 import { holderSeenAt } from '../lib/lease.ts';
 import type { Card } from '../../public/board-types.ts';
-import { type SpecFields, type Task } from '../lib/schema.ts';
+import { SPEC_STATES, type SpecFields, type SpecState, type Task } from '../lib/schema.ts';
 import { stageStall } from '../lib/stage.ts'; // card stage (docs/cards.md "Stage")
 import { askOf, liveAsk } from './open-asks.ts';
 import { board, BOOT, cfg, publishChange, ROOT, specIndex, specIndexFailed, STORE_MODE, version } from './runtime.ts';
@@ -26,6 +26,12 @@ type OwnFields = { [K in Exclude<keyof Required<Task>, keyof SpecFields | 'file'
 const oneText = (v: unknown): string | undefined => (v === null || v === undefined || typeof v === 'object' ? undefined : String(v));
 /** A version as a whole number; 0 for a card without one, or with something else there (`dasks check` reports it). */
 const wholeOf = (v: unknown): number => { const n = Number(v || 0); return Number.isSafeInteger(n) && n >= 0 ? n : 0; };
+/** The card's spec state as committed, for the reads. A card file may hold anything there: what is no state shows as `blocked`
+ *  while someone is named as blocking it, else as `none`, which is never ready (`dasks check` reports the file). */
+export function shownSpecState(id: string): SpecState {
+  const facts = specIndex.facts.get(id), state = SPEC_STATES.find((s) => s === facts?.spec_state);
+  return state ?? (facts?.fields.blocked_by ? 'blocked' : 'none');
+}
 
 export function publicTask(t: Task): PublicTask {
   // The spec fields as committed (specIndex), never a value another process wrote and may still roll back.
@@ -40,7 +46,7 @@ export function publicTask(t: Task): PublicTask {
     touches_actual: t.touches_actual, touches_sha: t.touches_sha, pr_replaced: t.pr_replaced, project: t.project, stage: t.stage, stage_at: t.stage_at, stage_by: t.stage_by,
   } satisfies OwnFields;
   const out: PublicTask = {
-    ...own, spec_state: facts?.spec_state ?? 'none', blocked_by: oneText(spec.blocked_by), blocked_at: oneText(spec.blocked_at), block_note: oneText(spec.block_note),
+    ...own, spec_state: shownSpecState(t.id), blocked_by: oneText(spec.blocked_by), blocked_at: oneText(spec.blocked_at), block_note: oneText(spec.block_note),
     ...(spec.blocked_spec_version === undefined || spec.blocked_spec_version === null ? {} : { blocked_spec_version: wholeOf(spec.blocked_spec_version) }),
     spec_review: spec.spec_review, file: t.file,
   };

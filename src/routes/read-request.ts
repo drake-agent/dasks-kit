@@ -8,6 +8,7 @@ import { HttpError } from '../lib/write-commit.ts';
 import { safeDecode } from './http.ts';
 import { board, specIndex } from './runtime.ts';
 import { boardCard, cardIdOf } from './access.ts';
+import { shownSpecState } from './card-view.ts';
 
 /** One read. `member`: the human whose login session the request carries, null for none. */
 export interface ReadRequest { req: http.IncomingMessage; res: http.ServerResponse; url: URL; member: string | null }
@@ -48,5 +49,5 @@ export function knownGoals(q: URLSearchParams): void {
 /** A card's spec state and author as committed, for the ready lists. */
 export function specFactsOf(t: Task) {
   const facts = specIndex.facts.get(t.id);
-  return { spec_state: facts?.spec_state ?? 'none', spec_by: facts?.spec_by ?? null };
+  return { spec_state: shownSpecState(t.id), spec_by: facts?.spec_by ?? null };
 }

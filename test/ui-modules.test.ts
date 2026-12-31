@@ -95,7 +95,7 @@ test('the page starts: static copy, one listener per event, first read, then the
 });
 
 test('login state: whoever draws from it hears of every read, and a failed read keeps what was known', async () => {
-  let answer: () => Promise<Response> = async () => new Response(JSON.stringify({ logged_in: true, csrf: 'c1', member: 'mina' }), { headers: { 'Content-Type': 'application/json' } });
+  let answer: () => Promise<Response> = async () => new Response(JSON.stringify({ logged_in: true, csrf: 'c1', member: 'mina', role: 'owner', team_mode: true }), { headers: { 'Content-Type': 'application/json' } });
   let online = false;
   const app = await loadUi(pageGlobals('/', { fetch: () => (online ? answer() : new Promise(() => {})) }));
   online = true;
@@ -122,7 +122,7 @@ test('login state: a read overtaken by a later read or a logout changes nothing;
   online = true;
   const changes: boolean[] = [];
   app.onAccessChange((left: boolean) => changes.push(left));
-  const alex = (role: string) => ({ logged_in: true, member: 'alex', role, team_mode: true });
+  const alex = (role: string) => ({ logged_in: true, member: 'alex', role, team_mode: true, csrf: 'c' });
   const read = async (status: number, body?: object) => { const done = app.refreshAuth(); answers.pop()!(status, body); await done; };
   await read(200, alex('owner')); await read(200, alex('owner'));
   assert.deepEqual(changes, [false], 'the same answer again is no change');

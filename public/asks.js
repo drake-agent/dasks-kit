@@ -170,9 +170,8 @@ function forget() {
 }
 /** @param {Reply<'GET /api/session'> | Reply<'POST /api/session'>} session */
 function loggedIn({ member, csrf: token }) {
-  const name = member || 'user';
-  if (USER && USER !== name) forget();
-  USER = name; CSRF = token ?? '';
+  if (USER && USER !== member) forget();
+  USER = member; CSRF = token;
 }
 window.addEventListener('storage', (e) => { if (e.key === 'dasks.loggedOut') forget(); }); // the board page, in another tab
 async function csrf() {
@@ -180,7 +179,7 @@ async function csrf() {
   const mine = left;
   try {
     const r = await fetch('/api/session', { credentials: 'same-origin' }), d = r.ok ? await r.json() : null;
-    if (answers('GET /api/session', d) && d.csrf && mine === left) loggedIn(d);
+    if (answers('GET /api/session', d) && mine === left) loggedIn(d);
   } catch { /* asked again on 401 */ }
   return CSRF;
 }

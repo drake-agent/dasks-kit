@@ -30,11 +30,14 @@ const CARDS = () => [
   task({ id: 'beta.t-done' }),
   task({ id: 'beta.t-doing', status: 'doing', claimed_by: 'codex@test', claimed_at: '2026-10-10T10:00:00+09:00', stage: 'building', stage_at: '2026-10-10T10:00:00+09:00' }),
   // as a person may leave a file: `dasks check` reports it, and it must not take the page down
-  task({ id: 'beta.t-odd', version: 'soon' }),
+  task({ id: 'beta.t-odd', version: 'soon' }), task({ id: 'beta.t-odd-blocked' }),
 ];
+const ODD = { 'beta/t-odd.md': 'spec_state: [ready]\nblocked_at: [now]\nblock_note: {a: 1}\nblocked_spec_version: x', 'beta/t-odd-blocked.md': 'spec_state: {a: 1}\nblocked_by: someone' };
 const TEAM = { team: { mode: 'team', owners: ['alex'], members: { alex: { name: 'Alex' } } } };
 async function onBoard(settings: Record<string, unknown>, use: (s: Server) => Promise<void>) {
   const { root, cleanup } = tempRepo(CARDS()), secrets = humanSecrets(), home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-home-'));
+  for (const [f, lines] of Object.entries(ODD)) { const at = path.join(root, 'data/tasks', f); fs.writeFileSync(at, fs.readFileSync(at, 'utf8').replace('---\n', `---\n${lines}\n`)); }
+  execFileSync('git', ['-C', root, 'commit', '-qam', 'edited by hand']);
   const sqlite = settings.store ? { ...settings, store: { mode: 'sqlite', sqlite_path: path.join(home, 'board.db') } } : settings;
   try {
     if (settings.store) {
@@ -75,9 +78,11 @@ for (const [name, settings] of Object.entries({ files: {}, sqlite: { store: {} }
     await agent(s, `/api/asks/${CARD}`, { kind: 'taste', wants: 'Pick a colour', options: [{ key: 'A', text: 'Blue', effect: 'proceed' }], rec: { key: 'A', why: 'like the rest' } });
 
     const board = await ask('GET /api/board');
-    assert.equal(board.tasks.length, 5);
+    assert.equal(board.tasks.length, 6);
     const card = (id: string) => board.tasks.find((t: { id: string }) => t.id === id);
-    assert.equal(card('beta.t-odd').version, 0);
+    assert.deepEqual([card('beta.t-odd').version, card('beta.t-odd').spec_state, card('beta.t-odd-blocked').spec_state], [0, 'none', 'blocked']);
+    const { ready } = (await (await fetch(`${s.url}/api/ready?all=1`)).json());
+    assert.equal(ready.find((r: { id: string }) => r.id === 'beta.t-odd').spec_state, 'none');
     assert.equal(card(CARD).user_ask.kind, 'taste');
     assert.ok(card(ASKING).decision_request && card('beta.t-done').done_at && card('beta.t-doing').stage_stall_min, 'the fields worked out on read are there to be checked');
     for (const t of board.tasks) await ask(`GET /api/tasks/${t.id}`);
@@ -133,12 +138,14 @@ const cardRead = (id: string) => ({
   work_summary: { present: false, text: '', by: '', at: '', covered_version: null, current_version: 1, state: 'missing', coverage: { commit: row, review: row, decision: row }, stale_reasons: [] },
   handoff_delta: { last_agent: null, from_version: null, to_version: 1, changes_since_last_agent: [], changes_omitted: 0, last_agent_changes: [], blockers: [], questions: [], next_responsible: { actor: null, role: 'none', code: 'x' } },
 });
+const EVIDENCE = { card: 'beta.t-a', evidence: { card: 'beta.t-a', checks: [], artifacts: [], summary: 's' } };
+const DECISION = { card: 'beta.t-b', revision: 1, scope: 's', scope_hash: 'h' };
 const VIEW = { app: 'beta', title: '', tagline: '', structure: 'kanban', widgets: [{ type: 'work', limit: 3 }], version: 0, updated: '', updated_by: '' };
 const LIVE = { card: 'beta.t-a', run_id: null, phase: null, updated_at: null, seq: 0, ended: false, steps: [], files: [], diff: '', diff_truncated: false };
 const TRIAGE = { stale_days: 3, total: 0, order: ['ready'], buckets: { ready: [] } };
 const GOOD: Record<string, unknown> = {
   '/api/board': BOARD, '/api/tasks/beta.t-a': cardRead('beta.t-a'), '/api/views/beta': VIEW, '/api/tasks/beta.t-a/live': LIVE, '/api/review-triage': TRIAGE,
-  '/api/delegates?card=beta.t-a': { enabled: true, providers: [], runs: [] }, '/api/ideas/beta': { app: 'beta', ideas: [] },
+  '/api/delegates?card=beta.t-a': { enabled: true, providers: [], runs: [] }, '/api/ideas/beta': { app: 'beta', ideas: [] }, '/api/tasks/beta.t-a/evidence': EVIDENCE,
 };
 /** What is wrong, by the place the page names. */
 const BAD: [string, string, unknown][] = [
@@ -152,6 +159,10 @@ const BAD: [string, string, unknown][] = [
   ['/api/views/beta', '.widgets[0].nodes[0].match', { ...VIEW, widgets: [{ type: 'map', nodes: [{ label: 'x', match: 'login' }] }] }], ['/api/views/beta', ' (of something else)', { ...VIEW, app: 'alpha' }],
   ['/api/tasks/beta.t-a/live', ' (of something else)', { ...LIVE, card: 'beta.t-b' }], ['/api/review-triage', ' (of something else)', { ...TRIAGE, buckets: {} }],
   ['/api/delegates?card=beta.t-a', '.runs[0].id', { enabled: true, providers: [], runs: [{ ...RUN, id: 7 }] }], ['/api/ideas/beta', '.ideas', { app: 'beta', ideas: null }],
+  ['/api/ideas/beta', ' (of something else)', { app: 'beta', ideas: [{ id: 'alpha.i-x', title: 'x', added_by: 'a', status: 'open' }] }],
+  ['/api/tasks/beta.t-a/evidence', ' (of something else)', { ...EVIDENCE, evidence: { ...EVIDENCE.evidence, card: 'beta.t-b' } }], ['/api/tasks/beta.t-a/evidence', '.evidence.card', { card: 'beta.t-a', evidence: { checks: [] } }],
+  ['/api/tasks/beta.t-a', ' (a part of another card)', { ...cardRead('beta.t-a'), alarms: [{ card: 'beta.t-b', at: 't', prompt: 'p', state: 'pending' }] }],
+  ['/api/tasks/beta.t-a', ' (a part of another card)', { ...cardRead('beta.t-a'), decision_request: DECISION }], ['/api/board', '.tasks[0].decision_request.card', { ...BOARD, tasks: [{ ...BOARD.tasks[0], decision_request: DECISION }] }],
 ];
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
 /** The board page; `served` answers its requests by path once it is set. */
@@ -216,6 +227,48 @@ test('a write is not confirmed by an answer of the wrong type or about something
   }
   net.served = (_u, init) => new Response(JSON.stringify({ error: { code: 1 } }), { status: init?.method === 'POST' ? 409 : 401, headers: { 'Content-Type': 'application/json' } });
   await assert.rejects(app.write('/api/nodes/beta', {}, () => true), { message: 'HTTP 409' }, 'a refusal in another shape is not quoted');
+});
+
+// Real case: a 200 that said only {logged_in, team_mode} read as another person logging in, and an unsent comment was thrown away.
+test('a session answer that does not say who it is changes nobody and keeps what was typed; a lapse and a real change do as before', async () => {
+  for (const who of [{ member: 'alex', role: 'owner', team_mode: true }, { member: 'user', role: 'owner', team_mode: false }]) {
+    const { app, net } = await page(), whole = { logged_in: true, csrf: 'sample', expires_at: '2030-01-01T00:00:00Z', ...who };
+    const read = async (body: unknown, status = 200) => { net.served = () => new Response(JSON.stringify(body), { status }); await app.refreshAuth(); };
+    const heard: boolean[] = [];
+    app.onAccessChange((left: boolean) => heard.push(left));
+    await read(whole);
+    app.S.commenting = 'beta.t-a';
+    const { era } = app;
+    for (const [k, none] of Object.entries({ member: undefined, role: undefined, csrf: undefined, team_mode: undefined, logged_in: 'yes' })) for (const v of [none, null, '', 7]) {
+      await read({ ...whole, [k]: v });
+      assert.deepEqual([app.USER, app.AUTH.in, app.AUTH.member, app.AUTH.known, app.era, app.S.commenting, heard.length], [who.member, true, who.member, false, era, 'beta.t-a', 1], `${k}: ${v}`);
+    }
+    await read({ logged_in: true, team_mode: who.team_mode });
+    assert.deepEqual([app.USER, app.era, app.S.commenting], [who.member, era, 'beta.t-a']);
+    await read({ logged_in: false, login: true, team_mode: who.team_mode }, 401); // lapsed: the same person may log in again
+    assert.deepEqual([app.USER, app.AUTH.in, app.AUTH.teamMode, app.era, app.S.commenting], [who.member, false, who.team_mode, era, 'beta.t-a']);
+    await read(whole);
+    assert.deepEqual([app.AUTH.in, app.era, app.S.commenting], [true, era, 'beta.t-a']);
+    await read({ ...whole, member: 'mina' });
+    assert.deepEqual([app.USER, app.era, app.S.commenting, heard.at(-1)], ['mina', era + 1, null, true]);
+  }
+});
+
+// Real case: a cloud run ended just before Cancel was pressed; the board answered with the completed run, and the page said "cancelled".
+test('a cancel, a revoke, a stop and a project decision count only by the state the board shows', async () => {
+  const { app, net } = await page();
+  const shows = async (route: string, body: unknown) => {
+    net.served = (_u, init) => (init?.method === 'POST' ? json(body) : new Response('{}', { status: 401 }));
+    return app.write(route, {}, () => true).then(() => true, (e: { unconfirmed?: boolean }) => { assert.ok(e.unconfirmed); return false; });
+  };
+  const run = (status: string) => ({ run: { id: 'r1', status } });
+  for (const [route, body, good] of [
+    ['/api/delegates/r1/cancel', run('cancelled'), true], ['/api/delegates/r1/cancel', { ...run('completed'), already_finished: true }, true], ['/api/delegates/r1/cancel', run('running'), false], ['/api/delegates/r1/cancel', { run: { id: 'r1' } }, false],
+    ['/api/team/tokens/t1/revoke', { id: 't1', revoked_at: 't', disconnected: 0 }, true], ['/api/team/tokens/t1/revoke', { id: 't1', revoked_at: null, disconnected: 0 }, false],
+    ['/api/slack/syncs/s1/stop', { sync: { id: 's1', state: 'paused' } }, true], ['/api/slack/syncs/s1/stop', { sync: { id: 's1', state: 'active' } }, false],
+    ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'official' } }, true], ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'proposed' } }, false],
+    ['/api/projects/beta/archive', { ok: true, project: { id: 'beta', lifecycle: 'official' } }, false], ['/api/projects/beta/approve', { ok: true }, false],
+  ] as const) assert.equal(await shows(route, body), good, `${route} ${JSON.stringify(body)}`);
 });
 
 // ---------- nothing is left out ----------

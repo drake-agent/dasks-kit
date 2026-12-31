@@ -141,7 +141,7 @@ async function onClick(e) {
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'team-delegate-cancel') {
     el.disabled = true;
-    try { await write(`/api/delegates/${encodeURIComponent(id)}/cancel`, {}, (r) => r.run.id === id); toast(t('team.del.cancelled')); if (el.dataset.card) fillDelegate(el.dataset.card); await load(); }
+    try { const { run } = await write(`/api/delegates/${encodeURIComponent(id)}/cancel`, {}, (r) => r.run.id === id); toast(run.status === 'cancelled' ? t('team.del.cancelled') : t('team.del.ended', { s: run.status })); if (el.dataset.card) fillDelegate(el.dataset.card); await load(); }
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
   else if (a === 'board-stuck') { S.boardStuck = !S.boardStuck; render(); }
