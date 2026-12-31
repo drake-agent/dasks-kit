@@ -90,6 +90,18 @@ export function stampOf(file: string): string | null {
   try { const s = statSync(file); return s.isFile() ? `${s.mtimeMs}:${s.size}:${s.ino}` : null; } catch { return null; }
 }
 
+/** What tells one writing of a board file from the next, for a reader that remembers what it read: changes with every write, replacement
+ *  and metadata edit, as no program can set a file's change time (ctime). `changed`: that time, in ms. null = nothing may be
+ *  remembered, only reading the file says what it is: it cannot be looked at (gone, no permission, a loop of links), or the sqlite
+ *  store has it, whose change number is given again when the write that took it is rolled back. */
+export function changeOf(file: string): { stamp: string; changed: number } | null {
+  if (rel(file) !== null) return null;
+  try {
+    const s = fs.statSync(file, { bigint: true });
+    return { stamp: [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'), changed: Number(s.ctimeMs) };
+  } catch { return null; }
+}
+
 /** Every watched file under <root>/data -> its stamp (keys relative to data/, platform separators), or null when there
  *  are more than `max` files (the sweep is then skipped, never half done: a file it did not reach is not "removed"). */
 export function dataStamps(root: string, max = SWEEP_MAX_FILES): Map<string, string> | null {

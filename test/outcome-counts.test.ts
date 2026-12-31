@@ -105,7 +105,7 @@ test('on a board that did not change, retry checks of any card read no outcome, 
 // Real case: a person repairs or breaks a record by hand, or git checks out another version of it.
 test('an outcome changed from outside is seen at once: the same size and time, replaced, deleted, made again, or damaged', (t) => {
   const b = settled(t), at = b.file('job-1'), good = b.text('job-1'), other = good.replace('"state":"failed"', '"state":"done"  ');
-  const count = () => failedRuns(b.root, b.card), damaged = (e: unknown) => e instanceof HttpError && e.status === 503;
+  const count = () => failedRuns(b.root, b.card), damaged = (e: unknown) => e instanceof HttpError && e.status === 503 && /is damaged/.test(e.message);
   try {
     assert.equal(other.length, good.length);
     const { atime, mtime } = fs.statSync(at), again = (write: () => void) => { write(); fs.utimesSync(at, atime, mtime); };
@@ -120,6 +120,13 @@ test('an outcome changed from outside is seen at once: the same size and time, r
     ];
     assert.deepEqual([count(), count()], [1, 1]);
     for (const [how, change, runs] of steps) { change(); assert.deepEqual([count(), count()], [runs, runs], how); }
+    // What cannot even be looked at is damaged too, not an error of the board: links in a loop, or to nothing.
+    for (const to of [at, path.join(b.root, 'nowhere')]) {
+      fs.rmSync(at); fs.symlinkSync(to, at);
+      for (let i = 0; i < 2; i++) assert.throws(count, damaged, to);
+    }
+    fs.rmSync(at); fs.writeFileSync(at, other);
+    assert.equal(count(), 0);
     // Another card's damaged file stops this one each time it is asked, and no longer once it is whole.
     const theirs = b.file('job-2'), whole = b.text('job-2');
     fs.writeFileSync(theirs, 'x'.repeat(whole.length));

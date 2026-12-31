@@ -119,16 +119,16 @@ function readOutcome(dir: string, file: string): OutcomeRecord {
 function readOutcomes(root: string, whole: (id: string) => boolean): { facts: OutcomeFacts[]; rows: OutcomeRecord[] } {
   const dir = path.resolve(root, 'data/outcomes'), facts: OutcomeFacts[] = [], rows: OutcomeRecord[] = [];
   if (!boardFiles.existsSync(dir)) return { facts, rows };
-  const cache = boardFiles.storeHead(root) === null ? remembered(dir) : null;
+  const cache = remembered(dir);
   for (const file of boardFiles.readdirSync(dir)) {
     if (!file.endsWith('.json')) continue;
-    const at = path.join(dir, file), hit = cache?.get(at);
+    const at = path.join(dir, file), hit = cache.get(at);
     if (hit && !whole(hit.id)) { facts.push(hit); continue; }
-    const read = () => readOutcome(dir, file), row = cache ? cache.load(at, read, factsOf) : read();
+    const row = cache.load(at, () => readOutcome(dir, file), factsOf);
     facts.push(factsOf(row));
     if (whole(row.id)) rows.push(row);
   }
-  cache?.done();
+  cache.done();
   return { facts, rows: rows.sort(byTime) };
 }
 export const allOutcomes = (root: string): OutcomeRecord[] => readOutcomes(root, () => true).rows;

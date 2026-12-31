@@ -1,6 +1,6 @@
-// Remembers what was read from the files of a folder, for as long as the disk says that none was written since. Only for files on disk:
-// the sqlite store is not cached (outcome-history.ts), as a change number read inside a write that is rolled back is given again.
-import fs from 'node:fs';
+// Remembers what was read from the board files of a folder, for as long as the disk says that none was written since (changeOf). A file
+// of which it cannot say so, as any in the sqlite store, is read each time.
+import { changeOf } from './board-files.ts';
 
 /** A file written less than this before it was read is read again: a disk whose clock ticks slowly can give the next write the same
  *  time. Git treats its index entries the same way ("racily clean"). */
@@ -17,11 +17,6 @@ export interface Remembered<T> {
   /** Every file was seen: those that were not are forgotten. */
   done(): void;
 }
-/** Changes with every write, replacement and metadata edit: no program can set a file's change time (ctime), as it can the mtime. */
-function stampOf(file: string): { stamp: string; changed: number } | null {
-  const s = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-  return s ? { stamp: [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'), changed: Number(s.ctimeMs) } : null;
-}
 /** Values are small frozen copies: nobody can change what the next reader gets. */
 export function fileCache<T extends object>() {
   const dirs = new Map<string, Map<string, Entry<T>>>();
@@ -30,12 +25,12 @@ export function fileCache<T extends object>() {
     return {
       get(file) {
         const e = known?.get(file);
-        if (!e || stampOf(file)?.stamp !== e.stamp) return undefined;
+        if (!e || changeOf(file)?.stamp !== e.stamp) return undefined;
         next.set(file, e);
         return e.value;
       },
       load(file, read, keep) {
-        const at = Date.now(), before = stampOf(file), row = read(), after = stampOf(file);
+        const at = Date.now(), before = changeOf(file), row = read(), after = changeOf(file);
         if (before && before.stamp === after?.stamp && at - before.changed > SETTLED_MS) next.set(file, { stamp: before.stamp, value: Object.freeze(keep(row)) });
         return row;
       },
