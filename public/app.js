@@ -3,7 +3,7 @@
 // All server text is escaped before it touches innerHTML. Imports point one way, never in a circle
 // (test/ui-modules.test.ts): text, language, state → rules and rows → screens → app-shell.js → actions, events, live.
 import { bindEvents } from './app-events.js';
-import { $, esc } from './app-html.js';
+import { esc, must } from './app-html.js';
 import { t } from './app-lang.js';
 import { connect, startTimers } from './app-live.js';
 import { bindPanel } from './app-panel.js';
@@ -23,4 +23,4 @@ followLogouts();
 startTimers();
 applyStatic();
 window.addEventListener('hashchange', route);
-load().then(() => { route(); connect(); }).catch((e) => { $('#main').innerHTML = `<p class="empty">${esc(t('load.fail', { e: e.message }))}</p>`; });
+load().then(() => { route(); connect(); }).catch((e) => { must('#main').innerHTML = `<p class="empty">${esc(t('load.fail', { e: e.message }))}</p>`; });

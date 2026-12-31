@@ -8,12 +8,15 @@
   const KEY = 'dasks-theme';
   const CHOICES = ['light', 'dark', 'auto'];
   const os = matchMedia('(prefers-color-scheme: dark)');
-  let choice = location.hash === '#light' || location.hash === '#dark' ? location.hash.slice(1) : null;
-  if (!choice) {
+  /** @param {string | null | undefined} v @returns {v is string} */
+  const isChoice = (v) => CHOICES.some((c) => c === v);
+  /** The saved choice, else dark. */
+  function saved() {
     let v = null;
     try { v = localStorage.getItem(KEY); } catch { v = null; }
-    choice = CHOICES.includes(v) ? v : 'dark';
+    return isChoice(v) ? v : 'dark';
   }
+  let choice = location.hash === '#light' || location.hash === '#dark' ? location.hash.slice(1) : saved();
   const mode = () => (choice === 'auto' ? (os.matches ? 'dark' : 'light') : choice);
   function apply() {
     document.body.dataset.mode = mode();
@@ -26,7 +29,7 @@
   window.dasksTheme = {
     get: () => ({ choice, mode: mode() }),
     set(c) {
-      if (!CHOICES.includes(c)) return false;
+      if (!isChoice(c)) return false;
       choice = c;
       try { localStorage.setItem(KEY, c); } catch { /* private mode: applies for this page only */ }
       apply();

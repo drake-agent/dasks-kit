@@ -3,23 +3,37 @@ import { STUCK_MS, byTurn, isTurn, msState, runningOf, runningOrder, turnOf, vis
 import { ago, clamp, esc, pctBar } from './app-html.js';
 import { stLabel, t, tt } from './app-lang.js';
 import { archiveNote, missionList, msViews, projectStrip, taskRow, turnList, turnSplitHtml } from './app-rows.js';
-import { D, S, appName, projects } from './app-state.js';
+import { D, S, appName, board, projects } from './app-state.js';
 import { teamBannersHtml } from './app-team.js';
 import { firstLine, readable } from './app-text.js';
+
+/** @import { Card, MilestoneView, ProgressKind } from './board-types.ts' */
 
 // ---------- Home: project progress rows and the records drawer ----------
 // Every number is the length of the id list it opens: progressRow returns the lists, the row draws their lengths and
 // the open list draws those same ids, so a count and its list cannot disagree.
+/** @type {ProgressKind[]} */
 const PROG_KINDS = ['turn', 'doing', 'stalled'];
-const STALL_REASONS = new Set(['doing-stale', 'review-stale']);
-/** One pass over the board: open cards per goal, cards by id, stuck items by id. */
+const STALL_REASONS = ['doing-stale', 'review-stale'];
+/** One pass over the board: open cards per goal, cards by id, why each stuck card is stuck. */
 function progIndex() {
-  const byGoal = new Map(), byId = new Map();
-  for (const x of S.data.tasks) { byId.set(x.id, x); if (x.status === 'cancelled') continue; if (!byGoal.has(x.goal)) byGoal.set(x.goal, []); byGoal.get(x.goal).push(x); }
-  const stuck = new Map((S.data.stuck?.items || []).map((item) => [item.id, item]));
+  /** @type {Map<string, Card[]>} */
+  const byGoal = new Map();
+  /** @type {Map<string, Card>} */
+  const byId = new Map();
+  for (const x of board().tasks) {
+    byId.set(x.id, x);
+    if (x.status === 'cancelled') continue;
+    const own = byGoal.get(x.goal);
+    if (own) own.push(x); else byGoal.set(x.goal, [x]);
+  }
+  /** @type {Map<string, string>} */
+  const stuck = new Map((board().stuck?.items || []).map((item) => [item.id, item.reason]));
   return { byGoal, byId, stuck };
 }
-/** A project's row: current stage (first milestone not done), and the ids behind your turn · running · stalled. */
+/** @typedef {ReturnType<typeof progIndex>} ProgressIndex */
+/** A project's row: current stage (first milestone not done), and the ids behind your turn · running · stalled.
+ *  @param {string} app */
 export function progressRow(app, idx = progIndex()) {
   const g = D.goal(app);
   const tasks = idx.byGoal.get(app) || [];
@@ -28,7 +42,7 @@ export function progressRow(app, idx = progIndex()) {
   const stage = cur ? { id: cur.id, title: tt(cur), pct: clamp(D.roll(cur.id)?.pct) } : null;
   const turn = turnOf(tasks);
   const turnIds = new Set(turn.map((x) => x.id));
-  const stalled = tasks.filter((x) => STALL_REASONS.has(idx.stuck.get(x.id)?.reason) && !turnIds.has(x.id))
+  const stalled = tasks.filter((x) => STALL_REASONS.includes(idx.stuck.get(x.id) ?? '') && !turnIds.has(x.id))
     .sort((a, b) => (Date.parse(a.updated) || 0) - (Date.parse(b.updated) || 0) || a.id.localeCompare(b.id));
   return {
     app, stage, allDone: !cur && ms.length > 0,
@@ -37,19 +51,26 @@ export function progressRow(app, idx = progIndex()) {
 }
 /** One progress row per project, in nav order. */
 export function progressRows(idx = progIndex()) { return projects().map((app) => progressRow(app, idx)); }
-/** The one plain line a report card shows, by why the card is listed. */
+/** The one plain line a report card shows, by why the card is listed.
+ *  @param {Card} x @param {string} why */
 function reportLine(x, why) {
   if (why === 'turn' || (why === 'important' && isTurn(x))) return readable(firstLine(x.needs_user)).trim() || t('prog.line.pr');
   if (why === 'doing' || (why === 'important' && x.status === 'doing')) return t('prog.line.doing', { t: ago(x.started_at || x.updated) });
   if (why === 'stalled') return t('prog.line.stalled', { t: ago(x.updated) });
   return t('prog.line.updated', { t: ago(x.updated) });
 }
-/** A card as a small report: project · status, title, one plain line, the id small and quiet. Opens the card panel. */
+/** A card as a small report: project · status, title, one plain line, the id small and quiet. Opens the card panel.
+ *  @param {Card} x @param {string} line */
 export function reportCard(x, line) {
   return `<button type="button" class="rcard ds-card" data-action="select" data-id="${esc(x.id)}"><span class="rc-head"><span class="rc-app">${esc(appName(x.goal))}</span><span class="status st-${esc(x.status)}">${esc(stLabel(x.status))}</span></span><span class="rc-title">${esc(tt(x))}</span>${line ? `<span class="rc-line">${esc(line)}</span>` : ''}<span class="rc-id mono">${esc(x.id)}</span></button>`;
 }
+/** The cards behind a list of ids, each as a report.
+ *  @param {string[]} ids @param {ProgressIndex} idx @param {string} why */
+const reportCards = (ids, idx, why) => ids.map((id) => { const x = idx.byId.get(id); return x ? reportCard(x, reportLine(x, why)) : ''; }).join('');
+/** @type {Record<ProgressKind, string>} */
 const PROG_LABEL = { turn: 'prog.turn', doing: 'prog.doing', stalled: 'prog.stalled' };
-/** One count: a button that opens its list when there is something to open, plain text otherwise. */
+/** One count: a button that opens its list when there is something to open, plain text otherwise.
+ *  @param {ReturnType<typeof progressRow>} r @param {ProgressKind} kind */
 function progCount(r, kind) {
   const ids = r[kind];
   const n = ids.length;
@@ -58,12 +79,13 @@ function progCount(r, kind) {
   const open = S.prog?.app === r.app && S.prog.kind === kind;
   return `<button type="button" class="pr-n" data-action="prog" data-id="${esc(r.app)}" data-key="${kind}" aria-expanded="${open}" aria-controls="prog-list-${esc(r.app)}" aria-label="${esc(t('prog.open', { app: appName(r.app), what: t(PROG_LABEL[kind]), n }))}" data-kind="${kind}" data-n="${n}">${label}</button>`;
 }
+/** @param {ReturnType<typeof progressRow>} r @param {ProgressIndex} idx */
 function progressRowHtml(r, idx) {
   const label = r.stage ? r.stage.title : t(r.allDone ? 'prog.alldone' : 'prog.nostage');
   const pct = r.stage ? r.stage.pct : r.allDone ? 100 : null;
   const bar = pct === null ? '' : `${pctBar(pct)}<span class="pr-pct">${pct}%</span>`;
   const open = S.prog?.app === r.app ? S.prog.kind : null;
-  const list = open ? r[open].map((id) => reportCard(idx.byId.get(id), reportLine(idx.byId.get(id), open))).join('') : '';
+  const list = open ? reportCards(r[open], idx, open) : '';
   return `<div class="pr-item"><div class="pr-row" data-app="${esc(r.app)}">
     <div class="pr-name"><a class="pr-app" href="/p/${esc(r.app)}">${esc(appName(r.app))}</a><span class="pr-stage">${esc(label)}</span></div>
     <div class="pr-bar">${bar}</div>
@@ -74,11 +96,13 @@ function progressRowHtml(r, idx) {
 export function progressSection() {
   const idx = progIndex();
   const rows = progressRows(idx);
-  if (S.prog && !rows.find((r) => r.app === S.prog.app)?.[S.prog.kind]?.length) S.prog = null;
+  const { prog } = S;
+  if (prog && !rows.find((r) => r.app === prog.app)?.[prog.kind].length) S.prog = null;
   const body = rows.length ? `<div class="pr-rows">${rows.map((r) => progressRowHtml(r, idx)).join('')}</div>`
     : `<div class="ds-empty" data-variant="list"><p class="ds-empty-desc">${esc(t('prog.none'))}</p></div>`;
   return `<section class="prog"><div class="sec-head"><h2 class="sec-title">${esc(t('prog.title'))}</h2><a class="sec-link" href="#/goals">${esc(t('home.goals.all'))} <span class="ico ico-right" aria-hidden="true"></span></a></div>${body}</section>`;
 }
+/** @param {MilestoneView} m */
 function milestoneRow(m) {
   const weak = m.criteria_warnings.length ? `<span class="chip late ms-weak" title="${esc(m.criteria_warnings.join('\n'))}">${esc(t('ms.weak'))}</span>` : '';
   const late = m.late ? `<span class="chip late">${esc(t('late'))}</span>` : '';
@@ -98,12 +122,13 @@ const FOLD_TOP = 8;
 /** Records: important work (open p0 cards, in your-turn order). */
 export function folderModel() {
   const open = ['todo', 'doing', 'review', 'blocked-on-user'];
-  const important = S.data.tasks.filter((x) => x.priority === 'p0' && open.includes(x.status)).sort(byTurn).map((x) => x.id);
+  const important = board().tasks.filter((x) => x.priority === 'p0' && open.includes(x.status)).sort(byTurn).map((x) => x.id);
   return { important: { ids: important } };
 }
 export function folderColumn() {
   const idx = progIndex();
   const f = folderModel();
+  /** @param {string} key @param {string} label @param {string[]} ids @param {string} why */
   const fold = (key, label, ids, why) => {
     const head = `<span class="fold-name">${esc(label)}</span><span class="fold-n">${ids.length}</span>`;
     if (!ids.length) return `<div class="fold"><div class="fold-btn" data-zero>${head}</div></div>`;
@@ -111,7 +136,7 @@ export function folderColumn() {
     const mk = `fold-${key}`;
     const shown = S.more.has(mk) ? ids : ids.slice(0, FOLD_TOP);
     const more = ids.length > FOLD_TOP ? `<button type="button" class="more-link more-btn" data-action="more" data-key="${mk}" aria-expanded="${S.more.has(mk)}">${esc(S.more.has(mk) ? t('more.less') : t('fold.more', { n: ids.length - FOLD_TOP }))}</button>` : '';
-    const list = open ? `<div class="fold-list" id="fold-${key}">${shown.map((id) => reportCard(idx.byId.get(id), reportLine(idx.byId.get(id), why))).join('')}${more}</div>` : '';
+    const list = open ? `<div class="fold-list" id="fold-${key}">${reportCards(shown, idx, why)}${more}</div>` : '';
     return `<div class="fold"><button type="button" class="fold-btn" data-action="fold" data-key="${key}" aria-expanded="${open}" aria-controls="fold-${key}">${head}<span class="ico ico-right fold-caret" aria-hidden="true"></span></button>${list}</div>`;
   };
   return `<aside class="home-side${S.drawer ? ' open' : ''}" id="home-side"${S.drawer ? ` role="dialog" aria-modal="true" aria-label="${esc(t('fold.title'))}"` : ''}>
@@ -120,7 +145,7 @@ export function folderColumn() {
 }
 
 export function viewHome() {
-  const live = S.data.tasks.filter((x) => x.status !== 'cancelled');
+  const live = board().tasks.filter((x) => x.status !== 'cancelled');
   const turn = turnOf(live);
   const running = live.filter((x) => x.status === 'doing').sort(runningOrder);
   const banner = turn.length
@@ -143,17 +168,18 @@ export function viewHome() {
 }
 
 // ---------- Goals ----------
+/** @param {string} id @param {boolean} has */
 const caret = (id, has) => `<button class="caret${has ? '' : ' spacer'}" data-action="toggle" data-id="${esc(id)}" aria-expanded="${S.expanded.has(id)}" aria-label="${esc(t('expand'))}">
   <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
 
 export function viewGoals() {
-  const ns = S.data.northstar || {};
-  const r = S.data.rollup;
+  const ns = board().northstar;
+  const r = board().rollup;
   const out = [`<div class="view-head"><h1>${esc(t('nav.goals'))}</h1></div><div class="goals-layout"><div>
     <div class="ns-card card row-like ${S.selected === 'north' ? 'selected' : ''}" data-action="select" data-id="north" style="cursor:pointer">
       <h2>${esc(tt(ns))}</h2>
-      <p>${esc(ns.why)}</p>
-      <p class="muted" style="font-size:13px">${esc(t('horizon', { h: ns.horizon || '' }))}</p>
+      <p>${esc(ns?.why)}</p>
+      <p class="muted" style="font-size:13px">${esc(t('horizon', { h: ns?.horizon || '' }))}</p>
       <div class="ns-pct"><b>${r.pct}%</b>${pctBar(r.pct)}</div>
     </div>${projectStrip()}<div class="tree">`];
   for (const g of D.goals()) {
@@ -161,16 +187,16 @@ export function viewGoals() {
     const open = S.expanded.has(g.id);
     out.push(`<div class="goal card">
       <div class="row goal-row ${S.selected === g.id ? 'selected' : ''}" data-action="select" data-id="${esc(g.id)}">
-        ${caret(g.id, g.milestones.length)}<span class="title">${esc(tt(g))}</span>
-        <span class="meta">${gr.version ? `<span class="chip">${esc(t(gr.version.ready ? 'version.ready' : 'version.progress', { m: tt(g.milestones.find((m) => m.id === gr.version.milestone)), d: gr.version.done, n: gr.version.total }))}</span>` : ''}<span class="chip owner">${esc(g.owner)}</span>${pctBar(gr.pct)}<span class="pct">${gr.pct}%</span></span>
+        ${caret(g.id, g.milestones.length > 0)}<span class="title">${esc(tt(g))}</span>
+        <span class="meta">${gr.version ? `<span class="chip">${esc(t(gr.version.ready ? 'version.ready' : 'version.progress', { m: tt(D.milestone(gr.version.milestone)), d: gr.version.done, n: gr.version.total }))}</span>` : ''}<span class="chip owner">${esc(g.owner)}</span>${pctBar(gr.pct)}<span class="pct">${gr.pct}%</span></span>
       </div>`);
     if (open) for (const m of g.milestones) {
       const mr = D.roll(m.id) || { pct: 0, done: 0, total: 0 };
-      const mall = S.data.tasks.filter((x) => x.milestone === m.id);
+      const mall = board().tasks.filter((x) => x.milestone === m.id);
       const tasks = visibleTasks(mall);
       const mopen = S.expanded.has(m.id);
       out.push(`<div class="row ms-row ${S.selected === m.id ? 'selected' : ''}" data-action="select" data-id="${esc(m.id)}">
-        ${caret(m.id, mall.length)}<span class="title">${esc(tt(m))}</span>
+        ${caret(m.id, mall.length > 0)}<span class="title">${esc(tt(m))}</span>
         <span class="meta">
           ${mr.late ? `<span class="chip late">${esc(t('late'))}</span>` : ''}
           ${m.due ? `<span class="chip">${esc(t('due', { d: m.due }))}</span>` : mr.needsDate ? `<span class="chip nodate">${esc(t('nodate'))}</span>` : ''}

@@ -1,8 +1,10 @@
 // Login state and the board API. AUTH and the CSRF token change only here; onAuthChange tells whoever draws from them.
 import { era } from './app-drafts.js';
-import { esc, toast } from './app-html.js';
+import { esc, must, toast } from './app-html.js';
 import { LANG, t } from './app-lang.js';
 import { store } from './app-storage.js';
+
+/** @import { BoardError, Reads, Refusal, Session, WriteReply } from './board-types.ts' */
 
 // The board UI is the user, but only once logged in: every write carries the session cookie (HttpOnly, sent by the
 // browser) and this session's CSRF token. A 401 asks for the passphrase, then retries once.
@@ -11,13 +13,19 @@ async function csrfToken() {
   if (!CSRF) await refreshAuth(); // tells who is logged in now, too: it may be another person
   return CSRF;
 }
+/** Whether a body is an object at all; what it holds is still only what the board usually sends, so every field may be missing.
+ *  @type {(v: unknown) => v is Refusal} */
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 /** A write whose answer does not say it was made: a login page, a proxy, a cut reply. It may have landed, so nobody reports
  *  it done, drops what was typed or sends it again unasked; the answer itself is never shown. */
 const unconfirmed = () => Object.assign(new Error(t('write.unknown')), { unconfirmed: true });
+/** What a failed request or its handling threw, as one shape for every `catch`.
+ *  @param {unknown} e @returns {BoardError} */
+export const failure = (e) => (e instanceof Error ? e : new Error(String(e)));
 /** Change something on the board. `shows` tells from the board's answer that this very change was made; where the answer does
  *  not say, it asks the board (a promise). `owner`: whose change
- *  it is, taken before the first await of a change made in steps. */
+ *  it is, taken before the first await of a change made in steps.
+ *  @param {string} path @param {object} body @param {(r: WriteReply) => boolean | Promise<boolean>} shows */
 export async function write(path, body, shows, owner = era) {
   const r = await api(path, body, owner);
   if (!await shows(r)) throw unconfirmed();
@@ -25,44 +33,61 @@ export async function write(path, body, shows, owner = era) {
 }
 /** A name for one request, which its answer repeats. Not randomUUID: a board on plain http has none. */
 export const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-/** One request to the board; with a `body` it is a write, sent through write(). */
+/** One request to the board; with a `body` it is a write, sent through write().
+ *  @template {string} P
+ *  @overload
+ *  @param {P} path
+ *  @returns {Promise<Reads<P>>} */
+/** @overload
+ *  @param {string} path @param {object} body @param {number} [owner] @param {boolean} [retried]
+ *  @returns {Promise<WriteReply>} */
+/** @param {string} path @param {object} [body] @returns {Promise<unknown>} */
 export async function api(path, body, owner = era, retried = false) {
   // A write goes out, the first time and again, only while its person has the page: never under the next login.
   const stillTheirs = () => { if (body !== undefined && owner !== era) throw Object.assign(new Error(t('write.left')), { left: true }); };
   const token = body === undefined ? '' : await csrfToken();
   stillTheirs();
   const actorHdr = AUTH.teamMode && AUTH.member ? AUTH.member : 'user';
+  /** @type {RequestInit} */
   const opts = body === undefined ? {} : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': actorHdr, 'X-Dasks-CSRF': token }, body: JSON.stringify(body) };
   const r = await fetch(path, opts);
   const ct = r.headers.get('content-type') || '';
-  let data = null;
-  try { data = ct.includes('json') ? await r.json() : await r.text(); } catch (e) { if (body === undefined) throw e; }
-  if (body !== undefined && !isObject(data) && (r.ok || r.status >= 500)) throw unconfirmed();
-  if (body !== undefined && !retried && data && typeof data === 'object') {
+  /** @type {unknown} */
+  let answer = null;
+  try { answer = ct.includes('json') ? await r.json() : await r.text(); } catch (e) { if (body === undefined) throw e; }
+  const data = isObject(answer) ? answer : null;
+  if (body !== undefined && !data && (r.ok || r.status >= 500)) throw unconfirmed();
+  if (body !== undefined && !retried && data) {
     if (r.status === 401 && data.login) { stillTheirs(); CSRF = ''; await login(); return api(path, body, owner, true); }
     if (r.status === 403 && /CSRF/.test(data.error || '')) { stillTheirs(); CSRF = ''; return api(path, body, owner, true); } // token of an older session
   }
-  if (!r.ok) { const err = new Error((data && data.error) || `HTTP ${r.status}`); err.status = r.status; err.data = data; err.rule = data && data.rule; throw err; }
-  return data;
+  if (!r.ok) { const err = failure(new Error((data && data.error) || `HTTP ${r.status}`)); err.status = r.status; err.data = data; err.rule = data && data.rule; throw err; }
+  return answer;
 }
 // ---------- header login button ----------
 // The board asks for the passphrase when something is first changed; the header button lets the human log in (or out)
 // up front. Its state comes from GET /api/session (cookie only; 401 = not logged in).
 export let AUTH = { known: false, in: false, until: '', member: '', role: '', teamMode: false };
+/** @type {(() => void)[]} */
 const authListeners = [];
-/** Run `fn` each time the login state was read or changed. */
+/** Run `fn` each time the login state was read or changed.
+ *  @param {() => void} fn */
 export function onAuthChange(fn) { authListeners.push(fn); }
 /** Whose page this is: the last person seen logged in. A session that only lapsed (every board restart ends them all) leaves
  *  it, so the same person logs in again and goes on; logging out, here or in another tab, or another person ends it. */
 export let USER = '';
 const LEFT_KEY = 'dasks.loggedOut'; // written at each logout: the other tabs of this browser hear of it
+/** @type {((left: boolean) => void)[]} */
 const accessListeners = [];
 /** Run `fn(left)` when what may be seen or done here changed: a login, a lapse, another role or person. `left`: the person
- *  who used the page is gone, and nothing of theirs may stay on it. */
+ *  who used the page is gone, and nothing of theirs may stay on it.
+ *  @param {(left: boolean) => void} fn */
 export function onAccessChange(fn) { accessListeners.push(fn); }
+/** @param {typeof AUTH} a */
 const accessOf = (a) => (a.in ? JSON.stringify([a.member, a.role, a.teamMode]) : '');
 /** The one place the login state changes. `user`: whose page it is from now on; a lapse leaves it. `left`: a logout ends what
- *  is on the page even when nobody was seen logged in here, as a write may be waiting for its first login. */
+ *  is on the page even when nobody was seen logged in here, as a write may be waiting for its first login.
+ *  @param {typeof AUTH} next */
 function setAuth(next, user = next.in ? next.member || 'user' : USER, left = USER !== '' && user !== USER) {
   const changed = accessOf(next) !== accessOf(AUTH);
   AUTH = next; USER = user;
@@ -82,10 +107,11 @@ export async function refreshAuth() {
   let next, csrf = '';
   try {
     const r = await fetch('/api/session', { credentials: 'same-origin' });
+    /** @type {Session} */
     const d = (await r.json().catch(() => null)) ?? {};
     if (r.ok && d.logged_in !== true) throw new Error('not an answer of the board'); // says nothing: what was known stays
     next = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '', member: d.member || '', role: d.role || '', teamMode: d.team_mode === true };
-    csrf = d.csrf;
+    csrf = d.csrf ?? '';
   } catch { next = { ...AUTH, known: false }; }
   if (mine <= settled) return;
   settled = mine;
@@ -118,7 +144,8 @@ export async function authClick() {
   await refreshAuth();
 }
 
-/** Passphrase dialog. Resolves once logged in; rejects (status 401) when closed. */
+/** Passphrase dialog. Resolves once logged in; rejects (status 401) when closed.
+ *  @returns {Promise<void>} */
 function login() {
   return new Promise((resolve, reject) => {
     const d = document.createElement('dialog');
@@ -128,13 +155,17 @@ function login() {
       <p class="login-err" role="alert" hidden></p>
       <div class="actions"><button type="button" class="ds-button" data-variant="ghost" data-login="cancel">${esc(t('btn.cancel'))}</button><button type="submit" class="ds-button" data-variant="primary">${esc(t('login.go'))}</button></div></form>`;
     document.body.append(d);
-    const form = d.querySelector('form'); const err = d.querySelector('.login-err');
+    /** @type {HTMLFormElement} */
+    const form = must('form', d); const err = must('.login-err', d);
+    /** @param {boolean} ok */
     const done = (ok) => { d.close(); d.remove(); if (ok) resolve(); else reject(Object.assign(new Error(t('login.cancelled')), { status: 401, cancelled: true })); };
-    d.querySelector('[data-login=cancel]').addEventListener('click', () => done(false));
+    must('[data-login=cancel]', d).addEventListener('click', () => done(false));
     d.addEventListener('cancel', (e) => { e.preventDefault(); done(false); });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      let r; let data = {};
+      let r;
+      /** @type {Session} */
+      let data = {};
       try {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: form.passphrase.value }) });
         data = (await r.json().catch(() => null)) ?? {};

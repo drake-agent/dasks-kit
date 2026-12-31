@@ -3,17 +3,21 @@
 import { tt } from './app-lang.js';
 import { stored } from './app-storage.js';
 
+/** @import { AppState, Board, Goal, PanelNode, Roll } from './board-types.ts' */
+
 export const STATUSES = ['todo', 'doing', 'review', 'done', 'blocked-on-user'];
 export const MS_STATUSES = ['planned', 'active', 'done', 'blocked'];
 const LANES = ['claude', 'codex', 'none'];
-/** Lane picker: the server's allowed list (else the built-ins), plus the card's own lane so a select never drops it. */
+/** Lane picker: the server's allowed list (else the built-ins), plus the card's own lane so a select never drops it.
+ *  @param {string} cur */
 export const laneOptions = (cur) => { const l = Array.isArray(S.data?.lanes) && S.data.lanes.length ? S.data.lanes : LANES; return l.includes(cur) ? l : [cur, ...l]; };
 /** The board's projects in config order. */
 const APP_ORDER = () => ((S.data && S.data.projects) || []).map((p) => p.id);
 // Proper nouns stay as they are in both languages; other goals take the short part of their (translated) title.
 export const PROPER = { north: 'North Star' };
 
-/** Every key the app keeps is named here; the object is sealed, so a key set from anywhere else throws. */
+/** Every key the app keeps is named here; the object is sealed, so a key set from anywhere else throws.
+ *  @type {AppState} */
 export const S = Object.seal({
   data: null, shown: null, // the board as loaded, and as drawn on the screen (a redraw may wait for a syllable being typed)
   view: null, selected: null, expanded: new Set(JSON.parse(stored('dasks.expanded') || 'null') || []),
@@ -34,34 +38,49 @@ export const S = Object.seal({
   // team tools: the open one ('propose' | 'tokens' | 'slack'), its lists, and what was just made (shown once)
   teamTool: null, teamTokens: [], teamSyncs: [], teamMintedToken: '', teamMintedPrompt: '', teamSyncCmd: '',
 });
+/** @param {string} id */
 export const appOf = (id) => String(id).split('.')[0];
+/** The loaded board. Screens are drawn only once it is there; before that this throws.
+ *  @returns {Board} */
+export function board() { if (!S.data) throw new Error('the board is not loaded yet'); return S.data; }
 
+/** @typedef {string | null | undefined} Id one that may name nothing */
 /** Lookups into the loaded board data. */
 export const D = {
-  task: (id) => S.data.tasks.find((x) => x.id === id),
-  /** The card as the screen shows it: what a button on it means. */
-  shown: (id) => (S.shown ?? S.data).tasks.find((x) => x.id === id),
-  goal: (id) => S.data.goals.find((g) => g.id === id),
-  milestone: (id) => { for (const g of S.data.goals) { const m = g.milestones.find((x) => x.id === id); if (m) return m; } return null; },
+  /** @param {Id} id */
+  task: (id) => board().tasks.find((x) => x.id === id),
+  /** The card as the screen shows it: what a button on it means.
+   *  @param {Id} id */
+  shown: (id) => (S.shown ?? board()).tasks.find((x) => x.id === id),
+  /** @param {Id} id */
+  goal: (id) => board().goals.find((g) => g.id === id),
+  /** @param {Id} id */
+  milestone: (id) => { for (const g of board().goals) { const m = g.milestones.find((x) => x.id === id); if (m) return m; } return null; },
+  /** @type {(id: Id) => Roll | null} */
   roll: (id) => {
-    for (const g of S.data.rollup.goals) { if (g.id === id) return g; const m = g.milestones.find((x) => x.id === id); if (m) return m; }
+    for (const g of board().rollup.goals) { if (g.id === id) return g; const m = g.milestones.find((x) => x.id === id); if (m) return m; }
     return null;
   },
+  /** @type {(id: Id) => PanelNode | null} */
   node: (id) => {
-    if (id === 'north') return { kind: 'northstar', title: tt(S.data.northstar) || PROPER.north, obj: S.data.northstar };
+    if (id === 'north') return { kind: 'northstar', title: tt(board().northstar) || PROPER.north, obj: board().northstar };
     const g = D.goal(id); if (g) return { kind: 'goal', title: tt(g), obj: g };
     const m = D.milestone(id); if (m) return { kind: 'milestone', title: tt(m), obj: m };
     const x = D.task(id); if (x) return { kind: 'task', title: tt(x), obj: x };
     return null;
   },
   // Configured projects first (config order), then any other goal by id — the same order the server uses.
-  goals: () => [...S.data.goals].sort((a, b) => rank(APP_ORDER(), a.id) - rank(APP_ORDER(), b.id) || a.id.localeCompare(b.id)),
+  goals: () => [...board().goals].sort((a, b) => rank(APP_ORDER(), a.id) - rank(APP_ORDER(), b.id) || a.id.localeCompare(b.id)),
 };
+/** @type {(order: string[], id: string) => number} */
 const rank = (order, id) => (order.includes(id) ? order.indexOf(id) : order.length);
 /** Project pages in nav order: the configured projects, then any other goal by id. */
-export const projects = () => S.data.goals.map((g) => g.id).sort((a, b) => rank(APP_ORDER(), a) - rank(APP_ORDER(), b) || a.localeCompare(b));
+export const projects = () => board().goals.map((g) => g.id).sort((a, b) => rank(APP_ORDER(), a) - rank(APP_ORDER(), b) || a.localeCompare(b));
+/** @param {Goal} g */
 const shortTitle = (g) => String(tt(g)).split(/\s+—\s+/)[0];
+/** @param {Goal} g */
 export const tagOf = (g) => String(tt(g)).split(/\s+—\s+/).slice(1).join(' — ');
+/** @param {string} id @returns {string} */
 export function appName(id) {
   const named = ((S.data && S.data.projects) || []).find((p) => p.id === id);
   if (named && named.name) return named.name;

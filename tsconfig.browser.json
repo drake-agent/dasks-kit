@@ -1,0 +1,10 @@
+// Every module the pages load, checked as JavaScript against the DOM and without Node's types. No file is left out.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": [],
+    "checkJs": true
+  },
+  "include": ["public/*.js", "public/browser.d.ts"]
+}

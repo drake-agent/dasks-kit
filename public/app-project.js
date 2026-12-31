@@ -1,14 +1,18 @@
 // A project page (/p/<app>): the Now strip and the widgets its view config lists.
 import { PRIO_RANK, ST_ORDER, TURN_TOP, appTasks, byOpen, byPrio, byTurn, ctxOf, doingFor, isRunnerCard, isStale, isTurn, matches, msState, needsOf, pageTasks, runningOf, runningOrder, turnOf } from './app-cards.js';
-import { $, ago, claimChip, esc, pctBar, prioIcon, ring, safeUrl } from './app-html.js';
+import { $, ago, claimChip, esc, must, pctBar, prioIcon, ring, safeUrl } from './app-html.js';
 import { LANG, stLabel, t, tt } from './app-lang.js';
 import { archiveNote, limited, missionList, moreBtn, turnList } from './app-rows.js';
 import { isNewSince, newMark } from './app-seen.js';
-import { D, PAGE, S, appName, projects, tagOf } from './app-state.js';
+import { D, PAGE, S, appName, board, projects, tagOf } from './app-state.js';
 import { cardLead, isLogLine, plainResult, resultLine } from './app-text.js';
 
-/** A widget's or node's text in the current language: <k>_<lang>, else <k>. */
-const loc = (o, k) => (o && (o[`${k}_${LANG}`] || o[k])) || '';
+/** @import { Card, Goal, Idea, Milestone, View, Widget } from './board-types.ts' */
+
+/** A widget's or node's text in the current language: <k>_<lang>, else <k>.
+ *  @param {object} o @param {string} k @returns {string} */
+const loc = (o, k) => Reflect.get(o, `${k}_${LANG}`) || Reflect.get(o, k) || '';
+/** @param {string} app */
 function projectCard(app) {
   const g = D.goal(app); if (!g) return '';
   const tasks = appTasks(app);
@@ -27,17 +31,18 @@ function projectChrome() {
   const links = list.map((a) => `<a href="/p/${esc(a)}" data-p="${esc(a)}" ${a === PAGE ? 'aria-current="page"' : ''}>${esc(appName(a))}</a>`).join('');
   // The More buttons stay (login and language live in that menu); only the links become project links.
   const [moreTop, moreBottom] = [$('.tabs .nav-more'), $('.bottombar .nav-more')];
-  $('.tabs').innerHTML = `<a href="/">${esc(t('nav.board'))}</a>${links}`;
-  if (moreTop) $('.tabs').append(moreTop);
-  $('.tabs').setAttribute('aria-label', t('nav.projects'));
-  $('.bottombar').innerHTML = `<a href="/"><span>${esc(t('nav.back'))}</span></a>${list.map((a) => `<a href="/p/${esc(a)}" ${a === PAGE ? 'aria-current="page"' : ''}><span>${esc(appName(a))}</span></a>`).join('')}`;
-  if (moreBottom) $('.bottombar').append(moreBottom);
+  must('.tabs').innerHTML = `<a href="/">${esc(t('nav.board'))}</a>${links}`;
+  if (moreTop) must('.tabs').append(moreTop);
+  must('.tabs').setAttribute('aria-label', t('nav.projects'));
+  must('.bottombar').innerHTML = `<a href="/"><span>${esc(t('nav.back'))}</span></a>${list.map((a) => `<a href="/p/${esc(a)}" ${a === PAGE ? 'aria-current="page"' : ''}><span>${esc(appName(a))}</span></a>`).join('')}`;
+  if (moreBottom) must('.bottombar').append(moreBottom);
   // On /p/<app> a hash link would stay on the project page: the menu's board views go to the board.
   for (const a of document.querySelectorAll('#more-menu a[href^="#/"]')) a.setAttribute('href', `/${a.getAttribute('href')}`);
-  $('.bottombar').setAttribute('aria-label', t('nav.projects'));
-  $('.brand').setAttribute('href', '/');
+  must('.bottombar').setAttribute('aria-label', t('nav.projects'));
+  must('.brand').setAttribute('href', '/');
 }
 
+/** @param {View} v @param {Goal} g */
 function projectWidgets(v, g) {
   // Every project shows its tasks in its structure and its ideas; a view without those widgets gets them at the end.
   const widgets = [...v.widgets];
@@ -50,6 +55,7 @@ function projectWidgets(v, g) {
   return widgets;
 }
 
+/** @param {Widget} w @param {Goal} g @param {View} v @param {number} i */
 function widgetSection(w, g, v, i) {
   let html = '';
   try { html = (Object.hasOwn(WIDGET, w.type) ? WIDGET[w.type] : () => '')(w, g, v, i); } catch (e) { console.error(e); html = `<p class="empty">${esc(t('w.failed', { w: w.type }))}</p>`; }
@@ -64,8 +70,9 @@ export function viewProject() {
   projectChrome();
   const g = D.goal(PAGE);
   if (!g) return `<p class="empty">${esc(t('noproject', { p: PAGE }))} <a href="/">${esc(t('backtoboard'))}</a></p>`;
+  /** @type {View} */
   const v = S.pview || { widgets: [] };
-  const name = loc(v, 'title') || appName(PAGE);
+  const name = loc(v, 'title') || appName(g.id);
   document.title = `${name} · Dasks`;
   const goalLine = loc(v, 'tagline') || tagOf(g) || tt(g);
   const body = projectWidgets(v, g).map((w, i) => widgetSection(w, g, v, i)).join('');
@@ -80,13 +87,17 @@ export function viewProject() {
 
 // ---------- project page: the Now strip and "new since you last looked" ----------
 // Drawn from board data only (no server writes); app-seen.js keeps the last look.
+/** @param {Date} d */
 const dayOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const NOW_WHY = { blocked: 0, overdue: 1, today: 2 };
 const NOW_TONE = { blocked: 'danger', overdue: 'warning', today: 'info' };
 const NOW_TOP = 6;
-/** Open cards that wait on the user, or whose milestone is past due / due today (local day): [{x, why, due}]. */
+/** @typedef {{ x: Card, why: keyof typeof NOW_WHY, due: string }} NowItem */
+/** Open cards that wait on the user, or whose milestone is past due / due today (local day): [{x, why, due}].
+ *  @param {Card[]} tasks @param {Goal} g */
 export function nowItems(tasks, g, today = dayOf(new Date())) {
   const due = new Map((g.milestones || []).filter((m) => m.due && m.status !== 'done').map((m) => [m.id, m.due]));
+  /** @type {NowItem[]} */
   const out = [];
   for (const x of tasks) {
     if (x.status === 'done' || x.status === 'cancelled') continue;
@@ -96,6 +107,7 @@ export function nowItems(tasks, g, today = dayOf(new Date())) {
   }
   return out.sort((a, b) => NOW_WHY[a.why] - NOW_WHY[b.why] || a.due.localeCompare(b.due) || byPrio(a.x, b.x));
 }
+/** @param {Card[]} tasks @param {Goal} g */
 export function nowStrip(tasks, g) {
   const items = nowItems(tasks, g);
   const fresh = tasks.filter(isNewSince).length;
@@ -109,6 +121,7 @@ export function nowStrip(tasks, g) {
 }
 
 // Default headings for widgets that always appear (escaped HTML).
+/** @type {Record<string, (v: View) => string>} */
 const HEAD = {
   work: (v) => `${esc(t('work'))} <span class="hmeta">${esc(t(`work.${v.structure || 'list'}`))}</span>`,
   ideas: () => { const open = (S.ideas?.ideas || []).filter((i) => i.status === 'open').length; return `${esc(t('ideas'))}${open ? ` <span class="hmeta">${open}</span>` : ''}`; },
@@ -116,27 +129,35 @@ const HEAD = {
   profile: () => esc(t('profile')),
 };
 
+/** @param {Card} x @param {string} sub */
 function rowTask(x, sub) {
   const pr = safeUrl(x.pr);
   return `<li class="prow st-${esc(x.status)}"><span class="dot st-${esc(x.status)}" title="${esc(stLabel(x.status))}"></span>
     <span class="pt"><button type="button" class="ptitle pick" data-action="select" data-id="${esc(x.id)}">${esc(tt(x))}</button>${newMark(x)}${sub ? `<span class="psub">${sub}</span>` : ''}</span>
     ${pr ? `<a class="ppr" href="${esc(pr)}" target="_blank" rel="noopener noreferrer">${esc(t('kv.pr'))}</a>` : ''}</li>`;
 }
+/** @param {string[]} items @param {string} emptyKey */
 const listOrEmpty = (items, emptyKey) => (items.length ? `<ul class="plist">${items.join('')}</ul>` : `<p class="empty">${esc(t(emptyKey))}</p>`);
+/** @param {number} n */
 const more = (n) => (n > 0 ? `<p class="pmore">${esc(t('w.more', { n }))}</p>` : '');
+/** @param {Card} x */
 const statusSub = (x) => `<b class="st-${esc(x.status)}">${esc(stLabel(x.status))}</b> · ${esc(ago(x.updated))}`;
 
-/** Last notes of a task (## Notes lines "- YYYY-MM-DD HH:MM actor: text"), newest first. */
+/** Last notes of a task (## Notes lines "- YYYY-MM-DD HH:MM actor: text"), newest first.
+ *  @param {Card} x */
 function notesOf(x, n = 2) {
   const m = /(^|\n)## Notes\n([\s\S]*?)(?=\n## |$)/.exec(x.body || '');
   if (!m) return [];
-  return m[2].split('\n').map((l) => /^-\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s+([^:]{1,40}):\s*(.*)$/.exec(l.trim())).filter(Boolean)
+  return m[2].split('\n').map((l) => /^-\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s+([^:]{1,40}):\s*(.*)$/.exec(l.trim())).filter((r) => r !== null)
     .map((r) => ({ at: r[1].replace(' ', 'T'), who: r[2], text: r[3] })).slice(-n).reverse();
 }
 
+/** @param {Card[]} tasks */
 const workOpenTasks = (tasks) => tasks.filter((x) => x.status !== 'done').sort(byOpen);
+/** @param {Card[]} tasks @param {number} lim */
 const statusTaskRows = (tasks, lim) => tasks.slice(0, lim).map((x) => rowTask(x, statusSub(x)));
 
+/** @param {Card[]} tasks @param {string} status @param {number} weekAgo */
 function workColumn(tasks, status, weekAgo) {
   const col = tasks.filter((x) => x.status === status);
   if (status === 'done') return col.filter((x) => Date.parse(x.updated) >= weekAgo).sort((a, b) => b.updated.localeCompare(a.updated));
@@ -145,12 +166,15 @@ function workColumn(tasks, status, weekAgo) {
   return col.sort(byPrio);
 }
 
+/** @param {Card} x @param {string} status */
 function workCard(x, status) {
   const stale = isStale(x);
   const meta = status === 'doing' ? (isRunnerCard(x) ? esc(t('runner.running')) : stale ? `<span class="stalled">${esc(t('stalled'))}</span>` : esc(t('doing.for', { t: doingFor(x) }))) : esc(ago(x.updated));
   return `<div class="ds-kanban-card${stale ? ' stale' : ''}" data-action="select" data-id="${esc(x.id)}" tabindex="0" role="button"><span class="kc-title">${x.status === 'done' ? '' : `${prioIcon(x.priority)} `}${esc(tt(x))}${newMark(x)}</span><span class="ds-kanban-meta">${claimChip(x)}${meta}</span></div>`;
 }
 
+/** A project's cards in each structure, `lim` of them per list.
+ *  @type {Record<string, (tasks: Card[], lim: number, g: Goal) => string>} */
 export const WORK = {
   kanban(tasks, lim) {
     const weekAgo = Date.now() - 7 * 86400000;
@@ -203,15 +227,20 @@ export const WORK = {
   },
 };
 
-/** "~/a/b/notes.md #24" -> "notes.md #24"; keeps the last path part of each " · "-separated source. */
+/** "~/a/b/notes.md #24" -> "notes.md #24"; keeps the last path part of each " · "-separated source.
+ *  @param {string} src */
 const shortSource = (src) => String(src).split(' · ').map((p) => p.replace(/^.*\/(?=[^/\s]+(\s|$))/, '')).join(' · ');
 
+/** The entries of a list that have fields; none when `x` is no list. A profile is raw as an agent wrote it.
+ *  @param {unknown} x @returns {Record<string, unknown>[]} */
+const rowsOf = (x) => (Array.isArray(x) ? x.filter((i) => i && typeof i === 'object') : []);
+/** Every widget by type: the widget, its goal, its view and its place in it, drawn as HTML.
+ *  @type {Record<string, (w: Widget, g: Goal, v: View, i: number) => string>} */
 const WIDGET = {
   // The goal's why and its profile (lib/profile.ts): what works today, what is missing. Agent-written text: escaped.
   profile(w, g) {
-    const p = g.profile && typeof g.profile === 'object' ? g.profile : null;
-    const arr = (x) => (Array.isArray(x) ? x.filter((i) => i && typeof i === 'object') : []);
-    const feats = arr(p?.features), gaps = arr(p?.gaps).slice().sort((a, b) => (b.must === true) - (a.must === true));
+    const p = g.profile && typeof g.profile === 'object' ? /** @type {Record<string, unknown>} */ (g.profile) : null;
+    const feats = rowsOf(p?.features), gaps = rowsOf(p?.gaps).sort((a, b) => Number(b.must === true) - Number(a.must === true));
     if (!g.why && !feats.length && !gaps.length) return '';
     const why = g.why ? `<p class="pf-why">${esc(g.why)}</p>` : '';
     const fl = feats.map((f) => `<li><b>${esc(String(f.area ?? ''))}</b> ${esc(String(f.text ?? ''))}${f.ref ? ` <span class="pf-ref">${esc(String(f.ref))}</span>` : ''}</li>`).join('');
@@ -229,8 +258,11 @@ const WIDGET = {
   stats(w, g) {
     const tasks = appTasks(PAGE);
     const dayAgo = Date.now() - 86400000;
+    /** @param {string} label @param {string} value @param {string} [delta] @param {'up' | 'down'} [dir] */
     const card = (label, value, delta, dir) => `<div class="ds-card stat-card"><div class="ds-stat"><span class="ds-stat-label">${esc(label)}</span>${value}${delta ? `<span class="ds-stat-delta"${dir ? ` data-dir="${dir}"` : ''}>${esc(delta)}</span>` : ''}</div></div>`;
+    /** @param {number} n */
     const num = (n) => `<span class="ds-stat-value${n === 0 ? ' zero' : ''}">${n}</span>`;
+    /** @type {Record<string, () => string>} */
     const item = {
       progress: () => card(t('stat.progress'), ring(D.roll(PAGE)?.pct ?? 0, true)),
       needs_you: () => { const turn = turnOf(tasks); const p0 = turn.filter((x) => x.priority === 'p0').length; return card(t('stat.needs_you'), num(turn.length), p0 ? t('stat.p0', { n: p0 }) : '', 'down'); },
@@ -242,7 +274,7 @@ const WIDGET = {
       stage: () => {
         const ms = g.milestones; const i = ms.findIndex((m) => msState(m, D.roll(m.id) || { pct: 0 }) !== 'done');
         if (i < 0) return card(t('stat.stage'), `<span class="ds-stat-value big">✓</span>`, t('w.allclear'), 'up');
-        const { key, name } = stageParts(tt(ms[i]), i);
+        const { key, name } = stageParts(tt(ms[i]));
         return card(t('stat.stage'), `<span class="ds-stat-value big">${esc(key)}</span>`, name, 'up');
       },
     };
@@ -264,6 +296,7 @@ const WIDGET = {
   stages(w, g) { const ms = pickMilestones(w, g); return planChart(ms) + stageTimeline(ms); },
   timeline(w, g) { const ms = pickMilestones(w, g); return planChart(ms) + stageTimeline(ms); },
   map(w, g) {
+    /** @type {NonNullable<Widget['nodes']>} */
     const nodes = w.nodes || g.milestones.map((m) => ({ label: m.title, label_ko: m.title_ko, label_en: m.title_en, milestone: m.id }));
     const tasks = appTasks(PAGE);
     const sets = nodes.map((n) => tasks.filter((x) => (!n.milestone || x.milestone === n.milestone) && (!n.match || matches(x, n.match))));
@@ -287,7 +320,7 @@ const WIDGET = {
   },
   track(w) {
     const ids = w.milestones ? new Set(w.milestones) : null;
-    const all = appTasks(PAGE).filter((x) => (!ids || ids.has(x.milestone)) && matches(x, w.match));
+    const all = appTasks(PAGE).filter((x) => (!ids || ids.has(x.milestone)) && matches(x, w.match ?? []));
     const done = all.filter((x) => x.status === 'done').length;
     const open = workOpenTasks(all);
     const lim = w.limit || 8;
@@ -300,14 +333,15 @@ const WIDGET = {
     return `<div class="pstrip in">${projects().filter((a) => a !== PAGE).map((a) => projectCard(a)).join('')}</div>`;
   },
   work(w, g, v) {
-    const s = Object.hasOwn(WORK, v.structure) ? v.structure : 'list';
-    return `${archiveNote(S.data.tasks.filter((x) => x.goal === PAGE))}${WORK[s](pageTasks(PAGE), w.limit || (s === 'kanban' ? 6 : s === 'threads' ? 10 : 12), g)}`;
+    const s = v.structure && Object.hasOwn(WORK, v.structure) ? v.structure : 'list';
+    return `${archiveNote(board().tasks.filter((x) => x.goal === PAGE))}${WORK[s](pageTasks(PAGE), w.limit || (s === 'kanban' ? 6 : s === 'threads' ? 10 : 12), g)}`;
   },
   ideas(w) {
     const all = S.ideas?.ideas || [];
     const open = all.filter((i) => i.status === 'open').reverse();
     const promoted = all.filter((i) => i.status === 'promoted');
     const lim = w.limit || 12;
+    /** @param {Idea} i */
     const row = (i) => {
       const src = safeUrl(i.source);
       const note = loc(i, 'note');
@@ -321,7 +355,8 @@ const WIDGET = {
   deps(w) { return depView(depGraph(appTasks(PAGE)), w); },
 };
 
-/** Days (or hours) to a countdown date: {big, unit, small, day, zone}. */
+/** Days (or hours) to a countdown date: {big, unit, small, day, zone}.
+ *  @param {Widget} w */
 function countdownOf(w) {
   // Without tz the date is in the viewer's local time.
   const target = Date.parse(`${w.date}T${w.time || '00:00'}:00${w.tz || ''}`);
@@ -337,20 +372,22 @@ function countdownOf(w) {
 }
 
 /** "Step 1: Release build" -> {key: '1', name: 'Release build'}; "S1.0: …", "Stage 1a: …" and the Korean "0단계 …" alike.
- *  No key: '·'. */
-function stageParts(title, i) {
+ *  No key: '·'.
+ *  @param {string} title */
+function stageParts(title) {
   const m = /^(?:(?:Step|Stage)\s+)?(S?\d+(?:\.\d+)?[a-z]?)(?:단계)?\s*[:·.]?\s+(.+)$/i.exec(title) || /^(\d+)단계\s*(.+)$/.exec(title);
   return m ? { key: m[1], name: m[2] } : { key: '·', name: title };
 }
 
-/** Milestones as a ds-timeline: key, rail (done = green), title, then done/total · due (late in red) · waiting on you. */
+/** Milestones as a ds-timeline: key, rail (done = green), title, then done/total · due (late in red) · waiting on you.
+ *  @param {Milestone[]} ms */
 function stageTimeline(ms) {
   if (!ms.length) return `<p class="empty">${esc(t('work.empty'))}</p>`;
-  return `<div class="ds-timeline">${ms.map((m, i) => {
+  return `<div class="ds-timeline">${ms.map((m) => {
     const r = D.roll(m.id) || { pct: 0, done: 0, total: 0 };
     const st = msState(m, r);
-    const { key, name } = stageParts(tt(m), i);
-    const turn = S.data.tasks.filter((x) => x.milestone === m.id && isTurn(x)).length;
+    const { key, name } = stageParts(tt(m));
+    const turn = board().tasks.filter((x) => x.milestone === m.id && isTurn(x)).length;
     const bits = [r.total ? `${r.done}/${r.total}` : esc(t(`ms.${m.status}`))];
     if (m.due) bits.push(r.late ? `<span class="ds-badge" data-tone="danger">${esc(t('due.late', { d: m.due.slice(5) }))}</span>` : esc(t('due', { d: m.due.slice(5) })));
     if (turn) bits.push(`<span class="ds-badge" data-tone="warning">${esc(t('home.turn.n', { n: turn }))}</span>`);
@@ -364,8 +401,10 @@ function stageTimeline(ms) {
 // (end of that day, the reader's time zone). Actual runs to the last card's update when every card is done, else to now.
 // "At this pace" uses the last 7 days' done count of the stage; no pace, no estimate.
 const DAY = 86_400_000;
+/** @param {string} due */
 const dueEnd = (due) => { const ms = Date.parse(`${due}T23:59:59`); return Number.isFinite(ms) ? ms : null; };
-/** Pure: milestones + the board's cards -> [{m, total, done, start, due, end, finished, eta}] (ms; null when unknown). */
+/** Pure: milestones + the board's cards -> [{m, total, done, start, due, end, finished, eta}] (ms; null when unknown).
+ *  @param {Milestone[]} ms @param {Card[]} tasks @param {number} now */
 function planRows(ms, tasks, now) {
   return ms.map((m) => {
     const ts = (tasks || []).filter((x) => x.milestone === m.id && x.status !== 'cancelled');
@@ -378,48 +417,59 @@ function planRows(ms, tasks, now) {
       end: finished && ends.length ? Math.max(...ends) : now, finished, eta: !finished && week > 0 ? now + ((total - done) / (week / 7)) * DAY : null };
   });
 }
+/** @param {number} ms */
 const md = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()}`; };
+/** @param {Milestone[]} ms */
 function planChart(ms) {
   const now = Date.now();
-  const rows = planRows(ms, S.data.tasks, now).filter((r) => r.start !== null);
+  const rows = planRows(ms, board().tasks, now).flatMap((r) => (r.start === null ? [] : [{ ...r, start: r.start }]));
   if (!rows.some((r) => r.due !== null)) return '';
   // The window: first start to the latest of due / end / estimate, an estimate shown at most 60 days out.
   const from = Math.min(...rows.map((r) => r.start));
   const to = Math.max(now + DAY, ...rows.map((r) => Math.max(r.due ?? 0, r.end, r.eta !== null ? Math.min(r.eta, now + 60 * DAY) : 0)));
   const W = 1000, L = 180, R = 940, RH = 28;
+  /** @param {number} v */
   const x = (v) => (L + ((v - from) / (to - from)) * (R - L)).toFixed(1);
+  /** The width between two times as drawn, at least `min`.
+   *  @param {number} a @param {number} b @param {number} min */
+  const width = (a, b, min) => Math.max(min, Number(x(b)) - Number(x(a))).toFixed(1);
   const body = rows.map((r, i) => {
-    const y = 26 + i * RH, { key, name } = stageParts(tt(r.m), i);
+    const y = 26 + i * RH, { key, name } = stageParts(tt(r.m));
     const label = `${key === '·' ? '' : `${key} `}${name.length > 16 ? `${name.slice(0, 15)}…` : name}`;
     const parts = [`<text class="pv-name" x="0" y="${y + 9}">${esc(label)}</text><text x="0" y="${y + 21}">${r.done}/${r.total}</text>`];
-    if (r.due !== null) parts.push(`<rect class="pv-plan" x="${x(r.start)}" y="${y - 1}" width="${Math.max(1, x(r.due) - x(r.start)).toFixed(1)}" height="14" rx="3"/>`);
-    if (r.finished) parts.push(`<rect class="pv-done" x="${x(r.start)}" y="${y + 1}" width="${Math.max(2, x(r.end) - x(r.start)).toFixed(1)}" height="10" rx="3"/>`);
+    if (r.due !== null) parts.push(`<rect class="pv-plan" x="${x(r.start)}" y="${y - 1}" width="${width(r.start, r.due, 1)}" height="14" rx="3"/>`);
+    if (r.finished) parts.push(`<rect class="pv-done" x="${x(r.start)}" y="${y + 1}" width="${width(r.start, r.end, 2)}" height="10" rx="3"/>`);
     else {
       const cut = r.due !== null ? Math.min(r.end, Math.max(r.due, r.start)) : r.end;
-      parts.push(`<rect class="pv-act" x="${x(r.start)}" y="${y + 1}" width="${Math.max(2, x(cut) - x(r.start)).toFixed(1)}" height="10" rx="3"/>`);
-      if (r.due !== null && r.end > r.due) parts.push(`<rect class="pv-over" x="${x(Math.max(r.due, r.start))}" y="${y + 1}" width="${Math.max(1, x(r.end) - x(Math.max(r.due, r.start))).toFixed(1)}" height="10" rx="3"/>`);
-      if (r.eta !== null) { const ex = Math.min(r.eta, to); parts.push(`<rect class="pv-eta" x="${x(now)}" y="${y + 2}" width="${Math.max(1, x(ex) - x(now)).toFixed(1)}" height="8" rx="3"/><text x="${(+x(ex) + 4).toFixed(1)}" y="${y + 10}">${esc(r.eta > to ? `${md(r.eta)}+` : md(r.eta))}</text>`); }
+      parts.push(`<rect class="pv-act" x="${x(r.start)}" y="${y + 1}" width="${width(r.start, cut, 2)}" height="10" rx="3"/>`);
+      if (r.due !== null && r.end > r.due) parts.push(`<rect class="pv-over" x="${x(Math.max(r.due, r.start))}" y="${y + 1}" width="${width(Math.max(r.due, r.start), r.end, 1)}" height="10" rx="3"/>`);
+      if (r.eta !== null) { const ex = Math.min(r.eta, to); parts.push(`<rect class="pv-eta" x="${x(now)}" y="${y + 2}" width="${width(now, ex, 1)}" height="8" rx="3"/><text x="${(+x(ex) + 4).toFixed(1)}" y="${y + 10}">${esc(r.eta > to ? `${md(r.eta)}+` : md(r.eta))}</text>`); }
     }
     return `<g class="pv-row"><title>${esc(tt(r.m))}</title>${parts.join('')}</g>`;
   }).join('');
   const bottom = 26 + rows.length * RH;
   const ticks = [0, 1, 2, 3].map((k) => { const v = from + ((to - from) * k) / 3, tx = x(v); return `<line class="pv-grid" x1="${tx}" x2="${tx}" y1="16" y2="${bottom}"/><text x="${tx}" y="${bottom + 14}" text-anchor="middle">${md(v)}</text>`; }).join('');
   const late = rows.filter((r) => !r.finished && r.due !== null && now > r.due).length;
-  const eta = rows.filter((r) => r.eta !== null).map((r) => r.eta);
+  const eta = rows.flatMap((r) => r.eta ?? []);
   const head = `<div class="pv-head"><span class="pv-title">${esc(t('plan.title'))}</span>${late ? `<span class="ds-badge" data-tone="danger">${esc(t('plan.late', { n: late }))}</span>` : ''}${eta.length ? `<span class="ds-badge" data-tone="warning">${esc(t('plan.eta', { d: md(Math.max(...eta)) }))}</span>` : ''}</div>`;
   const legend = `<p class="pv-legend"><span><i class="plan"></i>${esc(t('plan.l.plan'))}</span><span><i class="act"></i>${esc(t('plan.l.act'))}</span><span><i class="over"></i>${esc(t('plan.l.over'))}</span><span><i class="done"></i>${esc(t('plan.l.done'))}</span><span><i class="eta"></i>${esc(t('plan.l.eta'))}</span></p>`;
   return `<div class="pv">${head}<div class="pv-box"><svg class="pv-svg" viewBox="0 0 ${W} ${bottom + 20}" role="img" aria-label="${esc(t('plan.aria', { n: rows.length, l: late }))}">${ticks}
     <line class="pv-now" x1="${x(now)}" x2="${x(now)}" y1="10" y2="${bottom}"/><text class="pv-nowt" x="${x(now)}" y="10" text-anchor="middle">${esc(t('plan.today'))}</text>${body}</svg></div>${legend}</div>`;
 }
 
+/** @param {Widget} w @param {Goal} g */
 function pickMilestones(w, g) {
   if (!w.milestones) return g.milestones;
-  return w.milestones.map((id) => g.milestones.find((m) => m.id === id)).filter(Boolean);
+  return w.milestones.flatMap((id) => g.milestones.find((m) => m.id === id) ?? []);
 }
 
 // ---------- Dependency graph (deps widget): depends_on drawn as layers, the longest open chain highlighted ----------
+/** @typedef {{ id: string, task: Card | null, deps: string[], layer: number, len: number, best: string | null }} DepNode */
+/** @typedef {{ nodes: Map<string, DepNode>, edges: [string, string][], cut: Set<string>, chain: string[] }} DepGraph */
+/** @param {Card} x */
 const isOpen = (x) => x.status !== 'done' && x.status !== 'cancelled';
-/** Every id in depends_on, finished or not (same parsing as qvBlockers; the card itself never counts). */
+/** Every id in depends_on, finished or not (same parsing as qvBlockers; the card itself never counts).
+ *  @param {Card} x */
 function depIdsOf(x) {
   const raw = String(x.depends_on ?? '').replace(/#[\s\S]*$/, '');
   return [...new Set(raw.split(/[,\s]+/).map((v) => v.trim()).filter((v) => v && v.toLowerCase() !== 'none' && v !== x.id))];
@@ -428,53 +478,67 @@ function depIdsOf(x) {
  *  unless it is an open card of this project too). Node: {id, task (null = unknown id), deps, layer, len, best}.
  *  layer = longest dep chain above it; len = open cards on the longest chain ending here (finished and unknown nodes
  *  count 0). An edge that closes a cycle is dropped (cut) so the rest still draws. chain = that longest chain, first
- *  card to do first, or [] when no open card waits on another open card. */
+ *  card to do first, or [] when no open card waits on another open card.
+ *  @param {Card[]} tasks @returns {DepGraph} */
 export function depGraph(tasks) {
-  const nodes = new Map(); const edges = []; const cut = new Set();
-  const add = (id) => { if (!nodes.has(id)) nodes.set(id, { id, task: D.task(id) || null, deps: [] }); return nodes.get(id); };
+  /** @type {DepGraph} */
+  const graph = { nodes: new Map(), edges: [], cut: new Set(), chain: [] };
+  const { nodes, edges, cut, chain } = graph;
+  /** @param {string} id */
+  const add = (id) => {
+    let n = nodes.get(id);
+    if (!n) nodes.set(id, n = { id, task: D.task(id) || null, deps: [], layer: 0, len: 0, best: null });
+    return n;
+  };
   for (const x of tasks.filter(isOpen)) {
     const ids = depIdsOf(x); if (!ids.length) continue;
     add(x.id).deps = ids;
     for (const d of ids) { add(d); edges.push([d, x.id]); }
   }
   const state = new Map(); // 1 = on the current path, 2 = finished
+  /** @param {DepNode} n */
   const visit = (n) => {
-    state.set(n.id, 1); n.layer = 0; n.best = null;
+    state.set(n.id, 1);
     let above = 0;
     for (const d of n.deps) {
       if (state.get(d) === 1) { cut.add(`${d}>${n.id}`); continue; }
-      const m = nodes.get(d); if (!state.has(d)) visit(m);
+      const m = add(d); if (!state.has(d)) visit(m);
       n.layer = Math.max(n.layer, m.layer + 1);
       if (m.len > above) { above = m.len; n.best = d; }
     }
     n.len = (n.task && isOpen(n.task) ? 1 : 0) + above; state.set(n.id, 2);
   };
   for (const n of nodes.values()) if (!state.has(n.id)) visit(n);
-  const prio = (n) => PRIO_RANK[n.task?.priority] ?? 9;
-  const end = [...nodes.values()].sort((a, b) => b.len - a.len || prio(a) - prio(b) || a.id.localeCompare(b.id))[0];
-  const chain = [];
-  for (let n = end; n && end.len >= 2; n = n.best && nodes.get(n.best)) chain.unshift(n.id);
-  return { nodes, edges, cut, chain };
+  const end = [...nodes.values()].sort((a, b) => b.len - a.len || prioRank(a) - prioRank(b) || a.id.localeCompare(b.id)).at(0);
+  if (end && end.len >= 2) for (let n = end; ; n = add(n.best)) { chain.unshift(n.id); if (!n.best) break; }
+  return graph;
 }
+/** @param {DepNode} n */
+const prioRank = (n) => PRIO_RANK[n.task?.priority ?? ''] ?? 9;
 /** Node size and gaps (px). Phones (box < 560px) stretch the nodes to fill the row, at least wPhone wide (two fit at 390px). */
 const DG = { w: 184, h: 64, wPhone: 140, gap: 12, row: 12, layer: 34 };
 /** Positions: one band per layer, top = do first; a band wider than the box wraps into rows. Inside a band, cards on
  *  the chain come first, then by the mean column of what they wait on (fewer crossings), then priority. Rows start at
- *  the left edge, so the gaps between columns line up from top to bottom: edges that skip rows run down them. */
+ *  the left edge, so the gaps between columns line up from top to bottom: edges that skip rows run down them.
+ *  @param {DepGraph} g @param {number} avail */
 export function depLayout(g, avail) {
   const phone = avail < 560;
   const cols = Math.max(1, Math.floor((avail + DG.gap) / ((phone ? DG.wPhone : DG.w) + DG.gap)));
   const w = phone ? Math.min(220, Math.floor((avail - DG.gap * (cols - 1)) / cols)) : DG.w;
-  const onChain = new Set(g.chain); const col = new Map(); const pos = new Map();
+  const onChain = new Set(g.chain);
+  /** @type {Map<string, { j: number, x: number, y: number }>} */
+  const pos = new Map(); // j: the column
+  /** @type {DepNode[][]} */
   const bands = [];
   for (const n of g.nodes.values()) (bands[n.layer] ||= []).push(n);
   let y = 0; let width = 0;
   for (const band of bands.filter(Boolean)) {
-    const mean = (n) => { const cs = n.deps.filter((d) => col.has(d)).map((d) => col.get(d)); return cs.length ? cs.reduce((a, b) => a + b, 0) / cs.length : 0; };
-    band.sort((a, b) => onChain.has(b.id) - onChain.has(a.id) || mean(a) - mean(b) || (PRIO_RANK[a.task?.priority] ?? 9) - (PRIO_RANK[b.task?.priority] ?? 9) || a.id.localeCompare(b.id));
+    /** @param {DepNode} n */
+    const mean = (n) => { const cs = n.deps.flatMap((d) => pos.get(d)?.j ?? []); return cs.length ? cs.reduce((a, b) => a + b, 0) / cs.length : 0; };
+    band.sort((a, b) => Number(onChain.has(b.id)) - Number(onChain.has(a.id)) || mean(a) - mean(b) || prioRank(a) - prioRank(b) || a.id.localeCompare(b.id));
     for (let i = 0; i < band.length; i += cols) {
       const row = band.slice(i, i + cols);
-      row.forEach((n, j) => { col.set(n.id, j); pos.set(n.id, { j, x: j * (w + DG.gap), y }); });
+      row.forEach((n, j) => { pos.set(n.id, { j, x: j * (w + DG.gap), y }); });
       width = Math.max(width, row.length * (w + DG.gap) - DG.gap);
       y += DG.h + DG.row;
     }
@@ -483,19 +547,22 @@ export function depLayout(g, avail) {
   const rows = [...new Set([...pos.values()].map((p) => p.y))];
   return { pos, rows, w, h: DG.h, width, height: Math.max(0, y - DG.layer) };
 }
+/** @param {DepGraph} g @param {Partial<Widget>} w */
 export function depView(g, w) {
   if (!g.edges.length) return w.auto ? '' : `<p class="empty">${esc(t('deps.none'))}</p>`;
   // Box width = #main's content box minus the section's padding and border (at most 20px + 0.5px a side); a half-width
   // widget gets one of the two .pgrid columns (16px apart) above 760px, where the grid has two.
   const main = document.querySelector('#main'); const cs = main && window.getComputedStyle?.(main);
-  let inner = main?.clientWidth ? main.clientWidth - (parseFloat(cs?.paddingLeft) || 0) - (parseFloat(cs?.paddingRight) || 0) : 1000;
+  let inner = main?.clientWidth ? main.clientWidth - (parseFloat(cs?.paddingLeft ?? '') || 0) - (parseFloat(cs?.paddingRight ?? '') || 0) : 1000;
   if (w.span === 'half' && window.innerWidth > 760) inner = (inner - 16) / 2;
   const L = depLayout(g, Math.max(260, inner - 42));
   const onChain = new Set(g.chain);
   const chainEdge = new Set(g.chain.slice(1).map((id, i) => `${g.chain[i]}>${id}`));
-  const kind = (n) => (!n.task ? 'missing' : !isOpen(n.task) ? 'finished' : n.task.goal !== PAGE ? 'other' : 'open');
+  /** @param {DepNode | undefined} n */
+  const kind = (n) => (!n?.task ? 'missing' : !isOpen(n.task) ? 'finished' : n.task.goal !== PAGE ? 'other' : 'open');
   const edges = g.edges.map(([a, b]) => {
     const p = L.pos.get(a), q = L.pos.get(b);
+    if (!p || !q) return '';
     const x1 = p.x + L.w / 2, y1 = p.y + L.h, x2 = q.x + L.w / 2, y2 = q.y, dy = Math.max(14, (y2 - y1) / 2);
     // Rows in between: leave through the gap under the source row, run down the column gap beside the target, enter
     // through the gap above it, so the line never passes behind another card.
@@ -510,11 +577,11 @@ export function depView(g, w) {
       : `<path class="${cls}" d="${route}"/><path class="tip ${cls}" d="M${x2 - 4} ${y2 - 7}L${x2 + 4} ${y2 - 7}L${x2} ${y2}Z"/>`;
   }).join('');
   // DOM order = reading order (band by band, left to right), so Tab follows the picture.
-  const order = [...g.nodes.values()].sort((a, b) => L.pos.get(a.id).y - L.pos.get(b.id).y || L.pos.get(a.id).x - L.pos.get(b.id).x);
-  const nodes = order.map((n) => {
-    const p = L.pos.get(n.id); const k = kind(n); const crit = onChain.has(n.id);
+  const order = [...g.nodes.values()].flatMap((n) => { const p = L.pos.get(n.id); return p ? [{ n, p }] : []; }).sort((a, b) => a.p.y - b.p.y || a.p.x - b.p.x);
+  const nodes = order.map(({ n, p }) => {
+    const k = kind(n); const crit = onChain.has(n.id);
     const style = `left:${p.x}px;top:${p.y}px;width:${L.w}px;height:${L.h}px`;
-    if (k === 'missing') return `<div class="dg-node missing" style="${style}" title="${esc(n.id)}"><span class="dg-t mono">${esc(n.id)}</span><span class="dg-s">${esc(t('deps.missing'))}</span></div>`;
+    if (!n.task) return `<div class="dg-node missing" style="${style}" title="${esc(n.id)}"><span class="dg-t mono">${esc(n.id)}</span><span class="dg-s">${esc(t('deps.missing'))}</span></div>`;
     const x = n.task; const where = k === 'other' ? ` · ${esc(appName(x.goal))}` : '';
     const label = `${tt(x)} · ${stLabel(x.status)}${crit ? ` · ${t('deps.onchain')}` : ''}`;
     return `<button type="button" class="dg-node st-${esc(x.status)} ${k}${crit ? ' crit' : ''}" style="${style}" data-action="select" data-id="${esc(n.id)}" aria-label="${esc(label)}" title="${esc(tt(x))}">

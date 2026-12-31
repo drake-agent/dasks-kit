@@ -1,25 +1,29 @@
 // Keeps the open page current: the event stream, reloads after a change, and the clock ticks.
-import { $ } from './app-html.js';
+import { must } from './app-html.js';
 import { fillLive } from './app-panel.js';
 import { AUTH } from './app-session.js';
 import { load, loadsInFlight, render } from './app-shell.js';
 import { D, PAGE, S } from './app-state.js';
 import { loadTeamToolData } from './app-team.js';
 
+let missed = false; // a change came while the tab was hidden
+/** @type {number | undefined} */
+let reloadTimer;
 /** Live changes come in bursts (a write, then the file watcher): one reload per burst. */
 function reloadSoon() {
   // A hidden tab does not refetch the board on every change; it catches up once when it is shown again.
-  if (document.hidden) { reloadSoon.missed = true; return; }
-  clearTimeout(reloadSoon.t); reloadSoon.t = setTimeout(() => load().catch(() => {}), 300);
+  if (document.hidden) { missed = true; return; }
+  clearTimeout(reloadTimer); reloadTimer = setTimeout(() => load().catch(() => {}), 300);
 }
 
 // Stuck flags depend on the clock, not only on board changes: while the board or goals page is on screen, reload the
 // board once a minute (the normal load path: counts and chips redraw together). One reload at a time; nothing while the
 // tab is hidden or another view is open.
+let ticking = false;
 async function boardTick() {
-  if (PAGE || !['board', 'goals'].includes(S.view) || document.hidden || boardTick.busy || loadsInFlight > 0) return false;
-  boardTick.busy = true;
-  try { await load(); } catch { /* the next tick or a live event retries */ } finally { boardTick.busy = false; }
+  if (PAGE || (S.view !== 'board' && S.view !== 'goals') || document.hidden || ticking || loadsInFlight > 0) return false;
+  ticking = true;
+  try { await load(); } catch { /* the next tick or a live event retries */ } finally { ticking = false; }
   return true;
 }
 /** Refresh live Listening status while the Agent tokens panel is open (only redraw when state changes, never while editing). */
@@ -34,12 +38,16 @@ async function tokensTick() {
 }
 
 // live reload via SSE
+/** What an event carries: the server's boot id and board version, or the card whose live window moved.
+ *  @typedef {{ boot?: string, version?: number, card?: string }} Said */
+/** @type {Said | null} */
 let seen = null; // {boot, version} of the last event
 export function connect() {
   const es = new EventSource('/api/events');
   es.addEventListener('hello', (e) => {
-    $('#live').classList.add('on');
+    must('#live').classList.add('on');
     // Reconnected (board restart, laptop sleep): reload if anything may have changed while we were away.
+    /** @type {Said} */
     let d = {}; try { d = JSON.parse(e.data); } catch { /* no payload */ }
     // First connection: compare with the board this page loaded (a write may have landed in between).
     const was = seen || (S.data ? { boot: d.boot, version: S.data.version } : null);
@@ -49,9 +57,13 @@ export function connect() {
     if (S.selected && S.data && D.task(S.selected)) fillLive(S.selected);
   });
   es.addEventListener('change', (e) => { try { seen = JSON.parse(e.data); } catch { /* no payload */ } reloadSoon(); });
-  es.addEventListener('live', (e) => { let d = {}; try { d = JSON.parse(e.data); } catch { /* no payload */ } if (d.card && d.card === S.selected) fillLive(d.card); });
+  es.addEventListener('live', (e) => {
+    /** @type {Said} */
+    let d = {}; try { d = JSON.parse(e.data); } catch { /* no payload */ }
+    if (d.card && d.card === S.selected) fillLive(d.card);
+  });
   es.onerror = () => {
-    $('#live').classList.remove('on');
+    must('#live').classList.remove('on');
     // The browser retries on its own, except after an error answer (e.g. 503): then open a new stream ourselves.
     if (es.readyState === EventSource.CLOSED) setTimeout(connect, 10_000);
   };
@@ -59,7 +71,7 @@ export function connect() {
 
 /** Start the clock ticks and the catch-up of a tab that was hidden, once. */
 export function startTimers() {
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && reloadSoon.missed) { reloadSoon.missed = false; reloadSoon(); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && missed) { missed = false; reloadSoon(); } });
   setInterval(boardTick, 60_000);
   setInterval(tokensTick, 5_000);
   // The countdown, "ago" labels and "stalled?" flags drift: refresh project pages, home and Today once a minute
