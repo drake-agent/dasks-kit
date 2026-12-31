@@ -185,49 +185,88 @@ def read(root, path):
         return f.read()
 
 
-def unmatched(old, new, old_key=lambda hit: hit[1], new_key=lambda hit: hit[1]):
-    """The hits left on each side when every new hit takes an old hit of the same rule and key: its line, by default."""
-    waiting, left = {}, []
+NUMBER = re.compile(r"#[0-9a-fA-F]{3,8}\b|\d*\.?\d+")
+
+
+def line_blocks(before, after):
+    """The blocks of a line diff, as (start, end, start, end). In a long file difflib skips lines that come back often, such
+    as `}`; a small block is compared again with them."""
+    for kind, a, b, c, d in difflib.SequenceMatcher(None, before, after).get_opcodes():
+        if kind == "replace" and b - a != d - c and (b - a) * (d - c) < 10000:
+            for _, i, j, k, m in difflib.SequenceMatcher(None, before[a:b], after[c:d], False).get_opcodes():
+                yield a + i, a + j, c + k, c + m
+        else:
+            yield a, b, c, d
+
+
+def kept_places(was, now, old_hits, new_hits):
+    """{line number after: line number before} for each line still in its place: with at most another number or colour, or
+    rewritten between lines that are untouched. The lines with a hit do not help to find the places: a size changed to its
+    neighbour's old size would look like a moved line."""
+    before = [("old", n) if n in old_hits else line for n, line in enumerate(was)]
+    after = [("new", n) if n in new_hits else line for n, line in enumerate(now)]
+    kept = {}
+    for a, b, c, d in line_blocks(before, after):
+        edit = [False, *(x != y for x, y in zip(was[a:b], now[c:d])), False]
+        for i in range(len(edit) - 2):
+            same = NUMBER.sub("0", was[a + i]) == NUMBER.sub("0", now[c + i])
+            if same or (b - a == d - c and not (edit[i] or edit[i + 2])):
+                kept[c + i + 1] = a + i + 1
+            elif b - a != d - c:
+                break  # lines came or went: only the first ones, under the line they stood under, are sure
+    return kept
+
+
+def without_old(old, new, places):
+    """The new hits left over when as many as possible are paired with an old hit of the same rule: one with the same line,
+    wherever it was, or the one in its place. `places` gives those places. Earlier hits get a pair first."""
+    by_line, by_place = {}, {}
     for hit in old:
-        waiting.setdefault((hit[0], old_key(hit)), []).append(hit)
+        by_line.setdefault(hit[:2], []).append(hit)
+        by_place.setdefault((hit[0], hit[2:4]), []).append(hit)
+    owner, pair, left = {}, {}, []
     for hit in new:
-        same = waiting.get((hit[0], new_key(hit)))
-        if same:
-            same.pop(0)
+        asked, lines, queue, free = {}, set(), [hit], None  # asked: old hit -> the new hit that wants it
+        for wants in queue:  # when all its old hits are taken, see whether one of their owners can take another
+            options = [o for place in places.get(wants[2:4], ()) for o in by_place.get((wants[0], place), ())]
+            if wants[:2] not in lines:
+                lines.add(wants[:2])
+                options += by_line.get(wants[:2], ())
+            for o in options:
+                if o not in asked:
+                    asked[o] = wants
+                    if o not in owner:
+                        free = o
+                        break
+                    queue.append(owner[o])
+            if free:
+                break
         else:
             left.append(hit)
-    return [hit for hits in waiting.values() for hit in hits], left
-
-
-def rewritten(was, now):
-    """{line number after: line number before} for each line rewritten by itself, where it stood. In a larger rewritten block
-    nobody can tell which line is the old one."""
-    blocks = difflib.SequenceMatcher(None, was.split("\n"), now.split("\n"), False).get_opcodes()
-    return {d: b for kind, a, b, c, d in blocks if kind == "replace" and b - a == d - c == 1}
+        while free:
+            wants = asked[free]
+            owner[free], pair[wants], free = wants, free, pair.get(wants)
+    return left
 
 
 def compare(root, base, skip, off, asked=None):
-    """{rule: [(path, line number, text)]} of the hits the change adds. A hit is old when its line was in the same file or
-    left another changed file, or when its line took the place of a line with a hit of the same rule. When a line was both
-    moved and copied, the copy in the asked file is the one to report."""
-    gone, new, texts = [], [], {}  # a hit is (rule, line, number, pair)
-    for pair in changed(root, base):
-        old_path, path = pair
+    """{rule: [(path, line number, text)]} of the hits the change adds: those that no old hit can account for. When a line
+    was both moved and copied, the copy in the asked file is the one to report."""
+    old, new, places = [], [], {}  # a hit is (rule, line, number, path, how many hits came before it)
+    for old_path, path in changed(root, base):
         was = must(root, "show", "%s:%s" % (base, old_path)) if old_path and scanned(old_path, skip) else ""
         now = read(root, path) if path and scanned(path, skip) else ""
-        texts[pair] = was, now
-        old = [(rule, line, number, pair) for rule, number, line in (scan(old_path, was) if was else ())]
-        fresh = [(rule, line, number, pair) for rule, number, line in (scan(path, now) if now else ())]
-        if old_path == path:
-            old, fresh = unmatched(old, fresh)
-        gone += old
-        new += fresh
-    gone, new = unmatched(gone, sorted(new, key=lambda hit: hit[3][1] == asked))
-    for pair in {hit[3] for hit in gone} & {hit[3] for hit in new}:
-        place = rewritten(*texts[pair])
-        gone, new = unmatched(gone, new, lambda hit: (hit[2], hit[3]), lambda hit: (hit[3] == pair and place.get(hit[2]), hit[3]))
+        gone = [(rule, line, number, old_path, n) for n, (rule, number, line) in enumerate(scan(old_path, was) if was else ())]
+        came = [(rule, line, number, path, n) for n, (rule, number, line) in enumerate(scan(path, now) if now else ())]
+        old += gone
+        new += came
+        lines = was.split("\n"), now.split("\n")
+        for hidden in (({hit[2] - 1 for hit in gone}, {hit[2] - 1 for hit in came}), ((), ())) if gone and came else ():
+            for after, before in kept_places(*lines, *hidden).items():
+                places.setdefault((after, path), []).append((before, old_path))
     found = {}
-    for rule, line, number, (_, path) in sorted(new, key=lambda hit: (hit[3][1], hit[2])):
+    left = without_old(old, sorted(new, key=lambda hit: (hit[2:4] not in places, hit[3] == asked)), places)
+    for rule, line, number, path, _ in sorted(left, key=lambda hit: (hit[3], hit[2])):
         found.setdefault(rule, []).append((path, number, line))
     return {rule: found[rule] for rule in RULES if rule in found and rule not in off}
 
