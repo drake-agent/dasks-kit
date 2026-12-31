@@ -330,9 +330,9 @@ def same_tags(old, new):
             once = {mark: i for mark, i in marks[1] if mark and count[0][mark] == count[1][mark] == 1}
             found.update((i, once[mark]) for mark, i in marks[0] if mark in once)
 
-    def by_parts():
+    def by_parts(before, after):
         """A tag that only got more attributes: the one new tag of its name that has all the old ones, and no other old one."""
-        before, after = left(range(len(old)), range(len(new)))
+        before, after = left(before, after)
         if len(before) * len(after) > 100000:
             return
         have = {n: parts(new[n]) for n in after}
@@ -342,12 +342,19 @@ def same_tags(old, new):
 
     everywhere = range(len(old)), range(len(new))
     blocks = in_order(5)
-    by_mark((0, 2), *everywhere)
-    # Attributes that another tag has too still tell a tag from the ones it changed with, before its words do.
-    for a, b, c, d in blocks:
-        by_mark((2,), range(a, b), range(c, d))
+    # What a tag is made of tells it before its words do, in the whole page and then among the tags it changed with: a new
+    # tag may take the words of an old one that was renamed. A look alone tells only a tag whose words are new: one with
+    # words that were there before may have got the look of another.
+    said = {tag[2][3] for tag in old if tag[2][3]}
+    here = [everywhere, *((range(a, b), range(c, d)) for a, b, c, d in blocks)]
+    by_mark((0,), *everywhere)
+    for before, after in here:
+        by_mark((2,), before, after)
+    for before, after in here:
+        by_mark((1,), before, [n for n in after if new[n][2][3] not in said])
+    for before, after in here:
+        by_parts(before, after)
     by_mark((3, 1), *everywhere)
-    by_parts()
     blocks = in_order(0)
     for a, b, c, d in blocks:
         here = range(a, b), range(c, d)
