@@ -7,7 +7,7 @@ from ui_guard_readers import EMOJI, LAYER_LIMIT, PULL_LIMIT, SCALE, balanced, sp
 
 # SwiftUI ----------------------------------------------------------------------------------------------------------
 
-SWIFT_NOISE = re.compile(r'"""(?:\\.|.)*?"""|"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.S)
+SWIFT_NOISE = re.compile(r'"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.S)
 NUMBER = r"(?:\d*\.)?\d+"
 SWIFT_PATTERNS = [
     ("sentence-case", re.compile(r"\.textCase\(\s*\.uppercase|\.(?:tracking|kerning)\(\s*(?:0?\.\d*[1-9]|[1-9])")),
