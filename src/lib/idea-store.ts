@@ -2,7 +2,7 @@ import { slugify } from './task-fields.ts';
 import path from 'node:path';
 import { ACTOR_RE, GOAL_ID_RE, type Board } from './schema.ts';
 import { loadGoals } from './load.ts';
-import { boardText, HttpError, commitFiles, isoLocal, withRepoLock } from './write-commit.ts';
+import { boardText, HttpError, commitFiles, isoLocal, rowsAfter, withRepoLock } from './write-commit.ts';
 import { type Activity, MAX_ACTIVITY } from './collab.ts';
 import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
@@ -119,7 +119,8 @@ export function filesFor(root: string, app: string, file: IdeaFile, entry: Activ
   const all = [...readIdeaActivity(root, app, MAX_ACTIVITY - 1), { ...entry, note: entry.note?.replace(/\s+/g, ' ').slice(0, 200) }];
   const out = [{ rel: ideasRelPath(app), content }, { rel: activityRel(app), content: all.map((a) => JSON.stringify(a)).join('\n') + '\n' }];
   if (moved.length) {
-    out.push({ rel: ideasArchiveRelPath(app), content: boardText(root, ideasArchiveRelPath(app)) + moved.map((i) => JSON.stringify(i)).join('\n') + '\n' });
+    const rel = ideasArchiveRelPath(app), text = boardText(root, rel);
+    out.push({ rel, content: text + rowsAfter(text, moved) });
   }
   return out;
 }

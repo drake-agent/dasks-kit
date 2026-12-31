@@ -89,7 +89,8 @@ A `503` whose `error` is `repo is busy (lock held), try again` means that nothin
 send the write again after `Retry-After`, twice at most. They send no write again after any other `503` or `5xx`, a timeout,
 or an answer that is not the board's (a login page or a proxy, also with status 200). Those may come after the write, as in
 `commit state unknown`: the error then says that it is unknown whether the write took effect. Read the card before you
-send it again. Reads are repeated freely.
+send it again. A `503` that starts with `git cannot tell whether an earlier write was committed` wrote nothing: it names the kept
+journal and what to do about it. Reads are repeated freely.
 
 ### Run fencing
 

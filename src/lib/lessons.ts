@@ -6,7 +6,7 @@ import path from 'node:path';
 import { ACTOR_RE, GOAL_ID_RE, isTaskId, type Board, type Issue } from './schema.ts';
 import { loadGoals } from './load.ts';
 import { HttpError, commitFiles, createTask, isoLocal, slugify, withRepoLock } from './write.ts';
-import { boardText } from './write-commit.ts';
+import { boardText, rowsAfter } from './write-commit.ts';
 import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
 import { hasKeyShape } from './secret-shapes.ts';
@@ -186,7 +186,8 @@ function filesFor(root: string, app: string, file: LessonFile, w: Writing): { fi
   }
   const files = [{ rel: lessonsRelPath(app), content: JSON.stringify(file, null, 2) + '\n' }];
   if (moved.length) {
-    files.push({ rel: lessonsArchiveRelPath(app), content: boardText(root, lessonsArchiveRelPath(app)) + moved.map((l) => JSON.stringify(l)).join('\n') + '\n' });
+    const rel = lessonsArchiveRelPath(app), text = boardText(root, rel);
+    files.push({ rel, content: text + rowsAfter(text, moved) });
   }
   return { files, archived: moved.map((l) => l.id) };
 }

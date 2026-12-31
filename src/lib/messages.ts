@@ -5,7 +5,7 @@
 // fails when a gate module imports it. There is no approval kind; the server refuses approve-like kinds.
 import fs from 'node:fs';
 import path from 'node:path';
-import { boardText, HttpError } from './write-commit.ts';
+import { boardText, HttpError, rowsAfter } from './write-commit.ts';
 import { ACTOR_RE, MAX_TEXT_BYTES } from './schema.ts';
 import { redact } from './redact.ts';
 import { hasKeyShape } from './secret-shapes.ts';
@@ -123,10 +123,7 @@ export function postMessage(root: string, card: string, body: PostInput & Record
   const file = messagesFile(root, card);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // One synchronous append per message: Node runs it to completion, so two posts on one server never share a seq.
-  // A torn last line (a crash mid-append) has no newline: start on a fresh line, or this message would join it and be
-  // dropped by every read after a 201.
-  const torn = raw !== '' && !raw.endsWith('\n');
-  fs.appendFileSync(file, (torn ? '\n' : '') + JSON.stringify(message) + '\n', { mode: 0o600 });
+  fs.appendFileSync(file, rowsAfter(raw, [message]), { mode: 0o600 });
   touch(card, from, now);
   for (const wake of waiters.get(card) ?? []) wake();
   return { message, duplicate: false };

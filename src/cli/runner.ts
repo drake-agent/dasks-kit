@@ -22,6 +22,7 @@ import { parkStatus, readParkKey } from '../lib/skip-park.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
 import { BoardError, type FlowEnv } from '../lib/flow-env.ts';
 import { isThere } from '../lib/git-checkouts.ts';
+import { breakAbandoned } from '../lib/write-commit.ts';
 import { oneLine } from '../lib/proc.ts';
 import { FENCED, routeCard } from '../lib/run-claim.ts';
 import { settle } from '../lib/run-end.ts';
@@ -141,16 +142,16 @@ function lockHolder(): number | null {
 }
 function takeLock(): void {
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     try { const fd = fs.openSync(LOCK_FILE, 'wx'); fs.writeSync(fd, String(process.pid)); fs.closeSync(fd); return; }
     catch (e) {
       if (codeOf(e) !== 'EEXIST') throw e;
       const pid = lockHolder();
       if (pid) { console.error(`dasks-runner: another runner is running on this machine (pid ${pid}); stop it first`); process.exit(1); }
-      fs.rmSync(LOCK_FILE, { force: true });
+      if (!breakAbandoned(LOCK_FILE, LOCK_FILE)) break;
     }
   }
-  console.error('dasks-runner: could not take the lock ' + LOCK_FILE); process.exit(1);
+  console.error(`dasks-runner: another runner is starting on this machine, or its lock cannot be read: ${LOCK_FILE}. Try again in a few seconds; if this stays and no runner runs, delete that file`); process.exit(1);
 }
 const dropLock = () => { try { if (Number(fs.readFileSync(LOCK_FILE, 'utf8')) === process.pid) fs.rmSync(LOCK_FILE); } catch { /* gone */ } };
 
