@@ -58,6 +58,7 @@ export async function publish(env: FlowEnv, card: string, r: RunRecord, { title,
 type Step = { pr: string } | { giveUp: string; count?: boolean } | { later: string };
 /** A run that cannot tell for this long what became of its push or PR gives the card back all the same. */
 const GIVE_UP_MS = 24 * 3600_000;
+const isOverdue = (p: PublishIntent) => !(Date.now() - Date.parse(p.at) < GIVE_UP_MS); // also when no time can be read
 
 /** Go on with what the record says is to be published, from wherever it got to: safe to do again after a restart. `isHeld`: the board
  *  said just now that the run holds the card. */
@@ -68,7 +69,7 @@ export async function finishPublish(env: FlowEnv, card: string, r: RunRecord, is
     const at = originTip(cwd, r.branch); // the PR's head is this branch, whatever a list of GitHub still says
     if (!at) step = { later: `origin does not say where ${r.branch} is` }; else if (at !== p.tip) draft = notAsReviewed(draft, p.tip, at);
   }
-  if ('later' in step && !(Date.now() - Date.parse(p.at) < GIVE_UP_MS)) step = { giveUp: `gave up publishing after a day: ${step.later}` };
+  if ('later' in step && isOverdue(p)) step = { giveUp: `gave up publishing after a day: ${step.later}` };
   if ('pr' in step) return handBack(env, card, r, { ...draft, pr: step.pr });
   const said = 'later' in step ? step.later : step.giveUp;
   try { fs.appendFileSync(r.log, `\n# ${said}\n`); } catch { /* the log line is optional */ }
@@ -83,14 +84,15 @@ export async function resumeHandBack(env: FlowEnv, card: string, r: RunRecord): 
   const back = r.handback!, p = r.publish;
   if (!p) return handBack(env, card, r, back); // an older runner's record does not say what the review read
   const at = originTip(fs.existsSync(r.dir) ? r.dir : r.repo, r.branch);
-  if (at === null) { env.log(`${card}: not handed back yet (origin does not say where ${r.branch} is); will retry`); return false; }
+  if (at === null && !isOverdue(p)) { env.log(`${card}: not handed back yet (origin does not say where ${r.branch} is); will retry`); return false; }
   return handBack(env, card, r, { ...(at === p.tip ? p.draft : notAsReviewed(p.draft, p.tip, at)), pr: back.pr });
 }
 
-/** The hand-back of a PR whose branch somebody moved, or deleted (`at` ''), after the review: it says so, first of all, and calls nothing
- *  else reviewed. */
-function notAsReviewed(draft: PublishIntent['draft'], tip: string, at: string): Omit<DraftPr, 'pr'> {
-  const [read, now] = [tip, at].map((sha) => sha.slice(0, 7));
+/** The hand-back of a PR whose branch somebody moved, or deleted (`at` ''), after the review, or of which origin does not say
+ *  where it is (null): it says so, first of all, and calls nothing else reviewed. */
+function notAsReviewed(draft: PublishIntent['draft'], tip: string, at: string | null): Omit<DraftPr, 'pr'> {
+  const [read, now] = [tip, at ?? ''].map((sha) => sha.slice(0, 7));
+  if (at === null) return { ...draft, review_note: `origin did not say where the PR's branch is; the review read ${read}: ${draft.review_note}`, open: [`it is not known whether the PR still is at the reviewed ${read}`, ...draft.open] };
   if (!at) return { ...draft, review_note: `the PR's branch is gone from origin; the review read ${read}: ${draft.review_note}`, open: [`the PR's branch is gone from origin since the review of ${read}`, ...draft.open] };
   return { ...draft, review_note: `not reviewed as it is now: the PR is at ${now}, the review read ${read}. At ${read}: ${draft.review_note}`, open: [`the PR's commits since ${read} have no review`, ...draft.open] };
 }

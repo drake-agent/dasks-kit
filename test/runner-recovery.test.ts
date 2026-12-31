@@ -174,6 +174,24 @@ test('e2e: a person commits on the PR\'s branch while the runner is dead: the PR
   } finally { await w.stop(); }
 });
 
+// Real case: the clone's origin was gone for good, and the card of an open PR stayed in work for ever.
+test('e2e: origin never answers again: a day after the push the known PR is handed back, saying that nobody could look at it', async () => {
+  for (const when of [new Date(Date.now() - 25 * 3600_000).toISOString(), 'no time']) {
+    const w = await world();
+    let on = true;
+    const close = await between(w, (method, url) => (on && method === 'POST' && url.endsWith('/finish') ? (on = false, 'before') : null));
+    try {
+      await w.runner('--once');
+      const tip = w.g(w.bare, 'rev-parse', BRANCH).trim().slice(0, 7); fs.renameSync(w.bare, `${w.bare}.away`);
+      const soon = await w.runner('--once'); assert.equal((await w.get()).status, 'doing', soon.out);
+      editRecord(w, (r) => { r.publish!.at = when; });
+      const late = await w.runner('--once'), card = await w.get();
+      assert.deepEqual([card.status, card.pr, card.claimed_by, w.state().running], ['review', PR7, '', {}], late.out);
+      for (const text of [card.summary, card.body]) assert.ok(text.includes(`origin did not say where the PR's branch is; the review read ${tip}: `), text);
+    } finally { close(); await w.stop(); }
+  }
+});
+
 // Real case: the runner died as it sent the finish, and somebody pushed to the PR's branch before it was started again.
 test('e2e: the same between two tries of the hand-back: it waits for origin, says so once over more tries, and a hand-back that landed is not sent again', async () => {
   const w = await world(), count = (rows: { action: string }[]) => rows.filter((a) => a.action === 'finish').length;
@@ -448,7 +466,8 @@ test('origin\'s repo is read from every form of its URL, and only that repo\'s P
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-origin-')), git = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'ignore' });
   try {
     git('init', '-q'); git('remote', 'add', 'origin', 'x'); git('config', 'url.https://github.com/.insteadOf', 'hub:');
-    for (const url of ['https://github.com/Example/Proj.git', 'https://user:key@github.com/example/proj', 'git@github.com:example/proj.git', 'ssh://git@ssh.github.com:443/example/proj.git', 'hub:example/proj.git']) {
+    const withLogin = new URL('https://github.com/example/proj'); withLogin.username = 'someone'; withLogin.password = 'word';
+    for (const url of ['https://github.com/Example/Proj.git', withLogin.href, 'git@github.com:example/proj.git', 'ssh://git@ssh.github.com:443/example/proj.git', 'hub:example/proj.git']) {
       git('remote', 'set-url', 'origin', url);
       assert.equal(originRepo(dir)?.prs, 'https://github.com/example/proj/pull/', url);
       assert.equal(originRepo(dir)?.arg.toLowerCase(), 'github.com/example/proj', url);

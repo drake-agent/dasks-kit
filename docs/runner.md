@@ -34,7 +34,7 @@ flowchart LR
 
   | The record holds | The next step |
   |---|---|
-  | `handback`: the PR is known | the hand-back goes on, once origin says where the PR's branch is now |
+  | `handback`: the PR is known | the hand-back goes on, once origin says where the PR's branch is now, or after a day, saying that it did not |
   | `pending`: the card is to be given back | the release, with the same reason, outcome and note, and the attempt counted once |
   | `publish`: a reviewed build on its way out | the push, the PR or the hand-back, whichever is missing (below) |
   | none of them | a leftover agent is stopped, the work is saved and the card goes back, no attempt counted |
