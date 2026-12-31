@@ -1,57 +1,7 @@
-"""The rules of ui-guard.py and the readers for the web: CSS, markup, React and Tailwind. SwiftUI and GPUI are read in
+"""The readers of ui-guard.py for the web: CSS, markup, React and Tailwind. SwiftUI and GPUI are read in
 ui_guard_native.py. The files are copied to every app together. Python 3.9 stdlib.
 """
 import re
-
-RULES = {
-    # type
-    "type-token": "take the text size from a type token (--ds-type-*-size), not a number",
-    "weight-steps": "use a weight token or 400, 500, 600 or 700",
-    "sentence-case": "write labels in sentence case: no uppercase, capitalize or spaced-out letters",
-    # colour
-    "color-token": "take the colour from a token (--ds-color-*), so it follows the theme and dark mode",
-    "focus-ring": "keep a visible focus ring: style :focus-visible instead of only removing the outline",
-    # spacing and surfaces
-    "spacing-scale": "use a spacing token (--ds-space-*) or a step of the scale: 2 4 6 8 10 12 14 16 20 24 28 32 40 48 …",
-    "negative-margin": "give each thing its own space: a pull of more than 12 overlaps when text wraps",
-    "spacer": "make space with gap, spacing or padding, not with an empty element",
-    "radius-token": "take the corner from a radius token (--ds-radius-*)",
-    "screen-height": "fit the height people see: dvh on the web, the view's own geometry in SwiftUI",
-    "layer-steps": "stack from the named layers (--ds-z-*), not a made-up large number",
-    # motion
-    "motion-token": "take the speed from a motion token (--ds-duration-*, the theme's motion), not a number",
-    "transition-all": "name the properties that change; `all` also animates layout",
-    "reduced-motion": "stop an endless animation when the person asked for reduced motion",
-    # accessibility and behaviour
-    "field-label": "give the field a label (<label for>, a wrapping <label> or aria-label); a placeholder goes away",
-    "icon-button-label": "name the button: aria-label on the web, .accessibilityLabel or .help in SwiftUI",
-    "dialog-name": "name the dialog with aria-label or aria-labelledby",
-    "label-needs-role": "aria-label on a plain div or span is not read out; add the role it plays",
-    "link-text": "say where the link goes; \"click here\" means nothing when it is read on its own",
-    "input-autocomplete": "add autocomplete (email, current-password, one-time-code, tel …) so the browser can fill it in",
-    "field-text-size": "make field text 16px or larger on phones; below that the phone zooms in on a tap",
-    "current-page": "mark the current page in the menu: aria-current=\"page\" on its link on the web; in GPUI, style the row "
-                    "itself with .when(selected, …) or an `if` on the open screen",
-    "nav-name": "name the menu with aria-label, so a screen reader can tell it from the others",
-    "allow-zoom": "let people zoom in: drop user-scalable=no and maximum-scale",
-    "real-link": "send the link somewhere real, or use a button",
-    "new-tab": "open another website in a new tab: target=\"_blank\" rel=\"noopener noreferrer\"",
-    "real-back": "link to the page above this one; history.back() can leave the site",
-    "browser-popup": "use the app's own dialog, not alert(), confirm() or prompt()",
-    "image-size": "give the image a width and height, or a class that sizes it, so nothing jumps when it loads",
-    "one-primary": "keep one main button; make the one beside it secondary",
-    "one-library": "use the icon, motion or base-part library this app already has, not a second one for the same job",
-    "icon-imports": "import only the icons you use, not the whole set",
-    "slow-selector": "mark the open item itself; :has() on the page makes the browser recheck all of it",
-    "emoji-icon": "use an icon from the set; an emoji looks different on every device and ignores the colours",
-}
-
-CSS_EXT = (".css",)
-MARKUP_EXT = (".html", ".htm", ".js", ".mjs", ".ts", ".jsx", ".tsx")
-SWIFT_EXT = (".swift",)
-RUST_EXT = (".rs",)
-EXTENSIONS = CSS_EXT + MARKUP_EXT + SWIFT_EXT + RUST_EXT
-WAIVER = re.compile(r"ui-ok: \S.{7,}")
 
 SCALE = {0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 96, 112, 120, 128, 144, 160}
 WEIGHTS = {"normal", "bold", "400", "500", "600", "700", "inherit", "initial", "unset"}
@@ -80,12 +30,23 @@ NO_RING_NEEDED = re.compile(r":not\(:focus-visible\)|\bmain:focus|\[tabindex=")
 # What a focus style can show instead of the outline.
 RING = {"box-shadow", "border", "border-color", "background", "background-color"}
 FIELD_SELECTOR = re.compile(r"(?:^|[\s>+~])(?:input|textarea|select)(?:\[(?!type=[\"']?(?:checkbox|radio|range))[^\]]*\]|::?[\w-]+)*$")
-WIDE_SCREEN = re.compile(r"min-width|hover:\s*hover|pointer:\s*fine")
+MOUSE = re.compile(r"hover:\s*hover|pointer:\s*fine")
+MIN_WIDTH = re.compile(r"(?:min-width\s*:|(?<!-)\bwidth\s*>=?)\s*(?:([\d.]+)(px|r?em)\b)?")
+WIDE = 480  # wider than any phone held upright
 # :has() on the page that waits for a state: opening one menu makes the browser recheck everything under it.
 PAGE_HAS = re.compile(r"(?:^|,)\s*(?:html|body|:root|\*)[^\s,]*:has\([^{]*?(?:\[(?:open|data-open|data-state|aria-expanded)\b|"
                       r":(?:checked|hover|focus|open|popover-open)\b|\.(?:is-)?(?:open|active)\b)")
 FIELD_SIZE = 16
+SELECTOR_NAME = re.compile(r"(?<![:\w-])[\w-]+|[.#][\w-]+")
 DECLARATION = re.compile(r"\s*([\w-]+)\s*:\s*([^;]*)")
+
+
+def wide_screen(rule):
+    """True when an at-rule leaves phones out: it asks for a mouse or a wide screen. A width built in code counts as wide."""
+    def wide(query):
+        return bool(MOUSE.search(query)) or any(
+            not n or float(n) * (1 if unit == "px" else 16) >= WIDE for n, unit in MIN_WIDTH.findall(query))
+    return all(wide(query) for query in rule.split(","))
 
 
 def lengths(value):
@@ -140,7 +101,7 @@ def declaration_hits(prop, value):
 
 
 def css_blocks(code):
-    """(selector, enclosing at-rules, start, [(prop, value, offset)]) for each block of blanked CSS."""
+    """(selector, enclosing blocks, start, [(prop, value, offset)]) for each block of blanked CSS."""
     stack, start, blocks = [], 0, []
 
     def declare(end):
@@ -157,15 +118,55 @@ def css_blocks(code):
             declare(m.start())
             if m.group() == "}" and stack:
                 selector, at, declarations = stack.pop()
-                blocks.append((selector, [s[0] for s in stack if s[0].startswith("@")], at, declarations))
+                blocks.append((selector, [s[0] for s in stack], at, declarations))
         start = m.end()
     return blocks
+
+
+def subjects(selector, around):
+    """[(names, pseudo-element, names of the elements around it)] of the element each part of a selector styles.
+    `&`, or a block that is only an at-rule, is the element of the block around it. `*`, html and body name nothing."""
+    above = subjects(around[-1], around[:-1]) if around else []
+    if selector.startswith("@"):
+        return above
+    found, selector = [], re.sub(r"\[\s*([\w-]+)[^\]]*\]", r".\1", re.sub(r":nth-[\w-]+\([^)]*\)", "", selector))
+    for part in re.split(r",(?![^(]*\))", selector):
+        last = re.split(r"[\s>+~]+(?![^(]*\))", part.strip())[-1]
+        pseudo = next(iter(re.findall(r"(?:::|:(?=before|after))([\w-]+)", last)), None)
+        names = set(SELECTOR_NAME.findall(last))
+        near = set(SELECTOR_NAME.findall(part)) - names - {"html", "body"}
+        for more, held, far in above or [(set(), None, set())]:
+            found.append((names | more, pseudo or held, near | far) if "&" in last else (names, pseudo, near | more | far))
+    return found
+
+
+# A class a script sets on the page only when motion is wanted: html.motion, [data-motion].
+MOTION_WANTED = re.compile(r"[.\[](?:has-|data-)?motion(?:-(?:ok|safe|on))?(?![\w-])")
+
+
+def calm_check(blocks):
+    """A function that tells whether a stylesheet's reduced-motion rules stop the animation of a block, given its value."""
+    stopped, variables = [], set()
+    for selector, around, _, declarations in blocks:
+        media = " ".join(s for s in (*around, selector) if "prefers-reduced-motion" in s)
+        if media and "no-preference" not in media:
+            variables |= {prop for prop, _, _ in declarations if prop.startswith("--")}
+            if any(p.startswith("animation") or (p == "display" and v.startswith("none")) for p, v, _ in declarations):
+                stopped += subjects(selector, around)
+
+    def calm(selector, around, value):
+        judged = any("prefers-reduced-motion" in s or MOTION_WANTED.search(s) for s in (*around, selector))
+        # `.page *` may hold anything. A named element under another parent is another element: .search .spin, .cart .spin.
+        return judged or bool(variables & set(re.findall(r"--[\w-]+", value))) or all(
+            any(pseudo == held and kept <= names and (not (kept and near and far) or near & far) for kept, held, far in stopped)
+            for names, pseudo, near in subjects(selector, around))
+    return calm
 
 
 def css_hits(text):
     code = CSS_NOISE.sub(lambda m: spaces(m.group()), text)
     blocks = css_blocks(code)
-    calmed = "prefers-reduced-motion" in code
+    calm = calm_check(blocks)
     # Names with a focus style that shows something; one that only removes the outline shows nothing.
     ringed = {name for selector, _, _, declarations in blocks
               if any(p != "outline" or not re.match(r"(?:none|0)\b", v) for p, v, _ in declarations)
@@ -190,7 +191,7 @@ def css_hits(text):
                         in_keyframes or "50%" in (props.get("left"), props.get("top"))):
                     continue
                 yield rule, at
-            if field and prop in ("font-size", "font") and not any(WIDE_SCREEN.search(a) for a in around):
+            if field and prop in ("font-size", "font") and not any(map(wide_screen, around)):
                 if any(0 < size < FIELD_SIZE for size in lengths(without_vars(value))):
                     yield "field-text-size", at
             if prop == "outline" and re.match(r"(?:none|0)\b", value) and not NO_RING_NEEDED.search(selector):
@@ -198,7 +199,7 @@ def css_hits(text):
                 target = set(re.findall(r"[.#]?[\w-]+", selector.split(",")[0])) - {"focus", "hover", "active"}
                 if not (shown and ":focus" in selector) and not target & ringed:
                     yield "focus-ring", at
-            if prop.startswith("animation") and re.search(r"\binfinite\b", value) and not calmed:
+            if prop.startswith("animation") and re.search(r"\binfinite\b", value) and not calm(selector, around, value):
                 yield "reduced-motion", at
 
 
@@ -222,11 +223,6 @@ FILLED_IN = {"email", "password", "tel"}
 SMALL_FIELD_CLASS = re.compile(r"text-(?:xs|sm|\[(?:\d|1[0-5])(?:\.\d+)?px\])$")
 ICON_SETS = r"lucide(?:-react)?|react-icons(?:/\w+)?|@heroicons/[\w/]+|@phosphor-icons/react|@tabler/icons-react|@radix-ui/react-icons"
 WHOLE_SET = re.compile(r"import\s*(?:\*\s*as\s+\w+|\{\s*icons\s*\})\s*from\s*[\"'](?:%s)[\"']" % ICON_SETS)
-# Libraries that do the same job; an app needs one of each kind.
-SAME_JOB = [[r"lucide-react|lucide", r"react-icons", r"@heroicons/react", r"@phosphor-icons/react", r"@tabler/icons-react",
-             r"@radix-ui/react-icons", r"@fortawesome/.+", r"@mui/icons-material", r"@hugeicons/react"],
-            [r"motion", r"framer-motion"],
-            [r"radix-ui|@radix-ui/react-(?!icons$).+", r"@base-ui/react|@base-ui-components/react"]]
 UNLABELLED_TYPES = {"hidden", "submit", "button", "reset", "image"}
 GLYPH_ONLY = re.compile(r"^[^\w가-힣]{1,2}$")
 
@@ -391,6 +387,18 @@ def plain_links(inside):
 
 
 STYLE_BLOCK = re.compile(r"<style(?=[\s>])[^>]*>.*?</style\s*>", re.S | re.I)
+# A written aria-current that names no page: a place in a process or a calendar, or off. A bound :aria-current is code.
+NOT_A_PAGE = re.compile(r"(?<!:)aria-current\s*=\s*(\{\s*)?([\"'])(?:step|date|time|false)\2(?(1)\s*\})")
+BREADCRUMB = re.compile(r"breadcrumb|이동 경로", re.I)
+
+
+def without_other_breadcrumbs(code, end):
+    """The code without its breadcrumbs, the navs whose opening tag says so, but for the nav whose content starts at `end`."""
+    for m in reversed(list(re.finditer(r"<nav(?=[\s>])", code))):
+        read, close = read_attributes(code, m.end()), code.find("</nav", m.end())
+        if read and not read[3] and read[2] != end and close >= 0 and BREADCRUMB.search(code, m.end(), read[2]):
+            code = code[:m.start()] + code[close:]
+    return code
 
 
 # The pages that a menu can link to without their name, each with those links: a site's home page, by the folder the site is
@@ -401,23 +409,53 @@ UNNAMED_LINKS = (
 )
 
 
-def menu_hides_current_page(code, end, path):
-    """True when the menu whose content starts at `end` lists this very page and nothing in the file marks it current. In
-    React the page is not in the file's name, so only a menu part (SiteNav.tsx, Sidebar.tsx), which its pages share, is
-    judged, by its plain links. An HTML menu with code in it is not judged, and a style block of an HTML page marks nothing."""
-    html = path.endswith((".html", ".htm"))
-    if "aria-current" in (STYLE_BLOCK.sub("", code) if html else code):
-        return False
-    inside = code[end:max(end, code.find("</nav", end))]
-    if not html:
-        return bool(MENU_PART.search(path)) and len(plain_links(inside)) > 1
-    links = re.findall(r"<(?:a|Link)\b[^>]*\b(?:href|to)=[\"']%s[\"']" % SITE_PAGE, inside)
-    if len(links) < 2 or "{" in inside:
-        return False
-    if any(pages.fullmatch(path) and any(map(own.fullmatch, links)) for pages, own in UNNAMED_LINKS):
-        return True
+# What a screen's name ends with beside the page's own: AboutPage, about-view. Overview and Preview are whole words.
+SCREEN_WORD = re.compile(r"(?:(?:^|[-_.])(?i:page|screen|view|route)|(?:Page|Screen|View|Route))$")
+
+
+def link_name(link):
+    """The last part of a link's address, without its query, section and closing slash; empty for the home page."""
+    return re.sub(r"(?:/index)?(?:\.html?)?/?(?:[?#].*)?$", "", link).rsplit("/", 1)[-1]
+
+
+def screen_name(path):
+    """The page a React screen draws, from its file (AboutPage.tsx) or, for index and page files, its folder (about/page.tsx)."""
+    folder, _, name = re.sub(r"\.\w+$", "", path).rpartition("/")
+    name = folder.rsplit("/", 1)[-1] if name.lower() in ("index", "page") else name
+    return SCREEN_WORD.sub("", name).replace("-", "").lower()
+
+
+def own_link(path):
+    """A function that tells whether an address is the page at `path` itself. A React home screen has no such address."""
+    if not path.endswith((".html", ".htm")):
+        screen = screen_name(path)
+        return lambda link: bool(screen) and link_name(link).replace("-", "").lower() == screen
+    unnamed = [own for pages, own in UNNAMED_LINKS if pages.fullmatch(path)]
     page = re.sub(r"(?:/index)?\.html?$", "", path).rsplit("/", 1)[-1]
-    return any(re.sub(r"(?:/index)?(?:\.html?)?/?(?:[?#].*)?$", "", link).rsplit("/", 1)[-1] == page for link in links)
+    return lambda link: any(own.fullmatch(link) for own in unnamed) or link_name(link) == page
+
+
+MENU_LINK = re.compile(r"<(?:a|Link)\b[^>]*?\b(?:href|to)=[\"']%s[\"'][^>]*" % SITE_PAGE)
+PAGE_MARK = re.compile(r"(?<!:)aria-current\s*=\s*[\"'](?:page|true)[\"']")
+
+
+def menu_hides_current_page(code, end, path):
+    """True when the menu whose content starts at `end` lists this very page and nothing in the file marks it current. A
+    script file is judged by its plain links, when it is a menu part (SiteNav.tsx, Sidebar.tsx), which its pages share, or a
+    screen whose own name is one of those links (About.tsx and /about).
+    An HTML menu with code in it is not judged. A style block of an HTML page marks nothing, nor does an aria-current written
+    as step, date, time or false, nor one on a link to another page; one with any other value, or a value set in
+    code, counts anywhere in the file. One inside a breadcrumb, whatever its value, counts for that breadcrumb only."""
+    html, own = path.endswith((".html", ".htm")), own_link(path)
+    inside = code[end:max(end, code.find("</nav", end))]
+    links = [m.group(1) for m in MENU_LINK.finditer(inside)] if html else plain_links(inside)
+    listed = any(map(own, links))
+    if len(links) < 2 or (html and "{" in inside) or not (listed or (not html and MENU_PART.search(path))):
+        return False
+    marks = without_other_breadcrumbs(code, end)
+    if listed:
+        marks = MENU_LINK.sub(lambda m: m.group() if own(m.group(1)) else PAGE_MARK.sub("", m.group()), marks)
+    return "aria-current" not in NOT_A_PAGE.sub("", STYLE_BLOCK.sub("", marks) if html else marks)
 
 
 def is_primary(attributes):
@@ -437,20 +475,6 @@ def second_primaries(code, buttons):
         close = re.compile(r"</%s\s*>\s*" % name).search(code, end)
         if close:
             after[close.end()] = seen or primary
-
-
-def package_hits(text):
-    """A second library for a job one already does, among a package.json's dependencies."""
-    names = [(m.group(1), m.start()) for block in re.finditer(r'"(?:dev)?[dD]ependencies"\s*:\s*\{([^}]*)\}', text)
-             for m in re.compile(r'"([^"]+)"\s*:').finditer(text, block.start(1), block.end(1))]
-    for job in SAME_JOB:
-        first = {}
-        for name, at in names:
-            kind = next((i for i, pattern in enumerate(job) if re.fullmatch(pattern, name)), None)
-            if kind is not None:
-                first.setdefault(kind, at)
-        for at in sorted(first.values())[1:]:
-            yield "one-library", at
 
 
 def tag_hits(icons, path, code, name, at, attributes, spread, end):

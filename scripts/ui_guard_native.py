@@ -1,5 +1,5 @@
-"""The readers for screens drawn in an app's own language: SwiftUI and GPUI (Rust). The rules and shared numbers are in
-ui_guard_readers.py. Copied to every app with it. Python 3.9 stdlib.
+"""The readers for screens drawn in an app's own language, SwiftUI and GPUI (Rust), and for the libraries in a
+package.json. The rules and shared numbers are in ui_guard_readers.py. Copied to every app with it. Python 3.9 stdlib.
 """
 import re
 
@@ -220,3 +220,26 @@ def rust_hits(text):
             yield "spacing-scale", m.start()
         elif m.group(2) and size > PULL_LIMIT:
             yield "negative-margin", m.start()
+
+
+# package.json -----------------------------------------------------------------------------------------------------
+
+# Libraries that do the same job; an app needs one of each kind.
+SAME_JOB = [[r"lucide-react|lucide", r"react-icons", r"@heroicons/react", r"@phosphor-icons/react", r"@tabler/icons-react",
+             r"@radix-ui/react-icons", r"@fortawesome/.+", r"@mui/icons-material", r"@hugeicons/react"],
+            [r"motion", r"framer-motion"],
+            [r"radix-ui|@radix-ui/react-(?!icons$).+", r"@base-ui/react|@base-ui-components/react"]]
+
+
+def package_hits(text):
+    """A second library for a job one already does, among a package.json's dependencies."""
+    names = [(m.group(1), m.start()) for block in re.finditer(r'"(?:dev)?[dD]ependencies"\s*:\s*\{([^}]*)\}', text)
+             for m in re.compile(r'"([^"]+)"\s*:').finditer(text, block.start(1), block.end(1))]
+    for job in SAME_JOB:
+        first = {}
+        for name, at in names:
+            kind = next((i for i, pattern in enumerate(job) if re.fullmatch(pattern, name)), None)
+            if kind is not None:
+                first.setdefault(kind, at)
+        for at in sorted(first.values())[1:]:
+            yield "one-library", at
