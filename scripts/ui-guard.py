@@ -332,21 +332,22 @@ def same_place(found, before, after, old, new, o, n):
     """How many neighbours old `o` and new `n` share: the element they are in, the nearest tag that is known above, and below."""
     i, j = bisect.bisect(before, o), bisect.bisect(after, n)
     above = (found[before[i - 1]] if i else None) == (after[j - 1] if j else None)
-    return (found.get(old[o].around) == new[n].around) + above + ((found[before[i]] if i < len(before) else None) == (after[j] if j < len(after) else None))
+    inside, within = old[o].around, new[n].around
+    return (within == (None if inside is None else found.get(inside, -1))) + above + ((found[before[i]] if i < len(before) else None) == (after[j] if j < len(after) else None))
 
 
-def old_look(old, new):
-    """Which of a tag and the one added beside it is the old one: the one with the old value, then the one with fewer new
-    classes, then the one with no new id. Other new attributes say nothing: old and new fields get them."""
-    return len(old.values & new.values), -len(new.look - old.look), new.known == old.known
+def new_look(old, new):
+    """How little a tag looks like a new one: fewer new classes, then no new id. Other new attributes say nothing: old and
+    new fields get them."""
+    return -len(new.look - old.look), new.known == old.known
 
 
 def same_owners(old, new):
     """{index in old: index in new} of the tags or rules that are the same. First those nobody touched, in their order; then
     those that look most like each other, when no other looks as much like either. Where some changed together and nothing
     tells them apart, as many of a name as before are the same ones in their order, and so are renamed ones. Where two are too
-    close to call, the old one is the one between the same neighbours, then by old_look, then the first: a new one is mostly
-    written after the old one."""
+    close to call, the old one is the one with the old value where a tag was added, then the one between the same neighbours,
+    then by new_look, then the first: a new one is mostly written after the old one."""
     found = {}
 
     def in_order(field, names=None):
@@ -410,8 +411,9 @@ def same_owners(old, new):
                         close.setdefault(o, []).append(n)
                 for o in sorted(close):
                     added = has[old[o].name] > had[old[o].name]
-                    top = max(((same_place(found, *places, old, new, o, n), *(old_look(old[o], new[n]) if added else (0, 0, 0)), -n) for n in close[o] if n not in taken), default=None)
-                    if top and (top[1] or lost_nothing(old[o], new[-top[-1]])):
+                    top = max(((added and len(old[o].values & new[n].values), same_place(found, *places, old, new, o, n), *(added and new_look(old[o], new[n]) or (0, 0)), -n)
+                               for n in close[o] if n not in taken), default=None)
+                    if top and (top[0] or lost_nothing(old[o], new[-top[-1]])):
                         sure.append((o, -top[-1]))
                         taken.add(-top[-1])
                         found[o] = -top[-1]
