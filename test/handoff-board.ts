@@ -24,7 +24,9 @@ export const CTX = { what: 'a', why: 'b', do: 'c', rec: 'd', after: 'e' };
 const BODY = '\n## Context\nWhat: a\nWhy: b\nDo: c\nRecommend: d\nAfter: e\n';
 export const BOTH = ['review_open', 'evidence_failed'];
 const CLI = path.resolve(import.meta.dirname, '../bin/board-store.ts');
-export const git = (root: string, ...a: string[]) => execFileSync('git', ['-C', root, ...a], { encoding: 'utf8', stdio: 'pipe' }).trim();
+/** For each command a test starts: one that hangs ends here and is named, long before the time limit of the whole file, which names nothing. */
+export const BOUND = { timeout: 120_000, killSignal: 'SIGKILL' } as const;
+export const git = (root: string, ...a: string[]) => execFileSync('git', ['-C', root, ...a], { encoding: 'utf8', stdio: 'pipe', ...BOUND }).trim();
 
 /** One card on a real board. `old.*` commits what a board from before PR links were kept wrote; the rest is today's code.
  *  step: the milliseconds between two writes. */
@@ -93,8 +95,8 @@ export function inStore(run: Scenario, step?: number, before: (b: Board) => void
   const store = { mode: 'sqlite' as const, sqlite_path: path.join(dir, 'board.db') };
   fs.writeFileSync(cfg, JSON.stringify({ store }));
   const cli = (cmd: string) => {
-    const r = spawnSync(process.execPath, [CLI, cmd, '--root', b.root], { encoding: 'utf8', env: { ...process.env, DASKS_CONFIG: cfg } });
-    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const r = spawnSync(process.execPath, [CLI, cmd, '--root', b.root], { encoding: 'utf8', env: { ...process.env, DASKS_CONFIG: cfg }, ...BOUND });
+    assert.equal(r.status, 0, `board-store ${cmd}: ${r.error?.message ?? ''}\n${r.stdout}${r.stderr}`);
   };
   try {
     before(b); cli('import'); useBoardStore(b.root, { store });

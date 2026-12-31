@@ -85,8 +85,9 @@ async function refresh() {
       li.append(el('div', 'fleet-meta', `${m.from} · ${when(m.at)}`), el('div', 'fleet-text', m.text));
       ol.append(li);
     }
-    seq = chat.last_seq;
+    seq = chat.messages.at(-1)?.seq ?? chat.last_seq; // one answer holds 200 messages at most: go on from the last one shown
     READ.good('fleet', true);
+    if (seq < chat.last_seq) void refresh();
   } catch (e) {
     if (!mine(false)) return;
     const err = /** @type {BoardError} */ (e);
