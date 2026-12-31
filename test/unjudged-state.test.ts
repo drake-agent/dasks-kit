@@ -135,6 +135,19 @@ for (const [what, tail] of [['no newline', ''], ['half a row', `\n${HALF}`]]) te
   } finally { cleanup(); }
 });
 
+// Real case: the disk was full just at the newline of a chat message: its whole row was stored, though the post was refused, and the next
+// message got the same number, so a reader that asked for what came after the first never saw it.
+test('a chat message whose append failed after its whole row: the next one gets a number of its own', (t) => {
+  const { root, cleanup } = tempRepo(), append = fs.appendFileSync;
+  try {
+    const chat = new CaptainChat(root);
+    t.mock.method(fs, 'appendFileSync', (file: string, text: string) => { append(file, text.slice(0, -1)); throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); }, { times: 1 });
+    assert.throws(() => chat.post('user', 'first'), /disk full/);
+    assert.equal(chat.post('user', 'next').seq, 2);
+    for (const c of [chat, new CaptainChat(root)]) { assert.deepEqual(c.since(0).map((m) => [m.seq, m.text]), [[1, 'first'], [2, 'next']]); assert.deepEqual(c.since(1).map((m) => m.text), ['next']); }
+  } finally { cleanup(); }
+});
+
 // Real case: an archive edited by hand, in an editor that writes no newline at the end; the next archived row joined its last one, and
 // both were gone.
 for (const [what, rel, list, archive, add] of [
