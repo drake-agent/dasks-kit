@@ -117,12 +117,15 @@ test('Real case: in that same edit the added button has its own colour, and only
 
 const movedColour = (first: string, last: string) => ({ 'a.html': `${first}\n<hr>\n${last}\n` });
 const relabelled = '<button type="submit" aria-label="Save draft">Save draft</button>';
+const submit = '<button type="submit">Submit</button>';
 const newSave = '<button type="button" style="color:#fff">Save</button>';
 
 for (const [how, after, line] of [
   ['below it', movedColour(relabelled, newSave), 3],
   ['above it', movedColour(newSave, relabelled), 1],
   ['below it, and the old one got no label', movedColour('<button type="submit">Save draft</button>', newSave), 3],
+  ['below it, and the old one got other words', movedColour(submit, newSave), 3],
+  ['above it, and the old one got other words', movedColour(newSave, submit), 1],
 ] as const) {
   test(`Real case: a developer moves the colour of a renamed button to a new button of another type with the old words, ${how}`, (t) => {
     const before = { 'a.html': line === 1 ? `<hr>\n${saveButton}` : `${saveButton}<hr>\n` };
@@ -142,4 +145,5 @@ test('Real case: the same colour written with a space, as formatters write it, i
 
 test('Real case: a developer changes only the type of a coloured button and adds a plain one of the old type', (t) => {
   passes(guard(t, { 'a.html': `${saveButton}<hr>\n` }, movedColour(newSave, '<button type="submit">Send</button>')));
+  passes(guard(t, { 'a.html': saveButton }, { 'a.html': `${newSave}\n<button type="submit">Send</button>\n` }));
 });

@@ -396,11 +396,16 @@ def same_owners(old, new):
         for name, clue in {pair for count in counts for pair, times in count.items() if times > 1}:
             common.setdefault(name, set()).add(clue)
         scores = {(o, n): likeness(old[o], new[n], common.get(old[o].name, ())) for o in before for n in after}
-        for o in before:  # the old words and look on a tag with other attributes, while the old tag is there with its own
-            named = [n for n in after if new[n].name == old[o].name]
-            if old[o].parts and any(kept_classes(old[o], new[n]) for n in named):
-                for n in named:
-                    scores[o, n] -= CHANGED * changed_part(old[o], new[n])
+        rivals = set()  # the old ones with a new one that kept all attributes and another where one has another value
+        for o in before:
+            named = [n for n in after if new[n].name == old[o].name] if old[o].parts else ()
+            kept, others = [n for n in named if kept_classes(old[o], new[n])], [n for n in named if changed_part(old[o], new[n])]
+            if kept and others:
+                rivals.add(o)
+                for n in others:
+                    scores[o, n] -= CHANGED
+                for n in kept:  # it stays in the running whatever its words, so the place can tell
+                    scores[o, n] = max(scores[o, n], *(scores[o, other] for other in others))
         for o, n in list(scores):  # a tag in another one with the same words, a wrapper: the old one is the one that kept the old value
             outer = new[n].around
             while old[o].values and outer is not None:
@@ -427,8 +432,9 @@ def same_owners(old, new):
                         close.setdefault(o, []).append(n)
                 for o in sorted(close):
                     added = has[old[o].name] > had[old[o].name]
-                    top = max(((same_place(found, *places, old, new, o, n), *(old_look(old[o], new[n]) if added else (0, 0, 0)), -n) for n in close[o] if n not in taken), default=None)
-                    if top and (top[1] or lost_nothing(old[o], new[-top[-1]])):
+                    look = lambda n: old_look(old[o], new[n]) if added and o not in rivals else (0, 0, 0)  # of rivals the first is the old one
+                    top = max(((same_place(found, *places, old, new, o, n), *look(n), -n) for n in close[o] if n not in taken), default=None)
+                    if top and (top[1] or o in rivals or lost_nothing(old[o], new[-top[-1]])):
                         sure.append((o, -top[-1]))
                         taken.add(-top[-1])
                         found[o] = -top[-1]
