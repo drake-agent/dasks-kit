@@ -151,7 +151,7 @@ def calm_check(blocks):
         media = " ".join(s for s in (*around, selector) if "prefers-reduced-motion" in s)
         if media and "no-preference" not in media:
             variables |= {prop for prop, _, _ in declarations if prop.startswith("--")}
-            if any(re.fullmatch(r"animation(-name|-duration|-iteration-count|-play-state)?", p) or (p == "display" and v.startswith("none")) for p, v, _ in declarations):
+            if any(re.fullmatch(r"animation(-name|-duration|-iteration-count)?", p) or {"display": "none", "animation-play-state": "paused"}.get(p, "\0") in v.lower() and "running" not in v for p, v, _ in declarations):
                 stopped += subjects(selector, around)
 
     def calm(selector, around, value):
@@ -436,7 +436,7 @@ def own_link(path):
 
 
 MENU_LINK = re.compile(r"<(?:a|Link)\b[^>]*?\b(?:href|to)=[\"']%s[\"'][^>]*" % SITE_PAGE)
-PAGE_MARK = re.compile(r"(?<!:)aria-current\s*=\s*[\"'](?:page|true)[\"']")
+PAGE_MARK = re.compile(r"(?<!:)aria-current\s*=\s*[\"'](?:page|true|location)[\"']")
 
 
 def menu_hides_current_page(code, end, path):
