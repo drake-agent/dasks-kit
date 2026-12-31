@@ -15,6 +15,15 @@ async function logInFromMenu(page: Page) {
   await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'in');
   await page.keyboard.press('Escape');
 }
+/** Log out in another tab. As in a real logout the session ends first: a live reload of `page` asks who is logged in, and a
+ *  session still open would log it in again. */
+async function logOutElsewhere(page: Page) {
+  const other = await page.context().newPage();
+  await other.goto('/asks');
+  await page.context().clearCookies();
+  await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
+  await other.close();
+}
 /** Select on the page behind the panel (on a phone the sheet covers it). */
 const select = (page: Page, id: string) => cardOpener(page, id).dispatchEvent('click');
 async function openFull(page: Page, id: string) {
@@ -651,7 +660,7 @@ test.describe('an edit of a goal or milestone counts once the board has it', () 
     await expect(toast(page)).toHaveText('No changes');
     await expect(title).toHaveValue(before);
   });
-  for (const end of ['a logout in another tab', 'nothing']) test(`${end} before the board confirms an edit it has: "Saved" is said ${end === 'nothing' ? 'to its writer' : 'to nobody'}`, async ({ page, server, context }) => {
+  for (const end of ['a logout in another tab', 'nothing']) test(`${end} before the board confirms an edit it has: "Saved" is said ${end === 'nothing' ? 'to its writer' : 'to nobody'}`, async ({ page, server }) => {
     await openNode(page, 'beta');
     let release = () => {}, read = false;
     const held = new Promise<void>((done) => { release = done; });
@@ -666,10 +675,7 @@ test.describe('an edit of a goal or milestone counts once the board has it', () 
     const answer = await sending(page, 'node');
     await expect.poll(() => read).toBe(true);
     if (left) {
-      const other = await context.newPage();
-      await other.goto('/asks');
-      await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
-      await other.close();
+      await logOutElsewhere(page);
       await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'out');
       await expect(save(page, 'node')).toBeEnabled();
     }
@@ -681,12 +687,9 @@ test.describe('an edit of a goal or milestone counts once the board has it', () 
     await expect(title).toHaveValue('new owner text');
     expect((await stored(server, 'beta')).title).toBe('first');
   });
-  test('a save in doubt leaves nothing for the next person after a logout', async ({ page, context }) => {
+  test('a save in doubt leaves nothing for the next person after a logout', async ({ page }) => {
     const { seen } = await undoneInDoubt(page, true);
-    const other = await context.newPage();
-    await other.goto('/asks');
-    await other.evaluate(() => localStorage.setItem('dasks.loggedOut', '1'));
-    await other.close();
+    await logOutElsewhere(page);
     await expect(page.locator('#auth-btn')).toHaveAttribute('data-state', 'out');
     await save(page, 'node').click();
     await expect(toast(page)).toHaveText('No changes');
