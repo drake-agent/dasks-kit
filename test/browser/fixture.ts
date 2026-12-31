@@ -23,6 +23,8 @@ export interface Board {
   agentEdits(id: string, body: Record<string, unknown>): Promise<void>;
   /** The card as the server has it now. */
   card(id: string): Promise<Fields>;
+  /** A file of the board changed by hand; null = deleted. */
+  file(rel: string, content: string | null): void;
 }
 interface Fixtures {
   board: Board;
@@ -43,7 +45,7 @@ function teamSettings(root: string, home: string): Record<string, unknown> {
   return settings;
 }
 
-export const test = base.extend<Fixtures & { server: Awaited<ReturnType<typeof serve>> }>({
+export const test = base.extend<Fixtures & { server: Awaited<ReturnType<typeof serve>> & { root: string } }>({
   teamBoard: [false, { option: true }],
   server: async ({ teamBoard }, use) => {
     const { root, cleanup } = tempRepo(CARDS());
@@ -51,7 +53,7 @@ export const test = base.extend<Fixtures & { server: Awaited<ReturnType<typeof s
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-home-')); // never this person's ~/.dasks
     try {
       const s = await serve(root, { ...secrets.env, DASKS_HOME: home }, 'src/server.ts', teamBoard ? teamSettings(root, home) : {});
-      try { await use(s); } finally { await s.stop(); }
+      try { await use({ ...s, root }); } finally { await s.stop(); }
     } finally { cleanup(); secrets.cleanup(); fs.rmSync(home, { recursive: true, force: true }); }
   },
   baseURL: async ({ server }, use) => use(server.url),
@@ -61,6 +63,11 @@ export const test = base.extend<Fixtures & { server: Awaited<ReturnType<typeof s
       expect(r.status, await r.clone().text()).toBe(200);
     },
     card: async (id) => fieldsOf(await (await fetch(`${server.url}/api/tasks/${id}`)).json()),
+    file(rel, content) {
+      const at = path.join(server.root, rel);
+      if (content === null) return fs.rmSync(at);
+      fs.mkdirSync(path.dirname(at), { recursive: true }); fs.writeFileSync(at, content);
+    },
   }),
   /** "<status or network error> <url>" patterns a test makes fail on purpose. */
   expectedFailures: [[], { option: true }],

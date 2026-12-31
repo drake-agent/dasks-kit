@@ -10,18 +10,27 @@ The server watches `data/` and reloads what changed, so a hand edit or another p
 or two. macOS can drop file events on a busy machine, so every 2 seconds the server also stats the files under `data/`
 (no reads; not `decisions/`, temp or dot files) and reloads each file that changed or went away since it last looked.
 An event for a file whose stamp (mtime, size, inode) did not change, such as a mode change, reloads nothing; an event
-that names a folder sweeps that folder's files instead of reloading the whole board. Past 50,000 files the sweep turns
-itself off and says so in the log; the watcher and the 10-minute full reload still run. The SQLite store has neither:
-its cards are not files under `data/`.
+that names a folder sweeps that folder's files instead of reloading the whole board. The sweep goes in steps of 1,000 files
+with other requests in between, and rests nine times as long as it took: every 2 seconds up to some 50,000 files, every 5
+or so at 100,000. Past 300,000 files it turns itself off and says so in the log; the watcher and the 10-minute full reload
+still run. The SQLite store has neither: its cards are not files under `data/`.
 
 The stored outcomes of runs (`data/outcomes/`) are kept in memory by card and by job (`src/lib/outcome-index.ts`), so
 showing a card reads its own outcomes and looks at no other file. The server learns of an outside edit to one as above;
 for these files the sweep also compares the change time (ctime), so an edit that puts the old mtime back is found too.
 All of them are looked at again on the 10-minute reload. A write that depends on them (a claim at the retry cap, a new
 outcome) does not rely on any of that: it looks at every file first, and reads those that changed. The SQLite store tells
-that somebody wrote to it, and this server's own writes by name, so there both use the index; after a write by another
-program, such as an export, the next lookup reads all outcomes once more. A damaged outcome of any card answers 503 until
-it is repaired or gone.
+that somebody wrote to it, so there both use the index, and what was written is read again ("Writes by other programs").
+
+A damaged outcome stops every decision (a claim, a new outcome, a retry count) on the card it is of with a 503 that names
+the file, until it is repaired or gone: what it held may count. Its card is known when the text is still JSON, and the job,
+run and attempt in it are the ones its file is named after, and the answer stored in it is of no other card: then the card
+it names is as sure as that of a whole one, and decisions on other cards go on. Only an outcome for the same job is
+refused, whichever card sends it. When the text is cut off, empty, holds Git's conflict marks, or names another file,
+nobody can say whose it is: decisions on every card stop.
+
+Cards are shown all the same, with the outcomes that can be read. A card that the damaged one is of, or may be of, then
+has `outcomes_incomplete: true` in `GET /api/tasks/<id>`, the panel says so above its activity, and stderr names the file.
 
 What a restart costs: the server listens first and then goes through the outcomes a few milliseconds at a time. Only a
 request that needs them (one card, a write to a card) waits for that; every other one is answered meanwhile. The few
@@ -31,7 +40,7 @@ fields it needs of each outcome (card, job, time, state, cause; no note and no a
 | | First start, or the file is gone | Every later start |
 |---|---|---|
 | git store | reads and checks every outcome | reads those whose stamp (size, inode, mtime, ctime) changed. The stamps are those of the sweep that each start makes of `data/` anyway, so no outcome is looked at twice |
-| SQLite store | reads and checks every row | reads none when no program wrote anything to the store since the last stop, else every row: it compares each one's SHA-256 and checks those that changed |
+| SQLite store | reads and checks every row | reads none when no program wrote anything to the store since the last stop; after a kill, the rows that the write-ahead log leads to; else every row: it compares each one's SHA-256 and checks those that changed |
 
 In git mode a start still asks the disk once for the stamp of every file under `data/`, before it listens: a hand edit
 leaves no other trace that can be trusted (a folder's mtime does not move with an edit in place, and an uncommitted edit
@@ -42,14 +51,46 @@ In SQLite mode the evidence is the store's files, not anything inside the db: SQ
 written in place fires no trigger). When the server stops it empties the write-ahead log into the db and keeps the size,
 inode, mtime and ctime of both with the facts. Each write, of any kind and by any program, moves a ctime, which no program
 can set; a restored copy has a new one. Opening the store to read it changes neither. So these starts read every row:
-the first one; one after any other program wrote to the store while the server was stopped, an export included, or wrote
-to it after the last lookup before the stop; one after the server was killed with writes since it last kept its facts;
-one after a stop while another program had the store in use; one while a stored outcome is damaged; and every start of a
-store with more than 50,000 outcomes or on a disk without a ctime finer than a second.
+the first one; one after any other program wrote to the store while the server was stopped, an export included (the last
+program to close the store empties the log); one after a kill when the log was moved into the db since the facts were kept,
+as SQLite does every 1,000 pages; one while a stored outcome is damaged; and every start of a store with more than 300,000
+outcomes, or right after a write on a disk without a ctime finer than a second.
 
 The kept file is derived: delete it whenever you like. When it is damaged, of another board or of a kit with other rules,
 or cannot be written, the server says so on stderr where it is a fault, and reads everything. A disk that gets another
 device number after a reboot costs one full read in git mode.
+
+### Writes by other programs (SQLite store)
+
+An export, an older kit, the `sqlite3` tool or a script can write to the store while the board serves it, a BLOB in place
+included. SQLite says only that somebody did. What was written is on the pages that each commit leaves in the write-ahead
+log (`board.db-wal`), whoever writes and however, so nothing has to cooperate and no store has to be changed for it. The
+server reads the log from where it last stood (`src/lib/board-log.ts`), checks its checksums, and reads again the outcomes
+whose rows are on the changed pages: a handful, their neighbours on a page included. An export changes none of those pages.
+Names that are gone are found in the index of names, without the rows.
+
+It reads every row instead whenever the log does not prove that this is all:
+
+- a changed page that no changed row or free list leads to, such as a long row changed in the middle, where nothing says
+  which row it is;
+- the log was started over (SQLite does that when all of it is in the db, after some 1,000 pages) and something was
+  written before that which the server had not looked at yet, or it was started over twice, or emptied;
+- `VACUUM` or another change of the schema, a db with `auto_vacuum`, reserved bytes or another text encoding than UTF-8;
+- the store's tables are not exactly as the import made them (rebuilt `WITHOUT ROWID`, with another column order or one
+  more column), or the db has a trigger, which can write more than a commit says: then every row is read after each write,
+  the board's own too;
+- another program held the write lock for more than a quarter of a second at the time of the look;
+- more than 64 MB of log were written since the last look: the log is followed to its end, without its pages in memory.
+
+A write of the board (a claim, an outcome, any change of a card, spec or list) takes SQLite's write lock before it reads
+anything and keeps it until it is stored, so what it was decided on is still so. It waits up to 15 seconds for another
+program's open transaction and then counts what that one stored: a claim over the retry cap or a job of another card is
+refused (409), and neither write is lost. After 15 seconds the answer is a 503 with nothing read or written. Another program
+in turn waits for the board's write; give it a busy timeout. Pages and other reads wait for nobody.
+
+A program that changes the bytes of `board.db` without SQLite while the board runs is not seen, as before. When another file
+is put in the place of `board.db`, the running board goes on with the one it opened, and keeps nothing for the next start,
+which then reads every row. Stop the board to restore a store.
 
 ## The SQLite store (optional)
 
@@ -93,8 +134,8 @@ The server:
   not this store's;
 - answers every board read from the store with node:fs semantics (`ENOENT`, `ENOTDIR`, `EISDIR`; a stat's `ino` is the
   change that last wrote the file, a folder's mtime its newest file's);
-- writes every `commitFiles` into the store (`sqlite:<seq>`); `withRepoLock` just runs its function (one server
-  process, synchronous writes);
+- writes every `commitFiles` into the store (`sqlite:<seq>`); `withRepoLock` runs its function under the
+  store's write lock (above), with no lock folder;
 - builds the spec index from the store (its head is `sqlite:<seq>`, so the index rebuilds after every write);
 - skips the `data/` file watcher and its 2-second sweep, the start-up git recovery and the write journal (nothing edits
   the store by hand; the 10-minute full reload stays);

@@ -14,8 +14,8 @@ export function viewReview() {
   /** @param {TriageItem} x */
   const ci = (x) => `<span class="chip rv-ci" data-ci="${esc(x.ci)}">${esc(t(`rv.ci.${x.ci}`))}</span>`;
   /** @param {TriageItem} x */
-  const row = (x) => `<li class="rv-row"><button type="button" class="tick-card" data-action="select" data-id="${esc(x.id)}"><span class="chip app">${esc(appName(x.goal))}</span><span class="tick-title">${esc(tt(D.task(x.id) || x))}</span></button>
-    <span class="rv-meta">${ci(x)}<span class="chip">${esc(t(`rv.rev.${x.review}`))}</span><a href="${esc(x.pr)}" target="_blank" rel="noopener noreferrer">#${esc(x.pr.split('/').pop())}</a><span class="rv-why">${esc(x.why)}</span></span></li>`;
+  const row = (x) => { const card = D.task(x.id); return `<li class="rv-row"><button type="button" class="tick-card" data-action="select" data-id="${esc(x.id)}"><span class="chip app">${esc(appName(x.goal))}</span><span class="tick-title">${esc(card ? tt(card) : x.title)}</span></button>
+    <span class="rv-meta">${ci(x)}<span class="chip">${esc(t(`rv.rev.${x.review}`))}</span><a href="${esc(x.pr)}" target="_blank" rel="noopener noreferrer">#${esc(x.pr.split('/').pop())}</a><span class="rv-why">${esc(x.why)}</span></span></li>`; };
   return head + r.order.map((b) => {
     const xs = r.buckets[b];
     return `<section class="rv-bucket" data-bucket="${esc(b)}"><h2 class="sec-title">${esc(t(`rv.b.${b}`))} · ${xs.length}</h2>${xs.length ? `<ul class="plist">${xs.map(row).join('')}</ul>` : `<p class="empty">${esc(t('rv.empty'))}</p>`}</section>`;

@@ -301,3 +301,46 @@ test('a runner picked for a card stays picked through live changes; an untouched
   expect(sent).toEqual({ provider: 'second', prompt: '', client_request_id: expect.stringMatching(/^[0-9a-f]{32}$/) });
   await expect(panel(page).locator('#panel-title')).toHaveText('Build the log-in page');
 });
+
+// Real case: a run ended just before Cancel was pressed, and the page said that it was cancelled.
+for (const [status, said] of [['completed', 'Not cancelled: the run had already ended (completed)'], ['cancelled', 'Cloud delegate cancelled']])
+  test(`Cancel on a run that is ${status} by then says so, and the panel shows it`, async ({ page }) => {
+    const run = (now: string) => ({ id: 'del_1', card_id: 'beta.t-login', provider: 'first', provider_label: 'First', status: now, display_actor: 'first via alex', pr_url: '', summary: '' });
+    let now = 'running';
+    await page.route('**/api/delegates?*', (route) => route.fulfill({ json: { enabled: true, runs: [run(now)], providers: [{ id: 'first', label: 'First' }] } }));
+    await page.route('**/api/delegates/del_1/cancel', (route) => { now = status; return route.fulfill({ json: { run: run(now), ...(status === 'completed' ? { already_finished: true } : {}) } }); });
+    await page.goto('/#/board');
+    await logInFromMenu(page);
+    await cardOpener(page, 'beta.t-login').click();
+    await panel(page).locator('[data-action="team-delegate-cancel"]').click();
+    await expect(page.locator('#toast')).toHaveText(said);
+    await expect(panel(page).locator('.del-run .chip')).toHaveText(status);
+    await expect(panel(page).locator('[data-action="team-delegate-cancel"]')).toHaveCount(0);
+  });
+
+// Real case: a bare {ok:true}, or the project as another decision left it, was told as "approved".
+test('an approval or an archiving is told only once the board shows that very project decided, in its next version', async ({ page }) => {
+  await page.goto('/#/today');
+  await logInFromMenu(page);
+  await page.locator('.team-toolbar [data-key="propose"]').click();
+  const f = form(page, 'team-propose'), toast = page.locator('#toast');
+  for (const [k, v] of Object.entries({ id: 'atlas', title: 'Atlas', why: 'Try it' })) await f.locator(`[name="${k}"]`).fill(v);
+  await f.locator('[type="submit"]').click();
+  for (const [action, lifecycle, other] of [['approve', 'official', 'archived'], ['archive', 'archived', 'official']]) {
+    const button = page.locator(`[data-action="project-${action}"][data-id="atlas"]`), url = `**/api/projects/atlas/${action}`;
+    await expect(button).toBeVisible();
+    for (const project of [undefined, { id: 'atlas', lifecycle: other, version: 2 }, { id: 'beta', lifecycle, version: 2 }, { id: 'atlas', lifecycle, version: 1 }, { id: 'atlas', lifecycle, version: 3 }]) {
+      const what = `${action} ${JSON.stringify(project)}`;
+      await page.route(url, (route) => route.fulfill({ json: { ok: true, project } }));
+      await toast.evaluate((el) => { el.textContent = ''; });
+      await button.click();
+      await expect(toast, what).toHaveText(/^The board did not confirm this/);
+      await expect(button, what).toBeEnabled();
+      await page.unroute(url);
+    }
+  }
+  const approve = page.locator('[data-action="project-approve"][data-id="atlas"]');
+  await approve.click(); // the board's own answer
+  await expect(toast).toContainText('atlas');
+  await expect(approve).toHaveCount(0);
+});

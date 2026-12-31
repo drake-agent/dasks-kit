@@ -11,8 +11,8 @@ import { codeOf, fieldsOf, isFields, messageOf, parseJson } from './unknown.ts';
 /** A file written less than this before it was read is read again: a disk whose clock ticks slowly can give the next write the same
  *  time. Git treats its index entries the same way ("racily clean"). */
 const SETTLED_MS = 2000;
-/** The most files remembered of a folder (the others are read each time), and the largest file it is kept in. */
-const MAX_FILES = 50_000, MAX_BYTES = 32 << 20;
+/** The most files remembered of a folder (the others are read each time), and the largest file it is kept in: an outcome takes some 400 bytes. */
+const MAX_FILES = 300_000, MAX_BYTES = 256 << 20;
 /** The most folders remembered: a server has one board. */
 const MAX_DIRS = 4;
 

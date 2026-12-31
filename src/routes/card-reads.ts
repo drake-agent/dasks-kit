@@ -18,6 +18,7 @@ import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
 import { humanDecisions } from './human-decisions.ts';
 import { liveAsk } from './open-asks.ts';
+import { pageReply } from './page-reply.ts';
 import { cardOf, flagParam, type ReadRequest } from './read-request.ts';
 import { board, liveWindows, ROOT } from './runtime.ts';
 
@@ -52,7 +53,7 @@ function alarmFields(id: string) {
 
 /** What the next one on the card needs (src/lib/card-handoff.ts): the summary against its evidence, and the delta since
  *  the last agent. `t` carries the spec fields as committed. Messages are read here and passed in as information only. */
-function cardHandoff(req: http.IncomingMessage, t: Task, activity: Activity[], lastOutcome: ReturnType<typeof taskOutcomes>[number] | null) {
+function cardHandoff(req: http.IncomingMessage, t: Task, activity: Activity[], lastOutcome: ReturnType<typeof taskOutcomes>['outcomes'][number] | null) {
   const base = { task: t, anchor: readAnchor(ROOT, t), activity, ...readCardFacts(ROOT, t.id), decisions: humanDecisions(t.id) };
   return {
     work_summary: buildWorkSummary(base),
@@ -83,14 +84,14 @@ export function getCard({ req, res, url }: ReadRequest, m: RegExpExecArray) {
   const log = visibleActivity(req, t), all = log.filter((a) => a !== HIDDEN_ROW);
   const activity = limit ? all.slice(-limit) : [];
   const progress = itemsProgress(ROOT, id); // only when the card has items
-  const card = publicTask(t), outcomes = taskOutcomes(ROOT, id);
+  const card = publicTask(t), { outcomes, isIncomplete } = taskOutcomes(ROOT, id);
   const committed = { ...t, spec_state: card.spec_state, blocked_by: card.blocked_by, block_note: card.block_note };
-  return send(res, 200, {
+  return send(res, 200, pageReply('GET /api/tasks/:id', {
     ...card, ...cardHandoff(req, committed, log, outcomes.at(-1) ?? null),
     activity, activity_total: all.length, activity_omitted: all.length - activity.length,
-    outcomes, routes: outcomes.flatMap((o) => (o.route ? [o.route] : [])), handoff, lessons: lessonsForTask(t.goal, handoff),
+    outcomes, ...(isIncomplete ? { outcomes_incomplete: true } : {}), routes: outcomes.flatMap((o) => (o.route ? [o.route] : [])), handoff, lessons: lessonsForTask(t.goal, handoff),
     ...(progress ? { items_progress: progress } : {}), ...alarmFields(id),
-  });
+  }));
 }
 
 // ---------- messages (information only; no gate reads them) ----------
@@ -110,10 +111,10 @@ export function getParticipants({ res }: ReadRequest, m: RegExpExecArray) {
 export function getSpec({ res, url }: ReadRequest, m: RegExpExecArray) {
   const id = cardIdOf(m[1]), version = parseVersionParam(url.searchParams.get('version'));
   boardCard(id);
-  return send(res, 200, readSpec(ROOT, id, version));
+  return send(res, 200, pageReply('GET /api/tasks/:id/spec', readSpec(ROOT, id, version)));
 }
 /** The running agent's latest steps and worktree diff (memory only, src/lib/live-window.ts). */
-export const getLive = ({ res }: ReadRequest, m: RegExpExecArray) => send(res, 200, liveWindows.get(cardOf(m[1]).id));
+export const getLive = ({ res }: ReadRequest, m: RegExpExecArray) => send(res, 200, pageReply('GET /api/tasks/:id/live', liveWindows.get(cardOf(m[1]).id)));
 /** Every stored review pass in append order, answers included. */
 export function getReviewRuns({ res }: ReadRequest, m: RegExpExecArray) {
   const { id } = cardOf(m[1]);
@@ -121,7 +122,7 @@ export function getReviewRuns({ res }: ReadRequest, m: RegExpExecArray) {
 }
 export function getEvidence({ res }: ReadRequest, m: RegExpExecArray) {
   const { id } = cardOf(m[1]);
-  return send(res, 200, { card: id, evidence: readEvidence(ROOT, id) });
+  return send(res, 200, pageReply('GET /api/tasks/:id/evidence', { card: id, evidence: readEvidence(ROOT, id) }));
 }
 /** The card's check items; ?history=1 adds the append-only events. */
 export function getItems({ res, url }: ReadRequest, m: RegExpExecArray) {

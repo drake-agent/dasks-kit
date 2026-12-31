@@ -6,6 +6,7 @@ import { listProjects } from '../lib/projects.ts';
 import { rollup } from '../lib/rollup.ts';
 import { readView, readViewActivity, viewSummaries } from '../lib/views.ts';
 import { send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import { knownGoals, listParam, projectOf, type ReadRequest, statusParam } from './read-request.ts';
 import { board, cfg, ROOT, TEAM_MODE } from './runtime.ts';
 
@@ -14,14 +15,14 @@ export const getProjects = ({ res }: ReadRequest) => send(res, 200, { team_mode:
 export const getViews = ({ res }: ReadRequest) => send(res, 200, viewSummaries(ROOT, board));
 export function getView({ res }: ReadRequest, m: RegExpExecArray) {
   const app = projectOf(m[1]);
-  return send(res, 200, { ...readView(ROOT, app), url: `/p/${app}`, activity: readViewActivity(ROOT, app, 10) });
+  return send(res, 200, pageReply('GET /api/views/:app', { ...readView(ROOT, app), url: `/p/${app}`, activity: readViewActivity(ROOT, app, 10) }));
 }
 
 export const getIdeaSummaries = ({ res }: ReadRequest) => send(res, 200, ideaSummaries(ROOT, board));
 export function getIdeas({ res, url }: ReadRequest, m: RegExpExecArray) {
   const app = projectOf(m[1]), want = statusParam(url.searchParams, IDEA_STATUSES);
   const f = readIdeas(ROOT, app);
-  return send(res, 200, { ...f, ideas: want ? f.ideas.filter((i) => want.includes(i.status)) : f.ideas, url: `/p/${app}`, activity: readIdeaActivity(ROOT, app, 10) });
+  return send(res, 200, pageReply('GET /api/ideas/:app', { ...f, ideas: want ? f.ideas.filter((i) => want.includes(i.status)) : f.ideas, url: `/p/${app}`, activity: readIdeaActivity(ROOT, app, 10) }));
 }
 
 export const getLessonSummaries = ({ res }: ReadRequest) => send(res, 200, lessonSummaries(ROOT, board));

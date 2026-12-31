@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { until } from './state-support.ts';
-import { ROOT, world } from './runner-rig.ts';
+import { originOnGitHub, ROOT, world } from './runner-rig.ts';
 
 describe('runner-e2e-3', { concurrency: 2 }, () => {
 test('e2e timeout: the agent and its child processes are killed, the card released, an attempt counted', async () => {
@@ -160,7 +160,7 @@ test('e2e continue: the next run, from another clone, starts on the saved branch
     await w.runner('--once');
     const saved = w.g(w.bare, 'rev-parse', 'dasks/beta.t-build').trim();
     const other = path.join(w.tmp, 'other-clone');
-    w.g(w.tmp, 'clone', '-q', w.bare, other);
+    w.g(w.tmp, 'clone', '-q', w.bare, other); originOnGitHub(other, w.bare);
     w.config((c) => { c.projects[0].repo = other; });
     fs.writeFileSync(path.join(w.fake, 'mode'), 'resume');
     fs.rmSync(path.join(w.fake, 'claude.args'));

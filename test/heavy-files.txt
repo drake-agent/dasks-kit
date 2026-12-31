@@ -1,0 +1,27 @@
+# Test files that scripts/test-run.ts runs first and by themselves, a few at once, before the others start.
+# On this list: a file that keeps about one core busy for 40 s or more of CPU time, its git and child processes counted
+# (`/usr/bin/time -l node --test-force-exit --import=./test/file-limit-preload.ts <file>`: user + sys). A long file that
+# mostly waits is not heavy. Each one has its time in test/file-times.json.
+test/handoff-naming-order-checks.test.ts
+test/handoff-naming-order-older-log.test.ts
+test/handoff-naming-order-outage-guess.test.ts
+test/handoff-naming-order-outage-list.test.ts
+test/handoff-naming-order-outage.test.ts
+test/handoff-naming-order-squash-linked.test.ts
+test/handoff-naming-order-squash.test.ts
+test/handoff-naming-order-unknown-owner.test.ts
+test/handoff-naming-order-waiting.test.ts
+test/handoff-naming-order.test.ts
+test/handoff-outside-edits.test.ts
+test/handoff-pr-history.test.ts
+test/keep-work.test.ts
+test/kept-repos.test.ts
+test/runner-hand-back.test.ts
+test/runner-recovery.test.ts
+test/set-aside-crash.test.ts
+test/spec-state.test.ts
+test/spec-writer.test.ts
+test/team-handoffs.test.ts
+test/worktree-cleanup-clones.test.ts
+test/worktree-cleanup-inside.test.ts
+test/worktree-cleanup.test.ts

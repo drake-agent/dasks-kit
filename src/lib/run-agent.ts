@@ -4,6 +4,7 @@ import { type Tool } from './agent-command.ts';
 import { type FlowEnv } from './flow-env.ts';
 import { livePusher } from './live-push.ts';
 import { runEnv } from './run-claim.ts';
+import { saveRecord } from './run-record.ts';
 import { type RunnerConfig } from './runner-settings.ts';
 import { type RunRecord } from './runner-state.ts';
 import { supervise, worktreeStamp } from './supervise.ts';
@@ -22,6 +23,7 @@ export async function agentPhase(env: FlowEnv, card: string, r: RunRecord, cfg: 
   // The card's live window (src/lib/live-push.ts): not for spec runs, which change no worktree.
   const live = r.kind !== 'spec' && env.liveMs ? livePusher({ api: env.api, card, runId: r.run_id || r.job, phase: r.phase, dir: r.dir, base: r.start_sha || 'HEAD', logFile, intervalMs: env.liveMs }) : null;
   const res = await agent.done;
+  saveRecord(env, card, r, { pid: 0 }); // it and its group are gone: the number may soon be another program's
   await live?.stop();
   env.track(card, null);
   return { ...res, text: agentText(res.raw) };

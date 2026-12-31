@@ -26,6 +26,7 @@ import { rawActor, startCursorCaller, tokenActor, tokenProjectScope } from './ac
 import { lastDoneCached, publicTask, readKey, servedCard, servedCards, stallKey, warmCards } from './card-view.ts';
 import { BOARD_REPLY_MS, cachedReply, SECURITY_HEADERS, send, sendReply } from './http.ts';
 import { replaced } from './open-asks.ts';
+import { pageReply } from './page-reply.ts';
 import { flagParam, knownGoals, listParam, type ReadRequest, specFactsOf } from './read-request.ts';
 import { board, BOOT, cfg, headOf, ROOT, specIndex, TEAM_MODE, version } from './runtime.ts';
 
@@ -66,10 +67,10 @@ function boardReply(): string {
     members: Object.keys(cfg.team.members), // handles only: never a login, name or chat id
     collisions: boardCollisions(ROOT, board.tasks, cfg.projects, board.goals),
   } : {};
-  return JSON.stringify({
+  return JSON.stringify(pageReply('GET /api/board', {
     version: boardCache.version, now: now.toISOString(), ...boardCache.body, projects: TEAM_MODE ? listProjects(ROOT, cfg.team) : cfg.projects,
     ...team, hands_off: handsOff, stuck: stuckNow(now),
-  });
+  }));
 }
 /** Every open page refetches the board on each change event: the whole reply (and its gzip) is built once per key and
  *  reused for BOARD_REPLY_MS, so a burst of reloads does not stringify and compress it again per tab on the main thread.

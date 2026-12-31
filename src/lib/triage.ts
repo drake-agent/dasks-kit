@@ -53,5 +53,5 @@ export function buildTriage(cards: TriageCard[], status: (pr: string) => PrStatu
   const items = cards.filter((c) => cardPr(c.pr)).map((c) => ({ c, i: triageItem(c, status(cardPr(c.pr)!), reviews(c.id), now, staleDays) }));
   items.sort((a, b) => PRIO(a.c.priority) - PRIO(b.c.priority) || ms(a.c.updated) - ms(b.c.updated) || a.c.id.localeCompare(b.c.id));
   const buckets = Object.fromEntries(BUCKETS.map((k) => [k, items.filter((x) => x.i.bucket === k).map((x) => x.i)])) as Record<Bucket, TriageItem[]>;
-  return { now: now.toISOString(), stale_days: staleDays, order: BUCKETS, total: items.length, buckets };
+  return { now: now.toISOString(), stale_days: staleDays, order: [...BUCKETS], total: items.length, buckets };
 }

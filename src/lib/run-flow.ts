@@ -8,12 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { agentCommand, TOOL_NAME } from './agent-command.ts';
+import { agentCommand } from './agent-command.ts';
 import { attemptVerdict, RATE_LIMITED, resultLine } from './agent-output.ts';
 import { alarmOf } from './alarm-park.ts';
 import { claimWarnings } from './codemap/overlap.ts';
 import { type FlowEnv } from './flow-env.ts';
-import { handBack } from './hand-back.ts';
 import { type HumanStep, humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { addWorktree, originRef, pickStart } from './keep-work.ts';
 import { oneLine } from './proc.ts';
@@ -108,7 +107,7 @@ export async function runCard(env: FlowEnv, p: Building, cfg: RunnerConfig, titl
 export async function resumeCard(env: FlowEnv, w: Wake, cfg: RunnerConfig, title: string): Promise<void> {
   const t0 = new Date();
   const r: RunRecord = { ...w.record, since: t0.toISOString(), deadline: new Date(t0.getTime() + cfg.max_min * 60000).toISOString(), pid: 0, phase: 'building' };
-  delete r.pending; delete r.handback; delete r.saved;
+  delete r.pending; delete r.publish; delete r.handback; delete r.saved;
   // Back in the recovery records first: a runner that dies from here on gives the card back at its next start.
   env.update((s) => { s.running[w.card] = r; });
   try { fs.appendFileSync(r.log, `\n# ${w.card}: resumed on its card alarm (session ${w.session})\n`); } catch { /* the log line is optional */ }
@@ -177,8 +176,5 @@ async function workCard(env: FlowEnv, card: string, r: RunRecord, cfg: RunnerCon
   const humanSteps = mergeHumanSteps([...build.humanSteps, ...review.fixTexts.flatMap(humanStepsOf)]);
   if (await stoppedStop(env, card, r)) return;
 
-  const pr = await publish(env, card, r, { title, built, review, humanSteps });
-  if (!pr) return;
-  const summary = oneLine(built || `${commitsAfter(r.repo, r.base, r.branch)} commit(s) by ${TOOL_NAME[r.tool]}`, 300);
-  await handBack(env, card, r, { pr, title, summary, review_note: review.note, open: review.open, blocked: review.blocked, skipped: humanSteps.map(humanStepLine) });
+  await publish(env, card, r, { title, built, review, humanSteps });
 }

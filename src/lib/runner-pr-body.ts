@@ -22,10 +22,16 @@ export function followUpsEdit(body: string, lines: string[]): string | null {
   return next.trimEnd() === body.trimEnd() ? null : next;
 }
 
-/** A runner PR's body: open findings first when any are left, follow-ups in their own section. */
-export function prBody(o: { summary: string; card: string; note: string; open: string[]; blocked: boolean; followUps: string[]; skipped?: string[]; actor: string }): string {
+/** The line, unseen on the page, by which a run knows the PR it opened. It names no run of the board. */
+const markLine = (mark: string) => `<!-- dasks-runner-pr: ${mark} -->`;
+export const isMarked = (body: string, mark: string): boolean => body.includes(markLine(mark));
+/** Did a runner write this body for the card, in this run or an earlier one? */
+export const isRunnerBody = (body: string, card: string): boolean => body.replaceAll('\r\n', '\n').includes(`Card: ${card} (Dasks)\nReview: `);
+
+/** A runner PR's body: open findings first when any are left, follow-ups in their own section. `mark`: of the run that opens it. */
+export function prBody(o: { summary: string; card: string; note: string; open: string[]; blocked: boolean; followUps: string[]; skipped?: string[]; actor: string; mark?: string }): string {
   const open = o.open.length ? [o.blocked ? 'Not clean after the last review pass; this PR stays a draft. Open findings:' : 'Findings still to check:', ...o.open.map((l) => '  ' + l), ''] : [];
-  return [...open, o.summary, '', `Card: ${o.card} (Dasks)`, `Review: ${o.note}.`, '',
+  return [...open, o.summary, '', `Card: ${o.card} (Dasks)`, `Review: ${o.note}.`, ...(o.mark ? [markLine(o.mark)] : []), '',
     ...(o.followUps.length ? [followUpSection(o.followUps), ''] : []),
     ...(o.skipped?.length ? ['Not done, skipped for you to do:', ...o.skipped.map((s) => `- ${s}`), ''] : []),
     `Opened by the Dasks runner (${o.actor}) as a draft. Merging is the user's call.`].join('\n');

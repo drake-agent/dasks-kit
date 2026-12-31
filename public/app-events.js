@@ -13,7 +13,7 @@ import { closeDrawer, load, refocus, render, setLang, toggleArchive } from './ap
 import { D, S, appOf, board } from './app-state.js';
 import { store } from './app-storage.js';
 import { loadTeamToolData, sendTeamForm, toggleTeamTool } from './app-team.js';
-import { showsEdit, showsNote, showsRun } from './write-replies.js';
+import { showsDecided, showsEdit, showsNote, showsRun } from './write-replies.js';
 
 /** @import { BoardError, Card, ProgressKind } from './board-types.ts' */
 /** @import { Draft } from './app-drafts.js' */
@@ -108,13 +108,13 @@ async function onClick(e) {
   else if (a === 'scope-chip') { S.scope = el.dataset.scope ?? 'all'; store('dasks.scope', S.scope); render(); }
   else if (a === 'project-approve') {
     el.disabled = true;
-    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
-    try { await write(`/api/projects/${encodeURIComponent(id)}/approve`, expected_version ? { expected_version } : {}, (r) => r.ok === true); toast(t('team.approved', { id })); await load(); }
+    const expected_version = Number(el.dataset.version);
+    try { await write(`/api/projects/${encodeURIComponent(id)}/approve`, { expected_version }, (r) => showsDecided(r.project, id, expected_version)); toast(t('team.approved', { id })); await load(); }
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'project-archive') {
     el.disabled = true;
-    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
-    try { await write(`/api/projects/${encodeURIComponent(id)}/archive`, expected_version ? { expected_version } : {}, (r) => r.ok === true); toast(t('team.archived_ok', { id })); await load(); }
+    const expected_version = Number(el.dataset.version);
+    try { await write(`/api/projects/${encodeURIComponent(id)}/archive`, { expected_version }, (r) => showsDecided(r.project, id, expected_version)); toast(t('team.archived_ok', { id })); await load(); }
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'team-tool') {
     await toggleTeamTool(key || null); render();
@@ -132,16 +132,16 @@ async function onClick(e) {
     el.disabled = true;
     try {
       const r = await write(`/api/team/tokens/${encodeURIComponent(id)}/revoke`, {}, (r) => r.id === id);
-      toast((r.disconnected ?? 0) > 0 ? t('team.tokens.disconnected') : t('team.tokens.revoked'));
+      toast(r.disconnected > 0 ? t('team.tokens.disconnected') : t('team.tokens.revoked'));
       await loadTeamToolData('tokens'); render();
     } catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'team-slack-stop') {
     el.disabled = true;
-    try { await write(`/api/slack/syncs/${encodeURIComponent(id)}/stop`, {}, (r) => r.sync?.id === id); toast(t('team.slack.stopped')); await loadTeamToolData('slack'); render(); }
+    try { await write(`/api/slack/syncs/${encodeURIComponent(id)}/stop`, {}, (r) => r.sync.id === id); toast(t('team.slack.stopped')); await loadTeamToolData('slack'); render(); }
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'team-delegate-cancel') {
     el.disabled = true;
-    try { await write(`/api/delegates/${encodeURIComponent(id)}/cancel`, {}, (r) => r.run?.id === id); toast(t('team.del.cancelled')); if (el.dataset.card) fillDelegate(el.dataset.card); await load(); }
+    try { const { run } = await write(`/api/delegates/${encodeURIComponent(id)}/cancel`, {}, (r) => r.run.id === id); toast(run.status === 'cancelled' ? t('team.del.cancelled') : t('team.del.ended', { s: run.status })); if (el.dataset.card) fillDelegate(el.dataset.card); await load(); }
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'board-done') { S.boardDone = !S.boardDone; render(); }
   else if (a === 'board-stuck') { S.boardStuck = !S.boardStuck; render(); }
@@ -244,15 +244,15 @@ async function sendForm(f, draft) {
     if (settle(draft, fd)) { if (S.commenting === id && f.dataset.form === 'comment') S.commenting = null; focused()?.blur(); }
     toast(t('toast.comment')); await load();
   } else if (f.dataset.form === 'team-propose') {
-    const r = await sendTeamForm(f.dataset.form, draft, fd);
-    toast(t('team.propose.ok', { id: r.project?.id })); await load();
+    await sendTeamForm(f.dataset.form, draft, fd);
+    toast(t('team.propose.ok', { id: String(fd.get('id') || '').trim() })); await load();
   } else if (f.dataset.form === 'team-token' || f.dataset.form === 'team-slack-sync') {
     await sendTeamForm(f.dataset.form, draft, fd); render();
   } else if (f.dataset.form === 'team-delegate') {
     const payload = { provider: String(fd.get('provider') || '').trim(), prompt: String(fd.get('prompt') || '').trim(), client_request_id: requestId() };
     const r = await write(`/api/tasks/${encodeURIComponent(id)}/delegate`, payload, (r) => showsRun(r, id, payload));
     settle(draft, fd); // nothing unsaved is left in the panel, so it can refresh
-    toast(t('team.del.started', { id: r.run?.id })); fillDelegate(id); await load();
+    toast(t('team.del.started', { id: r.run.id })); fillDelegate(id); await load();
   }
 }
 

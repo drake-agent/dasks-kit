@@ -8,6 +8,10 @@ import { D, PAGE, S, appName, board, projects, tagOf } from './app-state.js';
 import { cardLead, isLogLine, plainResult, resultLine } from './app-text.js';
 
 /** @import { Card, Goal, Idea, Milestone, View, Widget } from './board-types.ts' */
+/** What a page is laid out by: the project's view, or, before it is read, no widgets of its own.
+ *  @typedef {Pick<View, 'widgets'> & Partial<View>} Layout */
+/** A widget as drawn; auto: the page added it, and it hides when it has nothing to show.
+ *  @typedef {Widget & { auto?: boolean }} Drawn */
 
 /** A widget's or node's text in the current language: <k>_<lang>, else <k>.
  *  @param {object} o @param {string} k @returns {string} */
@@ -42,9 +46,10 @@ function projectChrome() {
   must('.brand').setAttribute('href', '/');
 }
 
-/** @param {View} v @param {Goal} g */
+/** @param {Layout} v @param {Goal} g */
 function projectWidgets(v, g) {
   // Every project shows its tasks in its structure and its ideas; a view without those widgets gets them at the end.
+  /** @type {Drawn[]} */
   const widgets = [...v.widgets];
   // A project with a profile shows it near the top (after the stat cards) unless the view places it.
   if (g?.profile && !widgets.some((w) => w.type === 'profile')) { const at = widgets.findIndex((w) => w.type !== 'stats'); widgets.splice(at < 0 ? widgets.length : at, 0, { type: 'profile' }); }
@@ -55,7 +60,7 @@ function projectWidgets(v, g) {
   return widgets;
 }
 
-/** @param {Widget} w @param {Goal} g @param {View} v @param {number} i */
+/** @param {Drawn} w @param {Goal} g @param {Layout} v @param {number} i */
 function widgetSection(w, g, v, i) {
   let html = '';
   try { html = (Object.hasOwn(WIDGET, w.type) ? WIDGET[w.type] : () => '')(w, g, v, i); } catch (e) { console.error(e); html = `<p class="empty">${esc(t('w.failed', { w: w.type }))}</p>`; }
@@ -70,7 +75,7 @@ export function viewProject() {
   projectChrome();
   const g = D.goal(PAGE);
   if (!g) return `<p class="empty">${esc(t('noproject', { p: PAGE }))} <a href="/">${esc(t('backtoboard'))}</a></p>`;
-  /** @type {View} */
+  /** @type {Layout} */
   const v = S.pview || { widgets: [] };
   const name = loc(v, 'title') || appName(g.id);
   document.title = `${name} · Dasks`;
@@ -121,7 +126,7 @@ export function nowStrip(tasks, g) {
 }
 
 // Default headings for widgets that always appear (escaped HTML).
-/** @type {Record<string, (v: View) => string>} */
+/** @type {Record<string, (v: Layout) => string>} */
 const HEAD = {
   work: (v) => `${esc(t('work'))} <span class="hmeta">${esc(t(`work.${v.structure || 'list'}`))}</span>`,
   ideas: () => { const open = (S.ideas?.ideas || []).filter((i) => i.status === 'open').length; return `${esc(t('ideas'))}${open ? ` <span class="hmeta">${open}</span>` : ''}`; },
@@ -235,7 +240,7 @@ const shortSource = (src) => String(src).split(' · ').map((p) => p.replace(/^.*
  *  @param {unknown} x @returns {Record<string, unknown>[]} */
 const rowsOf = (x) => (Array.isArray(x) ? x.filter((i) => i && typeof i === 'object') : []);
 /** Every widget by type: the widget, its goal, its view and its place in it, drawn as HTML.
- *  @type {Record<string, (w: Widget, g: Goal, v: View, i: number) => string>} */
+ *  @type {Record<string, (w: Drawn, g: Goal, v: Layout, i: number) => string>} */
 const WIDGET = {
   // The goal's why and its profile (lib/profile.ts): what works today, what is missing. Agent-written text: escaped.
   profile(w, g) {
@@ -547,7 +552,7 @@ export function depLayout(g, avail) {
   const rows = [...new Set([...pos.values()].map((p) => p.y))];
   return { pos, rows, w, h: DG.h, width, height: Math.max(0, y - DG.layer) };
 }
-/** @param {DepGraph} g @param {Partial<Widget>} w */
+/** @param {DepGraph} g @param {Partial<Drawn>} w */
 export function depView(g, w) {
   if (!g.edges.length) return w.auto ? '' : `<p class="empty">${esc(t('deps.none'))}</p>`;
   // Box width = #main's content box minus the section's padding and border (at most 20px + 0.5px a side); a half-width

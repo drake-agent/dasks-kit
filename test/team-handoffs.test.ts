@@ -751,7 +751,7 @@ test('live, team: two asks answered alike at one revision are two decisions; the
 
 test('card panel: quick to full view before the first read is in still fills the handoff; an old read never draws', async () => {
   const { app, page, net } = await loadApp(), w = FULL(), id = w.task.id;
-  const reply = (text: string) => ({ ...w.task, activity: [], alarms: [], work_summary: { ...summary(w, null), text }, handoff_delta: delta(w) });
+  const reply = (text: string) => ({ ...w.task, version: 2, claimed_by: '', claimed_at: '', spec_state: 'none', activity: [], alarms: [], work_summary: { ...summary(w, null), text }, handoff_delta: delta(w) });
   const gates: ((x: unknown) => void)[] = [];
   net.fetch = () => new Promise((res) => gates.push((x) => res({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => x })));
   const area = () => { let html = ''; return { isConnected: true, writes: 0, get innerHTML() { return html; }, set innerHTML(v: string) { html = v; this.writes++; }, querySelector: (q: string) => (q.includes('delta') && html.includes('data-qv="delta"') ? {} : null) }; };

@@ -7,6 +7,7 @@ import { HttpError } from '../lib/write-commit.ts';
 import { rawActor, setWarningHeader } from './access.ts';
 import { publicTask } from './card-view.ts';
 import { send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 
 /** One accepted write: origin, token scope and run fence are checked (writes.ts), the body is a JSON object. */
 export interface WriteRequest { req: http.IncomingMessage; res: http.ServerResponse; actor: string; body: Body }
@@ -27,5 +28,5 @@ export function versioned(body: Body): { expectedVersion: number | undefined; fi
 /** The written card as the board serves it, with the write's warnings (header and field) when it has any. */
 export function sendCard(res: http.ServerResponse, status: number, t: Task, warnings: string[]) {
   setWarningHeader(warnings, res);
-  return send(res, status, warnings.length ? { ...publicTask(t), warnings } : publicTask(t));
+  return send(res, status, pageReply('POST /api/tasks/:id', warnings.length ? { ...publicTask(t), warnings } : publicTask(t)));
 }

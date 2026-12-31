@@ -3,7 +3,8 @@
 import { readActivity } from '../lib/collab.ts';
 import { handsOffOn } from '../lib/hands-off.ts';
 import { holderSeenAt } from '../lib/lease.ts';
-import { type Task } from '../lib/schema.ts';
+import type { Card } from '../../public/board-types.ts';
+import { SPEC_STATES, type SpecFields, type SpecState, type Task } from '../lib/schema.ts';
 import { stageStall } from '../lib/stage.ts'; // card stage (docs/cards.md "Stage")
 import { askOf, liveAsk } from './open-asks.ts';
 import { board, BOOT, cfg, publishChange, ROOT, specIndex, specIndexFailed, STORE_MODE, version } from './runtime.ts';
@@ -16,28 +17,45 @@ export function lastDone(id: string): number | null {
   return null;
 }
 
-const SPEC_FIELDS = ['spec_state', 'blocked_by', 'blocked_at', 'block_note', 'blocked_spec_version', 'spec_review'];
-/** Keys a served card leaves out: the file name and size, the loader's markers, the stored spec fields. */
-const PUBLIC_SKIP = new Set(['file', 'bytes', '__present', '__unknown', ...SPEC_FIELDS]);
-/** A card as served: its fields by name, the ones the board works out typed. */
-export interface PublicTask { [field: string]: unknown; spec_state?: string; blocked_by?: string; block_note?: string }
-export function publicTask(t: Task) {
-  // The card's own fields in their order (one plain copy: a rest spread plus deletes made every served card a slow
-  // dictionary object), then the spec fields as committed (specIndex), never a value another process wrote and may still
-  // roll back.
-  const out: PublicTask = {};
-  for (const [k, v] of Object.entries(t)) if (!PUBLIC_SKIP.has(k)) out[k] = v;
-  const facts = specIndex.facts.get(t.id);
-  Object.assign(out, facts?.fields ?? {});
+/** A card as served: what the pages read (public/contracts.js), and the fields only agents do. */
+export interface PublicTask extends Card { touches_actual?: string; touches_sha?: string; pr_replaced?: string; spec_review?: unknown }
+/** The card's own fields as served, each one named, so that a new field of a card is served or left out on purpose. Not the
+ *  file size, the loader's markers and the spec fields as this file has them. */
+type OwnFields = { [K in Exclude<keyof Required<Task>, keyof SpecFields | 'file' | 'bytes' | '__present' | '__unknown'>]: unknown };
+/** One value a person may have typed into a card file, as text; undefined for none, a list or a mapping (`dasks check` reports it). */
+const oneText = (v: unknown): string | undefined => (v === null || v === undefined || typeof v === 'object' ? undefined : String(v));
+/** A version as a whole number; 0 for a card without one, or with something else there (`dasks check` reports it). */
+const wholeOf = (v: unknown): number => { const n = Number(v || 0); return Number.isSafeInteger(n) && n >= 0 ? n : 0; };
+/** The card's spec state as committed, for the reads. A card file may hold anything there: what is no state shows as `blocked`
+ *  while someone is named as blocking it, else as `none`, which is never ready (`dasks check` reports the file). */
+export function shownSpecState(id: string): SpecState {
+  const facts = specIndex.facts.get(id), state = SPEC_STATES.find((s) => s === facts?.spec_state);
+  return state ?? (facts?.fields.blocked_by ? 'blocked' : 'none');
+}
+
+export function publicTask(t: Task): PublicTask {
+  // The spec fields as committed (specIndex), never a value another process wrote and may still roll back.
+  const facts = specIndex.facts.get(t.id), spec = facts?.fields ?? {};
+  const version = wholeOf(t.version);
+  const own = {
+    body: t.body, id: t.id, title: t.title, goal: t.goal, milestone: t.milestone, owner: t.owner, lane: t.lane, kind: t.kind, status: t.status, priority: t.priority,
+    pr: t.pr, pr_summary: t.pr_summary, result: t.result, needs_user: t.needs_user, approvals: t.approvals, created: t.created, updated: t.updated, started_by: t.started_by,
+    started_at: t.started_at, version, claimed_by: t.claimed_by || '', claimed_at: t.claimed_at || '', claim_seen: t.claim_seen, title_ko: t.title_ko, title_en: t.title_en,
+    idea: t.idea, depends_on: t.depends_on, next_owner: t.next_owner, run_id: t.run_id, attempt: t.attempt, reset_epoch: t.reset_epoch, pushed: t.pushed, secrets: t.secrets,
+    summary: t.summary, summary_by: t.summary_by, summary_at: t.summary_at, now: t.now, now_by: t.now_by, now_at: t.now_at, now_lint: t.now_lint,
+    touches_actual: t.touches_actual, touches_sha: t.touches_sha, pr_replaced: t.pr_replaced, project: t.project, stage: t.stage, stage_at: t.stage_at, stage_by: t.stage_by,
+  } satisfies OwnFields;
+  const out: PublicTask = {
+    ...own, spec_state: shownSpecState(t.id), blocked_by: oneText(spec.blocked_by), blocked_at: oneText(spec.blocked_at), block_note: oneText(spec.block_note),
+    ...(spec.blocked_spec_version === undefined || spec.blocked_spec_version === null ? {} : { blocked_spec_version: wholeOf(spec.blocked_spec_version) }),
+    spec_review: spec.spec_review, file: t.file,
+  };
   // A card that asks the human carries its question (revision + exact scope text): the board UI signs this snapshot,
   // the one it displays, never a newer one fetched at tap time (the server then refuses a scope that moved on).
   // A card waiting on a user decision (an open ask) is answered only in the decision queue (/asks): no approve/reject.
   const live = liveAsk(t);
   const asks = live ? null : askOf(t);
-  // Assigned in the order a spread would put them: a key the card already has keeps its place.
-  out.version = Number(t.version || 0); out.claimed_by = t.claimed_by || ''; out.claimed_at = t.claimed_at || '';
-  out.spec_state = facts?.spec_state ?? 'none'; out.file = t.file;
-  if (asks) out.decision_request = asks;
+  if (asks) out.decision_request = { ...asks, revision: version };
   if (live) out.user_ask = { id: live.id, kind: live.kind };
   // The card stage held too long (src/lib/stage.ts), computed at read, with the holder's last sign of life. Its minutes
   // are part of readKey (stallTag), so the shared build and every reply keyed on it move with the clock.

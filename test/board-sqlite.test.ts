@@ -337,7 +337,7 @@ test('restore puts a db copy back and the export branch back where the copy left
   } finally { cleanup(); }
 });
 
-test('two overlapping digest runs on the store: a run overtaken after its check gives up instead of moving .last-run back', () => {
+test('two overlapping digest runs on the store: a run overtaken before it has the lock gives up instead of moving .last-run back', () => {
   const { root, cleanup } = tempRepo([task({ id: 'beta.t-one' }), task({ id: 'beta.t-two' })]);
   try {
     const db = path.join(tmpDir(), 'board.db');
@@ -348,7 +348,7 @@ test('two overlapping digest runs on the store: a run overtaken after its check 
     inStore(root, cfg, () => commitFiles(root, [{ rel: 'data/tasks/beta/t-one.md', content: serializeTask(task({ id: 'beta.t-one', status: 'doing' })) }], 'test: beta.t-one doing'));
     assert.equal(cli(root, cfg, 'export').status, 0);
     let inner: ReturnType<typeof runDigest> | null = null; let innerSaw = '';
-    // run A passes its check and pauses; meanwhile a card moves, is exported, and run B runs to the end; then A goes on
+    // run A has read the history and pauses; meanwhile a card moves, is exported, and run B runs to the end; then A goes on
     const outer = inStore(root, cfg, () => runDigest(root, new Date(), () => {
       commitFiles(root, [{ rel: 'data/tasks/beta/t-two.md', content: serializeTask(task({ id: 'beta.t-two', status: 'doing' })) }], 'test: beta.t-two doing');
       assert.equal(cli(root, cfg, 'export').status, 0);

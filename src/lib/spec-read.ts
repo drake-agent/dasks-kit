@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { HttpError, isoLocal, withRepoLock } from './write-commit.ts';
+import { HttpError, isoLocal, withRepoRead } from './write-commit.ts';
 import { TASK_ID_RE, isTaskId } from './schema.ts';
 import * as boardFiles from './board-files.ts';
 import { codeOf, isFields, parseJson } from './unknown.ts';
@@ -82,7 +82,7 @@ export function view(text: string, r: VersionRecord): SpecView {
 export function readSpec(root: string, id: string, version?: number): SpecView {
   // Under the repo lock: another process sharing the repo may be between writing versions/<n>.* and its commit (which
   // can still roll back), and that version must not be shown yet.
-  return withRepoLock(root, () => readSpecUnlocked(root, id, version));
+  return withRepoRead(root, () => readSpecUnlocked(root, id, version));
 }
 /** readSpec without taking the lock: for callers that hold it (or read a committed version). */
 export function readSpecUnlocked(root: string, id: string, version?: number): SpecView {

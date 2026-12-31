@@ -124,7 +124,7 @@ test('run expiry uses the same ledger and cap, and a duplicate expiry replays', 
       const replay = recordRunEnd(root, run, 'expired');
       assert.equal(replay.version, first.version); assert.equal(first.status, n === 2 ? 'blocked-on-user' : 'todo');
     }
-    assert.equal(taskOutcomes(root, 'beta.t-smpl').length, 2);
+    assert.equal(taskOutcomes(root, 'beta.t-smpl').outcomes.length, 2);
     assert.equal(readTask(root, 'beta.t-smpl').lane, 'failed-terminal');
   } finally { cleanup(); }
 });

@@ -155,12 +155,16 @@ function committedTree(root: string, head: string): { oid: string; p: string }[]
 
 // Per task, keyed by the blob ids it was built from: a rebuild re-reads only tasks and specs that changed.
 const factsCache = new Map<string, { key: string; facts: SpecFacts }>();
+/** sqlite store: the last whole build, good for as long as only this process wrote, and no task or spec. */
+let lastBuild: { root: string; mark: string; facts: Map<string, SpecFacts> } | null = null;
 /** Spec facts for every task, read from one pinned commit only, never working files or loadBoard objects. A write of another process that is not committed
  *  (or rolls back) is never seen; one that commits is seen once HEAD moves. Lock-free: git reads objects, not the
  *  index or the working tree. Spec text is read only when a state must be derived and is not cached. */
 export function committedSpecIndex(root: string, head = headSha(root)): SpecIndex {
   const facts = new Map<string, SpecFacts>();
   if (!head) throw new Error('HEAD does not resolve to a commit');
+  const writes = boardFiles.storeWrites(root), mark = writes?.mark, since = mark && lastBuild?.root === root ? writes.since(lastBuild.mark) : null;
+  if (mark && since?.isWhole && !since.rels.some((r) => /^data\/(?:tasks|specs)(?:\/|$)/.test(r))) { lastBuild!.mark = mark; return { head, facts: lastBuild!.facts }; }
   const tree = committedTree(root, head);
   const taskBlob = new Map<string, string>();                       // id → blob of data/tasks/<g>/<slug>.md
   const specs = new Map<string, { v: number; meta: string; text: string }>(); // id → current version's blobs
@@ -219,6 +223,7 @@ export function committedSpecIndex(root: string, head = headSha(root)): SpecInde
     facts.set(id, f);
   }
   for (const [id, v] of fresh) factsCache.set(id, v);
+  lastBuild = mark && fresh.size === todo.length ? { root, mark, facts } : null; // a card that did not parse is tried again
   return { head, facts };
 }
 

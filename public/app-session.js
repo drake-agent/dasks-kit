@@ -3,8 +3,9 @@ import { era } from './app-drafts.js';
 import { esc, must, toast } from './app-html.js';
 import { LANG, t } from './app-lang.js';
 import { store } from './app-storage.js';
+import { answers, loggedOutReply, refusal } from './contracts.js';
 
-/** @import { BoardError, Reads, Refusal, Session, WriteReply } from './board-types.ts' */
+/** @import { BoardError, Reply } from './board-types.ts' */
 
 // The board UI is the user, but only once logged in: every write carries the session cookie (HttpOnly, sent by the
 // browser) and this session's CSRF token. A 401 asks for the passphrase, then retries once.
@@ -13,9 +14,10 @@ async function csrfToken() {
   if (!CSRF) await refreshAuth(); // tells who is logged in now, too: it may be another person
   return CSRF;
 }
-/** Whether a body is an object at all; what it holds is still only what the board usually sends, so every field may be missing.
- *  @type {(v: unknown) => v is Refusal} */
-const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+/** A read whose answer is not what the board sends for it (contracts.js), named by its place: nothing of it is used, so what
+ *  is on the page stays.
+ *  @param {string} path @param {string[]} at */
+const unreadable = (path, at) => new Error(t('read.unknown', { at: `${path} ${at.join('')}`.trim() }));
 /** A write whose answer does not say it was made: a login page, a proxy, a cut reply. It may have landed, so nobody reports
  *  it done, drops what was typed or sends it again unasked; the answer itself is never shown. */
 const unconfirmed = () => Object.assign(new Error(t('write.unknown')), { unconfirmed: true });
@@ -25,7 +27,8 @@ export const failure = (e) => (e instanceof Error ? e : new Error(String(e)));
 /** Change something on the board. `shows` tells from the board's answer that this very change was made; where the answer does
  *  not say, it asks the board (a promise). `owner`: whose change
  *  it is, taken before the first await of a change made in steps.
- *  @param {string} path @param {object} body @param {(r: WriteReply) => boolean | Promise<boolean>} shows */
+ *  @template {string} P
+ *  @param {P} path @param {object} body @param {(r: Reply<`POST ${P}`>) => boolean | Promise<boolean>} shows */
 export async function write(path, body, shows, owner = era) {
   const r = await api(path, body, owner);
   if (!await shows(r)) throw unconfirmed();
@@ -33,14 +36,16 @@ export async function write(path, body, shows, owner = era) {
 }
 /** A name for one request, which its answer repeats. Not randomUUID: a board on plain http has none. */
 export const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-/** One request to the board; with a `body` it is a write, sent through write().
+/** One request to the board; with a `body` it is a write, sent through write(). What comes back is what contracts.js says
+ *  the board answers to it: any other answer throws.
  *  @template {string} P
  *  @overload
  *  @param {P} path
- *  @returns {Promise<Reads<P>>} */
-/** @overload
- *  @param {string} path @param {object} body @param {number} [owner] @param {boolean} [retried]
- *  @returns {Promise<WriteReply>} */
+ *  @returns {Promise<Reply<`GET ${P}`>>} */
+/** @template {string} P
+ *  @overload
+ *  @param {P} path @param {object} body @param {number} [owner] @param {boolean} [retried]
+ *  @returns {Promise<Reply<`POST ${P}`>>} */
 /** @param {string} path @param {object} [body] @returns {Promise<unknown>} */
 export async function api(path, body, owner = era, retried = false) {
   // A write goes out, the first time and again, only while its person has the page: never under the next login.
@@ -55,14 +60,21 @@ export async function api(path, body, owner = era, retried = false) {
   /** @type {unknown} */
   let answer = null;
   try { answer = ct.includes('json') ? await r.json() : await r.text(); } catch (e) { if (body === undefined) throw e; }
-  const data = isObject(answer) ? answer : null;
-  if (body !== undefined && !data && (r.ok || r.status >= 500)) throw unconfirmed();
+  if (r.ok) {
+    /** @type {string[]} */
+    const at = [];
+    if (answers(`${body === undefined ? 'GET' : 'POST'} ${path}`, answer, at)) return answer;
+    throw body === undefined ? unreadable(path, at) : unconfirmed();
+  }
+  const data = refusal(answer) ? answer : null;
+  if (body !== undefined && !data && r.status >= 500) throw unconfirmed();
   if (body !== undefined && !retried && data) {
     if (r.status === 401 && data.login) { stillTheirs(); CSRF = ''; await login(); return api(path, body, owner, true); }
     if (r.status === 403 && /CSRF/.test(data.error || '')) { stillTheirs(); CSRF = ''; return api(path, body, owner, true); } // token of an older session
   }
-  if (!r.ok) { const err = failure(new Error((data && data.error) || `HTTP ${r.status}`)); err.status = r.status; err.data = data; err.rule = data && data.rule; throw err; }
-  return answer;
+  const err = failure(new Error(data?.error || `HTTP ${r.status}`));
+  err.status = r.status; err.data = data; err.rule = data && data.rule;
+  throw err;
 }
 // ---------- header login button ----------
 // The board asks for the passphrase when something is first changed; the header button lets the human log in (or out)
@@ -107,11 +119,16 @@ export async function refreshAuth() {
   let next, csrf = '';
   try {
     const r = await fetch('/api/session', { credentials: 'same-origin' });
-    /** @type {Session} */
-    const d = (await r.json().catch(() => null)) ?? {};
-    if (r.ok && d.logged_in !== true) throw new Error('not an answer of the board'); // says nothing: what was known stays
-    next = { known: true, in: r.ok && d.logged_in === true, until: d.expires_at || '', member: d.member || '', role: d.role || '', teamMode: d.team_mode === true };
-    csrf = d.csrf ?? '';
+    /** @type {unknown} */
+    const d = await r.json().catch(() => null);
+    if (r.ok) {
+      if (!answers('GET /api/session', d)) throw new Error('not an answer of the board'); // says nothing: what was known stays
+      next = { known: true, in: true, until: d.expires_at || '', member: d.member, role: d.role, teamMode: d.team_mode };
+      csrf = d.csrf;
+    } else {
+      if (r.status !== 401 || !loggedOutReply(d)) throw new Error('not an answer of the board');
+      next = { known: true, in: false, until: '', member: '', role: '', teamMode: d.team_mode === true };
+    }
   } catch { next = { ...AUTH, known: false }; }
   if (mine <= settled) return;
   settled = mine;
@@ -131,11 +148,14 @@ export function renderAuth() {
 export async function authClick() {
   await refreshAuth(); // the session may be gone meanwhile (server restart, expiry): act on the real state
   if (AUTH.in) {
-    // Not through api(): a 401 here means "already logged out", never "ask for the passphrase".
+    // Not through api(): the board's 401 here means "already logged out", never "ask for the passphrase". Anybody else's says
+    // nothing: the login may go on, so the page and what was typed stay.
     let out = false;
     try {
       const r = await fetch('/api/session/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': CSRF }, body: '{}' });
-      out = r.status === 401 || (r.ok && (await r.json())?.ok === true);
+      /** @type {unknown} */
+      const d = await r.json();
+      out = r.ok ? answers('POST /api/session/logout', d) : r.status === 401 && loggedOutReply(d);
     } catch { out = false; }
     if (out) { loggedOut(); store(LEFT_KEY, String(Date.now())); toast(t('auth.out')); } else toast(t('auth.outfail'), true);
   } else {
@@ -164,15 +184,15 @@ function login() {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       let r;
-      /** @type {Session} */
-      let data = {};
+      /** @type {unknown} */
+      let data = null;
       try {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: form.passphrase.value }) });
-        data = (await r.json().catch(() => null)) ?? {};
+        data = await r.json().catch(() => null);
       } catch { r = { ok: false, status: 0 }; }
       // Only the board's own yes, with the session's token, is a login: a proxy's page answers 200 too.
-      if (r.ok && data.ok === true && data.csrf) { settled = asked; CSRF = data.csrf; setAuth({ known: true, in: true, until: data.expires_at || '', member: data.member || '', role: data.role || '', teamMode: !!data.team_mode }); return done(true); }
-      err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : (data.error || t('login.failed'));
+      if (r.ok && answers('POST /api/session', data)) { settled = asked; CSRF = data.csrf; setAuth({ known: true, in: true, until: data.expires_at || '', member: data.member, role: data.role, teamMode: data.team_mode }); return done(true); }
+      err.textContent = r.status === 401 ? t('login.bad') : r.status === 429 ? t('login.locked') : r.status === 503 ? t('login.off') : ((!r.ok && refusal(data) && data.error) || t('login.failed'));
       err.hidden = false; form.passphrase.value = ''; form.passphrase.focus();
     });
     d.showModal(); form.passphrase.focus();

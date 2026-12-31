@@ -14,6 +14,7 @@ import { readTask, updateTask, withRepoLock } from '../lib/write.ts';
 import { boardCard, cardIdOf, rawActor, tokenMachine } from './access.ts';
 import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import { broadcast, cfg, liveWindows, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
 import { slackBridge } from './services.ts';
 import { namedWriter, type WriteRequest } from './write-request.ts';
@@ -39,7 +40,7 @@ export function stepSpec({ req, res, actor, body }: WriteRequest, m: RegExpExecA
   const t = op === 'review' ? reviewSpec(ROOT, id, body, actor, cfg.families, now, gate)
     : (op === 'block' ? blockSpec : unblockSpec)(ROOT, id, body, actor, now, gate);
   reloadAfterWrite();
-  return send(res, 200, publicTask(t));
+  return send(res, 200, pageReply('POST /api/tasks/:id/spec/unblock', publicTask(t)));
 }
 
 /** POST /api/tasks/:id/review-runs: id/actor 400 → shape 400/413 → task 404 → pass rules 409 (under the lock) → one

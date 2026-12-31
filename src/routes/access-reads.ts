@@ -9,6 +9,7 @@ import {
   tokenMachine, tokenProjectScope, tokenStore, verifiedProxyMember,
 } from './access.ts';
 import { send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import { type ReadRequest } from './read-request.ts';
 import {
   cfg, checkActiveTeamToken, ROOT, sessionsOrNull, tailscaleProxyReq, TEAM_MODE, tokenIdOf, tokenListeningInfo, tokenOwnerMember,
@@ -69,7 +70,7 @@ export function getWhoami({ req, res, member }: ReadRequest) {
 const roleOf = (member: string) => (isOwner(member, cfg.team) ? 'owner' : 'member');
 export function getSession({ req, res }: ReadRequest) {
   const loggedOut = () => send(res, 401, { logged_in: false, login: true, team_mode: TEAM_MODE });
-  const loggedIn = (member: string, csrf: string, expires: number) => send(res, 200, { logged_in: true, member, role: roleOf(member), team_mode: TEAM_MODE, csrf, expires_at: new Date(expires).toISOString() });
+  const loggedIn = (member: string, csrf: string, expires: number) => send(res, 200, pageReply('GET /api/session', { logged_in: true, member, role: roleOf(member), team_mode: TEAM_MODE, csrf, expires_at: new Date(expires).toISOString() }));
   const sid = sessionCookie(req), sessions = sessionsOrNull();
   if (tailscaleProxyReq.has(req)) {
     const member = verifiedProxyMember(req);
@@ -106,5 +107,5 @@ export function getTeamTokens({ req, res }: ReadRequest) {
     const heardLast = live.last_heard_at && (!tok.last_used_at || live.last_heard_at > tok.last_used_at);
     return { ...tok, listening: live.listening, open_connections: live.open_connections, last_seen_at: heardLast ? live.last_heard_at : tok.last_used_at };
   });
-  return send(res, 200, { member, role: roleOf(member), tokens });
+  return send(res, 200, pageReply('GET /api/team/tokens', { member, role: roleOf(member), tokens }));
 }

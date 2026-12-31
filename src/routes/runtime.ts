@@ -20,7 +20,7 @@ import { committedSpecIndex, headSha, type SpecIndex } from '../lib/spec-state.t
 import { migrateBoard, SchemaTooNew } from '../lib/migrate.ts';
 import { nodeProblem } from '../lib/node-floor.ts';
 import * as boardFiles from '../lib/board-files.ts';
-import { dataStamps, type DataStamps, sightChanges, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
+import { dataStamps, type DataStamps, sightChanges, stampOf, SWEEP_MAX_FILES, sweepStamps, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
 import { outcomesChanged, serveOutcomes } from '../lib/outcome-history.ts';
 import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
@@ -380,10 +380,10 @@ setInterval(reloadAll, 10 * 60_000).unref();
  *  armReload already drops the echo of a write made within 2 s. Stops when the server stops. */
 const SWEEP_MS = 2000;
 let sweepCapSaid = false;
-/** false: the sweep did not run (over the file cap, or it failed); the caller falls back to a reload. */
-function sweepData(): boolean {
+/** `done`: a sweep just made, else one is made here. false: it did not run (over the file cap, or it failed); the caller falls back to a reload. */
+function sweepData(done?: DataStamps | null): boolean {
   try {
-    const now = dataStamps(ROOT, 'outcomes');
+    const now = done === undefined ? dataStamps(ROOT, 'outcomes') : done;
     if (!now) {
       if (!sweepCapSaid) console.error(`data sweep: more than ${SWEEP_MAX_FILES} files under data/; the sweep is off (the file watcher and the 10-minute reload still run)`);
       sweepCapSaid = true; dataSeen = null; return false;
@@ -398,6 +398,21 @@ function sweepData(): boolean {
     dataSeen = now;
     return true;
   } catch (e) { console.error(`data sweep: ${messageOf(e)}`); return false; }
+}
+/** The timer's sweep: other requests run between its steps, and on a large board it takes a tenth of the time at most. */
+async function sweepSlowly(): Promise<void> {
+  const before = dataSeen, sweep = sweepStamps(ROOT, 'outcomes');
+  let took = 0;
+  try {
+    for (;;) {
+      const at = performance.now(), step = sweep.next();
+      took += performance.now() - at;
+      if (step.done) { if (dataSeen === before) sweepData(step.value); break; } // else a sweep for the watcher was done meanwhile
+      await new Promise((r) => setImmediate(r));
+      if (stopping) return;
+    }
+  } catch (e) { console.error(`data sweep: ${messageOf(e)}`); }
+  if (!stopping) setTimeout(() => void sweepSlowly(), Math.max(SWEEP_MS, 9 * took)).unref();
 }
 /** A file the watcher named: note its stamp so the next sweep does not report it again. false = it is there with the
  *  stamp already seen, so its content did not change: macOS also reports a mode or extended-attribute change and can
@@ -429,8 +444,7 @@ if (STORE_MODE === 'git') try { // sqlite: cards are not under data/; nothing ed
     outcomesChanged(ROOT, relInRepo(name)); // also when the stamp says that nothing did: reading one file costs less than being wrong
     if (noteSeen(name)) scheduleReload(name);
   });
-  const sweep = setInterval(() => { if (stopping) clearInterval(sweep); else sweepData(); }, SWEEP_MS);
-  sweep.unref();
+  setTimeout(() => void sweepSlowly(), SWEEP_MS).unref();
 } catch (e) { console.error('file watcher unavailable; falling back to polling', e); setInterval(reloadAll, 5000); }
 setInterval(() => {
   const now = Date.now();

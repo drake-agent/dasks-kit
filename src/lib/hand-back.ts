@@ -13,6 +13,7 @@ import { REVIEW_PASSES } from './review-runs.ts';
 import { isFinal, isTold, NO_CARD, readCard, releaseRun, UNREAD, WILL_RETRY } from './run-claim.ts';
 import { dropWorktree } from './run-end.ts';
 import { endRecord } from './run-record.ts';
+import { type PrFate } from './runner-prs.ts';
 import { type DraftPr, type RunRecord } from './runner-state.ts';
 import { type Fields, fieldsOf, messageOf } from './unknown.ts';
 
@@ -21,7 +22,7 @@ import { type Fields, fieldsOf, messageOf } from './unknown.ts';
  *  the message has one request id per run. It starts only from a whole read of the card in review with this run's PR
  *  (`isMoved`), at that version: else it throws, and the next try sees what became of the card. A block that stood (`seen`) and
  *  is gone was lifted: the card is not blocked again. */
-async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string, open: string[], isMoved: (v: unknown) => boolean, seen: { was: boolean; save: () => void }): Promise<void> {
+async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string, open: string[], isMoved: (v: unknown) => boolean, seen: { was: boolean; save: () => void }, fate?: PrFate): Promise<void> {
   const findings = oneLine(open.join(' | '), 800);
   const read = await readCard(env, card), t = cardReply(read);
   if (!isMoved(read) || !isWholeCard(read)) throw new Error('the card could not be read, or is no longer in review with this PR');
@@ -41,7 +42,7 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
   const next = re.id ? `Rethink card ${re.id} takes it over with a changed approach.` : `No rethink card: ${re.why}; it waits for you.`;
   const request_id = `review-limit-${r.run_id}`.slice(0, 64);
   const told = fieldsOf(await env.api('POST', `/api/tasks/${card}/messages`, {
-    text: oneLine(`Review of ${card} is not clean after ${REVIEW_PASSES} passes; ${pr} stays a draft and the card is blocked. ${next} Open: ${findings}`, 1000),
+    text: oneLine(`Review of ${card} is not clean after ${REVIEW_PASSES} passes; ${pr} ${fate ? `was ${fate} meanwhile` : 'stays a draft'} and the card is blocked. ${next} Open: ${findings}`, 1000),
     to: 'user', kind: 'heads-up', request_id,
   }));
   if (told.request_id !== request_id) throw new Error('the board did not confirm the message to the user'); // the same id again stores nothing twice
@@ -63,11 +64,11 @@ async function leaveChanged(env: FlowEnv, card: string, r: RunRecord, { pr, summ
  *  counts as moved; else the record stays and the hand-back is tried again. Every try reads the card first and writes at the
  *  version read. It finishes only a card still in work and held by this run; a field somebody edited or cleared since the
  *  first try stays so, and no step is noted twice. A card moved on since (another status, or another PR in review) stays as it is;
- *  only this run's claim on it is released. */
-export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: DraftPr): Promise<boolean> {
-  const { pr, title, summary, review_note, open, blocked = false, skipped = [] } = draft;
-  const last = r.handback, again = !!last;
-  let seenFields: SeenFields = { before: last?.before, edited: last?.edited }, blockSeen = !!last?.block_seen, kept: Partial<HandBackFields> = {};
+ *  only this run's claim on it is released. `draft.fate`: what somebody did with the PR meanwhile, looked up anew for each try. */
+export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: DraftPr & { fate?: PrFate }): Promise<boolean> {
+  const { pr, title, summary, review_note, open, blocked = false, skipped = [], fate } = draft;
+  const again = !!r.handback, last: SeenFields | undefined = r.handback ?? (r.publish && { before: r.publish.card }); // else the first look is now
+  let seenFields: SeenFields = { before: last?.before, edited: last?.edited }, blockSeen = !!r.handback?.block_seen, kept: Partial<HandBackFields> = {};
   const save = () => env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note, open, blocked, skipped, ...(seenFields.before ? { before: seenFields.before, edited: [...seenFields.edited ?? []] } : {}), ...(blockSeen ? { block_seen: true } : {}) } }); });
   save();
   /** Is this the card in review with this run, linking `link` ('' = no PR, which only a whole reply can say)? */
@@ -82,7 +83,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: 
     return true;
   }
   if (!moved) {
-    const now = fieldsOf(read), held = !showsReleased(read, card, env.actor, r.run_id);
+    const now = fieldsOf(read), held = r.run_id !== '' && !showsReleased(read, card, env.actor, r.run_id);
     const half = held && (!isWholeCard(read) || (now.status === 'review' && r.run_id !== '' && now.run_id === undefined));
     if (!isTold(read, card) || half) { env.log(`${card}: PR ${pr} is open but the card is not moved yet: ${UNREAD}`); return false; }
     if (now.status !== 'doing' || !held) return leaveChanged(env, card, r, draft, now, held);
@@ -99,7 +100,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: 
     env.log(`${card}: the board refused a skipped-step note: ${messageOf(e)}`);
   }
   if (!moved) try {
-    const body = finishBody({ card, tool: r.tool, pr, title, summary, reviewNote: review_note, open, blocked, skipped: skipped.length, hasRethinks: (env.rethinks ?? 0) > 0 }, kept);
+    const body = finishBody({ card, tool: r.tool, pr, title, summary, reviewNote: review_note, open, blocked, skipped: skipped.length, fate, hasRethinks: (env.rethinks ?? 0) > 0 }, kept);
     const reply = await env.api('POST', `/api/tasks/${card}/finish`, { ...body, expected_version: version });
     if (!isMoved(reply, link) && !isMoved(await readCard(env, card), link)) { env.log(`${card}: PR ${pr} is open but the board move failed (${WILL_RETRY})`); return false; }
   } catch (e) {
@@ -113,7 +114,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: 
   }
   if (isOurs) await recordPrFiles(env, card, pr);
   if (blocked && isOurs) {
-    try { await blockAtLimit(env, card, r, pr, open, isMoved, { was: blockSeen, save: () => { blockSeen = true; save(); } }); } catch (e) {
+    try { await blockAtLimit(env, card, r, pr, open, isMoved, { was: blockSeen, save: () => { blockSeen = true; save(); } }, fate); } catch (e) {
       if (!isRefusal(e) || isVersionConflict(e) || !await isFinal(env, card, r, e)) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: the board refused the block at the review limit: ${messageOf(e)}`);
     }

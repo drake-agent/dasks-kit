@@ -422,10 +422,10 @@ test('e2e success: Claude builds, Codex reviews (a repro blocks), one fix, a cle
     assert.equal(t.claimed_by, '', 'handed back: nobody holds the card');
     assert.match(t.body, /claim: #runner-[0-9a-f-]{36} closed \(runner: review/);
     assert.match(w.read('gitleaks.args'), /^git --no-banner --redact --log-opts/m, 'scanned before the push');
-    assert.match(w.read('gitleaks.args'), /--log-opts origin\/main\.\.dasks\/beta\.t-build --diff-merges=first-parent /, 'merges scanned by their first-parent diff');
+    assert.ok(w.read('gitleaks.args').includes(`--log-opts origin/main..${w.g(w.bare, 'rev-parse', 'dasks/beta.t-build').trim()} --diff-merges=first-parent `), 'the very commit that was pushed, merges by their first-parent diff');
     assert.doesNotMatch(w.read('claude.args'), /You are continuing/, 'no saved branch: a plain first run');
     const gh = w.read('gh.args');
-    assert.match(gh, /^pr create --draft --base main --head dasks\/beta\.t-build --title beta\.t-build: Build me --body /m);
+    assert.match(gh, /^pr create --repo github\.com\/example\/proj --draft --base main --head dasks\/beta\.t-build --title beta\.t-build: Build me --body /m);
     assert.match(gh, /## Follow-ups/, 'the pass-2 follow-up is in the PR body');
     assert.match(gh, /R2 \[P3\]/);
     assert.ok(!/merge/.test(gh), 'never merges');
@@ -480,7 +480,7 @@ test('e2e: a [security] finding with no repro stays open after pass 2: no third 
     assert.equal(t.claimed_by, '');
     assert.equal(t.pr, 'https://github.com/example/proj/pull/7');
     const gh = w.read('gh.args');
-    assert.match(gh, /^pr create --draft /m);
+    assert.match(gh, /^pr create --repo github\.com\/example\/proj --draft /m);
     assert.match(gh, /stays a draft\. Open findings:/);
     assert.doesNotMatch(gh, /^pr ready/m);
     const rows = (await (await fetch(`${w.url}/api/tasks/${w.card}/review-runs`)).json()).passes;
@@ -562,7 +562,7 @@ test('e2e: an open PR from an earlier attempt goes back to draft at the limit, a
   try {
     assert.equal((await f.runner('--once')).status, 0);
     const gh = f.read('gh.args');
-    assert.match(gh, /^pr edit https:\/\/github\.com\/example\/proj\/pull\/7 --body From the last attempt\n\n## Follow-ups\n\n- R1 \[P0\]/m);
+    assert.match(gh, /^pr edit https:\/\/github\.com\/example\/proj\/pull\/7 --body From the last attempt\n\nCard: beta\.t-build \(Dasks\)\nReview: clean\.\n\n## Follow-ups\n\n- R1 \[P0\]/m);
     assert.doesNotMatch(gh, /^pr ready/m);
   } finally { await f.stop(); }
 });

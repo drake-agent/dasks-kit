@@ -10,8 +10,32 @@ export type Phase = typeof PHASES[number];
  *  the HUMAN-STEP lines of the steps the agents left for a person. */
 export interface DraftPr { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[] }
 
+/** What a run is about to push and open as a draft PR, recorded before either (src/lib/run-publish.ts). */
+export interface PublishIntent {
+  at: string;
+  /** Where origin pushed to then (src/lib/run-git.ts). Absent when git did not say, and in a record of an older runner. */
+  to?: string;
+  /** The reviewed and scanned commit: nothing else is pushed. */
+  tip: string;
+  /** The PR's base branch, its title and its body, with the mark by which the run knows it again. */
+  base: string; title: string; body: string; mark: string;
+  follow_ups: string[];
+  draft: Omit<DraftPr, 'pr'>;
+  /** The card's hand-back fields as they were before anything was published: what differs later is somebody's edit. Absent when the card
+   *  could not be read whole. */
+  card?: Record<string, string>;
+  /** Set before gh is asked to open the PR: from then on it may be there. */
+  creating?: boolean;
+  /** An earlier run's open PR that has been brought up to date. */
+  updated?: string;
+}
+
+/** The decision to give a card back, with all that a retry needs to end it the same way. `lost`: the branch belongs to another run;
+ *  `note`: the release note, when it is not the usual one; `told_breaker`: the failure is counted there. */
+export interface Release { reason: string; count: boolean; outcome?: HistoryRow['outcome']; lost?: boolean; note?: string; told_breaker?: boolean }
+
 /** One card being worked, saved right after the claim and kept until the board confirms the card was handed back or
- *  released. A runner that starts and finds one recovers it (src/cli/runner.ts recover). */
+ *  released. What is still to do of one that nobody works is src/lib/run-recovery.ts's to say. */
 export interface RunRecord {
   /** 'spec' = a spec run (no branch, no PR; dir is its read-only view of repo). Absent = a build. */
   kind?: 'spec';
@@ -37,8 +61,10 @@ export interface RunRecord {
   phase: Phase;
   /** Where this run's work is, as the card's note says it. Set once the save ran, so a retried release says the same. */
   saved?: string;
-  /** Set when a release or hand-back failed: what the next look (or a restart) must still tell the board. */
-  pending?: { reason: string; count: boolean };
+  /** Set once the card is to be given back. */
+  pending?: Release;
+  /** Set once the reviewed build is to be published. */
+  publish?: PublishIntent;
   /** Set once the draft PR is open: what the hand-back needs if it has to be retried. `before`: the fields it writes as the first
    *  usable read had them, absent until there was one; `edited`: those found to be somebody's edit (src/lib/hand-back-fields.ts);
    *  `block_seen`: the block at the review limit stood on the card. */
@@ -77,12 +103,18 @@ const isTool = (v: unknown): v is Tool => v === 'claude' || v === 'codex';
 /** What an older runner may not have stored; a value that is there must be of its type. */
 const RECORD_DEFAULTS = { run_id: '', attempt: 0, machine: '', since: '', deadline: '', log: '', touches: [], repo: '', dir: '', branch: '', base: '', start_sha: '', pid: 0 };
 
+const isOutcome = (v: unknown): v is HistoryRow['outcome'] => (HISTORY_OUTCOMES as readonly unknown[]).includes(v);
+const isMaybeText = (v: unknown) => v === undefined || isText(v);
+const isRelease = (v: unknown): v is Release => isFields(v) && isText(v.reason) && typeof v.count === 'boolean' && (v.outcome === undefined || isOutcome(v.outcome)) && isFlag(v.lost) && isMaybeText(v.note) && isFlag(v.told_breaker);
+const isIntent = (v: unknown): v is PublishIntent => isFields(v) && [v.at, v.tip, v.base, v.title, v.body, v.mark].every((x) => isText(x) && x !== '') && isTexts(v.follow_ups) && isFlag(v.creating) && isMaybeText(v.to) && isMaybeText(v.updated) && (v.card === undefined || isFields(v.card) && Object.values(v.card).every(isText))
+  && isFields(v.draft) && [v.draft.title, v.draft.summary, v.draft.review_note].every(isText) && isTexts(v.draft.open) && isFlag(v.draft.blocked) && (v.draft.skipped === undefined || isTexts(v.draft.skipped));
+
 function isRunRecord(r: Fields): r is Fields & RunRecord {
-  const back = r.handback, wait = r.pending;
+  const back = r.handback;
   return isTool(r.tool) && isText(r.job) && (PHASES as readonly unknown[]).includes(r.phase) && (r.kind === undefined || r.kind === 'spec')
     && [r.run_id, r.machine, r.since, r.deadline, r.log, r.repo, r.dir, r.branch, r.base, r.start_sha].every(isText)
     && isCount(r.attempt) && isCount(r.pid) && isTexts(r.touches) && (r.saved === undefined || isText(r.saved)) && isFlag(r.heavy)
-    && (wait === undefined || isFields(wait) && isText(wait.reason) && typeof wait.count === 'boolean')
+    && (r.pending === undefined || isRelease(r.pending)) && (r.publish === undefined || isIntent(r.publish))
     && (back === undefined || isFields(back) && [back.pr, back.title, back.summary, back.review_note].every(isText) && isTexts(back.open) && isFlag(back.blocked) && isFlag(back.block_seen) && (back.skipped === undefined || isTexts(back.skipped)) && (back.edited === undefined || isTexts(back.edited)) && (back.before === undefined || isFields(back.before) && Object.values(back.before).every(isText)));
 }
 /** One stored run, or null when it cannot be acted on (its agent, claim or worktree would be a guess). */
@@ -96,7 +128,7 @@ const isPark = (v: unknown): v is Park => isFields(v) && isText(v.key) && isText
 const isSpecFailure = (v: unknown): v is { hash: string; count: number; at: string } => isFields(v) && isText(v.hash) && isCount(v.count) && isText(v.at);
 const isUpdateNote = (v: unknown): v is { at: string; note: string } => isFields(v) && isText(v.at) && isText(v.note);
 const isDaily = (v: unknown): v is RunnerState['daily'] => isFields(v) && isText(v.day) && isCount(v.count);
-const isHistoryRow = (v: unknown): v is HistoryRow => isFields(v) && isTool(v.tool) && (HISTORY_OUTCOMES as readonly unknown[]).includes(v.outcome)
+const isHistoryRow = (v: unknown): v is HistoryRow => isFields(v) && isTool(v.tool) && isOutcome(v.outcome)
   && [v.card, v.started, v.ended, v.detail, v.log].every(isText) && (v.pr === undefined || isText(v.pr));
 
 /** The stored state with everything in it that can be used, and what cannot (`problems`, empty for a good file). A part an

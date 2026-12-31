@@ -6,7 +6,7 @@ import { clearWorktree, keepLocal, saveWork } from './keep-work.ts';
 import { oneLine } from './proc.ts';
 import { FENCED, isFinal, releaseRun, runOwner, WILL_RETRY } from './run-claim.ts';
 import { gitOk } from './run-git.ts';
-import { endRecord } from './run-record.ts';
+import { endRecord, saveRecord } from './run-record.ts';
 import { type HistoryRow, type RunRecord } from './runner-state.ts';
 import { readParkKey } from './skip-park.ts';
 import { closeRepoView } from './spec-flow.ts';
@@ -23,14 +23,24 @@ export async function dropWorktree(env: FlowEnv, card: string, r: RunRecord): Pr
 /** Give the card back for one failed or stopped attempt. Order matters: the build's work is saved first (keep-work.ts;
  *  once per run, and whatever happens to it the card still goes back), then the outcome of THIS run (it counts toward the
  *  retry cap only when `count`), then a release that names the run. Both carry where the work is. If the board cannot be
- *  reached, the record stays with `pending` and the next look or a restart tries again. `ownsBranch` false: the caller found the card
- *  lost, or could not ask, so the work stays on this Mac whatever the board says now. Returns true when the board confirmed. */
-export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: string, count: boolean, { outcome = count ? 'released' : 'error', ownsBranch = true }: { outcome?: HistoryRow['outcome']; ownsBranch?: boolean } = {}): Promise<boolean> {
+ *  reached, the record stays with `pending` and the next look or a restart tries again: the first decision then stands, whatever is
+ *  asked for now. `ownsBranch` false: the caller found the card lost, or could not ask, so the work stays on this Mac whatever the
+ *  board says now. `note`: the whole release note, in place of the usual one; `skipped`: why the card is parked. Returns true when the board confirmed. */
+export async function settle(env: FlowEnv, card: string, r: RunRecord, why: string, counts: boolean, { outcome: ends, ownsBranch = true, note, skipped }: { outcome?: HistoryRow['outcome']; ownsBranch?: boolean; note?: string; skipped?: string } = {}): Promise<boolean> {
   const again = !!r.pending; // this release was tried before
-  env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'releasing', pending: { reason, count } }); });
+  if (!r.pending) {
+    r.phase = 'releasing';
+    r.pending = { reason: why, count: counts, ...(ends ? { outcome: ends } : {}), ...(ownsBranch ? {} : { lost: true }), ...(note ? { note } : {}) };
+    const { phase, pending } = r;
+    env.update((s) => {
+      if (s.running[card]) Object.assign(s.running[card], { phase, pending });
+      if (skipped) (s.parked ??= {})[card] = { key: '', why: skipped, at: r.since }; // with the decision: a runner that dies now still knows
+    });
+  }
+  const { reason, count, outcome = count ? 'released' : 'error' } = r.pending;
   if (r.saved === undefined && r.kind !== 'spec' && r.repo && r.base) {
     // A run that lost the card (a runner back from the dead, say) leaves the branch to the run that holds it now.
-    const lost = !ownsBranch || await runOwner(env, card, r) === 'lost';
+    const lost = !!r.pending.lost || await runOwner(env, card, r) === 'lost';
     // Its uncommitted files still stay on this Mac, set aside.
     r.saved = lost ? await keepLocal(r.repo, r.dir, r.machine) : await saveWork({ repo: r.repo, dir: r.dir, branch: r.branch, base: r.base, card, machine: r.machine, reason, gitleaks: env.which('gitleaks') });
     const saved = r.saved;
@@ -48,17 +58,18 @@ export async function settle(env: FlowEnv, card: string, r: RunRecord, reason: s
       env.log(`${card}: outcome refused: ${messageOf(e)}`);
     }
   }
-  if (!await releaseRun(env, card, r, `claim: #${r.job} closed (runner: ${oneLine(reason, 200)}). The runner gave the card back: ${oneLine(reason, 400)}.${where} Log: ${r.log}`, again)) return false;
+  if (!await releaseRun(env, card, r, r.pending.note ?? `claim: #${r.job} closed (runner: ${oneLine(reason, 200)}). The runner gave the card back: ${oneLine(reason, 400)}.${where} Log: ${r.log}`, again)) return false;
   // Whatever `saved` says (it may be from before a restart, or tell of a save that failed), the worktree goes only when
   // nothing is lost with it. Commits stay on the local branch too; only a branch with nothing beyond its base is deleted.
   const kept = await dropWorktree(env, card, r);
   if (r.kind !== 'spec' && r.repo && r.dir && r.base && gitOk(r.repo, 'merge-base', '--is-ancestor', `refs/heads/${r.branch}`, r.base)) gitOk(r.repo, 'branch', '-D', r.branch);
   env.log(`${card}: released (${reason})${count ? '; attempt counted' : ''}`);
-  if (count && r.kind !== 'spec') {
+  if (count && r.kind !== 'spec' && !r.pending.told_breaker) {
+    saveRecord(env, card, r, { pending: { ...r.pending, told_breaker: true } });
     const elapsedMs = Math.max(0, Date.now() - (Date.parse(r.since) || Date.now()));
     await env.onFailure?.(card, reason, elapsedMs).catch((e: unknown) => env.log(`${card}: breaker update skipped (${oneLine(messageOf(e), 160)})`));
   }
-  endRecord(env, card, r, outcome, oneLine(reason, 150), '', kept || r.saved);
+  endRecord(env, card, r, outcome, oneLine(reason, r.kind === 'spec' ? 300 : 150), '', kept || r.saved);
   return true;
 }
 
@@ -79,10 +90,10 @@ export async function stoppedStop(env: FlowEnv, card: string, r: RunRecord): Pro
  *  state until the card changes (docs/runner.md "Skipped runs park the card"). Not parked when someone else changed the
  *  card during the run; keyed on the next look when the board could not be read now. */
 export async function parkSkipped(env: FlowEnv, card: string, r: RunRecord, reason: string): Promise<void> {
-  const settled = await settle(env, card, r, reason, false, { outcome: 'skipped' });
   const why = reason.replace(/^skipped:\s*/, '');
+  const settled = await settle(env, card, r, reason, false, { outcome: 'skipped', skipped: why });
   const key = settled ? await readParkKey(env.api, card, r.since) : null;
+  env.update((s) => { if (key === 'changed') delete s.parked?.[card]; else (s.parked ??= {})[card] = { key: key ?? '', why, at: r.since }; });
   if (key === 'changed') { env.log(`${card}: not parked: the card changed during the run`); return; }
-  env.update((s) => { (s.parked ??= {})[card] = { key: key ?? '', why, at: r.since }; });
   env.log(`${card}: parked until the card changes (${oneLine(why, 200)})`);
 }

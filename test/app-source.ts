@@ -11,8 +11,10 @@ export const DICT: Record<string, Record<string, string>> = UI_DICT;
 export const PUBLIC_DIR = path.resolve(import.meta.dirname, '../public');
 const read = (name: string) => fs.readFileSync(path.join(PUBLIC_DIR, name), 'utf8');
 
-/** The files a page module imports, by file name. */
-export const importsOf = (name: string): string[] => [...read(name).matchAll(/^import\s[^;]*?from '\.\/([\w-]+\.js)';$/gm)].map((m) => m[1]);
+/** Every file of public/ with this ending, in any folder, by its path there. */
+export const publicFiles = (ending: string): string[] => fs.readdirSync(PUBLIC_DIR, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith(ending)).map((f) => f.split(path.sep).join('/'));
+/** The files a page module imports, by their path in public/. */
+export const importsOf = (name: string): string[] => [...read(name).matchAll(/^import\s[^;]*?from '(\.{1,2}\/[\w./-]+\.js)';$/gm)].map((m) => path.posix.join(path.posix.dirname(name), m[1]));
 /** `entry` and everything it reaches, imports before importers (the order the browser runs them). */
 export function moduleGraph(entry: string): string[] {
   const seen = new Set<string>(), out: string[] = [];
@@ -20,7 +22,7 @@ export function moduleGraph(entry: string): string[] {
   visit(entry);
   return out;
 }
-export const moduleScripts = (page: string): string[] => [...read(page).matchAll(/<script type="module" src="\/([\w-]+\.js)"><\/script>/g)].map((m) => m[1]);
+export const moduleScripts = (page: string): string[] => [...read(page).matchAll(/<script type="module" src="\/([\w/-]+\.js)"><\/script>/g)].map((m) => m[1]);
 
 export const appScripts = moduleScripts('index.html').flatMap(moduleGraph).map((name) => ({ name, source: read(name) }));
 /** The board's own modules as one text, for tests that read the code (shared files like i18n.js have their own tests). */

@@ -5,6 +5,9 @@ import { AUTH } from './app-session.js';
 import { load, loadsInFlight, render } from './app-shell.js';
 import { D, PAGE, S } from './app-state.js';
 import { loadTeamToolData } from './app-team.js';
+import { EVENTS } from './contracts.js';
+
+/** @import { Shape, ShapeOf } from './board-types.ts' */
 
 let missed = false; // a change came while the tab was hidden
 /** @type {number | undefined} */
@@ -38,29 +41,33 @@ async function tokensTick() {
 }
 
 // live reload via SSE
-/** What an event carries: the server's boot id and board version, or the card whose live window moved.
- *  @typedef {{ boot?: string, version?: number, card?: string }} Said */
-/** @type {Said | null} */
+/** What an event says; null when it is not what the board sends.
+ *  @template T
+ *  @param {Shape<T>} shape @param {string} data @returns {T | null} */
+function said(shape, data) {
+  /** @type {unknown} */
+  let v; try { v = JSON.parse(data); } catch { return null; }
+  return shape(v) ? v : null;
+}
+/** @type {ShapeOf<typeof EVENTS.hello> | null} */
 let seen = null; // {boot, version} of the last event
 export function connect() {
   const es = new EventSource('/api/events');
   es.addEventListener('hello', (e) => {
     must('#live').classList.add('on');
     // Reconnected (board restart, laptop sleep): reload if anything may have changed while we were away.
-    /** @type {Said} */
-    let d = {}; try { d = JSON.parse(e.data); } catch { /* no payload */ }
+    const d = said(EVENTS.hello, e.data);
     // First connection: compare with the board this page loaded (a write may have landed in between).
-    const was = seen || (S.data ? { boot: d.boot, version: S.data.version } : null);
-    if (!was || d.boot !== was.boot || d.version !== was.version) reloadSoon();
+    const was = seen || (d && S.data ? { boot: d.boot, version: S.data.version } : null);
+    if (!d || !was || d.boot !== was.boot || d.version !== was.version) reloadSoon();
     seen = d;
     // A live update does not move the board version: read the open card's live window again, it may have changed.
     if (S.selected && S.data && D.task(S.selected)) fillLive(S.selected);
   });
-  es.addEventListener('change', (e) => { try { seen = JSON.parse(e.data); } catch { /* no payload */ } reloadSoon(); });
+  es.addEventListener('change', (e) => { seen = said(EVENTS.change, e.data) ?? seen; reloadSoon(); });
   es.addEventListener('live', (e) => {
-    /** @type {Said} */
-    let d = {}; try { d = JSON.parse(e.data); } catch { /* no payload */ }
-    if (d.card && d.card === S.selected) fillLive(d.card);
+    const d = said(EVENTS.live, e.data);
+    if (d && d.card === S.selected) fillLive(d.card);
   });
   es.onerror = () => {
     must('#live').classList.remove('on');

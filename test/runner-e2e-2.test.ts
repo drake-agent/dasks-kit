@@ -81,8 +81,8 @@ test('e2e: a closed PR of an earlier attempt is not reused: a new draft PR is op
     const r = await w.runner('--once');
     assert.equal(r.status, 0, r.out);
     const gh = w.read('gh.args');
-    assert.match(gh, /^pr view dasks\/beta\.t-build --json url,state -q select\(\.state == "OPEN"\) \| \.url$/m);
-    assert.match(gh, /^pr create --draft /m, 'a new PR, not the closed one');
+    assert.match(gh, /^pr list --repo github\.com\/example\/proj --head dasks\/beta\.t-build --state all /m);
+    assert.match(gh, /^pr create --repo github\.com\/example\/proj --draft /m, 'a new PR, not the closed one');
     assert.equal((await w.get()).status, 'review');
   } finally { await w.stop(); }
 });

@@ -29,8 +29,17 @@ flowchart LR
   another run claims the card meanwhile, the board refuses those writes (409 `stale-run`, [api.md](api.md#run-fencing)),
   and the runner stops the agent at once: nothing is pushed, no PR is opened and no attempt is counted.
 - **Recovery record.** Saved in `~/.dasks/runner/state.json` right after the claim. If the runner dies, the next start
-  stops what it left running and gives the card back. A record goes away only after the board confirmed the release or
-  the hand-back. A state file with a part that cannot be read is copied to `state.json.corrupt-<time>`; the records that
+  goes on from it; so does the next look when the board, gh or origin did not answer. The record alone says what is still to
+  do, and it is always one thing (`src/lib/run-recovery.ts`), the first of these that it holds:
+
+  | The record holds | The next step |
+  |---|---|
+  | `handback`: the PR is known | the hand-back goes on, once origin says where the PR's branch is now, or after a day, saying that it did not |
+  | `pending`: the card is to be given back | the release, with the same reason, outcome and note, and the attempt counted once |
+  | `publish`: a reviewed build on its way out | the push, the PR or the hand-back, whichever is missing (below) |
+  | none of them | a leftover agent is stopped, the work is saved and the card goes back, no attempt counted |
+
+  A record goes away only after the board confirmed the release or the hand-back. A state file with a part that cannot be read is copied to `state.json.corrupt-<time>`; the records that
   can be read are still given back, and no card starts until you have looked at the copy and deleted it.
 - **An answer that is not the board's** (a login page or a proxy, whatever its HTTP status, or a lost connection) is
   neither a success nor a refusal, and neither is "not now" (`408`, `425`, `429`), also as JSON. After a claim the runner starts no work: it reads the card, and gives the claim back only
@@ -143,7 +152,32 @@ flowchart LR
   parked. The parks live in the runner's state file (`parked`). When the wait was on something outside the repo, a note
   on the card once it is done starts it again.
 - **An old PR is not reused.** The runner hands a card back with the open PR of its branch, or opens a new draft PR. A
-  closed or merged PR of an earlier attempt never takes the card back to review.
+  closed or merged PR of an earlier attempt never takes the card back to review. A PR of the branch that no runner wrote is
+  linked, never edited; at the review limit it must be a draft already, else the attempt fails.
+- **The PR is in origin's repo.** Every `gh` call names it, whatever gh's default is, so a clone of a fork gets its PR in the
+  fork, not upstream. An `origin` that is no URL of a GitHub repo gets no PR: the card goes back.
+- **Push and PR survive a restart.** Before the push the record gets the commit the review read, where origin pushes to (without a
+  login in the URL), the PR's title and body, the card's fields as they were before the scan, and a random mark, which is also in
+  the PR body as an HTML comment. The runner pushes that commit and no other, once, and knows the PR it opened by the mark, in
+  origin's repo, from this branch. So after a crash or a lost answer it links the PR that is there instead of opening another or
+  building again. A commit that came after the review read the branch stays on this Mac's `dasks/<card>`.
+  - *What you did meanwhile stays.* A field of the card you set is kept, as in a later hand-back. A PR you made ready or rewrote
+    is handed back as it is. So is one you closed, merged or moved to another base: no second one is opened, and the hand-back says
+    first what became of it, unless `gh` does not answer. A closed one is known without its mark too, when it is of the reviewed
+    commit and was made since the runner went to publish.
+    Commits you put on the PR's branch stay, and the hand-back, a repeated one too, says first that the PR is not reviewed as it is now, with both
+    commits; before there is a PR, none is opened over them.
+  - *No answer is not a no.* Once a PR was asked for, an error, an empty or partial list, or "already exists" leaves the record
+    and the claim (and its slot) until a later look finds the PR; after a day the card goes back with the reason. Only GitHub's own refusal
+    of the first request (no commits, no rights, not logged in), or gh failing before it, sends it back at once.
+  - *Only where it was for.* When origin pushes elsewhere after a restart, nothing more is pushed or opened: the card goes back with
+    both places, and the work stays on this Mac. A record of an older runner does not say the place, and goes on.
+  - *Giving up pushes nothing.* The branch may be another run's by then, or deleted on purpose: what is not on origin stays on
+    this Mac, uncommitted files in `<worktree>.kept-<time>`. A run that lost its card pushes and opens nothing more either,
+    and neither does a record that names no run: it leaves the card as it is, and a claim that nobody works runs out (`stale_hours`).
+
+  A record of an older runner that says only `pushing` proves nothing of this: its card goes back, and a draft it may
+  have opened is found by the card's next run. Remove the mark from the body of an open PR and the runner takes it for an earlier run's.
 
 ## Waiting on a card alarm
 
@@ -154,7 +188,8 @@ the run is parked: the claim stays, the slot is freed for another card, the work
 acks it and resumes the same Claude session in the same worktree with the alarm's prompt; the run then goes on as any
 build. A resume needs a free slot; a fired alarm is acked at once anyway, and the run waits for a slot with the
 holder's alive beat. A parked card is never started again as a new run. An alarm that is cancelled or dropped, a card with another holder, or a missing
-worktree gives the card back; after 10 resumes the next one gives it back too. A Codex build has no session to resume,
+worktree gives the card back; after 10 resumes the next one gives it back too. From then on it is a running record like any
+other, so a release that the board does not confirm is tried again, also after a restart. A Codex build has no session to resume,
 so `RESULT: alarm` counts as not built. The runner looks for fired alarms every minute (`DASKS_RUNNER_ALARM_MS`; `0` =
 off, and then no build is parked, nor with `--once`); `dasks-runner --status` lists parked builds. The runner sets the card stage to `building` and `reviewing` as it
 goes.
