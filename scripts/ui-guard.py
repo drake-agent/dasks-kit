@@ -18,6 +18,7 @@ product UI, and rules the repo checks another way.
 This file (the rules), ui_guard_readers.py (the web) and ui_guard_native.py (SwiftUI, GPUI, package.json) run in every
 app: change them in the design system repo, then copy all three. Python 3.9 stdlib.
 """
+import bisect
 import difflib
 import fnmatch
 import itertools
@@ -28,7 +29,7 @@ import subprocess
 import sys
 from collections import Counter, namedtuple
 
-from ui_guard_native import package_hits, rust_hits, swift_hits
+from ui_guard_native import package_hits, rust_hits, swift_buttons, swift_hits
 from ui_guard_readers import CSS_NOISE, MARKUP_COMMENT, css_blocks, css_hits, markup_hits, read_attributes, spaces
 
 RULES = {
@@ -201,12 +202,12 @@ CLOSED = re.compile(r"\{[^{}]*\}|=>")
 
 def shape(line):
     """What stays of a line when its values change: the property of a declaration, else the line without its values. A
-    selector names an element, so its numbers stay: li:nth-child(2) {."""
+    selector names an element, so its numbers stay: li:nth-child(2) {. A call does not: withAnimation(.linear(duration: 1)) {."""
     declared = PROPERTY.match(line)
     if declared:
         return declared.group(1)
     name, brace, rest = line.partition("{")
-    return name + brace + VALUE.sub("0", rest) if brace and not re.search("[<=]", name) else VALUE.sub("0", line)
+    return name + brace + VALUE.sub("0", rest) if brace and not re.search(r"[<=]|^\s*[\w.]+\(", name) else VALUE.sub("0", line)
 
 
 def leaves_element(line):
@@ -252,6 +253,9 @@ MARGIN = 2  # how far the next best must be behind; measured: less lets copies o
 Owner = namedtuple("Owner", "says shape name known words parts look values start end around")
 
 
+ATTRIBUTE = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")  # with its value, spaces included
+
+
 def opening_tags(text):
     """The Owner of each opening tag of a web page or script."""
     code, found, around = MARKUP_COMMENT.sub(lambda m: spaces(m.group()), text), [], []  # around: (name, index) of the open tags
@@ -270,7 +274,7 @@ def opening_tags(text):
             tag = re.sub(r"\s*(/?>)$", r"\1", " ".join(code[m.start():end].split()))
             known = next((attributes[key] for key in ("id", "key", "name", "htmlfor") if attributes.get(key, "{}") != "{}"), "")
             next_words = " ".join((inside.split("<")[0] if attributes else inside).split())  # a bare tag has only what is in it
-            parts = {part for part in re.sub(r"/?>$", "", LOOK.sub("", tag)).split() if not part.startswith("<")}
+            parts = {part for part in ATTRIBUTE.findall(re.sub(r"/?>$", "", LOOK.sub("", tag))) if not part.startswith("<")}
             style = [word for look in LOOK.findall(tag) for word in look.strip("\"'{} ").split()]
             values = {word for word in style if VALUE.search(word)}
             # With no words of its own, an icon button is known by its icon.
@@ -317,10 +321,25 @@ def lost_nothing(old, new):
         "parts", "look", "values")) and set(old.words.split()) <= set(new.words.split()) and bool(old.parts or old.look)
 
 
+def same_place(found, before, after, o, n):
+    """How many neighbours old `o` and new `n` share: the nearest tag that is known above each, and the nearest below."""
+    i, j = bisect.bisect(before, o), bisect.bisect(after, n)
+    above = (found[before[i - 1]] if i else None) == (after[j - 1] if j else None)
+    return above + ((found[before[i]] if i < len(before) else None) == (after[j] if j < len(after) else None))
+
+
+def old_look(old, new):
+    """Which of a tag and the one added beside it is the old one: the one with the old value, then the one with fewer new
+    classes, then the one with no new id. Other new attributes say nothing: old and new fields get them."""
+    return len(old.values & new.values), -len(new.look - old.look), new.known == old.known
+
+
 def same_owners(old, new):
     """{index in old: index in new} of the tags or rules that are the same. First those nobody touched, in their order; then
     those that look most like each other, when no other looks as much like either. Where some changed together and nothing
-    tells them apart, as many of a name as before are the same ones in their order, and so are renamed ones."""
+    tells them apart, as many of a name as before are the same ones in their order, and so are renamed ones. Where two are too
+    close to call, the old one is the one between the same neighbours, then by old_look, then the first: a new one is mostly
+    written after the old one."""
     found = {}
 
     def in_order(field, names=None):
@@ -353,9 +372,11 @@ def same_owners(old, new):
         before, after = left(range(len(old)), range(len(new)))
         if len(before) * len(after) > 40000:
             return False
-        counts = [Counter(clue for owner in owners if owner.name != RULE for clue in owner.parts | owner.look) for owners in (old, new)]
-        common = {clue for count in counts for clue, times in count.items() if times > 1}
-        scores = {(o, n): likeness(old[o], new[n], common) for o in before for n in after}
+        counts = [Counter((owner.name, clue) for owner in owners if owner.name != RULE for clue in owner.parts | owner.look) for owners in (old, new)]
+        common = {}  # name of a tag: what several of them have
+        for name, clue in {pair for count in counts for pair, times in count.items() if times > 1}:
+            common.setdefault(name, set()).add(clue)
+        scores = {(o, n): likeness(old[o], new[n], common.get(old[o].name, ())) for o in before for n in after}
         for o, n in list(scores):  # a tag in another one with the same words, a wrapper: the old one is the one that kept the old value
             outer = new[n].around
             while old[o].values and outer is not None:
@@ -373,12 +394,22 @@ def same_owners(old, new):
             # Sure when the next best is clearly behind, on both sides.
             sure = [pair for pair, score in scores.items()
                     if all(score == max(tops[side][pair[side]]) and sum(other > score - MARGIN for other in tops[side][pair[side]]) == 1 for side in (0, 1))]
-            if not sure:  # too close to call: a new one is mostly written after the old one, so the first, if it lost nothing
-                close = {}
-                for (o, n), score in sorted(scores.items()):
-                    if score > max(tops[0][o]) - MARGIN:
-                        close.setdefault(o, n)
-                sure = [(o, n) for o, n in close.items() if lost_nothing(old[o], new[n])][:1]
+            if not sure:  # too close to call: one after the other, in their order
+                close, places, taken = {}, (sorted(found), sorted(found.values())), set()
+                had, has = (Counter(owners[i].name for i in tops[side]) for side, owners in enumerate((old, new)))
+                best = {o: max(tops[0][o]) for o in tops[0]}
+                for (o, n), score in scores.items():
+                    if score > best[o] - MARGIN:
+                        close.setdefault(o, []).append(n)
+                for o in sorted(close):
+                    added = has[old[o].name] > had[old[o].name]
+                    top = max(((same_place(found, *places, o, n), *(old_look(old[o], new[n]) if added else (0, 0, 0)), -n) for n in close[o] if n not in taken), default=None)
+                    if top and (top[1] or lost_nothing(old[o], new[-top[-1]])):
+                        sure.append((o, -top[-1]))
+                        taken.add(-top[-1])
+                        found[o] = -top[-1]
+                        for side in (0, 1):
+                            bisect.insort(places[side], sure[-1][side])
             if not sure:
                 break
             found.update(sure)
@@ -460,24 +491,70 @@ def css_rules(text):
     return sorted(found, key=lambda rule: rule.start)
 
 
+NAMELESS = "icon-button-label"
+SWIFT_WORD = re.compile(r'"(?:\\.|[^"\\])*"|\w+')
+SWIFT_ICON = re.compile(r"\bsystem(?:Name|Image)\s*:([^,)]*)")
+
+
+def button_owners(text):
+    """The Owner of each Button of a SwiftUI file: its parts are the words of its action, its words are its icon, its look is
+    the rest of its label. What every icon button has says nothing. It says its action and icon: a title beside them names it."""
+    found = []
+    for start, end, action, label in swift_buttons(text):
+        icon = SWIFT_WORD.findall(" ".join(SWIFT_ICON.findall(label)))
+        says = "".join((action + "|" + (" ".join(icon) or label)).split())
+        look = set(SWIFT_WORD.findall(label)) - {*icon, "Image", "Label", "Text", "systemName", "systemImage"}
+        found.append(Owner((says, ""), (VALUE.sub("0", says), ""), "Button", "", " ".join(icon), set(SWIFT_WORD.findall(action)),
+                           look, set(), start, end, None))
+    return found
+
+
+def nameless_buttons(owners, hits):
+    """{index of the button: [its hit]}. A hit of another rule inside a button is known by its line."""
+    starts = {owner.start: n for n, owner in enumerate(owners)}
+    return {starts[hit[4]]: [hit] for hit in hits if hit[0] == NAMELESS and hit[4] in starts}
+
+
+def swift_pairs(was, now, gone, came):
+    """([(new hit, old hit)], the old hits that are bound, those of them that are settled): the nameless buttons by the button
+    they are, all other hits by their line."""
+    pairs = [pair for pair in line_pairs(was, now, gone, came)[0] if pair[0][0] != NAMELESS]
+    old, new = button_owners(was), button_owners(now)
+    old_hits, new_hits = nameless_buttons(old, gone), nameless_buttons(new, came)
+    same = same_owners(old, new) if old_hits else {}
+    # One button has the old icon and another the old action: the old one is the one that is still nameless.
+    for o in old_hits:
+        if o not in same or same[o] not in new_hits and new[same[o]].says != old[o].says:
+            free = (n for n in new_hits if n not in same.values() and (new[n].parts == old[o].parts or new[n].words == old[o].words))
+            same[o] = next(free, same.get(o))
+    same = {o: n for o, n in same.items() if n is not None}
+    pairs += [pair for o, n in same.items() for pair in itertools.product(new_hits.get(n, ()), old_hits.get(o, ()))]
+    settled = {o for o, n in same.items() if old[o].parts <= new[n].parts and set(old[o].words.split()) <= set(new[n].words.split())}
+    return pairs, {hit for o in same for hit in old_hits.get(o, ())}, {hit for o in settled for hit in old_hits.get(o, ())}
+
+
 OUTSIDE = "outside a tag"
 
 
 def kin(path, text, hits):
-    """{hit: what it belongs to, as it is written}: the selectors of its rule, in any media query, or its tag
-    with the words after it. An old rule or tag that moves as it is stays the same one, also when another took its place."""
+    """{hit: what it belongs to, as it is written}: the selectors of its rule, in any media query, its tag with the words
+    after it, or its SwiftUI button. An old rule or tag that moves as it is stays the same one, also when another took its place."""
     if path.endswith(CSS_EXT):
         rules = css_rules(text)
         return {hit: rules[n].known for n, held in owned(rules, hits).items() for hit in held}
     if path.endswith(MARKUP_EXT):
         tags = opening_tags(text)
         return {hit: {OUTSIDE if n is None else (tags[n].says, tags[n].words)} for n, held in owned(tags, hits).items() for hit in held}
+    if path.endswith(SWIFT_EXT):
+        buttons = button_owners(text)
+        return {hit: {buttons[n].says} for n, held in nameless_buttons(buttons, hits).items() for hit in held}
     return {}
 
 
 def pairs_of(path):
     """The way to pair the hits of a file. A page that became a stylesheet has no way: only its lines may have moved."""
-    return css_pairs if path.endswith(CSS_EXT) else tag_pairs if path.endswith(MARKUP_EXT) else line_pairs
+    ways = (CSS_EXT, css_pairs), (MARKUP_EXT, tag_pairs), (SWIFT_EXT, swift_pairs)
+    return next((way for ext, way in ways if path.endswith(ext)), line_pairs)
 
 
 def line_pairs(was, now, gone, came):
