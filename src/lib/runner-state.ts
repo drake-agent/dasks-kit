@@ -13,6 +13,8 @@ export interface DraftPr { pr: string; title: string; summary: string; review_no
 /** What a run is about to push and open as a draft PR, recorded before either (src/lib/run-publish.ts). */
 export interface PublishIntent {
   at: string;
+  /** Where origin pushed to then (src/lib/run-git.ts). Absent when git did not say, and in a record of an older runner. */
+  to?: string;
   /** The reviewed and scanned commit: nothing else is pushed. */
   tip: string;
   /** The PR's base branch, its title and its body, with the mark by which the run knows it again. */
@@ -104,7 +106,7 @@ const RECORD_DEFAULTS = { run_id: '', attempt: 0, machine: '', since: '', deadli
 const isOutcome = (v: unknown): v is HistoryRow['outcome'] => (HISTORY_OUTCOMES as readonly unknown[]).includes(v);
 const isMaybeText = (v: unknown) => v === undefined || isText(v);
 const isRelease = (v: unknown): v is Release => isFields(v) && isText(v.reason) && typeof v.count === 'boolean' && (v.outcome === undefined || isOutcome(v.outcome)) && isFlag(v.lost) && isMaybeText(v.note) && isFlag(v.told_breaker);
-const isIntent = (v: unknown): v is PublishIntent => isFields(v) && [v.at, v.tip, v.base, v.title, v.body, v.mark].every((x) => isText(x) && x !== '') && isTexts(v.follow_ups) && isFlag(v.creating) && isMaybeText(v.updated) && (v.card === undefined || isFields(v.card) && Object.values(v.card).every(isText))
+const isIntent = (v: unknown): v is PublishIntent => isFields(v) && [v.at, v.tip, v.base, v.title, v.body, v.mark].every((x) => isText(x) && x !== '') && isTexts(v.follow_ups) && isFlag(v.creating) && isMaybeText(v.to) && isMaybeText(v.updated) && (v.card === undefined || isFields(v.card) && Object.values(v.card).every(isText))
   && isFields(v.draft) && [v.draft.title, v.draft.summary, v.draft.review_note].every(isText) && isTexts(v.draft.open) && isFlag(v.draft.blocked) && (v.draft.skipped === undefined || isTexts(v.draft.skipped));
 
 function isRunRecord(r: Fields): r is Fields & RunRecord {

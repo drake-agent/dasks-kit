@@ -37,34 +37,49 @@ export function prUrlIn(text: string, repo: GitHubRepo): string {
   return (text.match(/https:\/\/[^\s/]+\/[^\s/]+\/[^\s/]+\/pull\/[1-9]\d*(?![^\s.,;)])/g) ?? []).find((u) => u.toLowerCase().startsWith(repo.prs)) ?? '';
 }
 
-/** ours: this run opened it. earlier: open, of an earlier run of the card. theirs: open, somebody else's. gone: this run's, but closed,
- *  merged or moved to another base. */
-export interface FoundPr { kind: 'ours' | 'earlier' | 'theirs' | 'gone'; pr: string; isDraft: boolean; body: string; state: string }
+/** ours: this run opened it, whatever became of it since. earlier: open, of an earlier run of the card. theirs: open, somebody else's. */
+export interface FoundPr { kind: 'ours' | 'earlier' | 'theirs'; pr: string; isDraft: boolean; body: string }
 export type Found = FoundPr | { kind: 'none' } | { kind: 'unknown'; why: string };
 export interface PrSearch { cwd: string; repo: GitHubRepo; branch: string; card: string; intent: PublishIntent }
 
-const FIELDS = 'url,state,isDraft,body,baseRefName,headRefName,headRepository,headRepositoryOwner', LIMIT = 200;
+const FIELDS = 'url,state,isDraft,body,createdAt,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner', LIMIT = 200;
 /** All that is asked of a PR is there; a head repo that was deleted since is null. */
-const isWhole = (x: unknown): x is Fields => isFields(x) && ['url', 'state', 'body', 'baseRefName', 'headRefName'].every((k) => typeof x[k] === 'string') && typeof x.isDraft === 'boolean'
+const isWhole = (x: unknown): x is Fields => isFields(x) && ['url', 'state', 'body', 'createdAt', 'baseRefName', 'headRefName', 'headRefOid'].every((k) => typeof x[k] === 'string') && typeof x.isDraft === 'boolean'
   && ([['headRepository', 'name'], ['headRepositoryOwner', 'login']] as const).every(([k, name]) => x[k] === null || typeof fieldsOf(x[k])[name] === 'string');
 
-/** The run's PR among those that gh answered with. Only a whole answer can say that there is none. */
-function pick({ repo, branch, card, intent }: PrSearch, got: GhResult, what: string): Found {
-  if (got.status !== 0) return { kind: 'unknown', why: `${what}: ${saidBy(got)}` };
+/** The PRs of the run's branch among those that gh answered with (`count`: how many that were), or why it is no whole answer. */
+function prsIn({ repo, branch, intent }: PrSearch, got: GhResult, what: string) {
+  if (got.status !== 0) return { why: `${what}: ${saidBy(got)}` };
   let said: unknown;
   try { said = parseJson(got.stdout); } catch { said = null; }
   const rows = Array.isArray(said) ? said as unknown[] : [said];
-  if (!rows.every(isWhole)) return { kind: 'unknown', why: `${what}: the answer is not whole` };
+  if (!rows.every(isWhole)) return { why: `${what}: the answer is not whole` };
   const isHere = (x: Fields) => x.headRefName === branch && prUrlIn(String(x.url), repo) === x.url
     && String(fieldsOf(x.headRepositoryOwner).login).toLowerCase() === repo.owner && String(fieldsOf(x.headRepository).name).toLowerCase() === repo.name;
-  const prs = rows.filter(isHere).map((x) => ({ pr: String(x.url), state: String(x.state), isDraft: x.isDraft === true, body: String(x.body), isOnBase: x.baseRefName === intent.base }));
-  const own = prs.filter((x) => isMarked(x.body, intent.mark)), fits = (x: typeof prs[number]) => x.state === 'OPEN' && x.isOnBase;
-  const mine = own.find(fits), other = prs.find(fits);
+  return { count: rows.length, prs: rows.filter(isHere).map((x) => ({ pr: String(x.url), state: String(x.state), isDraft: x.isDraft === true, body: String(x.body), isOnBase: x.baseRefName === intent.base, head: x.headRefOid, made: Date.parse(String(x.createdAt)) })) };
+}
+/** The run's PR among them. Only a whole answer can say that there is none. */
+function pick(s: PrSearch, got: GhResult, what: string): Found {
+  const { card, intent } = s, said = prsIn(s, got, what);
+  if (!said.prs) return { kind: 'unknown', why: said.why };
+  const { prs, count } = said, own = prs.filter((x) => isMarked(x.body, intent.mark)), fits = (x: typeof prs[number]) => x.state === 'OPEN' && x.isOnBase;
+  // Closed, and without the mark: whoever closed it may have rewritten it too. GitHub gives its times in whole seconds.
+  const isUnmarked = (x: typeof prs[number]) => !!intent.creating && x.state !== 'OPEN' && x.head === intent.tip && x.made >= Math.floor(Date.parse(intent.at) / 1000) * 1000;
+  const mine = own.find(fits) ?? own[0] ?? prs.find(isUnmarked), other = prs.find(fits);
   if (mine) return { ...mine, kind: 'ours' };
-  if (own.length) return { ...own[0], kind: 'gone' };
   if (other) return { ...other, kind: isRunnerBody(other.body, card) ? 'earlier' : 'theirs' };
-  return rows.length >= LIMIT ? { kind: 'unknown', why: `${what}: more than ${LIMIT} PRs of this branch` } : { kind: 'none' };
+  return count >= LIMIT ? { kind: 'unknown', why: `${what}: more than ${LIMIT} PRs of this branch` } : { kind: 'none' };
 }
 export const findPr = (s: PrSearch): Found => pick(s, gh(s.cwd, ['pr', 'list', '--repo', s.repo.arg, '--head', s.branch, '--state', 'all', '--limit', String(LIMIT), '--json', FIELDS]), 'gh pr list');
+const view = (s: PrSearch, url: string) => gh(s.cwd, ['pr', 'view', url, '--json', FIELDS]);
 /** One PR by its URL: seen at once, while a list may still lag behind. */
-export const viewPr = (s: PrSearch, url: string): Found => pick(s, gh(s.cwd, ['pr', 'view', url, '--json', FIELDS]), 'gh pr view');
+export const viewPr = (s: PrSearch, url: string): Found => pick(s, view(s, url), 'gh pr view');
+
+export type PrFate = 'closed' | 'merged' | 'moved to another base';
+/** What somebody did with a PR that is to be handed back, whoever opened it. Null: it is open where it was, or gh does not say. */
+export function fateOf(s: PrSearch, url: string): PrFate | null {
+  const pr = prsIn(s, view(s, url), 'gh pr view').prs?.[0];
+  if (!pr) return null;
+  if (pr.state !== 'OPEN') return pr.state === 'MERGED' ? 'merged' : 'closed';
+  return pr.isOnBase ? null : 'moved to another base';
+}

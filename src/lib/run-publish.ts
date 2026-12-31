@@ -1,8 +1,8 @@
 // A reviewed build leaves this Mac: a secret scan of its commits, one more look whether the run still holds the card, then the push,
 // the draft PR and the hand-back. What is about to be published (the reviewed commit, the PR's text, a mark for it, the card as it is)
 // is in the run's record before anything leaves, so a runner that dies in between goes on from there (finishPublish): it pushes only
-// that commit, once, and takes a PR for its own only by the mark. Once gh was asked to open the PR, one may be there: no error, no
-// silence and no empty list says otherwise, only a day without it.
+// that commit, once, to the place it was for, and hands its own PR back whatever became of it. Once gh was asked to open the PR, one may
+// be there: no error, no silence and no empty list says otherwise, only a day without it.
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -14,13 +14,13 @@ import { handBackFields, isWholeCard } from './hand-back-fields.ts';
 import { type HumanStep, humanStepLine } from './human-steps.ts';
 import { originRef, pushableBranch } from './keep-work.ts';
 import { oneLine } from './proc.ts';
-import { FENCED, readCard, runOwner } from './run-claim.ts';
+import { FENCED, ownerIn, readCard, runOwner } from './run-claim.ts';
 import { settle, stoppedStop } from './run-end.ts';
-import { commitsAfter, git, gitOk } from './run-git.ts';
+import { git, gitOk, pushesTo } from './run-git.ts';
 import { saveRecord } from './run-record.ts';
 import { type ReviewResult } from './run-review.ts';
 import { followUpsEdit, prBody } from './runner-pr-body.ts';
-import { findPr, type FoundPr, gh, isCut, isRejected, originRepo, type PrSearch, prUrlIn, saidBy, viewPr } from './runner-prs.ts';
+import { fateOf, findPr, type FoundPr, gh, isCut, isRejected, originRepo, type PrFate, type PrSearch, prUrlIn, saidBy, viewPr } from './runner-prs.ts';
 import { type DraftPr, type PublishIntent, type RunRecord } from './runner-state.ts';
 import { messageOf } from './unknown.ts';
 
@@ -35,21 +35,25 @@ export async function publish(env: FlowEnv, card: string, r: RunRecord, { title,
   if (!pushableBranch(branch, r.base)) return settle(env, card, r, 'refusing to push a default branch', false);
   const gl = env.which('gitleaks');
   if (!gl) return settle(env, card, r, 'gitleaks is not installed (brew install gitleaks); nothing was pushed', false);
-  const tip = git(r.repo, 'rev-parse', '--verify', `refs/heads/${branch}^{commit}`);
+  /** Why nothing may be pushed when this is the card, '' when the run holds it. */
+  const notHeld = (now: unknown) => ({ held: '', lost: FENCED, unknown: 'could not confirm with the board that this run still holds the card; nothing was pushed' })[ownerIn(env, card, r, now, true)];
+  const before = await readCard(env, card); // the scan can take minutes: what differs on the card after it is somebody's edit
+  if (notHeld(before)) return settle(env, card, r, notHeld(before), false, { ownsBranch: false });
+  const tip = rv.head ?? git(r.repo, 'rev-parse', '--verify', `refs/heads/${branch}^{commit}`);
   const scan = spawnSync(gl, ['git', '--no-banner', '--redact', '--log-opts', `${r.base}..${tip} ${MERGE_DIFFS}`, dir], { encoding: 'utf8', timeout: 180_000 });
   // An exit 0 counts only with a scan that read the commits (scannedClean): gitleaks also exits 0 when its git log fails.
   if (scan.status !== 0 || !scannedClean(`${scan.stdout ?? ''}\n${scan.stderr ?? ''}`)) return settle(env, card, r, 'gitleaks flagged the new commits (or failed); nothing was pushed', true);
   // The scan made no board request: another run may have claimed the card meanwhile. Ask before the branch or PR moves.
-  const owner = await runOwner(env, card, r, true);
-  if (owner !== 'held') return settle(env, card, r, owner === 'lost' ? FENCED : 'could not confirm with the board that this run still holds the card; nothing was pushed', false, { ownsBranch: false });
+  const lost = notHeld(await readCard(env, card));
+  if (lost) return settle(env, card, r, lost, false, { ownsBranch: false });
   if (await stoppedStop(env, card, r)) return true;
 
-  const mark = randomUUID(), summary = oneLine(built || `${commitsAfter(r.repo, r.base, branch)} commit(s) by ${TOOL_NAME[r.tool]}`, 300), now = await readCard(env, card);
+  const mark = randomUUID(), summary = oneLine(built || `${git(r.repo, 'rev-list', '--count', `${r.base}..${tip}`)} commit(s) by ${TOOL_NAME[r.tool]}`, 300), to = pushesTo(dir);
   saveRecord(env, card, r, { publish: {
-    at: new Date().toISOString(), tip, base: r.base.replace(/^origin\//, ''), mark, title: `${card}: ${title}`.slice(0, 200),
+    at: new Date().toISOString(), ...(to ? { to } : {}), tip, base: r.base.replace(/^origin\//, ''), mark, title: `${card}: ${title}`.slice(0, 200),
     body: prBody({ summary: built || `Built by ${TOOL_NAME[r.tool]} for ${card}.`, card, note: rv.note, open: rv.open, blocked: rv.blocked, followUps: rv.followUps, skipped: humanSteps.map((s) => `${s.step}${s.why ? `: ${s.why}` : ''}`), actor: env.actor, mark }),
     follow_ups: rv.followUps, draft: { title, summary, review_note: rv.note, open: rv.open, blocked: rv.blocked, skipped: humanSteps.map(humanStepLine) },
-    ...(isWholeCard(now) ? { card: handBackFields(now) } : {}),
+    ...(isWholeCard(before) ? { card: handBackFields(before) } : {}),
   } });
   return finishPublish(env, card, r, true);
 }
@@ -79,13 +83,21 @@ export async function resumeHandBack(env: FlowEnv, card: string, r: RunRecord): 
   return r.publish ? handBackPr(env, card, r, r.publish, r.handback!.pr) : handBack(env, card, r, r.handback!);
 }
 
-/** Hand back a PR that is known, on each try after a look where its branch is on origin: that is the PR's head, whatever a list of GitHub
- *  still says, and somebody may have moved it. While origin does not answer it waits, for a day at most. What it says is made of the
- *  review as it was recorded, so no try adds to the words of the one before. */
+/** Hand back a PR that is known, whatever became of it, on each try after a look where its branch is on origin: that is the PR's head,
+ *  whatever a list of GitHub still says, and somebody may have moved it. While origin does not answer it waits, for a day at most. What
+ *  it says is made of the review as it was recorded, so no try adds to the words of the one before. */
 async function handBackPr(env: FlowEnv, card: string, r: RunRecord, p: PublishIntent, pr: string): Promise<boolean> {
-  const at = originTip(fs.existsSync(r.dir) ? r.dir : r.repo, r.branch);
+  const cwd = fs.existsSync(r.dir) ? r.dir : r.repo, at = originTip(cwd, r.branch);
   if (at === null && !isOverdue(p)) { env.log(`${card}: not handed back yet (origin does not say where ${r.branch} is); will retry`); return false; }
-  return handBack(env, card, r, { ...(at === p.tip ? p.draft : notAsReviewed(p.draft, p.tip, at)), pr });
+  const repo = originRepo(cwd), fate = repo && fateOf({ cwd, repo, branch: r.branch, card, intent: p }, pr);
+  const draft = at === p.tip ? p.draft : notAsReviewed(p.draft, p.tip, at);
+  return handBack(env, card, r, { ...(fate ? notAsOpened(draft, fate) : draft), pr });
+}
+
+/** The hand-back of a PR that somebody closed, merged or moved to another base: it says so, first of all. */
+function notAsOpened(draft: PublishIntent['draft'], fate: PrFate): Omit<DraftPr, 'pr'> & { fate: PrFate } {
+  const said = `the PR was ${fate} meanwhile`;
+  return { ...draft, fate, review_note: `${said}: ${draft.review_note}`, open: [said, ...draft.open] };
 }
 
 /** The hand-back of a PR whose branch somebody moved, or deleted (`at` ''), after the review, or of which origin does not say
@@ -104,6 +116,8 @@ async function publishStep(env: FlowEnv, card: string, r: RunRecord, p: PublishI
   };
   const stop = isHeld ? null : await notHeld();
   if (stop) return stop;
+  const to = pushesTo(cwd);
+  if (p.to !== undefined && to !== p.to) return { giveUp: `origin no longer pushes to where it did at the review, so nothing more was pushed and ${r.branch} stays on this Mac (then ${p.to}, now ${to || 'nowhere'})` };
   const repo = originRepo(cwd), wasAsked = !!p.creating;
   if (!repo) return { giveUp: 'push or PR failed: the URL of origin names no GitHub repo' };
   const search: PrSearch = { cwd, repo, branch: r.branch, card, intent: p }, take = (found: FoundPr) => takePr(env, card, r, search, found);
@@ -150,11 +164,10 @@ function pushTip(cwd: string, r: RunRecord, p: PublishIntent): Step | null {
   return null;
 }
 
-/** Hand back a PR that is there. This run's own stays as it is: whoever changed it since did so on purpose. An earlier run's gets this
- *  run's follow-ups, and is a draft again when the review stopped at the limit. Somebody else's is never written to. */
-function takePr(env: FlowEnv, card: string, r: RunRecord, search: PrSearch, { kind, pr, isDraft, body, state }: FoundPr): Step {
+/** Hand back a PR that is there. This run's own stays as it is, also a closed one: whoever changed it since did so on purpose. An
+ *  earlier run's gets this run's follow-ups, and is a draft again when the review stopped at the limit. Somebody else's is never written to. */
+function takePr(env: FlowEnv, card: string, r: RunRecord, search: PrSearch, { kind, pr, isDraft, body }: FoundPr): Step {
   const { cwd } = search, p = r.publish!;
-  if (kind === 'gone') return { giveUp: `the runner's draft PR ${pr} was ${state === 'OPEN' ? 'moved to another base' : state.toLowerCase()} meanwhile` };
   if (kind === 'ours' || p.updated === pr) return { pr };
   if (kind === 'theirs') {
     if (p.draft.blocked && !isDraft) return { giveUp: `${pr} is not the runner's and could not be put back to draft`, count: true };

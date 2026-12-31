@@ -20,11 +20,12 @@ export const FENCED = 'fenced: another run claimed the card';
 
 /** Whether this run still owns the card: 'lost' when it is fenced off already, or the board names another run (or none:
  *  an attempt reset ended it); with `holder`, also when the card is no longer claimed by this runner (a release keeps the
- *  run_id). 'unknown' when the board cannot be reached. */
-export async function runOwner(env: FlowEnv, card: string, r: RunRecord, holder = false): Promise<'held' | 'lost' | 'unknown'> {
-  if (!r.run_id) return 'held';
-  if (env.fenced?.(card, r.run_id)) return 'lost';
-  const now = await readCard(env, card), run = runOnCard(now, card);
+ *  run_id). A record that names no run holds nothing. 'unknown' when the board cannot be reached. */
+export const runOwner = async (env: FlowEnv, card: string, r: RunRecord, holder = false) => ownerIn(env, card, r, await readCard(env, card), holder);
+/** The same, of a card that was read already. */
+export function ownerIn(env: FlowEnv, card: string, r: RunRecord, now: unknown, holder: boolean): 'held' | 'lost' | 'unknown' {
+  if (!r.run_id || env.fenced?.(card, r.run_id)) return 'lost';
+  const run = runOnCard(now, card);
   if (run === null) return 'unknown';
   if (run !== r.run_id) return 'lost';
   if (!holder || !env.actor) return 'held';
