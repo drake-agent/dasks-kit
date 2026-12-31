@@ -199,8 +199,12 @@ export function listUnder(rel: string): { rel: string; seq: number }[] {
 /** Changes with every row written since the store was opened: by another connection (data_version), or by this one, a write that was
  *  taken back included (total_changes). A change number cannot say that: it is given again after a rollback. */
 const markNow = () => `${opened}:${(open!.q.mark.get() as { data_version: number }).data_version}:${(open!.q.count.get() as { n: number }).n}`;
-/** The mark for a reader that remembers what it read, or null inside a transaction: what it reads there may never have been. */
-export function writeMark(): string | null { return open && !open.db.isTransaction ? look() : null; }
+/** A piece of work that reads, decides and writes (exclusively). `mark`: what its reads are of, with its own writes. */
+let section: { mark: string } | null = null;
+/** Inside a transaction that is not a section's: what is read there may never have been. A section's holds no write between two commits. */
+const isInWrite = () => open!.db.isTransaction && !section;
+/** The mark for a reader that remembers what it read, or null inside a write. */
+export function writeMark(): string | null { return open && !isInWrite() ? look() : null; }
 
 /** What was written between two marks. `isWhole`: these are all; else a file may also be gone, or have another name, without being named. */
 export interface Written { rels: string[]; isWhole: boolean }
@@ -209,9 +213,10 @@ let known: ({ from: string; to: string } & Written)[] = [];
 const KNOWN_STEPS = 5000;
 const step = (from: string, to: string, w: Written) => { known.push({ from, to, ...w }); if (known.length > 2 * KNOWN_STEPS) known = known.slice(-KNOWN_STEPS); };
 /** The files written since `mark`, null = anything may have changed. */
-export function writesSince(mark: string): Written | null {
-  const now = writeMark(), first = known.findIndex((w) => w.from === mark);
+export function writesSince(mark: string): Written | null { return between(mark, writeMark()); }
+function between(mark: string, now: string | null): Written | null {
   if (mark === now) return { rels: [], isWhole: true };
+  const first = known.findIndex((w) => w.from === mark);
   const since = first < 0 ? [] : known.slice(first);
   if (since.at(-1)?.to !== now || !since.every((w, i) => !i || w.from === since[i - 1].to)) return null;
   return { rels: since.flatMap((w) => w.rels), isWhole: since.every((w) => w.isWhole) };
@@ -237,6 +242,7 @@ function standing(was: Standing | null, isSameDb = false): { at: Standing; writt
 /** Runs `run` while nobody can write; null when somebody does for longer than `waitMs`, or this user may not. */
 function whileStill<T>(run: () => T, waitMs = 250): T | null {
   const { db } = open!;
+  if (section && db.isTransaction) return run(); // nobody can already
   db.exec(`PRAGMA busy_timeout = ${waitMs}`);
   try { db.exec('BEGIN IMMEDIATE'); } catch { return null; } finally { db.exec('PRAGMA busy_timeout = 15000'); }
   try { return run(); } finally { db.exec('ROLLBACK'); }
@@ -255,14 +261,14 @@ function follow(): void {
 }
 /** Where the store stands, to keep over a restart; null = it cannot be told. */
 export function standingNow(): { mark: string; text: string } | null {
-  if (!open || open.db.isTransaction) return null;
+  if (!open || isInWrite()) return null;
   return whileStill(() => { follow(); return seen?.at ? { mark: seen.mark, text: JSON.stringify(seen.at) } : null; });
 }
 /** What was written since a kept standing, with the mark of now; null = anything may have changed. The db file itself must be as it was:
  *  while the server is stopped other things than SQLite can change it. */
 export function writtenSince(kept: string): { mark: string; written: Written } | null {
   const was = standingFrom(kept);
-  if (!was || !open || open.db.isTransaction) return null;
+  if (!was || !open || isInWrite()) return null;
   return whileStill(() => { follow(); const w = standing(was, true)?.written; return w ? { mark: seen!.mark, written: w } : null; });
 }
 function standingFrom(kept: string): Standing | null {
@@ -323,15 +329,30 @@ export function pageUnder(rel: string, after: string, limit: number): { name: st
   return (open!.q.page.all(lo + after, hi, limit) as { rel: string; content: Uint8Array }[]).map((r) => ({ name: r.rel.slice(lo.length), content: r.content }));
 }
 
-/** A write whose `expect` bytes no longer match (write.ts answers 409). */
+/** A write whose `expect` bytes no longer match, or whose section read what is no longer so (write.ts answers 409). */
 export class StoreConflict extends Error {}
+/** Another program held the store's write lock too long: nothing was read or written. */
+export class StoreBusy extends Error {}
+/** Run `work`, which reads, decides and writes, while no other program can write: what it decides on is still so when it is stored. The
+ *  lock is taken before anything is read, and again right after each commit; should somebody have written in between, the next commit
+ *  refuses. Nested, it is part of the outer one. `work` waits for no other writer of the store. */
+export function exclusively<T>(work: () => T): T {
+  const { db } = open!;
+  if (section || db.isTransaction) return work();
+  try { db.exec('BEGIN IMMEDIATE'); } catch (e) { throw new StoreBusy(messageOf(e)); }
+  try { follow(); section = { mark: seen!.mark }; return work(); } finally { section = null; if (db.isTransaction) db.exec('ROLLBACK'); }
+}
+/** Did nobody else write a file since the section's reads? */
+function isAsRead(): boolean { const others = section && between(section.mark, seen!.mark); return !section || (!!others && others.isWhole && !others.rels.length); }
+const CHANGED = 'the board changed while this write was prepared; re-read it and retry';
 /** Write board files in one transaction and keep the change for the export. `expect`: rel -> bytes the caller based its
  *  change on (null: the file must not exist); a mismatch throws StoreConflict and writes nothing. Returns the new change number. */
 export function commit(files: { rel: string; content: string | Buffer }[], message: string, expect: Record<string, Buffer | string | null> = {}): number {
   const { db, q } = open!; let change: number;
-  db.exec('BEGIN IMMEDIATE');
+  if (!section || !db.isTransaction) db.exec('BEGIN IMMEDIATE');
   try {
     follow(); // no other connection writes from here to the COMMIT
+    if (!isAsRead()) throw new StoreConflict(CHANGED);
     const from = seen!.mark;
     for (const f of files) if (Object.hasOwn(expect, f.rel)) {
       const r = row(f.rel); const want = expect[f.rel];
@@ -354,9 +375,11 @@ export function commit(files: { rel: string; content: string | Buffer }[], messa
     db.exec('COMMIT');
     step(from, to, { rels: [...writing], isWhole: true });
     seen = { mark: to, at: seen!.at }; // where it stood before: right too, a later look then finds this commit's rows in the log once more
+    if (section) section.mark = to;
     change = seq;
   } catch (e) { db.exec('ROLLBACK'); throw e; }
-  try { whileStill(follow, 0); } catch { /* the write stands, and so does what is noted of it */ }
+  // The write stands whatever comes of this: the section's lock again, or a look at where the store is now.
+  try { if (section) { db.exec('BEGIN IMMEDIATE'); follow(); } else whileStill(follow, 0); } catch { /* the next commit takes the lock itself */ }
   return change;
 }
 
@@ -449,12 +472,12 @@ export function pendingChanges(limit = 500): Change[] {
 /** The changes of some files not yet exported, oldest first, and the commit the export stands at: one snapshot, so an
  *  export running meanwhile neither hides a change nor shows it twice. */
 export function unexportedChanges(rels: string[]): { exportHead: string; changes: { seq: number; rel: string; content: Buffer }[] } {
-  const db = open!.db;
-  db.exec('BEGIN');
+  const db = open!.db, isOwn = !db.isTransaction; // inside a section it is one snapshot already
+  if (isOwn) db.exec('BEGIN');
   try {
     const rows = db.prepare(`SELECT seq, rel, content FROM change_files WHERE rel IN (${rels.map(() => '?').join(', ')}) ORDER BY seq`).all(...rels) as { seq: number; rel: string; content: Uint8Array }[];
     return { exportHead: meta('export_head')!, changes: rows.map((r) => ({ seq: Number(r.seq), rel: r.rel, content: Buffer.from(r.content) })) };
-  } finally { db.exec('COMMIT'); }
+  } finally { if (isOwn) db.exec('COMMIT'); }
 }
 /** Change `seq` (and any before it) is in the export repo, whose branch is now at `exportHead`: marked exported, its
  *  kept bytes dropped (files keeps the current bytes) and export_head moved, in one transaction. */
@@ -474,8 +497,16 @@ export function allFiles(): Map<string, Buffer> {
   for (const r of open!.db.prepare('SELECT rel, content FROM files ORDER BY rel').all() as { rel: string; content: Uint8Array }[]) out.set(r.rel, Buffer.from(r.content));
   return out;
 }
-/** A checked copy of the open db at `dest` (checkedDbCopy). */
-export function snapshotDb(dest: string, o: CopyOpts = {}): void { checkedDbCopy(open!.db, dest, o); }
+/** A checked copy of the open db at `dest` (checkedDbCopy). SQLite copies no db inside a transaction: a section gives its lock up for it,
+ *  and goes on only when nobody wrote a file meanwhile. */
+export function snapshotDb(dest: string, o: CopyOpts = {}): void {
+  const { db } = open!, isLocked = !!section && db.isTransaction;
+  if (isLocked) db.exec('ROLLBACK');
+  checkedDbCopy(db, dest, o);
+  if (!isLocked) return;
+  db.exec('BEGIN IMMEDIATE'); follow();
+  if (!isAsRead()) throw new StoreConflict(CHANGED);
+}
 
 /** The files SQLite may keep beside a db. */
 const SIDE_FILES = ['-wal', '-shm', '-journal'];

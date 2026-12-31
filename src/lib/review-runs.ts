@@ -14,6 +14,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { HttpError, commitFiles, readTask, withRepoLock } from './write.ts';
+import { withRepoRead } from './write-commit.ts';
 import { readActivity } from './collab.ts';
 import { prLogFile } from './pr-links.ts';
 import { type PrStamp, prStamp } from './pr-records.ts';
@@ -159,7 +160,7 @@ const withoutAnswer = (r: ReviewRow) => { const { answer, ...rest } = r; return 
 /** GET: every stored row in append order, answers included. */
 export function readReviewRuns(root: string, id: string): ReviewRow[] {
   // Under the repo lock: another process may be between writing the file and its commit (which can still roll back).
-  return withRepoLock(root, () => readLines(root, id).rows);
+  return withRepoRead(root, () => readLines(root, id).rows);
 }
 
 /** POST after the shape and task checks: 409 on a taken pass, a gap before pass n, or a repeat of the last row;

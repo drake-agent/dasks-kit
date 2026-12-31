@@ -132,7 +132,7 @@ export function digestText(root: string, sinceIso: string): string {
 export const LAST_RUN_FILE = 'data/digest/.last-run';
 
 /** dasks-digest: append changes since the last run to data/digest/YYYY-MM-DD.md and commit. */
-export function runDigest(root: string, now = new Date(), afterCheck?: () => void): { file: string; count: number; skipped: boolean } {
+export function runDigest(root: string, now = new Date(), beforeLock?: () => void): { file: string; count: number; skipped: boolean } {
   // Walking the history takes a while and the history it reads never changes: do it before
   // taking the repo lock, so writers are not held up. Under the lock, check no other digest ran meanwhile.
   const lastFile = path.join(root, LAST_RUN_FILE);
@@ -147,17 +147,17 @@ export function runDigest(root: string, now = new Date(), afterCheck?: () => voi
   const last = lastRaw ? lastRaw.toString('utf8').trim() : '';
   const since = last ? { rev: last } : { iso: new Date(now.getTime() - 24 * 3600_000).toISOString() };
   const { lines, head } = collectChanges(root, since);
+  beforeLock?.(); // tests: another run lands here; from the lock on none can, in either store
   return withRepoLock(root, () => {
     if (readLast() !== last) return { file: rel, count: 0, skipped: true };
-    afterCheck?.(); // tests: another run lands here
     const prev = (boardFiles.existsSync(abs) ? boardFiles.readFileSync(abs, 'utf8') : null) ?? `# Dasks digest ${day}\n`;
     const attention = stuckDigest(root, now);
     const previousAttention = prev.slice(prev.lastIndexOf('\nStuck:') + 1).trim();
     if (!lines.length && (process.env.DASKS_STUCK_DIGEST_REFRESH !== '1' || previousAttention === attention.trim())) return { file: rel, count: 0, skipped: true };
     const header = `${isoLocal(now).slice(0, 16).replace('T', ' ')} — ${lines.length} change(s) since ${last ? last.slice(0, 8) : since.iso}`;
     const content = prev.replace(/\s*$/, '\n\n') + formatDigest(lines, header) + '\n' + attention;
-    // sqlite store: withRepoLock does not serialize processes, so the write itself checks that neither file moved since
-    // this run's start; a run that lost the race gives up, as the check above does in git mode.
+    // sqlite store: the write also checks that neither file moved since this run's start, whatever wrote it; a run that lost the race
+    // gives up, as with the check above.
     const sqlite = boardFiles.storeHead(root) !== null;
     const expect: Record<string, Buffer | string | null> = sqlite ? { [rel]: prevRaw, [LAST_RUN_FILE]: lastRaw } : {};
     try { commitFiles(root, [{ rel, content }, { rel: LAST_RUN_FILE, content: head + '\n' }], `digest: ${lines.length} change(s) -> ${rel}`, expect); }

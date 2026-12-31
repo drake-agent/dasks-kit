@@ -84,9 +84,12 @@ export function gate(root: string, id: string, actor: string, warnings: string[]
  *  owner is gone: the pid is dead, it is from an earlier boot (pids are reused after a reboot), its pid now belongs to a
  *  later process, or it is this very process without holding it. */
 export function withRepoLock<T>(root: string, fn: () => T, timeoutMs = 15000): T {
-  // sqlite store (docs/storage.md): one server process and every write one synchronous transaction, so no lock folder,
-  // journal or recovery; nesting stays allowed as before.
-  if (boardFiles.storeHead(root) !== null) return fn();
+  // sqlite store (docs/storage.md): the store's own write lock, from before the first read, so that another program's write
+  // cannot come between what is decided on and what is stored. No lock folder, journal or recovery; nesting as before.
+  if (boardFiles.storeHead(root) !== null) {
+    try { return sqliteStore.exclusively(fn); }
+    catch (e) { if (e instanceof sqliteStore.StoreBusy) throw new HttpError(503, `another program is writing to the board's store (${e.message}); try again`, { retry_after: 2 }); throw e; }
+  }
   const lock = path.join(gitCommonDir(root), 'dasks.lock');
   const outer = !held.has(lock);
   return withDirLock(lock, () => {
@@ -100,6 +103,10 @@ export function withRepoLock<T>(root: string, fn: () => T, timeoutMs = 15000): T
     return fn();
   }, timeoutMs);
 }
+
+/** For a read alone. git store: under the repo lock, as a write of another process may still be rolled back. sqlite store: nothing is
+ *  seen before it is committed, so a reader waits for no writer. */
+export const withRepoRead = <T>(root: string, fn: () => T): T => (boardFiles.storeHead(root) !== null ? fn() : withRepoLock(root, fn));
 
 /** A git index.lock older than maxAgeMs while we hold the repo lock was left by a killed git (a live commit holds it for
  *  far less): remove it. Returns true when one was removed. */

@@ -355,7 +355,8 @@ export function outcomesWhere(root: string, pick: (o: OutcomeFacts) => boolean):
   const index = storeIndex(root), dir = path.resolve(root, OUTCOMES);
   if (!index) return readOutcomes(root, pick).rows;
   index.check();
-  return [...index.whole()!].filter(([, o]) => pick(o)).map(([file]) => readOutcome(dir, file)).sort(byTime);
+  // By name before by time, as a listing has them: the index holds them in the order they were read, which a restart changes.
+  return [...index.whole()!].filter(([, o]) => pick(o)).map(([file]) => file).sort().map((file) => readOutcome(dir, file)).sort(byTime);
 }
 /** One card's outcomes, and which card has a job, to decide on a write: a job belongs to the card of its first outcome. */
 export function outcomesFor(root: string, id: string): { outcomes: OutcomeRecord[]; cardOfJob: (job: string) => string | undefined } {

@@ -72,7 +72,14 @@ It reads every row instead whenever the log does not prove that this is all:
 - the log was started over (SQLite does that when all of it is in the db, after some 1,000 pages) and something was
   written before that which the server had not looked at yet, or it was started over twice, or emptied;
 - `VACUUM` or another change of the schema, a db with `auto_vacuum`, reserved bytes or another text encoding than UTF-8;
-- another program held the write lock for more than a quarter of a second at the time of the look.
+- another program held the write lock for more than a quarter of a second at the time of the look;
+- more than 64 MB of log were written since the last look: the log is followed to its end, without its pages in memory.
+
+A write of the board (a claim, an outcome, any change of a card, spec or list) takes SQLite's write lock before it reads
+anything and keeps it until it is stored, so what it was decided on is still so. It waits up to 15 seconds for another
+program's open transaction and then counts what that one stored: a claim over the retry cap or a job of another card is
+refused (409), and neither write is lost. After 15 seconds the answer is a 503 with nothing read or written. Another program
+in turn waits for the board's write; give it a busy timeout. Pages and other reads wait for nobody.
 
 A program that changes the bytes of `board.db` without SQLite while the board runs is not seen, as before.
 
@@ -118,8 +125,8 @@ The server:
   not this store's;
 - answers every board read from the store with node:fs semantics (`ENOENT`, `ENOTDIR`, `EISDIR`; a stat's `ino` is the
   change that last wrote the file, a folder's mtime its newest file's);
-- writes every `commitFiles` into the store (`sqlite:<seq>`); `withRepoLock` just runs its function (one server
-  process, synchronous writes);
+- writes every `commitFiles` into the store (`sqlite:<seq>`); `withRepoLock` runs its function under the
+  store's write lock (above), with no lock folder;
 - builds the spec index from the store (its head is `sqlite:<seq>`, so the index rebuilds after every write);
 - skips the `data/` file watcher and its 2-second sweep, the start-up git recovery and the write journal (nothing edits
   the store by hand; the 10-minute full reload stays);

@@ -56,28 +56,32 @@ function resume(fd: number, h: Head, was: LogEnd | null): { frame: number; sum: 
   const next = readAt(fd, frameAt(h, was.frame + 1), FRAME + h.pageSize);
   return (next.length && next.length < FRAME + h.pageSize) || follows(next, h, was.salt, sum) ? null : start;
 }
+/** The most of a log whose pages are kept in memory at once: a longer one is still followed to its end, but its pages are not known. */
+const MAX_KEPT = 64 << 20, READ_BYTES = 1 << 20;
 /** What the commits after `was` changed; `was` null: there was no log, undefined: nobody looked before. Call it while nobody can write. */
-export function readLog(file: string, was: LogEnd | null | undefined): LogChange {
+export function readLog(file: string, was: LogEnd | null | undefined, maxKept = MAX_KEPT): LogChange {
   let fd: number;
   try { fd = fs.openSync(file, 'r'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; return { end: null, pages: was === null ? new Map() : null, size: 0 }; } // not-board: the db's log
   try { // SQLite locks the db and its -shm, never this file: closing it here drops no lock
     const h = headOf(fd), from = h && was !== undefined ? resume(fd, h, was) : null;
     if (!h) return { end: null, pages: was === null ? new Map() : null, size: 0 };
     let { frame, sum } = from ?? { frame: 0, sum: h.sum }, size = 0, end: LogEnd | null = from && was?.salt === h.salt ? was : null;
-    const pages = new Map<number, Buffer>(), step = FRAME + h.pageSize; let open: [number, Buffer][] = [];
-    for (let batch = 16; ; batch = Math.min(batch * 2, 256)) {
+    const step = FRAME + h.pageSize, most = Math.max(1, Math.floor(READ_BYTES / step)); let open: [number, Buffer][] = [];
+    let pages = from && new Map<number, Buffer>(), kept = 0;
+    for (let batch = Math.min(16, most); ; batch = Math.min(batch * 2, most)) {
       const part = readAt(fd, frameAt(h, frame + 1), step * batch);
+      if (pages && (kept += part.length) > maxKept) { pages = null; open = []; }
       let at = 0;
       for (; at + step <= part.length; at += step) {
         const f = part.subarray(at, at + step), next = follows(f, h, h.salt, sum);
-        if (!next) return { end, pages: from && pages, size };
+        if (!next) return { end, pages, size };
         frame++; sum = next;
-        if (from) open.push([f.readUInt32BE(0), f.subarray(FRAME)]);
+        if (pages) open.push([f.readUInt32BE(0), f.subarray(FRAME)]);
         if (!f.readUInt32BE(4)) continue; // only the last frame of a commit has the db's size
-        for (const [n, page] of open) pages.set(n, page);
+        for (const [n, page] of open) pages?.set(n, page);
         open = []; size = f.readUInt32BE(4); end = { salt: h.salt, frame, sum: textOf(sum) };
       }
-      if (part.length < step * batch) return { end, pages: from && pages, size };
+      if (part.length < step * batch) return { end, pages, size };
     }
   } finally { fs.closeSync(fd); }
 }

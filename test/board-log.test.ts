@@ -3,16 +3,22 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setBoardBackend } from '../src/lib/board-files.ts';
-import { closeSqliteBoard, commit, fileCount, importFromDisk, namesIn, openSqliteBoard, sqliteBoard, standingNow, writeMark, writesSince, writtenSince } from '../src/lib/board-sqlite.ts';
+import { readLog } from '../src/lib/board-log.ts';
+import { closeSqliteBoard, commit, exclusively, fileCount, importFromDisk, namesIn, openSqliteBoard, snapshotDb, sqliteBoard, standingNow, StoreConflict, writeMark, writesSince, writtenSince } from '../src/lib/board-sqlite.ts';
+import { updateTask } from '../src/lib/card-update.ts';
+import { recordJobOutcome } from '../src/lib/job-outcome.ts';
+import { recordOutcome } from '../src/lib/outcome.ts';
+import { readReviewRuns } from '../src/lib/review-runs.ts';
 import type * as History from '../src/lib/outcome-history.ts';
-import { ledgerRel, type OutcomeRecord } from '../src/lib/outcome-history.ts';
+import { failedRuns, ledgerRel, type OutcomeRecord, retryAllowed } from '../src/lib/outcome-history.ts';
 import { committedSpecIndex } from '../src/lib/spec-facts.ts';
-import { HttpError } from '../src/lib/write.ts';
+import { HttpError, readTask, withRepoLock } from '../src/lib/write.ts';
 import { task, tempRepo } from './helpers.ts';
 
 const A = 'beta.t-a', B = 'beta.t-b', N = 300, KIT = path.resolve(import.meta.dirname, '..');
@@ -120,6 +126,108 @@ for (const [size, note] of [['on its row\'s own page', 'n'], ['on an overflow pa
       assert.equal(h.retryAllowed(b.root, card), allowed, `restarted: ${to}`);
     }
   } finally { b.done(); }
+});
+
+/** Another program that writes with Python's sqlite3 and commits only `ms` after it has the write lock. Resolves once it has written. */
+async function holds(db: string, write: string, args: string[], ms = 650) {
+  const p = spawn(python!, ['-c', `import sys, sqlite3, time
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+${write}
+print("written", flush=True)
+time.sleep(${ms / 1000})
+db.execute("COMMIT")
+db.close()`, db, ...args], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise((r, no) => { p.stdout.once('data', r); p.once('exit', () => no(new Error('it wrote nothing'))); });
+  return () => new Promise<void>((r) => { if (p.exitCode !== null) r(); else p.once('exit', () => r()); });
+}
+const skip = !python && !process.env.CI && 'no python3 with sqlite3 blobopen (3.11+)', REFUSED = (rule: string) => (e: unknown) => e instanceof HttpError && e.status === 409 && e.data?.rule === rule;
+const stored = (rel: string) => (sqliteBoard()!.db.prepare('SELECT content FROM files WHERE rel = ?').get(rel) as { content: Uint8Array } | undefined)?.content;
+
+// Real case: a repair script was about to commit a failed run while a claim came in: the claim counted the runs as they were before, waited
+// for the script at the store's lock, and went through over the retry cap.
+test('a claim that meets another program\'s open write counts what that write stores', { skip }, async (t) => {
+  const done = '"done"  ', content = text(A, 'a-2', { state: 'done' }).replace('"done"', done), rel = ledgerRel('a-2'), b = store(t, [{ rel, content: Buffer.from(content) }]);
+  try {
+    assert.deepEqual([failedRuns(b.root, readTask(b.root, A)), retryAllowed(b.root, readTask(b.root, A))], [1, true]);
+    const ended = await holds(b.db, `row, = db.execute("SELECT rowid FROM files WHERE rel = ?", (sys.argv[2],)).fetchone()
+with db.blobopen("files", "content", row) as blob:
+    at = blob.read().index(sys.argv[3].encode())
+    blob.seek(at)
+    blob.write(sys.argv[4].encode())`, [rel, done, '"failed"']);
+    assert.throws(() => updateTask(b.root, A, {}, 'claude-code@desktop', { claim: { op: 'claim', who: 'claude-code@desktop' } }), REFUSED('retry-cap'));
+    await ended();
+    assert.deepEqual([readTask(b.root, A).claimed_by ?? '', failedRuns(b.root, readTask(b.root, A))], ['', 2]);
+  } finally { b.done(); }
+});
+
+// Real case: a script stored an outcome of card A for a job while a runner reported the same job for card B: B's took its place, unseen.
+for (const [what, run, rule] of [['the job of another card', (root: string) => recordOutcome(root, B, { job: 'external-job', state: 'failed', note: 'from B', evidence: [] }, 'job-runner'), 'outcome-job'],
+  ['another result of the same job', (root: string) => recordOutcome(root, A, { job: 'external-job', state: 'failed', note: 'other words', evidence: [] }, 'job-runner'), 'outcome-conflict'],
+  ['a job result', (root: string) => recordJobOutcome(root, 'job-x', { run_id: 'r', state: 'failed', note: 'ours', evidence: [] }, 'x@y'), 'outcome-conflict']] as const)
+  test(`an outcome that meets another program's open write of ${what} is refused, and the other one stays`, { skip }, async (t) => {
+    const b = store(t), isJob = what === 'a job result', rel = isJob ? `data/job-outcomes/${createHash('sha256').update(JSON.stringify(['job-x', 'r'])).digest('hex')}.json` : ledgerRel('external-job');
+    const theirs = isJob ? JSON.stringify({ job: 'job-x', run_id: 'r', state: 'failed', note: 'theirs', evidence: [], actor: 'a@b', at: '2026-01-01T00:00:00Z' }) : text(A, 'external-job');
+    try {
+      failedRuns(b.root, task({ id: A }));
+      const ended = await holds(b.db, 'db.execute("INSERT INTO files (rel, content, mtime_ms, seq) VALUES (?, ?, 0, 0)", (sys.argv[2], sys.argv[3].encode()))', [rel, theirs]);
+      assert.throws(() => run(b.root), REFUSED(rule));
+      await ended();
+      assert.equal(Buffer.from(stored(rel)!).toString(), theirs);
+    } finally { b.done(); }
+  });
+
+test('a write that does not depend on the other program\'s goes through after it, and both are kept', { skip }, async (t) => {
+  const b = store(t);
+  try {
+    const ended = await holds(b.db, 'db.execute("INSERT INTO files (rel, content, mtime_ms, seq) VALUES (?, ?, 0, 0)", (sys.argv[2], sys.argv[3].encode()))', [ledgerRel('theirs'), text(B, 'theirs')], 300);
+    recordOutcome(b.root, A, { job: 'ours', state: 'failed', note: 'n', evidence: [] }, 'job-runner'); await ended();
+    assert.deepEqual([failedRuns(b.root, task({ id: A })), failedRuns(b.root, task({ id: B }))], [2, 1]);
+  } finally { b.done(); }
+});
+
+test('exclusively: nobody else writes from the first read to the commit; after a commit another\'s write refuses the next one; a refusal keeps no lock', (t) => {
+  const b = store(t), other = new DatabaseSync(b.db), put = (rel: string) => other.prepare('INSERT OR REPLACE INTO files (rel, content, mtime_ms, seq) VALUES (?, ?, 0, 0)').run(rel, Buffer.from('x')), locked = /database is locked/;
+  other.exec('PRAGMA busy_timeout = 0');
+  try {
+    const reads = fetched(() => exclusively(() => { assert.throws(() => put('data/lessons/o.md'), locked); assert.equal(failedRuns(b.root, task({ id: A })), 1); exclusively(() => commit([{ rel: 'data/lessons/a.md', content: '1' }], 'one')); assert.throws(() => put('data/lessons/o.md'), locked); commit([{ rel: 'data/lessons/a.md', content: '2' }], 'two'); }));
+    assert.ok(reads >= N, 'the first look at all'); put('data/lessons/o.md');
+    assert.throws(() => exclusively(() => { throw new Error('refused'); }), /refused/); put('data/lessons/o.md');
+    // Somebody gets in between two commits: only possible while the section has not taken its lock again.
+    const { db } = sqliteBoard()!;
+    assert.throws(() => exclusively(() => { commit([{ rel: 'data/lessons/a.md', content: '3' }], 'three'); db.exec('ROLLBACK'); put('data/lessons/o.md'); commit([{ rel: 'data/lessons/a.md', content: '4' }], 'four'); }), StoreConflict);
+    assert.equal(Buffer.from(stored('data/lessons/a.md')!).toString(), '3', 'the first stands, the second wrote nothing');
+    exclusively(() => { snapshotDb(path.join(b.dir, 'copy.db')); assert.throws(() => put('data/lessons/o.md'), locked); });
+    assert.ok(fs.existsSync(path.join(b.dir, 'copy.db')));
+    other.exec('BEGIN IMMEDIATE'); db.exec('PRAGMA busy_timeout = 1');
+    assert.throws(() => withRepoLock(b.root, () => assert.fail('nothing may be read')), (e) => e instanceof HttpError && e.status === 503);
+    assert.deepEqual(readReviewRuns(b.root, A), [], 'who only reads waits for nobody'); other.exec('ROLLBACK');
+  } finally { other.close(); b.done(); }
+});
+
+// Real case: two questions of one second changed places in the day's list with every restart.
+test('outcomes of one second and version are in the order of their names, in a running server and after a restart', async (t) => {
+  const b = store(t), ask = (job: string) => text(A, job, { state: 'needs-user' }), names = ['q-1', 'q-2', 'q-3', 'q-4'], isAsk = (o: { state: string }) => o.state === 'needs-user';
+  try {
+    let h = await start(b.root);
+    for (const job of names) commit([{ rel: ledgerRel(job), content: ask(job) }], job);
+    const want = names.toSorted((x, y) => (ledgerRel(x) < ledgerRel(y) ? -1 : 1)), order = () => [h.outcomesWhere(b.root, isAsk), h.taskOutcomes(b.root, A).filter(isAsk), h.allOutcomes(b.root).filter(isAsk)].map((l) => l.map((o) => o.job));
+    assert.notDeepEqual(want, names, 'names that were not written in order');
+    assert.deepEqual(order(), [want, want, want], 'warm');
+    commit([{ rel: ledgerRel(want[0]), content: `${ask(want[0])} ` }], 'read again'); assert.deepEqual(order(), [want, want, want], 'after one was read again');
+    h.outcomesServed(b.root); b.close(); b.open(); h = await start(b.root); assert.deepEqual(order(), [want, want, want], 'restarted');
+  } finally { b.done(); }
+});
+
+test('a log longer than what is kept in memory is followed to its end, and its pages are not known: every row is read once', (t) => {
+  const b = store(t), other = new DatabaseSync(b.db), log = `${b.db}-wal`;
+  try {
+    commit([{ rel: 'data/lessons/x.md', content: 'x' }], 'x'); const was = readLog(log, undefined).end;
+    other.exec('PRAGMA wal_autocheckpoint = 0'); for (let i = 0; i < 40; i++) other.prepare('INSERT INTO files (rel, content, mtime_ms, seq) VALUES (?, ?, 0, 0)').run(`data/lessons/big${i}.md`, Buffer.alloc(100_000, 'x'));
+    const all = readLog(log, was), some = readLog(log, was, 1 << 20);
+    assert.ok(all.pages!.size > 900); assert.ok(some.pages === null, 'not kept'); assert.deepEqual([some.end, some.size], [all.end, all.size]);
+    assert.deepEqual(readLog(log, some.end, 1 << 20).pages, new Map(), 'from its end on it is known again');
+  } finally { other.close(); b.done(); }
 });
 
 // Real case: every backup exports the store's changes from a process of its own, and the next card opened read every outcome again.
