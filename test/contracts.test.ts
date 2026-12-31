@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import type { Reply, ShapeOf } from '../public/board-types.ts';
-import { answers, EVENTS, loggedOutReply, type ROUTES } from '../public/contracts.js';
+import { answers, EVENTS, isBoardsNo, loggedOutReply, refusal, type ROUTES } from '../public/contracts.js';
 import { showsDecided, showsMessage, showsToken } from '../public/write-replies.js';
 import { loadUi, pageGlobals, PUBLIC_DIR, publicFiles } from './app-source.ts';
 import { task, tempRepo } from './helpers.ts';
@@ -87,6 +87,12 @@ for (const [name, settings] of Object.entries({ files: {}, sqlite: { store: {} }
     assert.equal(card(CARD).user_ask.kind, 'taste');
     assert.ok(card(ASKING).decision_request && card('beta.t-done').done_at && card('beta.t-doing').stage_stall_min, 'the fields worked out on read are there to be checked');
     for (const t of board.tasks) await ask(`GET /api/tasks/${t.id}`);
+    // what the board says when it says no; one that somebody else may say too is a refusal, but not surely the board's
+    for (const [route, body, status, sure] of [['tasks/beta.t-none', undefined, 404, true], ['tasks/beta.t-none/evidence', undefined, 404, false], ['tasks/nonsense', undefined, 400, false], ['views/none', undefined, 404, false], ['nothing', undefined, 404, false],
+      [`tasks/${CARD}`, { status: 'lost' }, 400, false], [`tasks/${CARD}`, { title: 'x', expected_version: 99 }, 409, false], ['nodes/beta', { nope: 1 }, 400, false]] as const) {
+      const r = await asHuman(s.url, `/api/${route}`, body);
+      assert.deepEqual([r.status, refusal(r.json), isBoardsNo(r.status, r.json)], [status, true, sure], `${route} ${JSON.stringify(r.json)}`);
+    }
     for (const route of [`tasks/${CARD}/evidence`, `tasks/${ASKING}/evidence`, 'tasks/beta.t-doing/live', `tasks/${CARD}/live`, 'views/beta', 'views/alpha', 'ideas/beta', 'ideas/alpha',
       'summary', 'review-triage', `delegates?card=${CARD}`, 'slack/syncs', 'asks', 'captain', 'fleet', 'captain/chat?since=0', 'session']) await ask(`GET /api/${route}`);
 
@@ -125,6 +131,7 @@ for (const [name, settings] of Object.entries({ files: {}, sqlite: { store: {} }
     assert.ok(EVENTS.hello(JSON.parse(/event: hello\ndata: (.*)/.exec(hello)![1])));
     await ask('POST /api/session/logout', {});
     for (const r of [await asHuman(s.url, '/api/session'), await asHuman(s.url, '/api/session/logout', {})]) assert.deepEqual([r.status, loggedOutReply(r.json)], [401, true], 'nobody is logged in: the board says so itself');
+    for (const r of [await asHuman(s.url, '/api/session'), await asHuman(s.url, '/api/session/logout', {})]) assert.deepEqual([refusal(r.json), isBoardsNo(r.status, r.json)], [true, true]);
   });
 });
 
@@ -175,8 +182,8 @@ const BAD: [string, string, unknown][] = [
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
 /** The board page; `served` answers its requests by path once it is set. */
 async function page(url = '/') {
-  const net: { served: ((path: string, init?: { method?: string }) => Response) | null } = { served: null };
-  const app = await loadUi(pageGlobals(url, { fetch: (u: string, init?: { method?: string }) => (net.served ? Promise.resolve(net.served(u, init)) : new Promise(() => {})) }));
+  const net: { served: ((path: string, init?: { method?: string }) => Response) | null; later?: (path: string) => Promise<Response> | null } = { served: null };
+  const app = await loadUi(pageGlobals(url, { fetch: (u: string, init?: { method?: string }) => net.later?.(u) ?? (net.served ? Promise.resolve(net.served(u, init)) : new Promise(() => {})) }));
   return { app, net };
 }
 
@@ -302,6 +309,48 @@ test('a cancel, a revoke, a stop and a project decision count only by the state 
     ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'archived', version: 3 } }, false], ['/api/projects/beta/archive', { ok: true, project: { id: 'beta', lifecycle: 'archived', version: 3 } }, true],
     ['/api/projects/beta/archive', { ok: true, project: { id: 'beta', lifecycle: 'official', version: 3 } }, false], ['/api/projects/beta/approve', { ok: true }, false],
   ] as const) assert.equal(await shows(route, body), good, `${route} ${JSON.stringify(body)}`);
+});
+
+test('only what no proxy says is surely the board\'s no', () => {
+  const network = { error: 'log in on the board, or send a token (Authorization: Bearer <token>)', rule: 'auth', reason: 'no-token', login: true }; // src/routes/access.ts remoteGate, 1.5.4 too
+  for (const [status, body] of [[401, network], [401, { error: 'login required', login: true }], [401, { logged_in: false, login: true, team_mode: true }], [403, { error: 'x', rule: 'auth', reason: 'not-machine' }], [404, { error: 'not found', close: [], hint: 'list ids with GET /api/tasks?fields=id' }]] as const)
+    assert.deepEqual([refusal(body), isBoardsNo(status, body)], [true, true], JSON.stringify(body));
+  for (const [status, body] of [[401, { error: 'unauthorized' }], [401, {}], [401, null], [403, { error: 'forbidden' }], [403, { rule: 'block-1', error: 'x' }], [404, { error: 'not found' }], [404, {}], [400, { error: 'bad request' }], [429, { error: 'slow down' }], [500, network]] as const) assert.equal(isBoardsNo(status, body), false, JSON.stringify(body));
+  for (const none of [{}, null, [], { message: 'x' }, { error: '' }, { error: { code: 1 } }]) assert.equal(refusal(none), false, JSON.stringify(none));
+});
+
+// Real case: the review page's own read was answered after a newer full refresh, and put the older list back.
+test('review triage and the team lists: the answer to an earlier request never replaces that to a later one', async () => {
+  const { app, net } = await page('/#/review');
+  net.served = (u) => (u === '/api/session' ? new Response('{}', { status: 401 }) : json({ ...GOOD, '/api/summary': { summary: null } }[u]));
+  await app.load();
+  /** Requests to `route` wait here; every other one is answered as above. */
+  const hold = (route: string) => { const waits: ((body: unknown) => void)[] = [], was = net.served!; net.later = (u) => (u === route ? new Promise((r) => waits.push((b) => r(json(b)))) : null); net.served = was; return waits; };
+  const settle = () => new Promise((r) => setImmediate(() => setImmediate(r)));
+
+  const triage = hold('/api/review-triage'), at = (total: number) => ({ ...TRIAGE, total });
+  app.S.view = 'home'; app.route(); // the review page asks
+  const loading = app.load();
+  while (triage.length < 2) await settle();
+  triage[1](at(2)); await loading;
+  assert.equal(app.S.triage.total, 2);
+  triage[0](at(1)); await settle();
+  assert.equal(app.S.triage.total, 2, 'the page\'s own read came late');
+  const older = app.load();
+  while (triage.length < 3) await settle();
+  app.S.view = 'home'; app.route();
+  while (triage.length < 4) await settle();
+  triage[3](at(4)); await settle();
+  triage[2](at(3)); await older;
+  assert.equal(app.S.triage.total, 4, 'the refresh came late');
+
+  const syncs = hold('/api/slack/syncs'), of = (state: string) => ({ syncs: [{ id: 's', project_id: 'beta', slack_channel: '#b', state }] });
+  const first = app.loadTeamToolData('slack'), second = app.loadTeamToolData('slack');
+  syncs[1](of('paused')); await second; syncs[0](of('active')); await first;
+  assert.equal(app.S.teamSyncs[0].state, 'paused');
+  const good = app.loadTeamToolData('slack'), bad = app.loadTeamToolData('slack');
+  syncs[3](null); assert.ok(await bad); syncs[2](of('active')); await good;
+  assert.equal(app.S.teamSyncs[0].state, 'active', 'a later request that failed does not hold back an earlier good answer');
 });
 
 // ---------- nothing is left out ----------

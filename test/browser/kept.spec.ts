@@ -7,10 +7,11 @@ import { cardOpener, expect, logIn, moreButton, panel, test } from './fixture.ts
 const LOGIN_PAGE = { contentType: 'text/html', body: '<!doctype html><h1>Sign in to the proxy</h1>' };
 const BAD = {
   'a login page': (r: Route) => r.fulfill(LOGIN_PAGE), 'a login page with 401': (r: Route) => r.fulfill({ ...LOGIN_PAGE, status: 401 }), 'a server error': (r: Route) => r.fulfill({ status: 502, json: { message: 'bad gateway' } }),
-  'an empty object': (r: Route) => r.fulfill({ json: {} }), 'no connection': (r: Route) => r.abort('connectionrefused'),
+  'an empty object': (r: Route) => r.fulfill({ json: {} }), "a proxy's JSON 401": (r: Route) => r.fulfill({ status: 401, json: { error: 'unauthorized' } }), 'an empty 401': (r: Route) => r.fulfill({ status: 401, json: {} }),
+  "a proxy's 404": (r: Route) => r.fulfill({ status: 404, json: { error: 'not found' } }), "a proxy's 403": (r: Route) => r.fulfill({ status: 403, json: { error: 'forbidden', message: 'no policy' } }), 'no connection': (r: Route) => r.abort('connectionrefused'),
 };
 const MISSED = /^Could not refresh\. This is from \d{1,2}:\d{2} [AP]M\.$/;
-test.use({ expectedFailures: [/^(401|404|502|net::ERR_CONNECTION_REFUSED) \S+\/api\/(asks|asks\/beta\.t-login\/answer|fleet|captain\/chat|session\/logout|session|delegates\?card=\S+|tasks\/beta\.t-(login|search)(\/evidence)?)$/] });
+test.use({ expectedFailures: [/^(401|403|404|502|net::ERR_CONNECTION_REFUSED) \S+\/api\/(asks|asks\/beta\.t-login\/answer|fleet|captain\/chat|session\/logout|session|delegates\?card=\S+|tasks\/beta\.t-(login|search)(\/evidence)?)$/] });
 
 async function logInFromMenu(page: Page) {
   await moreButton(page).click();
@@ -136,7 +137,7 @@ test("the board's own refusal is not kept past: a card that is gone says so", as
   await cardOpener(page, 'beta.t-login').click();
   const log = panel(page).locator('[data-activity="beta.t-login"]');
   await expect(log.locator('.acts, .empty')).toBeVisible();
-  await page.route(/\/api\/tasks\/beta\.t-login$/, (r) => r.fulfill({ status: 404, json: { error: 'not found' } }));
+  await page.route(/\/api\/tasks\/beta\.t-login$/, (r) => r.fulfill({ status: 404, json: { error: 'not found', close: ['beta.t-search'], hint: 'list ids with GET /api/tasks?fields=id' } }));
   await panel(page).locator('[data-action="qv-full"]').click();
   await expect(log).toHaveText('not found');
 });
@@ -187,9 +188,76 @@ test.describe('team board', () => {
     await cardOpener(page, 'beta.t-login').click();
     const slot = panel(page).locator('[data-delegate="beta.t-login"]');
     await expect(slot.locator('.del-run')).toHaveCount(1);
-    await page.route(url, BAD['a login page']);
-    await panel(page).locator('[data-action="qv-full"]').click();
-    await expect(slot.locator('.del-run')).toHaveCount(1);
-    await expect(slot.locator('[data-missed]')).toHaveText(MISSED);
+    for (const [name, reply] of Object.entries(BAD)) {
+      await page.unroute(url);
+      await page.route(url, reply);
+      await panel(page).locator('[data-action^="qv-"]').first().click(); // quick view and full card in turn
+      await expect(slot.locator('[data-missed]'), name).toHaveText(MISSED);
+      await expect(slot.locator('.del-run'), name).toHaveCount(1);
+    }
+  });
+});
+
+// Real case: two requests for the same list were under way, and the answer to the first came last: the page went back in time.
+test.describe('an answer that a later request overtook', () => {
+  /** Holds the first request to `url` from now on, answered as the board was then, until the returned function is called. */
+  async function holdFirst(page: Page, url: string | RegExp) {
+    let release = () => {}, asked = 0, first = false, done = () => {};
+    const held = new Promise<void>((r) => { release = r; }), over = new Promise<void>((r) => { done = r; });
+    await page.route(url, async (route) => {
+      if (first) return route.fallback();
+      first = true;
+      const response = await route.fetch(); asked++;
+      await held; await route.fulfill({ response }); done();
+    });
+    return { asked: () => asked, release: async () => { release(); await over; await page.evaluate(() => new Promise((r) => setTimeout(r, 50))); } };
+  }
+  test('the questions', async ({ page, server }) => {
+    await page.goto('/asks');
+    await expect(page.locator('#asks')).toHaveAttribute('data-state', 'empty');
+    const old = await holdFirst(page, '**/api/asks');
+    await lookAgain(page);
+    await expect.poll(old.asked).toBe(1);
+    expect((await ask(server, 'beta.t-login', 'Pick a colour')).status).toBe(201);
+    await lookAgain(page);
+    await expect(page.locator('.ask-item')).toHaveCount(1);
+    await old.release();
+    expect(await page.locator('.ask-item').count()).toBe(1); // at once: a later read would mend it
+  });
+  test('the fleet; and two reads from the same message on show it once', async ({ page, server }) => {
+    const beat = (machine: string) => server.post('/api/fleet/heartbeat', { machine, harnesses: ['codex'], slots: 2, cards: [], version: '1.0.0' }, `runner@${machine}`);
+    expect((await beat('mini')).status).toBe(200);
+    await page.clock.install();
+    await page.goto('/fleet');
+    await page.locator('#login-form input').fill(HUMAN_PASS);
+    await page.locator('#login-form [type="submit"]').click();
+    await expect(page.locator('#machines .fleet-machine')).toHaveCount(1);
+    const old = await holdFirst(page, '**/api/fleet');
+    await page.clock.runFor(10_000);
+    await expect.poll(old.asked).toBe(1);
+    expect((await beat('studio')).status).toBe(200);
+    await page.clock.runFor(10_000);
+    await expect(page.locator('#machines .fleet-machine')).toHaveCount(2);
+    await old.release();
+    expect(await page.locator('#machines .fleet-machine').count()).toBe(2); // at once: a later read would mend it
+
+    // the clock's read and the one after sending both ask from the same message on, and both answers have the new one
+    let open = () => {}, reads = 0, before = new Promise<void>((done) => { open = done; });
+    await page.route(/\/api\/captain\/chat\?/, async (route) => {
+      reads++;
+      const mine = before; let over = () => {};
+      before = new Promise<void>((done) => { over = done; });
+      await mine; await route.fulfill({ response: await route.fetch() });
+      await page.evaluate(() => new Promise((r) => { r(null); })); over();
+    });
+    await page.clock.runFor(10_000);
+    await expect.poll(() => reads).toBe(1);
+    await page.locator('#chat-form textarea').fill('Is it green?');
+    await page.locator('#chat-form [type="submit"]').click();
+    await expect.poll(() => reads).toBe(2);
+    open();
+    await expect(page.locator('#chat .fleet-text')).toHaveText(['Is it green?']);
+    await before; // both are in
+    await expect(page.locator('#chat .fleet-text')).toHaveText(['Is it green?']);
   });
 });

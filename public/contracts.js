@@ -213,10 +213,16 @@ const answerReply = obj({
 });
 /** The board's own word that nobody is logged in (a 401). A proxy in front of it answers 401 too, and knows nothing of the login. */
 export const loggedOutReply = obj({ login: yes, team_mode: opt(flag) });
-/** The body of an answer that is no success. */
-export const refusal = obj({
+/** The body of an answer that is no success: the board always says why, or that nobody is logged in. */
+export const refusal = where(obj({
   error: opt(text), rule: opt(text), login: opt(flag), team_mode: opt(flag), decision: opt(obj({ choice: opt(text), scope_hash: opt(text) })), decision_request: opt(raw),
-});
+}), (r) => !!r.error || r.login === true, '.error');
+/** Refusals of a read that nobody else words this way: no access, and no such card (as every kit since 1.3.0). */
+const noAccess = obj({ error: filled, rule: oneOf('auth'), reason: text }), noCard = obj({ error: oneOf('not found'), close: list(text), hint: filled });
+/** Whether an answer to a read is surely the board's own no. A proxy says `unauthorized` or `not found` as well, and knows
+ *  nothing of what the page shows: such an answer is none.
+ *  @param {number | undefined} status @param {unknown} body */
+export const isBoardsNo = (status, body) => (status === 401 && loggedOutReply(body)) || (status === 403 && noAccess(body)) || (status === 404 && noCard(body));
 
 /** Where a cloud run has ended; `queued` and `running` have not. */
 const ENDED = ['completed', 'failed', 'cancelled'];

@@ -4,6 +4,7 @@ import { esc, toast } from './app-html.js';
 import { t } from './app-lang.js';
 import { AUTH, USER, api, failure, write } from './app-session.js';
 import { S, board } from './app-state.js';
+import { inOrder } from './kept.js';
 import { showsProposal, showsSync, showsToken } from './write-replies.js';
 
 /** @import { Draft } from './app-drafts.js' */
@@ -127,14 +128,15 @@ export async function sendTeamForm(kind, draft, fd) {
   await loadTeamToolData('slack');
 }
 
+const turn = inOrder(); // a list is asked for by its tool, a clock tick and every change to it
 /** Read a tool's list, for the person who asked: an answer that comes after they left is dropped. A read that fails keeps the
  *  last list, and is returned.
  *  @param {string} kind */
 export async function loadTeamToolData(kind) {
-  const who = USER;
+  const who = USER, mine = turn(kind);
   try {
-    if (kind === 'tokens' && AUTH.in) { const { tokens } = await api('/api/team/tokens'); if (who === USER) S.teamTokens = tokens; }
-    else if (kind === 'slack') { const { syncs } = await api('/api/slack/syncs'); if (who === USER) S.teamSyncs = syncs; }
+    if (kind === 'tokens' && AUTH.in) { const { tokens } = await api('/api/team/tokens'); if (who === USER && mine()) S.teamTokens = tokens; }
+    else if (kind === 'slack') { const { syncs } = await api('/api/slack/syncs'); if (who === USER && mine()) S.teamSyncs = syncs; }
     return null;
   } catch (e) { return failure(e); }
 }
