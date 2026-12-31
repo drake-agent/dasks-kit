@@ -204,6 +204,40 @@ export function writesSince(mark: string): string[] | null {
   return since.length && since.at(-1)!.to === now && since.every((w, i) => !i || w.from === since[i - 1].to) ? since.flatMap((w) => w.rels) : null;
 }
 
+/** The store's files as they were at `mark`. `stamp`: two of them are the same only when no program wrote to the store in between, however
+ *  it did: no SQL says that (a BLOB written in place fires no trigger), but each write moves a change time (ctime), which no program can
+ *  set. `isSettled`: also a write that comes right after this look will move it; keep no stamp that is not. */
+export interface StoreFiles { mark: string; stamp: string; isSettled: boolean }
+/** A write this soon after another can get the same change time, by the tick of the disk's clock; or by its second, when it keeps no more. */
+const TICK_MS = 50, COARSE_MS = 2000;
+const ageOf = (changed: bigint) => Date.now() - Number(changed / 1_000_000n);
+/** The db and its write-ahead log, which counts only while it holds something: every open and close makes or removes an empty one. */
+function lookAtFiles(): fs.BigIntStats[] {
+  const db = fs.realpathSync(open!.dbPath); // not-board: the db file; SQLite keeps the log beside the real one
+  return [db, `${db}-wal`].flatMap((f) => { const s = fs.statSync(f, { bigint: true, throwIfNoEntry: false }); return s?.size ? [s] : []; }); // not-board: the db file
+}
+/** null = it cannot be told now: inside a transaction, or when somebody writes meanwhile. */
+export function storeFiles(): StoreFiles | null {
+  const mark = writeMark();
+  if (!mark) return null;
+  try {
+    const files = lookAtFiles(), stamp = files.map((s) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':')).join('|');
+    const isSettled = files.every((s) => ageOf(s.ctimeNs) > (s.ctimeNs % 1_000_000_000n ? TICK_MS : COARSE_MS));
+    return writeMark() === mark ? { mark, stamp, isSettled } : null;
+  } catch { return null; }
+}
+/** Before the store is closed: empties the write-ahead log into the db, as the last close would, and lets the disk's clock go on, so that
+ *  storeFiles() is settled and stays true. When another program is at work it waits for nothing, and the files just change once more. */
+export function settleStore(): void {
+  const { db } = open!;
+  db.exec('PRAGMA busy_timeout = 0');
+  try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* read-only, or in use */ } finally { db.exec('PRAGMA busy_timeout = 15000'); }
+  try {
+    const young = Math.min(...lookAtFiles().map((s) => ageOf(s.ctimeNs)));
+    if (young >= 0 && young <= TICK_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, TICK_MS + 1 - young);
+  } catch { /* gone: nothing is kept */ }
+}
+
 /** The next files under a folder after the one named `after` ('' = from the first), at most `limit`, with their bytes. A file is no
  *  folder, as for readDir; one that is not there has no files. */
 export function pageUnder(rel: string, after: string, limit: number): { name: string; content: Uint8Array }[] {

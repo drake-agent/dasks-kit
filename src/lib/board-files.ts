@@ -68,6 +68,11 @@ export function storeWrites(root: string): { mark: string | null; since: (mark: 
 export function storePage(root: string, relDir: string, after: string, limit: number): { name: string; content: Uint8Array }[] | null {
   return backend === 'sqlite' && store.storeFor(root) ? store.pageUnder(relDir, after, limit) : null;
 }
+/** sqlite mode for this root: the store's files now, for a reader that wants to know after a restart whether anybody wrote to it meanwhile.
+ *  null in git mode, or when it cannot be told. */
+export function storeFiles(root: string): store.StoreFiles | null { return backend === 'sqlite' && store.storeFor(root) ? store.storeFiles() : null; }
+/** Brings the store's files to rest before the process ends, so that what storeFiles says then still holds at the next start. */
+export function settleStore(root: string): void { if (backend === 'sqlite' && store.storeFor(root)) store.settleStore(); }
 /** Where the board's git history is: in sqlite mode the store's export repo (the checkout's data/ commits stop at the
  *  import), else `root`. For the git-history readers (digest.ts, the decisions witness). */
 export function historyRoot(root: string): string { return storeHead(root) === null ? root : store.exportRepo() ?? root; }
@@ -95,43 +100,58 @@ export function unwatched(f: string): boolean {
   return f.endsWith('.tmp') || f.startsWith('.') || f.includes(`${path.sep}.`) || f === 'decisions' || f.startsWith(`decisions${path.sep}`);
 }
 
+/** One look at a file on disk, null = it cannot be looked at (gone, no permission, a loop of links). */
+function lookAt(file: string): fs.BigIntStats | null { try { return fs.statSync(file, { bigint: true }); } catch { return null; } }
+const stampFrom = (s: fs.BigIntStats) => `${s.mtimeNs}:${s.size}:${s.ino}`;
+const changeFrom = (s: fs.BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
+
 /** A file's stamp: changes with every write (mtime, size, inode), not with a mode or extended-attribute change. */
-export function stampOf(file: string): string | null {
-  try { const s = statSync(file); return s.isFile() ? `${s.mtimeMs}:${s.size}:${s.ino}` : null; } catch { return null; }
-}
+export function stampOf(file: string): string | null { const s = lookAt(file); return s?.isFile() ? stampFrom(s) : null; }
 
 /** What tells one writing of a board file from the next, for a reader that remembers what it read: changes with every write, replacement
  *  and metadata edit, as no program can set a file's change time (ctime). `changed`: that time, in ms. null = nothing may be
- *  remembered, only reading the file says what it is: it cannot be looked at (gone, no permission, a loop of links), or the sqlite
- *  store has it, whose change number is given again when the write that took it is rolled back. */
+ *  remembered, only reading the file says what it is: it cannot be looked at, or the sqlite store has it, whose change number is
+ *  given again when the write that took it is rolled back. */
 export function changeOf(file: string): { stamp: string; changed: number } | null {
-  if (rel(file) !== null) return null;
-  try {
-    const s = fs.statSync(file, { bigint: true });
-    return { stamp: [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'), changed: Number(s.ctimeMs) };
-  } catch { return null; }
+  const s = rel(file) === null ? lookAt(file) : null;
+  return s && { stamp: changeFrom(s), changed: Number(s.ctimeMs) };
 }
 
-/** Every watched file under <root>/data -> its stamp (keys relative to data/, platform separators), or null when there
- *  are more than `max` files (the sweep is then skipped, never half done: a file it did not reach is not "removed"). */
-export function dataStamps(root: string, max = SWEEP_MAX_FILES): Map<string, string> | null {
-  const out = new Map<string, string>();
-  let over = false;
+/** What a sweep saw of one folder: every name in it, and the change stamp (changeOf) of each file it looked at. A name without one (a
+ *  link, a folder, a dot file, one that was gone a moment later) was not looked at. */
+export interface FolderSight { names: string[]; changes: Map<string, string> }
+export interface DataStamps { /** Every watched file under <root>/data -> its stamp (keys relative to data/, platform separators). */ files: Map<string, string>; /** The folder asked for, null = it was not seen: it is not there, or no real folder. */ closely: FolderSight | null }
+/** The names in a folder that changed between two sweeps, null = it cannot be told. */
+export function sightChanges(was: FolderSight | null, now: FolderSight | null): string[] | null {
+  if (!was || !now) return was === now ? [] : null;
+  const names = new Set([...was.names, ...now.names]), before = new Set(was.names), after = new Set(now.names);
+  return [...names].filter((n) => before.has(n) !== after.has(n) || was.changes.get(n) !== now.changes.get(n));
+}
+
+/** One stat of every watched file under <root>/data, or null when there are more than `max` files (the sweep is then skipped, never
+ *  half done: a file it did not reach is not "removed"). `closely`: a folder directly in data/ whose reader remembers what it read. */
+export function dataStamps(root: string, closely = '', max = SWEEP_MAX_FILES): DataStamps | null {
+  const files = new Map<string, string>();
+  let sight: FolderSight | null = null, over = false;
   const walk = (dir: string, rel: string) => {
     let entries: { name: string; isDirectory(): boolean; isFile(): boolean }[] = [];
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    const changes = rel && rel === closely ? new Map<string, string>() : null;
+    if (changes) sight = { names: entries.map((e) => e.name), changes };
     for (const e of entries) {
       if (over) return;
       const r = rel ? path.join(rel, e.name) : e.name;
       if (unwatched(r)) continue;
       if (e.isDirectory()) walk(path.join(dir, e.name), r);
       else if (e.isFile()) {
-        if (out.size >= max) { over = true; return; }
-        const s = stampOf(path.join(dir, e.name));
-        if (s) out.set(r, s);
+        if (files.size >= max) { over = true; return; }
+        const s = lookAt(path.join(dir, e.name));
+        if (!s?.isFile()) continue;
+        files.set(r, stampFrom(s));
+        changes?.set(e.name, changeFrom(s));
       }
     }
   };
   walk(path.join(root, 'data'), '');
-  return over ? null : out;
+  return over ? null : { files, closely: sight };
 }

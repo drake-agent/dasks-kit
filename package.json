@@ -13,8 +13,8 @@
     "check": "bin/dasks-check check",
     "start": "bin/dasks-server",
     "docs:llms": "node scripts/build-llms-full.ts",
-    "typecheck": "node scripts/run-parallel.ts \"tsc -p .\" \"tsc -p test\"",
-    "verify": "node scripts/run-parallel.ts \"tsc -p .\" \"tsc -p test\" \"npm test\""
+    "typecheck": "node scripts/run-parallel.ts \"tsc -p .\" \"tsc -p test\" \"tsc -p tsconfig.browser.json\"",
+    "verify": "node scripts/run-parallel.ts \"tsc -p .\" \"tsc -p test\" \"tsc -p tsconfig.browser.json\" \"npm test\""
   },
   "dependencies": {
     "yaml": "^2.8.1"

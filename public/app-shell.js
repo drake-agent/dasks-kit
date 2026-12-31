@@ -3,32 +3,33 @@ import { renderLinkPanel, viewBoard, viewConnections, viewToday } from './app-bo
 import { needsYou } from './app-cards.js';
 import { forgetForms, redraw } from './app-drafts.js';
 import { viewGoals, viewHome } from './app-home.js';
-import { $ } from './app-html.js';
+import { $, every, must } from './app-html.js';
 import { LANG, setLanguage, t } from './app-lang.js';
 import { renderDoneTicker, renderSummary } from './app-notices.js';
 import { closePanel, renderPanel } from './app-panel.js';
 import { viewProject } from './app-project.js';
 import { viewReview } from './app-review.js';
 import { AUTH, api, refreshAuth, renderAuth } from './app-session.js';
-import { D, PAGE, S, appOf } from './app-state.js';
+import { D, PAGE, S, appOf, board } from './app-state.js';
 import { store } from './app-storage.js';
 import { forgetTeamTools, loadTeamToolData } from './app-team.js';
 import { syncMore } from './chrome.js';
 
+/** @param {string} l */
 export function setLang(l) {
   if (l !== 'ko' && l !== 'en') return;
   setLanguage(l);
   // The tap wins over a ?lang= in the address from now on.
-  try { const u = new URL(location.href); if (u.searchParams.has('lang')) { u.searchParams.delete('lang'); history['replace' + 'State'](null, '', u.pathname + u.search + u.hash); } } catch { /* no URL API */ }
+  try { const u = new URL(location.href); if (u.searchParams.has('lang')) { u.searchParams.delete('lang'); history.replaceState(null, '', u.pathname + u.search + u.hash); } } catch { /* no URL API */ }
   applyStatic(); renderAuth(); render();
 }
 export function applyStatic() {
   document.documentElement.lang = LANG;
-  for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
-  for (const el of document.querySelectorAll('[data-i18n-aria]')) el.setAttribute('aria-label', t(el.dataset.i18nAria));
-  for (const el of document.querySelectorAll('[data-i18n-title]')) el.setAttribute('title', t(el.dataset.i18nTitle));
-  for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === LANG));
-  for (const s of document.querySelectorAll('.nav-more span[data-base]')) delete s.dataset.base; // relabelled just above
+  for (const el of every('[data-i18n]')) el.textContent = t(el.dataset.i18n ?? '');
+  for (const el of every('[data-i18n-aria]')) el.setAttribute('aria-label', t(el.dataset.i18nAria ?? ''));
+  for (const el of every('[data-i18n-title]')) el.setAttribute('title', t(el.dataset.i18nTitle ?? ''));
+  for (const b of every('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === LANG));
+  for (const s of every('.nav-more span[data-base]')) delete s.dataset.base; // relabelled just above
   syncMore(); // the More button names the open page again, in the new language
 }
 
@@ -75,11 +76,11 @@ export function route() {
   const v = (location.hash.match(/^#\/(\w+)/) || [])[1];
   const views = ['home', 'goals', 'today', 'board', 'connections', 'review'];
   const prev = S.view;
-  S.view = views.includes(v) ? v : 'home';
+  S.view = v && views.includes(v) ? v : 'home';
   if (prev === 'home' && S.view !== 'home') S.drawer = false;
   if (prev && prev !== S.view && !S.keepSelection) closePanel(true);
   S.keepSelection = false;
-  for (const a of document.querySelectorAll('[data-view]')) a.setAttribute('aria-current', a.dataset.view === S.view ? 'page' : 'false');
+  for (const a of every('[data-view]')) a.setAttribute('aria-current', a.dataset.view === S.view ? 'page' : 'false');
   syncMore();
   if (S.view === 'review' && prev !== 'review') api('/api/review-triage').then((x) => { S.triage = x; if (S.view === 'review') render(); }).catch(() => {});
   render();
@@ -88,7 +89,7 @@ export function route() {
 export function render() {
   if (!S.data) return;
   renderChrome();
-  const main = $('#main');
+  const main = must('#main');
   const y = window.scrollY;
   // A project page keeps an open panel across live reloads, like the board views.
   if (S.view === 'project') { redraw(main, viewProject()); S.shown = S.data; window.scrollTo(0, y); if (S.selected) renderPanel(); else closePanel(false); return; }
@@ -105,7 +106,8 @@ export function render() {
 }
 
 /** Draw what may be seen and done here now. When the person who used the page `left`, what they typed, on the screen or in
- *  the panel, goes first, and what only they may see. */
+ *  the panel, goes first, and what only they may see.
+ *  @param {boolean} left */
 export function accessChanged(left) {
   if (left) { forgetForms(); S.commenting = null; forgetTeamTools(); }
   render();
@@ -115,14 +117,15 @@ export function accessChanged(left) {
 function renderChrome() {
   const n = needsYou().length;
   // Project pages replace the nav (no badges there), so only touch the badges that exist.
-  for (const b of [$('#badge-top'), $('#badge-bottom')].filter(Boolean)) { b.textContent = n; b.hidden = !n; }
-  const ho = $('#hands-off'); if (ho) ho.hidden = S.data.hands_off !== true; // read-only: config.json hands_off.enabled
+  for (const b of [$('#badge-top'), $('#badge-bottom')]) if (b) { b.textContent = String(n); b.hidden = !n; }
+  const ho = $('#hands-off'); if (ho) ho.hidden = board().hands_off !== true; // read-only: config.json hands_off.enabled
   // /asks draws the same top bar from this snapshot (chrome.js), so its badge matches.
   store('dasks.chrome', JSON.stringify({ at: Date.now(), n }));
   renderDoneTicker();
   renderSummary();
 }
 export function toggleArchive() { S.archive = !S.archive; store('dasks.archive', S.archive ? '1' : '0'); render(); }
-/** Focus a control again after render() drew it anew (the old node is gone). */
+/** Focus a control again after render() drew it anew (the old node is gone).
+ *  @param {string} sel */
 export const refocus = (sel) => $(`#main ${sel}`)?.focus({ preventScroll: true });
 export function closeDrawer() { S.drawer = false; render(); refocus('[data-action="drawer-open"]'); }

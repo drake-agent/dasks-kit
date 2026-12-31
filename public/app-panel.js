@@ -4,14 +4,16 @@ import { ctxOf, hasOpenUserPr, isTurn } from './app-cards.js';
 import { baseAttrs } from './app-conflicts.js';
 import { era, formDirty, giveBack, keepForms, putBack, redraw, waitsInFull } from './app-drafts.js';
 import { evidenceHtml, handoffHtml } from './app-handoff.js';
-import { $, actorLabel, agoText, claimChip, esc, pctBar, safeUrl, stamp, toast } from './app-html.js';
+import { $, actorLabel, agoText, claimChip, esc, every, focused, must, pctBar, safeUrl, stamp, targetOf, toast } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { ctxHtml, foldedText, msView, rawToggle, taskRow } from './app-rows.js';
 import { seenCard } from './app-seen.js';
-import { AUTH, api, onAuthChange, write } from './app-session.js';
-import { D, MS_STATUSES, S, STATUSES, appName, appOf, laneOptions } from './app-state.js';
+import { AUTH, api, failure, onAuthChange, write } from './app-session.js';
+import { D, MS_STATUSES, S, STATUSES, appName, appOf, board, laneOptions } from './app-state.js';
 import { cardLead, foldLog } from './app-text.js';
 import { showsUnblocked } from './write-replies.js';
+
+/** @import { Activity, Alarm, Card, Goal, Handoff, LiveWindow, Milestone, NorthStar } from './board-types.ts' */
 
 // ---------- side panel ----------
 // One panel for every node. ≥1024px it slides in over the right edge (no scrim; the board keeps its layout and stays
@@ -19,26 +21,31 @@ import { showsUnblocked } from './write-replies.js';
 // opacity animate. A task opens in quick view; "Open card" turns the same panel into FULL mode (taskPanel).
 // Live reloads redraw the content in place: no new animation, same scroll spot, same focus.
 export const SHEET_MQ = window.matchMedia('(max-width: 1023.98px)');
+/** @param {string} id */
 export function openPanel(id) { if (S.selected !== id) S.panelMode = waitsInFull(id) ? 'full' : 'quick'; seenCard(id); S.selected = id; S.link = null; renderPanel(); }
-/** Longest transition on `el` in ms (0 with reduced motion: the design-system durations are 0 there). */
+/** Longest transition on `el` in ms (0 with reduced motion: the design-system durations are 0 there).
+ *  @param {HTMLElement} el */
 function motionMs(el) {
   const cs = getComputedStyle(el);
+  /** @param {string} v */
   const list = (v) => String(v || '0s').split(',').map((d) => parseFloat(d) * (/ms\s*$/.test(d) ? 1 : 1000) || 0);
   const dur = list(cs.transitionDuration), del = list(cs.transitionDelay);
   return Math.max(0, ...dur.map((d, i) => d + (del[i] ?? del[0] ?? 0)));
 }
-/** Run `fn` once `el`'s own transform transition ends (or after its duration, if the browser never says). */
+/** Run `fn` once `el`'s own transform transition ends (or after its duration, if the browser never says).
+ *  @param {HTMLElement} el @param {() => void} fn */
 function afterMotion(el, fn) {
   const ms = motionMs(el);
   if (!ms) { fn(); return; }
   let timer = 0;
+  /** @param {TransitionEvent} [e] */
   const end = (e) => { if (e && (e.target !== el || e.propertyName !== 'transform')) return; el.removeEventListener('transitionend', end); clearTimeout(timer); fn(); };
   el.addEventListener('transitionend', end);
-  timer = setTimeout(end, ms + 80);
+  timer = setTimeout(() => end(), ms + 80);
 }
 export function closePanel(clear = true) {
   if (clear) { S.selected = null; S.link = null; S.panelMode = 'quick'; }
-  const p = $('#panel'), s = $('#scrim');
+  const p = must('#panel'), s = must('#scrim');
   if (p.hidden || !p.classList.contains('open')) { if (clear) returnFocus(); return; } // closed, or already on its way out
   keepForms(p);
   p.classList.remove('open'); s.classList.remove('open'); document.body.classList.remove('panel-open');
@@ -49,22 +56,24 @@ export function closePanel(clear = true) {
 function returnFocus() {
   const o = S.opener; S.opener = null;
   const a = document.activeElement;
-  if (!o || (a && a !== document.body && !$('#panel').contains(a))) return; // the user already moved on
+  if (!o || (a && a !== document.body && !must('#panel').contains(a))) return; // the user already moved on
   const el = o.link !== undefined ? $(`#main [data-action="link"][data-i="${o.link}"]`)
-    : $(`#main [data-action="select"][data-id="${CSS.escape(o.id)}"]`);
+    : $(`#main [data-action="select"][data-id="${CSS.escape(o.id ?? '')}"]`);
   if (!el) return;
   if (!el.matches('a[href],button,input,select,textarea,[tabindex]')) el.setAttribute('tabindex', '-1');
   el.focus({ preventScroll: true });
 }
-const focusKey = (el) => el && `${el.dataset.action || ''}|${el.dataset.id || ''}|${el.dataset.lane || ''}|${el.getAttribute('href') || ''}|${el.name || ''}`;
-/** Show `inner` in the panel. `key` + `mode` name what it shows: the same key and mode again = a live update, drawn in place. */
+/** @param {HTMLElement} el */
+const focusKey = (el) => `${el.dataset.action || ''}|${el.dataset.id || ''}|${el.dataset.lane || ''}|${el.getAttribute('href') || ''}|${el.getAttribute('name') || ''}`;
+/** Show `inner` in the panel. `key` + `mode` name what it shows: the same key and mode again = a live update, drawn in place.
+ *  @param {string} inner @param {string} key */
 export function showPanel(inner, key, mode = 'node') {
-  const p = $('#panel'), s = $('#scrim');
+  const p = must('#panel'), s = must('#scrim');
   const open = !p.hidden && p.classList.contains('open');
   const same = open && p.dataset.id === key && p.dataset.mode === mode;
   const body = $('.qv-body', p);
   const keepScroll = same && body ? body.scrollTop : 0;
-  const had = p.contains(document.activeElement) ? focusKey(document.activeElement) : null;
+  const at = focused(), had = at && p.contains(at) ? focusKey(at) : null;
   keepForms(p);
   p.innerHTML = `<div class="qv-grab" aria-hidden="true"></div><button type="button" class="ds-button close" data-variant="ghost" data-size="icon" data-action="close-panel" aria-label="${esc(t('close'))}">✕</button>${mode === 'node' ? `<div class="qv-bar"></div><div class="qv-body">${inner}</div>` : inner}`;
   giveBack(p);
@@ -74,23 +83,24 @@ export function showPanel(inner, key, mode = 'node') {
   const nb = $('.qv-body', p); if (nb) nb.scrollTop = keepScroll;
   if (had) {
     // The focused control may be gone (e.g. a blocker link that opened another card): keep focus in the panel, never on body.
-    const again = [...p.querySelectorAll('a,button,input,select,textarea')].find((el) => focusKey(el) === had);
-    (again || $('[data-action="close-panel"]', p)).focus({ preventScroll: true });
+    /** @type {NodeListOf<HTMLElement>} */
+    const controls = p.querySelectorAll('a,button,input,select,textarea');
+    ([...controls].find((el) => focusKey(el) === had) || must('[data-action="close-panel"]', p)).focus({ preventScroll: true });
   }
   if (open) return;
   p.hidden = false; s.hidden = false;
   p.getBoundingClientRect(); // start from the closed position, then let it slide in
   p.classList.add('open'); s.classList.add('open'); document.body.classList.add('panel-open');
-  $('[data-action="close-panel"]', p).focus({ preventScroll: true });
+  must('[data-action="close-panel"]', p).focus({ preventScroll: true });
 }
 /** Phone/tablet sheet = modal (scrim, focus trap); desktop side panel = not modal (the board stays usable). */
-function sheetMode() { $('#panel').setAttribute('aria-modal', String(SHEET_MQ.matches)); }
+function sheetMode() { must('#panel').setAttribute('aria-modal', String(SHEET_MQ.matches)); }
 /** Hook the panel to the page, once: sheet or side panel by width, folds the reader opened, the Spec button by login. */
 export function bindPanel() {
   SHEET_MQ.addEventListener?.('change', sheetMode);
   document.addEventListener('toggle', (e) => {
-    const k = e.target?.dataset?.fold;
-    if (k) { if (e.target.open) OPEN_FOLDS.add(k); else OPEN_FOLDS.delete(k); }
+    const d = targetOf(e), k = d?.dataset?.fold;
+    if (k) { if (/** @type {HTMLDetailsElement} */ (d).open) OPEN_FOLDS.add(k); else OPEN_FOLDS.delete(k); }
   }, true);
   onAuthChange(syncSpecButtons); // in place: an unsaved form stays as typed
 }
@@ -98,11 +108,11 @@ export function bindPanel() {
 export function renderPanel() {
   const id = S.selected;
   const n = D.node(id);
-  if (!n) { closePanel(); return; }
-  const p = $('#panel');
+  if (!id || !n) { closePanel(); return; }
+  const p = must('#panel');
   const mode = n.kind === 'task' ? (S.panelMode === 'full' ? 'full' : 'quick') : 'node';
   // Don't clobber a form the user is typing in, or has changed and not saved yet, when a live update arrives.
-  if (p.classList.contains('open') && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
+  if (p.classList.contains('open') && p.dataset.id === id && p.dataset.mode === mode && ((p.contains(document.activeElement) && document.activeElement?.matches('input,textarea,select')) || [...p.querySelectorAll('form')].some(formDirty))) return;
   if (n.kind === 'task') {
     showPanel(mode === 'full' ? fullPanel(n.obj) : quickPanel(n.obj), id, mode); fillActivity(id, mode === 'quick' ? QV_ACTS : 0); fillEvidence(id); fillDelegate(id);
     if (mode === 'quick') fillLive(id);
@@ -110,7 +120,7 @@ export function renderPanel() {
   }
   if (n.kind === 'milestone') return showPanel(milestonePanel(n.obj), id);
   if (n.kind === 'goal') return showPanel(goalPanel(n.obj), id);
-  return showPanel(nsPanel(n.obj), id);
+  if (n.obj) showPanel(nsPanel(n.obj), id); else closePanel();
 }
 
 // ---------- quick view: the key facts first ----------
@@ -118,19 +128,22 @@ export const QV_ACTS = 3; // latest activity entries in the quick view
 /** Body sections that say what comes next, in this order of preference. */
 const QV_NEXT = ['Next', 'Done criteria'];
 /** The ask in the red box: only when the card is your turn (isTurn), from needs_user, else the Context "Do" line (the
- *  one turnRow shows). '' = no box. */
+ *  one turnRow shows). '' = no box.
+ *  @param {Card} x */
 function qvAsk(x) {
   if (!isTurn(x)) return '';
   const c = ctxOf(x); const doRow = c && c.rows.find(([k]) => k === 'Do');
   return String(x.needs_user || '').trim() || (doRow ? String(doRow[1]).trim() : '');
 }
-/** Unfinished dependencies from depends_on ("a, b", "none", "x # note"): known open cards and unknown ids. */
+/** Unfinished dependencies from depends_on ("a, b", "none", "x # note"): known open cards and unknown ids.
+ *  @param {Card} x */
 function qvBlockers(x) {
   const raw = String(x.depends_on ?? '').replace(/#[\s\S]*$/, '');
   const ids = [...new Set(raw.split(/[,\s]+/).map((v) => v.trim()).filter((v) => v && v.toLowerCase() !== 'none'))];
   return ids.map((id) => ({ id, task: D.task(id) || null })).filter((b) => !b.task || (b.task.status !== 'done' && b.task.status !== 'cancelled'));
 }
-/** The first non-empty QV_NEXT section of the body: {heading, text}, else null. */
+/** The first non-empty QV_NEXT section of the body: {heading, text}, else null.
+ *  @param {Card} x */
 function qvNext(x) {
   for (const h of QV_NEXT) {
     const m = new RegExp(`(^|\\n)## ${h}[ \\t]*\\n([\\s\\S]*?)(?=\\n## |$)`).exec(x.body || '');
@@ -139,9 +152,13 @@ function qvNext(x) {
   }
   return null;
 }
-/** Markdown-ish lines as text: "- x" lines become a list, the rest paragraphs (all escaped). */
+/** Markdown-ish lines as text: "- x" lines become a list, the rest paragraphs (all escaped).
+ *  @param {string} text */
 function qvLines(text) {
-  const out = []; let list = [];
+  /** @type {string[]} */
+  const out = [];
+  /** @type {string[]} */
+  let list = [];
   const flush = () => { if (list.length) out.push(`<ul>${list.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`); list = []; };
   for (const raw of String(text).split('\n')) {
     const l = raw.trim(); const b = /^[-*]\s+(.*)$/.exec(l);
@@ -151,13 +168,15 @@ function qvLines(text) {
   flush();
   return out.join('');
 }
-/** PR line: "#20" (link) and where it stands, from the fields the card has (draft, your OK, in review, done). */
+/** PR line: "#20" (link) and where it stands, from the fields the card has (draft, your OK, in review, done).
+ *  @param {Card} x */
 function qvPr(x) {
   const pr = safeUrl(x.pr); if (!pr) return '';
   const n = (/\/pull\/(\d+)/.exec(pr) || [])[1];
   const state = !hasOpenUserPr(x) ? ['draft', 'neutral'] : x.status === 'done' ? ['done', 'success'] : isTurn(x) ? ['yours', 'warning'] : x.status === 'review' ? ['review', 'info'] : null;
   return `<a class="qv-pr" href="${esc(pr)}" target="_blank" rel="noopener noreferrer">${n ? `#${esc(n)}` : esc(pr.replace(/^https?:\/\//, ''))}</a>${state ? ` <span class="ds-badge" data-tone="${state[1]}">${esc(t(`qv.pr.${state[0]}`))}</span>` : ''}`;
 }
+/** @param {Card} x */
 function qvFacts(x) {
   const rows = [
     ['status', `<span class="status st-${esc(x.status)}">${esc(stLabel(x.status))}</span> <span class="qv-dim">${esc(agoText(x.updated))}</span>`],
@@ -178,7 +197,8 @@ function qvFacts(x) {
 const SB_INFLIGHT = new Set();
 /** The card's Spec block: what was blocked, by whom, when, at which spec version; only a logged-in human gets the
  *  lift button (the server lets only actor user lift without a newer spec version). The button carries what this
- *  screen shows, its version included: the lift names that version, never one fetched at tap time. '' = not blocked. */
+ *  screen shows, its version included: the lift names that version, never one fetched at tap time. '' = not blocked.
+ *  @param {Card} x */
 function specBlockHtml(x) {
   if (x.spec_state !== 'blocked') return '';
   const at = x.blocked_at ? `${stamp(x.blocked_at)} (${esc(agoText(x.blocked_at))})` : '';
@@ -189,11 +209,12 @@ function specBlockHtml(x) {
     <dl class="sb-facts">${rows.map(([k, v]) => `<dt>${esc(t(k))}</dt><dd>${v}</dd>`).join('')}</dl>
     <p class="sb-ver">${esc(t('sb.ver', { n: data.bv }))}</p>${AUTH.in ? sbButton(data) : ''}</section>`;
 }
-/** The lift button for a drawn block ({id, version}: the section's data); disabled while its lift is on its way. */
+/** The lift button for a drawn block ({id, version}: the section's data); disabled while its lift is on its way.
+ *  @param {{ id?: string, version?: string | number }} d */
 const sbButton = (d) => `<button type="button" class="ds-button sb-lift" data-variant="primary" data-action="spec-unblock" data-id="${esc(d.id)}" data-version="${esc(d.version)}"${SB_INFLIGHT.has(String(d.id)) ? ' disabled' : ''}>${esc(t('sb.lift'))}</button>`;
 /** Login or logout: add or drop the lift button in every drawn Spec block, from the block as drawn (its version too). */
 function syncSpecButtons() {
-  for (const sec of document.querySelectorAll('#panel [data-qv="specblock"]')) {
+  for (const sec of every('#panel [data-qv="specblock"]')) {
     const btn = sec.querySelector('[data-action="spec-unblock"]');
     if (AUTH.in && !btn) sec.insertAdjacentHTML('beforeend', sbButton(sec.dataset));
     else if (!AUTH.in && btn) btn.remove();
@@ -201,36 +222,47 @@ function syncSpecButtons() {
 }
 /** Tap on the lift button: read the current spec version (404 = 0), confirm what is lifted, then POST /spec/unblock as
  *  the logged-in user with the card version this screen drew. True = lifted, the caller reloads the board; a refusal
- *  leaves the card as drawn. */
+ *  leaves the card as drawn.
+ *  @param {HTMLButtonElement} el */
 export async function specUnblock(el) {
   const id = el.dataset.id;
   if (!id || SB_INFLIGHT.has(id)) return;
   const expected = Number(el.dataset.version); // the card as drawn, never re-read
-  const d = el.closest('[data-qv="specblock"]')?.dataset || {};
+  /** @type {HTMLElement | null} */
+  const block = el.closest('[data-qv="specblock"]');
+  /** @type {DOMStringMap} */
+  const d = block?.dataset ?? {};
   SB_INFLIGHT.add(id); el.disabled = true;
   let lifted = false; const owner = era;
   try {
     let sv = 0;
     try { sv = Number((await api(`/api/tasks/${encodeURIComponent(id)}/spec`)).metadata.version) || 0; }
-    catch (e) { if (e.status !== 404) throw e; }
+    catch (e) { if (failure(e).status !== 404) throw e; }
     if (!window.confirm(t('sb.confirm', { note: d.note, by: d.by, at: String(d.at || '').slice(0, 16).replace('T', ' '), bv: d.bv, cv: sv }))) return;
     await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => showsUnblocked(r, id, expected), owner);
     lifted = true;
-  } catch (e) {
+  } catch (err) {
+    const e = failure(err);
     toast(e.unconfirmed || e.left ? e.message : e.status === 409 ? t('sb.e409') : e.status === 403 ? t('sb.e403') : t('sb.efail', { n: e.status || 0 }), true);
   } finally {
     SB_INFLIGHT.delete(id);
-    for (const b of document.querySelectorAll(`[data-action="spec-unblock"][data-id="${CSS.escape(id)}"]`)) b.disabled = false;
+    /** @type {NodeListOf<HTMLButtonElement>} */
+    const drawn = document.querySelectorAll(`[data-action="spec-unblock"][data-id="${CSS.escape(id)}"]`);
+    for (const b of drawn) b.disabled = false;
   }
   if (lifted) toast(t('sb.done'));
   return lifted;
 }
+/** @type {Map<string, Activity[]>} */
 export const ACTS = new Map(); // task id -> its last activity list (drawn at once on a redraw; the fetch then refreshes it)
+/** @type {Map<string, Handoff>} */
 export const HANDOFFS = new Map(); // task id -> the last { work_summary, handoff_delta } of GET /api/tasks/:id (drawn at once, like ACTS)
 /** Quick view: chip line, title, red "needs your answer" box, context, facts, PR summary, next steps, latest activity;
- *  a pinned "Open card". */
+ *  a pinned "Open card".
+ *  @param {Card} x */
 export function quickPanel(x) {
   const ask = qvAsk(x); const next = qvNext(x); const ctx = ctxHtml(x);
+  /** @param {string} k @param {string} title @param {string} html */
   const sec = (k, title, html) => `<section class="qv-sec" data-qv="${k}"><h3>${esc(title)}</h3>${html}</section>`;
   return `<div class="qv-bar" data-qv="head"><span class="chip app">${esc(appName(x.goal))}</span><span class="chip">${esc(x.priority)}</span><span class="chip">${esc(enumLabel('kind', x.kind))}</span></div>
   <div class="qv-body"><h2 id="panel-title">${esc(tt(x))}</h2>
@@ -248,15 +280,18 @@ export function quickPanel(x) {
   </div>
   <div class="qv-foot" data-qv="foot"><button type="button" class="ds-button" data-variant="primary" data-action="qv-full" data-id="${esc(x.id)}">${esc(t('qv.open'))}</button><span class="mono qv-id">${esc(x.id)}</span></div>`;
 }
-/** FULL mode: the task panel with its edit form, and a way back to the quick view. */
+/** FULL mode: the task panel with its edit form, and a way back to the quick view.
+ *  @param {Card} x */
 function fullPanel(x) {
   return `<div class="qv-bar"><button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="qv-back" data-id="${esc(x.id)}">‹ ${esc(t('qv.back'))}</button></div>
   <div class="qv-body">${taskPanel(x)}</div>`;
 }
 
+/** @param {string} label @param {string} html */
 const field = (label, html) => `<label>${esc(label)}${html}</label>`;
 const saveBtn = () => `<div class="actions"><button class="ds-button" data-variant="primary" type="submit">${esc(t('save'))}</button></div>`;
 
+/** @param {NorthStar} ns */
 function nsPanel(ns) {
   return `<div class="kind">${esc(t('northstar'))}</div><h2>${esc(tt(ns))}</h2>
   <form data-form="node" data-id="north" ${baseAttrs(ns, ['title', 'why', 'horizon'])}>
@@ -269,6 +304,7 @@ function nsPanel(ns) {
   <p class="muted" style="font-size:13px">${esc(t('rollup.note'))}</p></section>`;
 }
 
+/** @param {Goal} g */
 function goalPanel(g) {
   const gr = D.roll(g.id) || { pct: 0 };
   return `<div class="kind">${esc(t('goal'))} · ${esc(appName(g.id))} · ${gr.pct}%</div><h2>${esc(tt(g))}</h2>
@@ -281,9 +317,10 @@ function goalPanel(g) {
   <section><h3>${esc(t('sec.milestones'))}</h3>${g.milestones.map((m) => { const mr = D.roll(m.id) || { pct: 0 }; return `<div class="row" data-action="select" data-id="${esc(m.id)}"><span class="title">${esc(tt(m))}</span>${mr.late ? `<span class="chip late">${esc(t('late'))}</span>` : ''}${pctBar(mr.pct, mr.late)}<span class="pct">${mr.pct}%</span></div>`; }).join('')}</section>`;
 }
 
+/** @param {Milestone} m */
 function milestonePanel(m) {
   const mr = D.roll(m.id) || { pct: 0, done: 0, total: 0 };
-  const tasks = S.data.tasks.filter((x) => x.milestone === m.id);
+  const tasks = board().tasks.filter((x) => x.milestone === m.id);
   const mv = msView(m.id);
   const warn = mv?.criteria_warnings.length ? `<div class="ds-banner ms-warn"><div class="ds-banner-body"><div class="ds-banner-title">${esc(t('ms.weak'))}</div><ul>${mv.criteria_warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul><div class="muted">${esc(t('ms.weak.how'))}</div></div></div>` : '';
   return `${warn}<div class="kind">${esc(t('milestone'))} · ${esc(appName(appOf(m.id)))} · ${mr.done}/${mr.total} · ${mr.pct}%${mr.late ? ` · <span style="color:var(--late)">${esc(t('late'))}</span>` : ''}</div><h2>${esc(tt(m))}</h2>
@@ -293,15 +330,18 @@ function milestonePanel(m) {
       ${field(t('f.status'), `<select class="ds-select" name="status">${MS_STATUSES.map((s) => `<option value="${s}" ${s === m.status ? 'selected' : ''}>${esc(t(`ms.${s}`))}</option>`).join('')}</select>`)}
       ${field(t('f.due'), `<input class="ds-input" type="date" name="due" value="${esc(m.due)}">`)}
     </div>
-    ${field(t('f.criteria'), `<textarea class="ds-input" name="done_criteria" rows="5">${esc(m.done_criteria.join('\n'))}</textarea>`)}
+    ${field(t('f.criteria'), `<textarea class="ds-input" name="done_criteria" rows="5">${esc((m.done_criteria ?? []).join('\n'))}</textarea>`)}
     ${saveBtn()}
   </form>
   <section><h3>${esc(t('sec.tasks'))}</h3>${tasks.length ? tasks.map(taskRow).join('') : `<p class="empty">${esc(t('notasks'))}</p>`}</section>`;
 }
 
+/** @param {Card} x */
 export function taskPanel(x) {
   const pr = safeUrl(x.pr);
+  /** @param {readonly string[]} list @param {string} v @param {(s: string) => string} [label] */
   const opt = (list, v, label) => list.map((s) => `<option value="${esc(s)}" ${s === v ? 'selected' : ''}>${esc(label ? label(s) : s)}</option>`).join('');
+  /** @param {string} k @param {string} html */
   const dt = (k, html) => `<dt>${esc(t(k))}</dt><dd>${html}</dd>`;
   return `<div class="kind">${esc(t('task'))} · ${esc(x.id)}</div><h2>${esc(tt(x))}</h2>
   <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><span class="status st-${esc(x.status)}">${esc(stLabel(x.status))}</span>
@@ -345,9 +385,10 @@ export function taskPanel(x) {
   <section><h3>${esc(t('sec.addnote'))}</h3><form data-form="note" data-id="${esc(x.id)}"><textarea class="ds-input" name="note" rows="2" placeholder="${esc(t('note.ph'))}"></textarea><div class="actions" style="margin-top:8px"><button class="ds-button" data-variant="secondary" type="submit">${esc(t('note.add'))}</button></div></form></section>`;
 }
 
-/** The card panel's alarm row (GET /api/tasks/:id carries the card's alarms): the next pending one, on one line. */
+/** The card panel's alarm row (GET /api/tasks/:id carries the card's alarms): the next pending one, on one line.
+ *  @param {string} id @param {Alarm[] | null} alarms */
 function fillAlarm(id, alarms) {
-  const dd = document.querySelector(`[data-alarm="${CSS.escape(id)}"]`), dtEl = document.querySelector(`[data-alarm-dt="${CSS.escape(id)}"]`);
+  const dd = $(`[data-alarm="${CSS.escape(id)}"]`), dtEl = $(`[data-alarm-dt="${CSS.escape(id)}"]`);
   if (!dd || !dtEl) return;
   dd.removeAttribute('title');
   if (alarms === null) {
@@ -367,7 +408,8 @@ function fillAlarm(id, alarms) {
 }
 
 // ---------- activity log (GET /api/tasks/:id carries the last 50 entries) ----------
-/** Fill the panel's activity list with the newest `n` entries (0 = all); the list is kept for the next redraw. */
+/** Fill the panel's activity list with the newest `n` entries (0 = all); the list is kept for the next redraw.
+ *  @param {string} id */
 export async function fillActivity(id, n = 0) {
   const el = document.querySelector(`[data-activity="${CSS.escape(id)}"]`);
   if (!el) return;
@@ -384,9 +426,10 @@ export async function fillActivity(id, n = 0) {
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
     if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x, next);
     el.innerHTML = actsHtml(acts, n);
-  } catch (e) { el.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+  } catch (e) { el.innerHTML = `<p class="empty">${esc(failure(e).message)}</p>`; }
 }
 
+/** @param {string} id */
 async function fillEvidence(id) {
   const el = document.querySelector(`#panel [data-evidence="${CSS.escape(id)}"]`);
   if (!el) return;
@@ -396,10 +439,11 @@ async function fillEvidence(id) {
   } catch { /* optional */ }
 }
 
-/** Phase 2 Cloud Delegate control & run history inside the card panel (team mode only). */
+/** Phase 2 Cloud Delegate control & run history inside the card panel (team mode only).
+ *  @param {string} id */
 export async function fillDelegate(id) {
   if (!S.data?.team_mode) return;
-  const el = document.querySelector(`#panel [data-delegate="${CSS.escape(id)}"]`);
+  const el = $(`#panel [data-delegate="${CSS.escape(id)}"]`);
   if (!el) return;
   try {
     const r = await api(`/api/delegates?card=${encodeURIComponent(id)}`);
@@ -426,17 +470,19 @@ export async function fillDelegate(id) {
     // running one, as that text is for the next run.
     if ([...el.querySelectorAll('form')].some(formDirty)) {
       for (const run of el.querySelectorAll('.del-run')) run.remove();
-      el.querySelector('h3').insertAdjacentHTML('afterend', runsHtml);
+      must('h3', el).insertAdjacentHTML('afterend', runsHtml);
     } else {
       redraw(el, `<section class="qv-sec"><h3>${esc(t('team.del.title'))}</h3>${runsHtml}${formHtml}</section>`);
-      if (!el.querySelector('form')) putBack(el.firstElementChild, 'team-delegate', id);
+      if (!el.querySelector('form')) putBack(must('section', el), 'team-delegate', id);
     }
   } catch { /* optional */ }
 }
 
 // ---------- live window (GET /api/tasks/:id/live; SSE `live` says it changed) ----------
+/** @type {Map<string, LiveWindow>} */
 export const LIVES = new Map(); // task id -> its last live window
-/** What the runner's agent is doing now and its diff so far; '' when the card has no live data. */
+/** What the runner's agent is doing now and its diff so far; '' when the card has no live data.
+ *  @param {LiveWindow | undefined} v */
 export function liveHtml(v) {
   if (!v || !v.run_id) return '';
   const state = v.ended ? t('qv.live.ended') : v.phase ? t(`qv.live.p.${v.phase}`) : '';
@@ -452,7 +498,8 @@ export function liveHtml(v) {
       ${v.diff ? `<pre class="lv-diff">${diff}</pre>` : ''}${v.diff_truncated ? `<p class="empty">${esc(t('qv.live.cut'))}</p>` : ''}</details>` : ''}
   </section>`;
 }
-/** Read the card's live window and redraw only its slot (an open file list stays open). */
+/** Read the card's live window and redraw only its slot (an open file list stays open).
+ *  @param {string} id */
 export async function fillLive(id) {
   let v; try { v = await api(`/api/tasks/${encodeURIComponent(id)}/live`); } catch { return; }
   // Two reads can cross (a reconnect and a live event): an answer older than the one shown is dropped, by the board's

@@ -16,5 +16,5 @@
     "allowJs": true,
     "checkJs": false
   },
-  "include": ["src/**/*.ts", "bin/*.ts", "scripts/*.ts"]
+  "include": ["src/**/*.ts", "bin/*.ts", "scripts/*.ts", "public/board-types-check.ts"]
 }
