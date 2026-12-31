@@ -109,7 +109,7 @@ try {
  *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
 let dataSeen: Map<string, string> | null = STORE_MODE === 'git' ? dataStamps(ROOT) : null;
 export let board: Board = loadBoard(ROOT);
-if (STORE_MODE === 'git') serveOutcomes(ROOT); // after dataSeen: a change from there on is told below
+serveOutcomes(ROOT); // after dataSeen: a change from there on is told below (the sqlite store tells its own)
 /** Spec state per task for the read routes, from one pinned commit (lib/spec-state.ts committedSpecIndex). */
 export let specIndex: SpecIndex = { head: '', facts: new Map() };
 /** Why the last rebuild failed ('' = the index is current). Read routes keep serving the last good index meanwhile;
