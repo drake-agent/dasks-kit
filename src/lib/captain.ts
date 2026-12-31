@@ -89,9 +89,10 @@ export class CaptainChat {
     this.rows.push(m);
     return m;
   }
-  /** Messages after seq, oldest first (at most limit); from the start, the newest limit. */
-  since(seq: number, limit = 200): ChatMessage[] {
-    const r = this.rows.filter((m) => m.seq > seq);
-    return seq > 0 ? r.slice(0, limit) : r.slice(-limit);
+  /** At most limit messages, oldest first: the next ones after seq, so that a reader who goes on from its last one gets all; without a
+   *  seq, for a first look, the newest. */
+  since(seq: number | null, limit = 200): ChatMessage[] {
+    if (seq === null) return this.rows.slice(-limit);
+    return this.rows.filter((m) => m.seq > seq).slice(0, limit);
   }
 }

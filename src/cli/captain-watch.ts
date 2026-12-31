@@ -56,7 +56,7 @@ async function main() {
   let said = '';
   for (;;) {
     try {
-      const [tasks, fleet, chat]: [Parameters<typeof events>[1], { machines: Parameters<typeof events>[2] }, { last_seq: number; messages: Parameters<typeof events>[3] }] = await Promise.all([board.tasks({}), board.fleet(), board.chat(state?.chat ?? 0)]);
+      const [tasks, fleet, chat]: [Parameters<typeof events>[1], { machines: Parameters<typeof events>[2] }, { last_seq: number; messages: Parameters<typeof events>[3] }] = await Promise.all([board.tasks({}), board.fleet(), board.chat(state?.chat)]);
       const base = state ?? { tasks: {}, quiet: {}, busy: {}, chat: chat.last_seq };
       const { lines, next } = events(base, tasks, fleet.machines, state ? chat.messages : []);
       if (!state) { next.tasks = Object.fromEntries(tasks.map((t) => [t.id, t.status])); next.chat = chat.last_seq; }

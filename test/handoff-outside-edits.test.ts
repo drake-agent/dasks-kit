@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { A, AGENT, B, board, type Board, BOTH, CTX, git, ID, PR, squash, STORES } from './handoff-board.ts';
+import { A, AGENT, B, board, type Board, BOTH, BOUND, CTX, git, ID, PR, squash, STORES } from './handoff-board.ts';
 import { boardBackend, readFileSync } from '../src/lib/board-files.ts';
 import { readCardFacts } from '../src/lib/card-handoff.ts';
 import { prLogFile } from '../src/lib/pr-links.ts';
@@ -27,7 +27,7 @@ const origins = (b: Board): Origins => { const f = readCardFacts(b.root, ID); re
 function cold(b: Board): Origins {
   const code = `const { readCardFacts } = await import(process.argv[1]); const f = readCardFacts(process.argv[2], ${JSON.stringify(ID)});
     process.stdout.write(JSON.stringify({ evidence: f.evidence?.made_for, reviews: f.reviewRuns.map((r) => r.made_for), head: f.pr_head?.sha }))`;
-  return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code, FACTS, b.root], { encoding: 'utf8' }));
+  return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code, FACTS, b.root], { encoding: 'utf8', ...BOUND }));
 }
 /** Told alike by this process and a new one. */
 function both(b: Board, want: Partial<Origins>, what: string): void {

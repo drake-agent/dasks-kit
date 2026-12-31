@@ -196,6 +196,7 @@ export const fleet = obj({
 });
 export const captain = obj({ lease: orNull(obj({ holder: text, expires_at: text })) });
 const chatMessage = obj({ seq: count, from: text, at: text, text });
+const chatRead = obj({ last_seq: count, messages: list(chatMessage) });
 /** One open question as the /asks queue lists it. `effect`: one of user-ask.js EFFECTS. */
 export const askItem = where(obj({
   card: filled, title: text, app: text, kind: text, asked_at: text, lines: list(obj({ label: text, value: text })), options: list(obj({ key: text, text, effect: text })),
@@ -257,7 +258,8 @@ export const ROUTES = {
   'GET /api/asks': route(obj({ items: list(askItem), unavailable: opt(list(obj({ card: filled, error: text }))) })),
   'GET /api/captain': route(captain),
   'GET /api/fleet': route(fleet),
-  'GET /api/captain/chat?since=:seq': route(obj({ last_seq: count, messages: list(chatMessage) })),
+  'GET /api/captain/chat': route(chatRead),
+  'GET /api/captain/chat?since=:seq': route(chatRead),
 
   'POST /api/session': route(obj({ ok: yes, ...session })),
   'POST /api/session/logout': route(obj({ ok: yes })),

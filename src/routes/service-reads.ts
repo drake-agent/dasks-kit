@@ -59,9 +59,9 @@ export function getCaptain({ res }: ReadRequest) {
     auto_merge, same_machine_review, watch_gap_sec, chat_seq: chat.lastSeq, hands_off: handsOffOn(ROOT) }));
 }
 export function getCaptainChat({ res, url }: ReadRequest) {
-  const since = url.searchParams.get('since') ?? '0';
-  if (!/^\d{1,9}$/.test(since)) return send(res, 400, { error: 'since must be a message number' });
-  return send(res, 200, pageReply('GET /api/captain/chat?since=:seq', { last_seq: chat.lastSeq, messages: chat.since(Number(since)) }));
+  const since = url.searchParams.get('since');
+  if (since !== null && !/^\d{1,9}$/.test(since)) return send(res, 400, { error: 'since must be a message number' });
+  return send(res, 200, pageReply('GET /api/captain/chat', { last_seq: chat.lastSeq, messages: chat.since(since === null ? null : Number(since)) }));
 }
 
 // ---------- Slack ----------

@@ -47,7 +47,7 @@ box.placeholder = tr('fleet.chat.ph');
 const pass = must('#login-form input');
 pass.placeholder = tr('fleet.chat.pass');
 
-let csrf = '', seq = 0;
+let csrf = '', seq = -1; // the last chat message shown; 0: there was none, -1: not read yet
 async function session() {
   const r = await fetch('/api/session', { credentials: 'same-origin' });
   /** @type {unknown} */
@@ -62,7 +62,7 @@ function showMissed() { const line = missedLine(READ.get('fleet'), tr, LANG); $(
 async function refresh() {
   const mine = turn('fleet');
   try {
-    const [cap, fleet, chat] = await Promise.all([get('/api/captain', tr), get('/api/fleet', tr), get(`/api/captain/chat?since=${seq}`, tr)]);
+    const [cap, fleet, chat] = await Promise.all([get('/api/captain', tr), get('/api/fleet', tr), seq < 0 ? get('/api/captain/chat', tr) : get(`/api/captain/chat?since=${seq}`, tr)]);
     if (!mine()) return;
     $('captain').textContent = cap.lease ? tr('fleet.captain.on', { who: cap.lease.holder, t: when(cap.lease.expires_at) }) : tr('fleet.captain.none');
     const list = $('machines');
@@ -78,15 +78,16 @@ async function refresh() {
     if (!fleet.machines.length) list.append(el('li', 'fleet-note', tr('fleet.machines.none')));
     $('quiet-note').textContent = tr('fleet.quiet.note', { n: fleet.dead_min });
     const ol = $('chat');
-    if (!seq && !chat.messages.length) ol.replaceChildren(el('li', 'fleet-note', tr('fleet.chat.none')));
-    if (chat.messages.length && !seq) ol.replaceChildren();
+    if (seq <= 0 && !chat.messages.length) ol.replaceChildren(el('li', 'fleet-note', tr('fleet.chat.none')));
+    if (chat.messages.length && seq <= 0) ol.replaceChildren();
     for (const m of chat.messages.filter((x) => x.seq > seq)) { // two reads may have asked from the same message on
       const li = el('li', m.from === 'user' ? 'mine' : '');
       li.append(el('div', 'fleet-meta', `${m.from} · ${when(m.at)}`), el('div', 'fleet-text', m.text));
       ol.append(li);
     }
-    seq = chat.last_seq;
+    seq = chat.messages.at(-1)?.seq ?? chat.last_seq; // one answer holds 200 messages at most: go on from the last one shown
     READ.good('fleet', true);
+    if (seq < chat.last_seq) void refresh();
   } catch (e) {
     if (!mine(false)) return;
     const err = /** @type {BoardError} */ (e);

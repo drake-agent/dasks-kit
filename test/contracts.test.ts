@@ -94,7 +94,7 @@ for (const [name, settings] of Object.entries({ files: {}, sqlite: { store: {} }
       assert.deepEqual([r.status, refusal(r.json), isBoardsNo(r.status, r.json)], [status, true, sure], `${route} ${JSON.stringify(r.json)}`);
     }
     for (const route of [`tasks/${CARD}/evidence`, `tasks/${ASKING}/evidence`, 'tasks/beta.t-doing/live', `tasks/${CARD}/live`, 'views/beta', 'views/alpha', 'ideas/beta', 'ideas/alpha',
-      'summary', 'review-triage', `delegates?card=${CARD}`, 'slack/syncs', 'asks', 'captain', 'fleet', 'captain/chat?since=0', 'session']) await ask(`GET /api/${route}`);
+      'summary', 'review-triage', `delegates?card=${CARD}`, 'slack/syncs', 'asks', 'captain', 'fleet', 'captain/chat', 'captain/chat?since=0', 'session']) await ask(`GET /api/${route}`);
 
     const { items: [{ request }] } = await ask('GET /api/asks');
     const answered = await ask(`POST /api/asks/${CARD}/answer`, { ask: request.ask, revision: request.revision, scope: request.scope, choice: 'A' });

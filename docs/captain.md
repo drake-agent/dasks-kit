@@ -186,7 +186,7 @@ dasks captain chat reply "<text>"     # only the lease holder may write
 
 | Route | What |
 |---|---|
-| `GET /api/captain/chat?since=N` | messages after N |
+| `GET /api/captain/chat?since=N` | the next messages after N, oldest first, at most 200: ask again from the last one you got while it is before `last_seq`. Without `since`: the newest 200 |
 | `POST /api/captain/chat` | `{text}`, from the logged-in human or the lease holder |
 
 An agent writes only as the lease holder and with its lease id (`DASKS_CAPTAIN_LEASE`); the holder's name alone is
