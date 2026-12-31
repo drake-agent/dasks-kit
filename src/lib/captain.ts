@@ -6,19 +6,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { HttpError } from './write.ts';
+import { parseJson } from './unknown.ts';
+import { boardText, HttpError } from './write-commit.ts';
 
 export interface Lease { holder: string; lease_id: string; since: string; expires_at: string }
 
 export class CaptainLease {
+  private root: string;
   private file: string;
-  private lease: Lease | null = null;
-  constructor(root: string) {
-    this.file = path.join(root, 'run', 'captain.json');
+  /** undefined: not read yet. A file that cannot be read is a 503 until it can: somebody may hold the lease. */
+  private lease: Lease | null | undefined;
+  constructor(root: string) { this.root = root; this.file = path.join(root, 'run', 'captain.json'); }
+  private stored(): Lease | null {
+    const text = boardText(this.root, 'run/captain.json');
     try {
-      const j = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      if (j && typeof j.holder === 'string' && typeof j.lease_id === 'string' && !Number.isNaN(Date.parse(j.expires_at))) this.lease = j;
-    } catch { /* none */ }
+      const j = parseJson(text) as Lease | null;
+      return j && typeof j.holder === 'string' && typeof j.lease_id === 'string' && !Number.isNaN(Date.parse(j.expires_at)) ? j : null;
+    } catch { return null; }
   }
   private save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
@@ -28,6 +32,7 @@ export class CaptainLease {
   }
   /** The live lease, or null (none, or run out). */
   current(now = new Date()): Lease | null {
+    if (this.lease === undefined) this.lease = this.stored();
     return this.lease && Date.parse(this.lease.expires_at) > now.getTime() ? this.lease : null;
   }
   /** Take the lease (no lease_id) or renew it (the lease_id it was given). 409 while someone else holds it. */
@@ -60,16 +65,15 @@ export interface ChatMessage { seq: number; at: string; from: string; text: stri
 export const CHAT_MAX = 2000;
 
 export class CaptainChat {
+  private root: string;
   private file: string;
-  private rows: ChatMessage[] = [];
-  constructor(root: string) {
-    this.file = path.join(root, 'run', 'captain-chat.jsonl');
-    try {
-      for (const l of fs.readFileSync(this.file, 'utf8').split('\n')) {
-        if (!l.trim()) continue;
-        try { const m = JSON.parse(l); if (Number.isInteger(m?.seq) && typeof m.text === 'string') this.rows.push(m); } catch { /* torn line */ }
-      }
-    } catch { /* none yet */ }
+  private read: ChatMessage[] | null = null;
+  constructor(root: string) { this.root = root; this.file = path.join(root, 'run', 'captain-chat.jsonl'); }
+  /** Read once. While the file cannot be read this is a 503: the next number is not known. */
+  private get rows(): ChatMessage[] {
+    return this.read ??= boardText(this.root, 'run/captain-chat.jsonl').split('\n').flatMap((l) => {
+      try { const m = JSON.parse(l); return Number.isInteger(m?.seq) && typeof m.text === 'string' ? [m] : []; } catch { return []; /* blank or torn */ }
+    });
   }
   get lastSeq(): number { return this.rows.length ? this.rows[this.rows.length - 1].seq : 0; }
   post(from: string, text: unknown, now = new Date()): ChatMessage {

@@ -92,7 +92,8 @@ Another program in turn waits for the board's write; give it a busy timeout. Pag
 
 In both stores a write that adds to a file (a card's activity, an archive) stops when that file is there but cannot be read
 (`EIO`, say): 503 with its name, nothing written. A page or a read that is about that file says so too; a list of cards
-goes on without what the file told.
+goes on without what the file told. A folder of cards or goals that cannot be listed is no empty folder: a write that looks
+there stops with the same 503, a reload keeps the board as it was, and a server does not start on it.
 
 A program that changes the bytes of `board.db` without SQLite while the board runs is not seen, as before. When another file
 is put in the place of `board.db`, the running board goes on with the one it opened, and keeps nothing for the next start,

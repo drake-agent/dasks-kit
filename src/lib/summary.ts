@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { localDate } from './rollup.ts';
+import { boardText } from './write-commit.ts';
 import { parseHumanStep } from './human-steps.ts';
 import { isClosedStatus } from './schema.ts';
 import { milestoneLines, type MilestonesReply } from './milestones.ts';
@@ -111,8 +112,10 @@ export function summaryDue(now: Date, at: string, lastDay: string | null): boole
 
 export const summaryFile = (root: string) => path.join(root, 'run', 'summary.json');
 
+/** The last one written; one that cannot be read is a 503, as the next goes on from it. */
 export function readSummary(root: string): Summary | null {
-  try { const j = JSON.parse(fs.readFileSync(summaryFile(root), 'utf8')); return j && typeof j.day === 'string' && typeof j.until === 'string' ? j : null; } catch { return null; }
+  const text = boardText(root, 'run/summary.json');
+  try { const j = JSON.parse(text); return j && typeof j.day === 'string' && typeof j.until === 'string' ? j : null; } catch { return null; }
 }
 export function saveSummary(root: string, s: Summary): void {
   const f = summaryFile(root);

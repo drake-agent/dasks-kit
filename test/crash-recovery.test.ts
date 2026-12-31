@@ -3,10 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type ChildProcess, execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawnSync } from 'node:child_process';
 import { tempRepo } from './helpers.ts';
 import { asHuman, humanSecrets, serve } from './state-support.ts';
-import { createTask, git, journalPath } from '../src/lib/write.ts';
+import { createTask, git, journalPath, recoverRepo } from '../src/lib/write.ts';
 
 /** Wait for the server process to be gone; resolves with the signal that ended it. */
 function exited(proc: ChildProcess): Promise<NodeJS.Signals | null> {
@@ -54,6 +54,28 @@ for (const format of ['sha1', 'sha256']) test(`crash after git commit (${format}
     assert.match(head, /priority: p1/, 'the next write keeps the landed change');
     assert.match(head, /title: after crash/);
   } finally { await stop(s); cleanup(); }
+});
+
+// Real case: with core.autocrlf=input git stores a text with other line ends than the board wrote, so the recovery took the board's own
+// commit for another's, and removed the new card from the checkout.
+for (const [what, setUp] of [['core.autocrlf=input', (root: string) => git(root, ['config', 'core.autocrlf', 'input'])], ['a clean filter', (root: string) => {
+  git(root, ['config', 'filter.up.clean', 'tr a-z A-Z']); fs.writeFileSync(path.join(root, '.git/info/attributes'), 'data/lessons/** filter=up\n');
+}]] as const) test(`crash around git commit with ${what}: a landed write is kept, one that did not land is undone`, () => {
+  const { root, cleanup } = tempRepo(), rel = 'data/lessons/x.md', at = path.join(root, rel), text = 'one\r\ntwo\r\n';
+  const write = (content: string, crash: string) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `import { commitFiles, withRepoLock } from ${JSON.stringify(path.resolve('src/lib/write-commit.ts'))};
+    withRepoLock(${JSON.stringify(root)}, () => commitFiles(${JSON.stringify(root)}, [{ rel: ${JSON.stringify(rel)}, content: ${JSON.stringify(content)} }], 'x'));`], { env: { ...process.env, DASKS_TEST_CRASH_AT: crash } }).signal;
+  try {
+    setUp(root);
+    assert.equal(write(text, 'after-commit'), 'SIGKILL');
+    assert.notEqual(git(root, ['show', `HEAD:${rel}`]), text, 'git stores another text');
+    assert.match(recoverRepo(root).join(), /already committed/);
+    assert.equal(fs.readFileSync(at, 'utf8'), text); assert.equal(git(root, ['status', '--porcelain', '--', rel]), '');
+    // A later commit changed the file again before anybody recovered: the write had landed all the same.
+    assert.equal(write('three\r\n', 'after-commit'), 'SIGKILL'); fs.writeFileSync(at, 'by hand\n'); git(root, ['commit', '-qm', 'by hand', '--no-verify', '--', rel]);
+    assert.match(recoverRepo(root).join(), /already committed/); assert.equal(fs.readFileSync(at, 'utf8'), 'by hand\n');
+    assert.equal(write('four\r\n', 'before-commit'), 'SIGKILL');
+    assert.match(recoverRepo(root).join(), /undid an unfinished write/); assert.equal(fs.readFileSync(at, 'utf8'), 'by hand\n');
+  } finally { cleanup(); }
 });
 
 test('crash before `git commit` (files written and staged): restart puts back the exact pre-write bytes', async () => {

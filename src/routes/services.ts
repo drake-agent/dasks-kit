@@ -144,10 +144,10 @@ const canListSkips = (t: { status: string; updated: string }, since: Date) => t.
 /** Write the daily summary when it is due (checked every minute and at start). */
 function summaryTick(now = new Date()) {
   if (stopping) return; // a board shutting down writes nothing more
-  const last = readSummary(ROOT);
-  if (!summaryDue(now, cfg.summary.at, last?.day ?? null)) return;
-  const since = last ? new Date(last.until) : new Date(now.getTime() - 24 * 3600_000);
   try {
+    const last = readSummary(ROOT);
+    if (!summaryDue(now, cfg.summary.at, last?.day ?? null)) return;
+    const since = last ? new Date(last.until) : new Date(now.getTime() - 24 * 3600_000);
     const damaged: string[] = [], outcomes = allOutcomes(ROOT, (why) => damaged.push(why));
     const notes = (id: string) => { try { return readActivity(ROOT, id).filter((a) => a.note).map((a) => ({ at: a.at, note: a.note })); } catch (e) { damaged.push(messageOf(e)); return []; } };
     const s = buildSummary({ now, since,

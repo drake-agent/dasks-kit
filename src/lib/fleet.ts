@@ -3,7 +3,7 @@
 // older than fleet.dead_min is quiet, and the cards its runner holds go back to the pool so another machine can take them.
 import fs from 'node:fs';
 import path from 'node:path';
-import { HttpError } from './write.ts';
+import { boardText, HttpError } from './write-commit.ts';
 import { MACHINE_RE } from './auth.ts';
 import { codeOf, messageOf } from './unknown.ts';
 
@@ -45,17 +45,27 @@ export function parseHeartbeat(body: Record<string, unknown>): Omit<Heartbeat, '
 }
 
 export class Fleet {
+  private root: string;
   private file: string;
   private beats = new Map<string, Heartbeat>();
+  private isRead = false;
   constructor(root: string) {
-    this.file = path.join(root, 'run', 'fleet.json');
+    this.root = root; this.file = path.join(root, 'run', 'fleet.json');
+    try { this.load(); } catch (e) { console.error(`fleet: ${messageOf(e)}`); }
+  }
+  /** Takes up the stored machines, but for those heard of since. Throws while the file cannot be read. */
+  private load() {
+    if (this.isRead) return;
+    const text = boardText(this.root, 'run/fleet.json');
+    this.isRead = true;
     try {
-      const j = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      for (const h of Array.isArray(j?.machines) ? j.machines : []) if (h && MACHINE_RE.test(h.machine) && !Number.isNaN(Date.parse(h.last_seen))) this.beats.set(h.machine, h);
+      const j = JSON.parse(text);
+      for (const h of Array.isArray(j?.machines) ? j.machines : []) if (h && MACHINE_RE.test(h.machine) && !Number.isNaN(Date.parse(h.last_seen)) && !this.beats.has(h.machine)) this.beats.set(h.machine, h);
     } catch { /* none yet */ }
   }
   private save() {
     try {
+      this.load(); // never over machines that could not be read
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ machines: [...this.beats.values()] }, null, 1) + '\n');

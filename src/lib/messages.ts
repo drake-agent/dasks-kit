@@ -5,7 +5,7 @@
 // fails when a gate module imports it. There is no approval kind; the server refuses approve-like kinds.
 import fs from 'node:fs';
 import path from 'node:path';
-import { HttpError } from './write.ts';
+import { boardText, HttpError } from './write-commit.ts';
 import { ACTOR_RE } from './schema.ts';
 import { redact } from './redact.ts';
 import { hasKeyShape } from './secret-shapes.ts';
@@ -35,15 +35,15 @@ export interface Message {
   text: string; job_id: string | null; ts: string; request_id: string;
 }
 
-export const messagesFile = (root: string, card: string) => {
+const messagesRel = (card: string) => {
   const [goal, name] = card.split('.');
-  return path.join(root, 'run', 'messages', goal, `${name}.jsonl`);
+  return path.join('run', 'messages', goal, `${name}.jsonl`);
 };
+export const messagesFile = (root: string, card: string) => path.join(root, messagesRel(card));
 
-/** All messages of a card, in seq order. A torn last line (crash mid-append) is skipped. */
-export function readMessages(root: string, card: string): Message[] {
-  let raw = '';
-  try { raw = fs.readFileSync(messagesFile(root, card), 'utf8'); } catch { return []; }
+/** All messages of a card, in seq order. A torn last line (crash mid-append) is skipped; a file that cannot be read is a 503. */
+export const readMessages = (root: string, card: string): Message[] => messagesIn(boardText(root, messagesRel(card)));
+function messagesIn(raw: string): Message[] {
   const out: Message[] = [];
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
@@ -104,7 +104,7 @@ export function postMessage(root: string, card: string, body: PostInput & Record
   if (!from || !ACTOR_RE.test(from)) throw new HttpError(400, 'messages need the sender: set the X-Dasks-Actor header (DASKS_ACTOR)');
   const rid = body.request_id === undefined || body.request_id === '' ? '' : body.request_id;
   if (rid !== '' && (typeof rid !== 'string' || !REQ_ID_RE.test(rid))) throw new HttpError(400, 'request_id must be 8-64 of letters, digits . _ : -');
-  const all = readMessages(root, card);
+  const raw = boardText(root, messagesRel(card)), all = messagesIn(raw);
   if (rid) { const dup = all.find((m) => m.request_id === rid); if (dup) return { message: dup, duplicate: true }; }
   const to = parseTo(body.to), kind = parseKind(body.kind), text = parseText(body.text);
   const last = all.length ? all[all.length - 1].seq : 0;
@@ -126,8 +126,7 @@ export function postMessage(root: string, card: string, body: PostInput & Record
   // One synchronous append per message: Node runs it to completion, so two posts on one server never share a seq.
   // A torn last line (a crash mid-append) has no newline: start on a fresh line, or this message would join it and be
   // dropped by every read after a 201.
-  let torn = false;
-  try { const fd = fs.openSync(file, 'r'); try { const size = fs.fstatSync(fd).size; if (size) { const b = Buffer.alloc(1); fs.readSync(fd, b, 0, 1, size - 1); torn = b[0] !== 0x0a; } } finally { fs.closeSync(fd); } } catch { /* no file yet */ }
+  const torn = raw !== '' && !raw.endsWith('\n');
   fs.appendFileSync(file, (torn ? '\n' : '') + JSON.stringify(message) + '\n', { mode: 0o600 });
   touch(card, from, now);
   for (const wake of waiters.get(card) ?? []) wake();
@@ -163,7 +162,7 @@ export function waitMessages(root: string, card: string, f: Filter, timeoutS: nu
   const now = filterMessages(readMessages(root, card), f);
   if (now.length || timeoutS <= 0) return Promise.resolve(now);
   if (waiterCount >= MAX_WAITERS) throw new HttpError(503, 'too many waiters; try again shortly', { retry_after: 5 });
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let set = waiters.get(card); if (!set) { set = new Set(); waiters.set(card, set); }
     let w = waiting.get(card); if (!w) { w = new Map(); waiting.set(card, w); }
     if (actor) w.set(actor, (w.get(actor) ?? 0) + 1);
@@ -176,7 +175,11 @@ export function waitMessages(root: string, card: string, f: Filter, timeoutS: nu
       if (actor) touch(card, actor);
       resolve(out);
     };
-    const wake = () => { const got = filterMessages(readMessages(root, card), f); if (got.length) finish(got); };
+    const wake = () => { // called by the one who posts, whose message is stored whatever comes of this read
+      let got: Message[];
+      try { got = filterMessages(readMessages(root, card), f); } catch (e) { reject(e); finish([]); return; }
+      if (got.length) finish(got);
+    };
     const timer = setTimeout(() => finish([]), timeoutS * 1000);
     set.add(wake);
     onClose(() => finish([]));

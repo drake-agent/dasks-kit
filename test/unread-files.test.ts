@@ -10,12 +10,18 @@ import { isDeepStrictEqual } from 'node:util';
 import { boardText, commitFiles, HttpError } from '../src/lib/write-commit.ts';
 import { setBoardBackend } from '../src/lib/board-files.ts';
 import { allFiles, closeSqliteBoard, importFromDisk, openSqliteBoard, sqliteBoard } from '../src/lib/board-sqlite.ts';
+import { CaptainChat, CaptainLease } from '../src/lib/captain.ts';
 import { readActivity } from '../src/lib/collab.ts';
+import { Fleet } from '../src/lib/fleet.ts';
 import { addIdea, MAX_IDEAS } from '../src/lib/idea-store.ts';
 import { addLesson, MAX_LESSONS } from '../src/lib/lessons.ts';
+import { loadBoard } from '../src/lib/load.ts';
+import { postMessage, readMessages, waitMessages } from '../src/lib/messages.ts';
 import { appendReviewRun } from '../src/lib/review-runs.ts';
+import { cursorFile, moveCursor, readCursor } from '../src/lib/start.ts';
+import { readSummary } from '../src/lib/summary.ts';
 import { writeView } from '../src/lib/views.ts';
-import { updateTask } from '../src/lib/write.ts';
+import { createTaskOrIdea, readTask, updateTask } from '../src/lib/write.ts';
 import { task, tempRepo } from './helpers.ts';
 import { serve } from './state-support.ts';
 
@@ -110,6 +116,72 @@ test('a file that is not there is empty; the 503 of any other names it; a review
       commitFiles(b.root, [{ rel: 'data/activity/beta/t-new.jsonl', content: acts }], 'x');
     } finally { b.done(); }
   }
+});
+
+/** Runs `run` while each call of this node:fs function on this path fails, as a damaged disk block or too many open files make it. */
+function unreadable(t: TestContext, how: 'readFileSync' | 'readdirSync', at: string, run: () => void): void {
+  const real = fs[how] as (...a: unknown[]) => unknown, mock = t.mock.method(fs, how, (...a: unknown[]) => { if (String(a[0]) === at) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }); return real(...a); });
+  try { run(); } finally { mock.mock.restore(); }
+}
+const unread = (rel: string) => (e: unknown) => e instanceof HttpError && e.status === 503 && e.message.includes(`${rel} cannot be read right now (EIO)`);
+
+// Real case: after one failed read the next message of a card was number 1 again, and whoever asked for those after 1 never saw it.
+test('a card\'s messages: none is stored while the earlier ones cannot be read; the next has the next number; who waits is told', async (t) => {
+  const { root, cleanup } = tempRepo(), rel = 'run/messages/beta/t-a.jsonl', at = path.join(root, rel), post = (text: string) => postMessage(root, A, { text, kind: 'fyi' }, ME).message.seq;
+  try {
+    assert.equal(post('first'), 1); const before = fs.readFileSync(at, 'utf8');
+    unreadable(t, 'readFileSync', at, () => { assert.throws(() => post('lost'), unread(rel)); assert.throws(() => readMessages(root, A), unread(rel)); });
+    assert.equal(fs.readFileSync(at, 'utf8'), before);
+    fs.appendFileSync(at, '{"seq":2,"te'); // a crash while it was written
+    assert.equal(post('second'), 2);
+    assert.deepEqual(readMessages(root, A).filter((m) => m.seq > 1).map((m) => m.text), ['second']);
+    const waits = waitMessages(root, A, { since: 2 }, 30, '', () => {}); waits.catch(() => {});
+    let n = 0; const real = fs.readFileSync, mock = t.mock.method(fs, 'readFileSync', (...a: Parameters<typeof real>) => { if (String(a[0]) === at && ++n === 2) throw Object.assign(new Error('EIO'), { code: 'EIO' }); return real(...a); });
+    assert.equal(post('third'), 3, 'stored, though who waits could not read it'); mock.mock.restore();
+    await assert.rejects(waits, unread(rel));
+  } finally { cleanup(); }
+});
+
+test('the captain\'s chat and lease, the machines, a read cursor and the last summary: what could not be read is not written over', (t) => {
+  const { root, cleanup } = tempRepo(), at = (name: string) => path.join(root, 'run', name), chat = () => new CaptainChat(root), lease = () => new CaptainLease(root);
+  try {
+    chat().post('user', 'one'); const held = lease().take('claude@a', 600, undefined);
+    const beat = (machine: string, f = new Fleet(root)) => f.beat({ machine, harnesses: [], slots: 1, cards: [], version: '', enabled: true }, 'x@y'); beat('a'); beat('b');
+    moveCursor(root, ME, { [A]: 3, [BIG]: 5 });
+    const [c, l] = [chat(), lease()], said = t.mock.method(console, 'error', () => {});
+    unreadable(t, 'readFileSync', at('captain-chat.jsonl'), () => { const started = chat(); for (const x of [c, started]) assert.throws(() => x.post('user', 'two'), unread('run/captain-chat.jsonl')); });
+    assert.deepEqual([c.post('user', 'two').seq, chat().since(1).map((m) => m.text)], [2, ['two']]);
+    unreadable(t, 'readFileSync', at('captain.json'), () => assert.throws(() => l.take('codex@b', 600, undefined), unread('run/captain.json')));
+    assert.throws(() => l.take('codex@b', 600, undefined), (e) => e instanceof HttpError && e.status === 409); assert.equal(l.holds('claude@a', held.lease_id), true);
+    l.release(held.lease_id); assert.equal(l.current(), null); assert.equal(lease().current(), null);
+    let started!: Fleet; unreadable(t, 'readFileSync', at('fleet.json'), () => { started = new Fleet(root); beat('c', started); });
+    assert.deepEqual(new Fleet(root).list(5).map((m) => m.machine), ['a', 'b']); beat('c', started);
+    for (const f of [started, new Fleet(root)]) assert.deepEqual(f.list(5).map((m) => m.machine), ['a', 'b', 'c']);
+    assert.ok(said.mock.calls.length >= 2, 'it is told');
+    unreadable(t, 'readFileSync', cursorFile(root, ME), () => assert.throws(() => moveCursor(root, ME, { [A]: 4 }), (e) => e instanceof HttpError && e.status === 503));
+    moveCursor(root, ME, { [A]: 4 }); assert.deepEqual(readCursor(root, ME), { [A]: 4, [BIG]: 5 });
+    assert.equal(readSummary(root), null); fs.writeFileSync(at('summary.json'), '{"day":"2026-10-10","until":"x"}');
+    unreadable(t, 'readFileSync', at('summary.json'), () => assert.throws(() => readSummary(root), unread('run/summary.json')));
+  } finally { cleanup(); }
+});
+
+// Real case: a folder that could not be listed for a moment had no cards: a second card of the same name was filed past the limit.
+test('a folder or card that cannot be read is no empty folder and no missing card to a write, and no board to show', (t) => {
+  const { root, cleanup } = tempRepo([task({ id: A, title: 'Add the login page' })]), dir = path.join(root, 'data/tasks/beta'), file = path.join(dir, 't-a.md');
+  const create = (title: string) => createTaskOrIdea(root, { goal: 'beta', title }, ME, new Date(), { intake: { todo_limit: 1, goal_limits: {}, exempt_actors: [], dup_check: true } });
+  const before = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+  try {
+    for (const [how, at, rel] of [['readdirSync', dir, 'data/tasks/beta'], ['readFileSync', file, 'data/tasks/beta/t-a.md']] as const) unreadable(t, how, at, () => {
+      for (const title of ['add the  Login page', 'Another']) assert.throws(() => create(title), unread(rel), `${how} ${title}`);
+    });
+    unreadable(t, 'readdirSync', dir, () => assert.throws(() => loadBoard(root), unread('data/tasks/beta')));
+    unreadable(t, 'readdirSync', path.join(root, 'data/goals'), () => assert.throws(() => create('Another'), unread('data/goals')));
+    unreadable(t, 'readFileSync', file, () => { assert.throws(() => readTask(root, A), unread('data/tasks/beta/t-a.md')); assert.throws(() => updateTask(root, A, { title: 'x' }, ME), unread('data/tasks/beta/t-a.md')); });
+    assert.equal(execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }), before, 'nothing was written');
+    assert.throws(() => create('add the  Login page'), (e) => e instanceof HttpError && e.status === 409);
+    assert.throws(() => readTask(root, 'beta.t-none'), (e) => e instanceof HttpError && e.status === 404);
+    fs.rmSync(dir, { recursive: true }); assert.deepEqual(loadBoard(root).tasks, [], 'no folder, no cards');
+  } finally { cleanup(); }
 });
 
 // Real case: a damaged disk block under one card's log. A folder in its place fails to be read for whoever runs this test.

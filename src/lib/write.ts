@@ -8,7 +8,7 @@ import { isValidDate } from './check.ts';
 import { type Activity, activityContent, activityRelPath, applyContext, type Context, contextErrors, contextExempt } from './collab.ts';
 import { type IntakeConfig } from './config.ts';
 import { addIdea, type Idea, readIdeas } from './idea-store.ts';
-import { loadBoard, loadGoals } from './load.ts';
+import { loadBoard, loadGoals, namesUnder } from './load.ts';
 import { newPrLog } from './pr-links.ts';
 import { cleanProfileInput } from './profile.ts';
 import {
@@ -24,7 +24,7 @@ import { isHumanActor, isTeamMode } from './team.ts';
 import { assertTransition } from './transitions.ts';
 import { gateCard, versionRows, type VersionStatus, versionStatus, versionTarget } from './version-mode.ts';
 import { commitFiles, gate, HttpError, isoLocal, oneLine, safeAbs, withRepoLock } from './write-commit.ts';
-import { fieldsOf, messageOf } from './unknown.ts';
+import { fieldsOf, messageOf, statusOf } from './unknown.ts';
 export { updateTask } from './card-update.ts';
 export {
   HttpError, isoLocal, sanitizeActor, breakIfOwner, pidAlive, gate, withRepoLock, clearStaleIndexLock, gitCommonDir,
@@ -87,14 +87,13 @@ export function nearDuplicate(tasks: Pick<Task, 'id' | 'goal' | 'status' | 'titl
 /** The goal's todo limit (goal_limits wins over todo_limit); 0 = off. */
 export const intakeLimit = (cfg: IntakeConfig, goal: string): number => (Object.hasOwn(cfg.goal_limits, goal) ? cfg.goal_limits[goal] : cfg.todo_limit);
 
-/** Every task of one goal as its files are now (under the lock); unparseable files are skipped. */
+/** Every task of one goal as its files are now (under the lock); unparseable files are skipped, one that cannot be read is a 503. */
 function goalTasks(root: string, goal: string): Task[] {
-  let names: string[] = [];
-  try { names = boardFiles.readdirSync(path.join(root, 'data', 'tasks', goal)); } catch { return []; }
+  const names = namesUnder(root, path.join('data', 'tasks', goal));
   const out: Task[] = [];
   for (const n of names) {
     if (!n.endsWith('.md')) continue;
-    try { out.push(readTask(root, `${goal}.${n.slice(0, -3)}`)); } catch { /* not a task: never counted */ }
+    try { out.push(readTask(root, `${goal}.${n.slice(0, -3)}`)); } catch (e) { if (statusOf(e) === 503) throw e; /* not a task: never counted */ }
   }
   return out;
 }
@@ -136,7 +135,7 @@ function findReplay(root: string, base: string, explicit: boolean, goal: string,
     const id = n === 1 ? base : `${base}-${n}`;
     if (!boardFiles.existsSync(path.join(root, taskRelPath(id)))) return null;
     let t: Task | null = null;
-    try { t = readTask(root, id); } catch { /* unparseable: never a replay target */ }
+    try { t = readTask(root, id); } catch (e) { if (statusOf(e) === 503) throw e; /* unparseable: never a replay target */ }
     // A finished card is not the create the client is retrying: cancelling a card and filing it again makes a new one.
     if (t && !isClosedStatus(t.status) && t.goal === goal && t.title === title && bodyKey(t.body ?? '') === key && (t.project ?? '') === project) {
       const age = now.getTime() - Date.parse(t.created);
@@ -381,7 +380,8 @@ export function makeGate(root: string, goal: string, now = new Date()): Task | n
     const b = loadBoard(root);
     const g = b.goals.find((x) => x.id === goal);
     const s = g ? versionStatus(g, b.tasks) : null;
-    if (!g || !s?.ready || s.gate_card) return null;
+    // A card file that did not load may be an open card of the version: it is not ready before that is known.
+    if (!g || !s?.ready || s.gate_card || b.loadErrors.some((e) => e.file.startsWith(`data/tasks/${goal}/`))) return null;
     const opts: CreateOpts = {};
     const t = createTask(root, gateCard(s, g.owner), 'board', now, opts);
     return opts.replayed ? null : t;

@@ -25,7 +25,8 @@ import { HttpError } from '../lib/write-commit.ts';
 import { rawActor, startCursorCaller, tokenActor, tokenProjectScope } from './access.ts';
 import { lastDoneCached, publicTask, readKey, servedCard, servedCards, stallKey, warmCards } from './card-view.ts';
 import { BOARD_REPLY_MS, cachedReply, SECURITY_HEADERS, send, sendReply } from './http.ts';
-import { replaced } from './open-asks.ts';
+import { messageOf } from '../lib/unknown.ts';
+import { isUnread, replaced } from './open-asks.ts';
 import { pageReply } from './page-reply.ts';
 import { flagParam, knownGoals, listParam, type ReadRequest, specFactsOf } from './read-request.ts';
 import { board, BOOT, cfg, headOf, ROOT, specIndex, TEAM_MODE, version } from './runtime.ts';
@@ -197,10 +198,13 @@ function rolesParam(q: URLSearchParams): string[] | undefined {
   if (!roles.every((r) => (ROLES as readonly string[]).includes(r))) throw new HttpError(400, `roles must be from ${ROLES.join('|')}`);
   return roles;
 }
-/** The unread candidates: the messages of every card this caller may see. */
+/** The unread candidates: the messages of every card this caller may see. A card whose messages cannot be read is left out, so its
+ *  cursor stays: they are unread next time. */
 function messagesInScope(scope: string | undefined) {
   const known = new Set(board.tasks.filter((t) => !scope || t.goal === scope).map((t) => t.id));
-  return new Map(cardsWithMessages(ROOT).filter((c) => known.has(c)).map((c) => [c, readMessages(ROOT, c)]));
+  return new Map(cardsWithMessages(ROOT).filter((c) => known.has(c)).flatMap((c) => {
+    try { return [[c, readMessages(ROOT, c)] as const]; } catch (e) { if (!isUnread(e)) throw e; console.error(`start: ${messageOf(e)}`); return []; }
+  }));
 }
 /** One-call agent start: rules, unread messages, mine, ready, review, as text lines. Moves the caller's message read
  *  cursor (run/start-cursors/, not git data) unless ?peek=1. */

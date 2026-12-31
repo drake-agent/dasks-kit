@@ -37,8 +37,10 @@ export function sanitizeActor(a: unknown, fallback = 'dasks'): string {
  *  it could not read for an empty one, and a reader must not show it as one. */
 export function boardText(root: string, rel: string): string {
   try { return boardFiles.readFileSync(path.join(root, rel), 'utf8'); }
-  catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw new HttpError(503, `${rel} cannot be read right now (${codeOf(e) ?? messageOf(e)})`, { retry_after: 5 }); }
+  catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw unread(rel, e); }
 }
+/** What a file or folder that is there but cannot be read is answered with. */
+export const unread = (rel: string, e: unknown) => new HttpError(503, `${rel} cannot be read right now (${codeOf(e) ?? messageOf(e)})`, { retry_after: 5 });
 
 /** One-line, length-capped text for commit messages. */
 export function oneLine(s: string, max = 72): string {
@@ -224,10 +226,8 @@ export function withDirLock<T>(lock: string, fn: () => T, timeoutMs = 15000): T 
 }
 
 // ---------- recovery ----------
-/** The hash the repo names its objects by, told by the length of its commit id `head`; git is asked only when it has no commit yet. */
-const hashOf = (root: string, head: string): string => (head ? (head.length === 64 ? 'sha256' : 'sha1') : git(root, ['rev-parse', '--show-object-format']).trim());
-/** The git blob id of these bytes (what `git hash-object` prints), without running git. */
-const blobId = (hash: string, content: string | Buffer): string => { const b = Buffer.isBuffer(content) ? content : Buffer.from(content); return createHash(hash).update(`blob ${b.length}\0`).update(b).digest('hex'); };
+/** The id git stores each text under (rel -> blob id): only git can say it, as line ends (core.autocrlf) and filters change what it stores. */
+const blobIds = (root: string, texts: Record<string, string>) => Object.fromEntries(Object.entries(texts).map(([rel, text]) => [rel, git(root, ['hash-object', '--stdin', '--path', rel], text).trim()]));
 /** A timed-out lookup is not "no HEAD": it throws, so no caller undoes a write it cannot see. */
 const hasHead = (root: string) => { try { git(root, ['rev-parse', '-q', '--verify', 'HEAD']); return true; } catch (e) { if (codeOf(e) === 'ETIMEDOUT') throw e; return false; } };
 const realRoot = (root: string) => { try { return fs.realpathSync(root); } catch { return path.resolve(root); } }; // not-board: the checkout root
@@ -236,7 +236,7 @@ const realRoot = (root: string) => { try { return fs.realpathSync(root); } catch
  *  Caller holds the repo lock. Returns a log line, or '' when there was nothing to do. */
 export function recoverJournal(root: string): string {
   const journal = journalPath(root);
-  let txn: { rels?: string[]; message?: string; root?: string; head?: string; written?: Record<string, string>; before?: Record<string, string | null> } | null = null;
+  let txn: { rels?: string[]; message?: string; root?: string; head?: string; after?: Record<string, string>; /** blob ids, from an older kit */ written?: Record<string, string>; before?: Record<string, string | null> } | null = null;
   let text: string;
   try { text = fs.readFileSync(journal, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw e; } // not-board: git journal
   try {
@@ -255,8 +255,9 @@ export function recoverJournal(root: string): string {
   // The commit may have landed after all (the process died, or the journal could not be removed, after `git commit`):
   // a commit after the journal's parent (head; '' = the repo had none) holds exactly the bytes this write wrote, even if a
   // later commit changed them again. Then there is nothing to undo; putting the before-images back would revert it.
-  if (typeof txn?.head === 'string' && txn.written && rels.length && hasHead(root)) {
-    const landed = writeLanded(root, txn.head, rels, txn.written);
+  const { after, written } = txn ?? {};
+  if (typeof txn?.head === 'string' && (after || written) && rels.length && hasHead(root)) {
+    const landed = writeLanded(root, txn.head, rels, () => (after ? blobIds(root, after) : written!));
     if (landed === null) throw new Error('git could not tell whether that write was committed; the journal stays');
     if (landed) {
       fs.rmSync(journal, { force: true }); // not-board: git journal
@@ -284,14 +285,15 @@ export function recoverJournal(root: string): string {
   return rels.length ? `undid an unfinished write ("${String(txn?.message ?? '').slice(0, 80)}"): ${rels.join(', ')}; the files as found are in ${keep}` : '';
 }
 
-/** Did a commit after `head` ('' = the repo had none) land exactly these blobs (rel -> git blob id)? A later commit may
+/** Did a commit after `head` ('' = the repo had none) land exactly these blobs (rel -> git blob id; asked only when there is one)? A later commit may
  *  have changed the files again; one commit holding all of them is enough. null = git could not tell. */
-function writeLanded(root: string, head: string, rels: string[], written: Record<string, string>): boolean | null {
+function writeLanded(root: string, head: string, rels: string[], ids: () => Record<string, string>): boolean | null {
   try {
     if (!hasHead(root)) return false;
     let commits: string[];
     try { commits = git(root, ['log', '--format=%H', head ? `${head}..HEAD` : 'HEAD', '--', ...rels]).split('\n').filter(Boolean); }
     catch (e) { if (codeOf(e) === 'ETIMEDOUT') return null; return false; } // a parent that is gone: nothing of ours landed
+    const written = commits.length ? ids() : {};
     return commits.some((c) => rels.every((rel) => {
       let blob = ''; try { blob = git(root, ['rev-parse', '-q', '--verify', `${c}:${rel}`]).trim(); } catch (e) { if (codeOf(e) === 'ETIMEDOUT') throw e; }
       return written[rel] === blob;
@@ -429,17 +431,15 @@ export function commitFiles(root: string, files: { rel: string; content: string 
   if (kept.length) throw new HttpError(503, corruptJournalHelp(root, kept), { rule: 'corrupt-journal' });
   let consistent = false; // committed, or fully rolled back
   let head = '';
-  let written: Record<string, string> = {};
+  const after = Object.fromEntries(backups.map((f) => [f.rel, f.content]));
   try {
     // The journal keeps each file's bytes from before this write (null = did not exist): recovery restores exactly
     // those, so an unrelated unstaged edit that was there is not lost either.
     const before = Object.fromEntries(backups.map((f) => [f.rel, f.old === null ? null : f.old.toString('base64')]));
-    // head + written (git blob ids): recovery can tell a commit that landed from one that did not
+    // head + after (the texts written): recovery can tell a commit that landed from one that did not
     head = fastHeadSha(root) ?? '';
     if (!head) { try { head = git(root, ['rev-parse', '-q', '--verify', 'HEAD']).trim(); } catch { /* first commit */ } }
-    const hash = hashOf(root, head);
-    written = Object.fromEntries(backups.map((f) => [f.rel, blobId(hash, f.content)]));
-    atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, written }) + '\n');
+    atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, after }) + '\n');
     for (const f of backups) atomicWrite(f.abs, f.content);
     try { git(root, ['add', '--', ...rels]); }
     catch (e) { if (/index\.lock/.test(stderrOf(e)) && clearStaleIndexLock(root)) git(root, ['add', '--', ...rels]); else throw e; }
@@ -453,7 +453,7 @@ export function commitFiles(root: string, files: { rel: string; content: string 
       // git can fail after the commit landed: a post-commit hook that is slow and gets the
       // git killed by the timeout, or fails. Then the write is done; putting the old files back would leave HEAD and the
       // files apart. Undecidable: the journal stays and writes stop until recovery can tell.
-      const landed = writeLanded(root, head, rels, written);
+      const landed = writeLanded(root, head, rels, () => blobIds(root, after));
       if (landed === null) { consistent = false; throw new UndecidedCommit(503, 'commit state unknown: the journal is kept and the next write recovers it first', { retry_after: 2 }); }
       if (!landed) throw e;
       console.error(`commit of "${message}" landed although git failed after it (${messageOf(e).split('\n')[0]})`);
