@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { Board, Goal, Task } from './schema.ts';
 import { ACTOR_RE, isClosedStatus } from './schema.ts';
 import { readyQueue, type SpecInfo } from './ready.ts';
-import { isoLocal } from './write.ts';
+import { boardText, isoLocal } from './write-commit.ts';
 import { familyOf } from './spec-state.ts';
 import { ago } from './now-line.ts';
 
@@ -194,16 +194,18 @@ export function cursorFile(root: string, actor: string): string {
   const file = key.replace(/[A-Z]/g, (c) => `+${c.toLowerCase()}`);
   return path.join(root, 'run', 'start-cursors', `${file}.json`);
 }
+function cursorIn(text: string): Record<string, number> {
+  try { return Object.fromEntries(Object.entries(JSON.parse(text) ?? {}).filter(([, v]) => Number.isInteger(v))) as Record<string, number>; } catch { return {}; }
+}
+const cursorText = (root: string, actor: string) => boardText(root, path.relative(root, cursorFile(root, actor)));
+/** To show what is unread: without a cursor, or when it cannot be read, everything is. */
 export function readCursor(root: string, actor: string): Record<string, number> {
-  try {
-    const o = JSON.parse(fs.readFileSync(cursorFile(root, actor), 'utf8'));
-    return Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => Number.isInteger(v))) as Record<string, number>;
-  } catch { return {}; }
+  try { return cursorIn(cursorText(root, actor)); } catch { return {}; }
 }
 /** Forward only: a card's cursor never moves back (another session of the same name may have moved it meanwhile). */
 export function moveCursor(root: string, actor: string, read: Record<string, number>): void {
   if (!Object.keys(read).length) return;
-  const cur = readCursor(root, actor);
+  const cur = cursorIn(cursorText(root, actor)); // throws when it cannot be read: the other cards' marks are in it
   let changed = false;
   for (const [card, seq] of Object.entries(read)) if (seq > (cur[card] ?? 0)) { cur[card] = seq; changed = true; }
   if (!changed) return;

@@ -14,7 +14,8 @@ import { launchGateOf } from './version-mode.ts';
 import * as boardFiles from './board-files.ts';
 import { isHumanActor } from './team.ts';
 import { type HumanDecisions } from './card-handoff.ts';
-import { HttpError } from './write-commit.ts';
+import { codeOf } from './unknown.ts';
+import { boardText, HttpError, unread } from './write-commit.ts';
 
 // ---------- tasks ----------
 export function taskRelPath(id: string): string {
@@ -163,7 +164,7 @@ export function readTaskRaw(root: string, id: string): { task: Task; raw: Buffer
   const rel = taskRelPath(id);
   const abs = path.join(root, rel);
   let buf: Buffer;
-  try { buf = boardFiles.readFileSync(abs); } catch { throw new HttpError(404, `no task "${id}"`); }
+  try { buf = boardFiles.readFileSync(abs); } catch (e) { if (codeOf(e) !== 'ENOENT') throw unread(rel, e); throw new HttpError(404, `no task "${id}"`); }
   try { return { task: taskFromParsed(parseFrontmatter(buf.toString('utf8')), rel, buf.length), raw: buf }; }
   catch (e) { throw new HttpError(409, `task file is unparseable: ${(e as Error).message}`); }
 }
@@ -222,8 +223,7 @@ export function compactNotes(root: string, t: Task, keepTail = 0): { rel: string
   let k = 0;
   while (k < max) { k++; t.body = build(k); if (size() <= WRITE_LIMIT) break; }
   if (!k) { t.body = orig; return null; }
-  let prev = '';
-  try { prev = boardFiles.readFileSync(path.join(root, rel), 'utf8'); } catch { prev = `# ${t.id}: older notes\n`; }
+  const prev = boardText(root, rel) || `# ${t.id}: older notes\n`;
   return { rel, content: prev.replace(/\s*$/, '\n') + notes.slice(0, k).map((i) => lines[i]).join('\n') + '\n' };
 }
 

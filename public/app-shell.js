@@ -14,6 +14,7 @@ import { D, PAGE, S, appOf, board } from './app-state.js';
 import { store } from './app-storage.js';
 import { forgetTeamTools, loadTeamToolData } from './app-team.js';
 import { syncMore } from './chrome.js';
+import { inOrder } from './kept.js';
 
 /** @param {string} l */
 export function setLang(l) {
@@ -33,6 +34,7 @@ export function applyStatic() {
   syncMore(); // the More button names the open page again, in the new language
 }
 
+const turn = inOrder(); // the review triage is asked for by a load and by opening its page
 let loadSeq = 0;
 export let loadsInFlight = 0; // timers skip a tick while any load() is running, so they never supersede a live reload
 export async function load() {
@@ -48,7 +50,7 @@ export async function load() {
   } finally { loadsInFlight--; }
   if (seq !== loadSeq) return; // a newer load started meanwhile: never paint older data over it
   // The daily summary and (on its page) the review triage: a failure keeps the last copy and never stops the board.
-  let sum = null, tri = null;
+  let sum = null, tri = null; const triTurn = turn('triage');
   if (!PAGE) {
     [sum, tri] = await Promise.all([api('/api/summary').catch(() => null), S.view === 'review' ? api('/api/review-triage').catch(() => null) : null]);
     if (seq !== loadSeq) return;
@@ -57,7 +59,7 @@ export async function load() {
   S.data = data; S.pview = view;
   if (ideas) S.ideas = ideas; // like the two below: a failed read keeps the last copy
   if (sum) S.summary = sum.summary;
-  if (tri) S.triage = tri;
+  if (tri && triTurn()) S.triage = tri;
   render();
 }
 
@@ -83,7 +85,7 @@ export function route() {
   S.keepSelection = false;
   for (const a of every('[data-view]')) a.setAttribute('aria-current', a.dataset.view === S.view ? 'page' : 'false');
   syncMore();
-  if (S.view === 'review' && prev !== 'review') api('/api/review-triage').then((x) => { S.triage = x; if (S.view === 'review') render(); }).catch(() => {});
+  if (S.view === 'review' && prev !== 'review') { const mine = turn('triage'); api('/api/review-triage').then((x) => { if (!mine()) return; S.triage = x; if (S.view === 'review') render(); }).catch(() => {}); }
   render();
 }
 

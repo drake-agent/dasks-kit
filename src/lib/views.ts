@@ -4,7 +4,7 @@
 import path from 'node:path';
 import { type Board, type Issue, ACTOR_RE, GOAL_ID_RE, goalIdsOf } from './schema.ts';
 import { loadGoals } from './load.ts';
-import { HttpError, commitFiles, isoLocal, withRepoLock } from './write-commit.ts';
+import { boardText, HttpError, commitFiles, isoLocal, withRepoLock } from './write-commit.ts';
 import { type Activity, MAX_ACTIVITY } from './collab.ts';
 import {
   MAX_VIEW_BYTES, defaultStructure, defaultView, validateStructure, validateView,
@@ -102,7 +102,8 @@ export function writeView(root: string, app: string, input: unknown, actor: stri
     }
     let cur: View;
     let broken = false;
-    try { cur = readView(root, app); } catch {
+    try { cur = readView(root, app); } catch (e) {
+      if (!(e instanceof HttpError && e.status === 409)) throw e; // not read at all: what is there may be good
       // A file that fails validation keeps its version (if it still parses), so a stale writer still gets a 409.
       cur = { ...defaultView(app), default: false, version: brokenVersion(root, app) };
       broken = true;
@@ -130,10 +131,8 @@ export function writeView(root: string, app: string, input: unknown, actor: stri
 }
 
 export function readViewActivity(root: string, app: string, limit = 20): Activity[] {
-  let text = '';
-  try { text = boardFiles.readFileSync(path.join(root, viewActivityRelPath(app)), 'utf8'); } catch { return []; }
   const out: Activity[] = [];
-  for (const l of text.split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { /* skip */ } }
+  for (const l of boardText(root, viewActivityRelPath(app)).split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { /* skip */ } }
   return out.slice(-limit);
 }
 

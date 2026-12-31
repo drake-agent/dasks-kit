@@ -171,6 +171,17 @@ test('launch_gate: the note route sets it, and archiving old notes keeps it', ()
 
 // ---------- the gate card ----------
 
+// Real case: an open card of the version could not be read, so the version counted as ready.
+test('gate: none is made while a card file of the goal does not load', () => {
+  const { root, cleanup } = tempRepo([done('a'), inV('open')]), file = path.join(root, 'data/tasks/beta/t-open.md');
+  try {
+    setTarget(root, V);
+    const text = fs.readFileSync(file, 'utf8'); fs.writeFileSync(file, '---\nid: [\n---\n');
+    assert.equal(gatesDue(loadBoard(root)).length, 1, 'without that card it looks ready'); assert.equal(makeGate(root, 'beta'), null);
+    fs.writeFileSync(file, text.replace('status: todo', 'status: done')); assert.ok(makeGate(root, 'beta'));
+  } finally { cleanup(); }
+});
+
 test('gate: a ready version gets one card in that milestone, marked on its first line, waiting on you; it does not count as a card', () => {
   const { root, cleanup } = tempRepo([done('a'), done('b'), inV('gone', { status: 'cancelled' })]);
   try {

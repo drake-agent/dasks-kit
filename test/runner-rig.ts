@@ -22,6 +22,8 @@ case "$prompt" in
     case "\${FAKE_REVIEW:-clean}" in
       p1) if [ -n "$pass2" ]; then echo "R1 resolved"; echo "- R2 [P3] src/a/built.txt:1 no newline policy"; echo "VERDICT: clean"; else finding; fi ;;
       stuck) finding ;;
+      huge) printf '한%.0s' {1..100000}; echo; echo "VERDICT: clean" ;;
+      wide) for i in 1 2 3 4; do echo "- R$i [P1] [money] src/a/built.txt:$i $(printf '금액을두번청구한다 %.0s' {1..60})"; done; echo "VERDICT: changes" ;;
       security) echo "- R1 [P2] [security] src/a/built.txt:1 prints a token. Expected: redacted"; echo "VERDICT: changes" ;;
       followup) echo "- R1 [P0] src/a/built.txt:1 might be wrong, not shown"; echo "VERDICT: clean" ;;
       dies2) if [ -n "$pass2" ]; then exit 1; else finding; fi ;;
@@ -38,7 +40,7 @@ esac
 [ -f "$FAKE_DIR/mode" ] && FAKE_AGENT=$(cat "$FAKE_DIR/mode")
 case "\${FAKE_AGENT:-success}" in
   success) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt" && echo "RESULT: built src/a/built.txt" ;;
-  leftover) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt" && echo later > notes.txt && echo "RESULT: built src/a/built.txt $(printf 'and more %.0s' {1..14})" ;;
+  leftover) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt" && echo later > notes.txt && echo "RESULT: built src/a/built.txt $(printf 'and more %.0s' {1..24})" ;;
   nocommit) echo "thinking"; echo "RESULT: stopped the spec does not say which file" ;;
   skip) echo "RESULT: skipped the change is already on main" ;;
   humanstep) mkdir -p src/a && echo hi > src/a/built.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "card: add built.txt"

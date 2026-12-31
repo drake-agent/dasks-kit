@@ -1,8 +1,9 @@
 // The one rule for a refresh that brings no answer of the board (a login page, a server error, a cut or foreign body): what the
 // last good answer about the same thing gave stays, with a line that says it could not be refreshed. Without a good answer
-// before it, the page shows its error as on a first load. The board's own refusal is an answer: nothing is kept past it.
+// before it, the page shows its error as on a first load. What is surely the board's own refusal is an answer: nothing is
+// kept past it.
 // Every page draws by this rule, in its own words and style.
-import { answers, refusal } from './contracts.js';
+import { answers, isBoardsNo, refusal } from './contracts.js';
 
 /** @import { BoardError, Lang, Reply, Vars } from './board-types.ts' */
 /** The last good answer about one thing. at: when it came (ms); missed: a later read brought no answer.
@@ -22,13 +23,30 @@ export function keeping() {
     /** A read about `thing` threw `err`: what stays on the page, or undefined when the error is to be shown.
      *  @param {string} thing @param {BoardError} err @returns {Kept<T> | undefined} */
     missed(thing, err) {
-      if (err.data && err.status !== undefined && err.status < 500) last.delete(thing);
+      if (isBoardsNo(err.status, err.data)) last.delete(thing);
       const had = last.get(thing);
       if (had) had.missed = true;
       return had;
     },
     /** The person left: the next one sees nothing of theirs. */
     forget() { last.clear(); },
+  };
+}
+/** The order of answers about one thing, whoever asked: take a turn before the request, and use its answer only when the turn
+ *  says so. The answer to a later request counts once it came; an earlier one that comes after it is old. One that failed
+ *  (`good` false) only asks whether it is old, and takes nothing from an earlier answer still on its way. */
+export function inOrder() {
+  /** @type {Map<string, { asked: number, used: number }>} */
+  const turns = new Map();
+  /** @param {string} thing */
+  return (thing) => {
+    const all = turns.get(thing) ?? { asked: 0, used: 0 }, mine = ++all.asked;
+    turns.set(thing, all);
+    return (good = true) => {
+      if (mine < all.used) return false;
+      if (good) all.used = mine;
+      return true;
+    };
   };
 }
 /** The line that goes with what stayed; '' while it is as the board last said.

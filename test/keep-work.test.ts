@@ -311,6 +311,19 @@ test('storedPasses: an unreadable answer is null, so no pass starts; a card with
   assert.deepEqual(await storedPasses({ log, api: async () => ({ passes: [{ pass: 1 }] }) }, 'web.t-one'), [{ pass: 1 }]);
 });
 
+// Real case: a commit landed on the branch while the secret scan ran, and went to origin with the scanned ones.
+test('saveWork: a commit made during the scan is not pushed: only the scanned one leaves this Mac', async () => {
+  const w = world();
+  try {
+    w.worktree();
+    const scanned = w.commit(w.dir, 'a.txt', 'a');
+    fs.writeFileSync(path.join(w.tmp, 'gitleaks'), `#!/bin/bash\ngit -C "${w.dir}" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m later\necho "INF 1 commits scanned." >&2\n`, { mode: 0o755 });
+    assert.match(await saveWork(w.input()), new RegExp(`Work saved: branch ${BRANCH} on origin @ ${scanned.slice(0, 7)}`));
+    assert.equal(w.onOrigin(), scanned);
+    assert.equal(w.g(w.repo, 'log', '-1', '--format=%s', BRANCH), 'later', 'the later one stays on the local branch');
+  } finally { w.done(); }
+});
+
 test('saveWork: never the default branch, never a force-push', async () => {
   const w = world();
   try {

@@ -1,8 +1,6 @@
 // Browser tests (npm run test:browser): the real board server on a throwaway repo, driven in Chromium at two sizes.
 import { defineConfig, devices } from '@playwright/test';
 
-const SHARED = ['board.spec.ts', 'team.spec.ts', 'replies.spec.ts', 'drafts.spec.ts', 'conflicts.spec.ts', 'write-owner.spec.ts', 'session-replies.spec.ts', 'kept.spec.ts', 'fixture.spec.ts'];
-
 export default defineConfig({
   testDir: 'test/browser',
   outputDir: 'dist/browser-results',
@@ -13,9 +11,9 @@ export default defineConfig({
   expect: { timeout: 10_000 },
   reporter: [['list']],
   use: { trace: 'retain-on-failure', screenshot: 'only-on-failure' },
-  // Each size runs the shared interactions (board, team, replies, fixture) and its own.
+  // Each size runs every *.spec.ts here but the other size's own: a new file runs on both without being listed anywhere.
   projects: [
-    { name: 'desktop', testMatch: [...SHARED, 'desktop.spec.ts'], use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } },
-    { name: 'mobile', testMatch: [...SHARED, 'mobile.spec.ts'], use: { ...devices['Pixel 7'] } },
+    { name: 'desktop', testIgnore: 'mobile.spec.ts', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } },
+    { name: 'mobile', testIgnore: 'desktop.spec.ts', use: { ...devices['Pixel 7'] } },
   ],
 });

@@ -162,6 +162,7 @@
  "test/spec-word-cap.test.ts": 2593,
  "test/spec-writer.test.ts": 42163,
  "test/stop-child.test.ts": 445,
+ "test/stopped-lock-maker.test.ts": 46342,
  "test/stored-records.test.ts": 7190,
  "test/stuck-unblockers.test.ts": 602,
  "test/stuck.test.ts": 1853,

@@ -75,7 +75,7 @@ async function onlyInRepo(ask: Asker, at: string): Promise<string> {
   if (commits.length && !await areElsewhere(ask, at, commits)) return 'local submodule commits';
   if (await hasCommit(at) ? await stagedBeside(its, ['HEAD']) : await its(['ls-files', '-z'])) return 'staged submodule files';
   const trees = path.join(at, 'worktrees'); // checkouts made from it: each has an index in here too
-  return fs.existsSync(trees) && fs.readdirSync(trees).length ? 'worktrees of a submodule' : '';
+  return isThere(trees) && fs.readdirSync(trees).length ? 'worktrees of a submodule' : '';
 }
 const hasCommit = async (at: string) => (await git(at, ['--git-dir', at, '--work-tree', at, 'rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code === 0; // its own folder can be gone
 /** The first repo under `modules` of a git folder with such a thing, and what; '' = none. A submodule that was removed or
@@ -137,7 +137,7 @@ async function missingFrom(ask: Asker, top: string, sha: string, rel = '', gone 
 export function checkoutFrom(side: string): string {
   for (const at of moduleRepos(side)) {
     const all = path.join(at, 'worktrees');
-    for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) return madeFrom(path.join(all, id));
+    for (const id of isThere(all) ? fs.readdirSync(all) : []) return madeFrom(path.join(all, id));
   }
   return '';
 }
@@ -379,7 +379,7 @@ export function* moduleRepos(side: string): Generator<string> {
     }
   }
   const root = path.join(side, 'modules');
-  if (fs.existsSync(root)) yield* walk(root);
+  if (isThere(root)) yield* walk(root);
 }
 
 /** The folder the git side is of, as git has it. */
@@ -401,7 +401,7 @@ export const realFolder = (p: string) => { const at = path.resolve(p); return pa
 export function registeredSide(common: string, dir: string): string {
   const all = path.join(common, 'worktrees');
   const here = realFolder(dir);
-  for (const id of fs.existsSync(all) ? fs.readdirSync(all) : []) {
+  for (const id of isThere(all) ? fs.readdirSync(all) : []) {
     const side = path.join(all, id);
     try { if (folderOf(side) === here) return side; } catch { continue; } // another checkout was removed
   }

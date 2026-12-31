@@ -1,9 +1,11 @@
-// Read the data/ tree into memory. Never throws on bad content: problems become loadErrors for `check`.
+// Read the data/ tree into memory. Never throws on bad content: problems become loadErrors for `check`. A folder that cannot be listed is a
+// 503: a board without its cards is no board to decide by, nor to show.
 import path from 'node:path';
 import YAML from 'yaml';
 import { ALL_STATUSES, type Board, type Goal, type Issue, isTaskId, KINDS, type Link, type Milestone, type NorthStar, SPEC_TASK_FIELDS, type Task, TASK_ALL_FIELDS, TASK_OPTIONAL_FIELDS } from './schema.ts';
 import * as boardFiles from './board-files.ts';
 import { codeOf, type Fields, fieldsOf, listOf, messageOf } from './unknown.ts';
+import { unread } from './write-commit.ts';
 
 export function readYaml(file: string): unknown {
   return YAML.parse(boardFiles.readFileSync(file, 'utf8'));
@@ -190,7 +192,7 @@ export function loadBoard(root: string, withTasks = true): Board {
 
   const goals: Goal[] = [];
   const goalsDir = path.join(dir, 'goals');
-  for (const f of safeList(goalsDir).filter((f) => f.endsWith('.yaml')).sort()) {
+  for (const f of namesUnder(root, rel(goalsDir)).filter((f) => f.endsWith('.yaml')).sort()) {
     const file = path.join(goalsDir, f);
     try {
       goals.push(goalFrom(readYaml(file), rel(file)));
@@ -201,10 +203,10 @@ export function loadBoard(root: string, withTasks = true): Board {
 
   const tasks: Task[] = [];
   const tasksDir = path.join(dir, 'tasks');
-  for (const app of withTasks ? safeList(tasksDir).sort() : []) {
+  for (const app of withTasks ? namesUnder(root, rel(tasksDir)).sort() : []) {
     const appDir = path.join(tasksDir, app);
-    if (!isDir(appDir)) continue;
-    for (const f of safeList(appDir).filter((f) => f.endsWith('.md')).sort()) {
+    if (!isDir(root, rel(appDir))) continue;
+    for (const f of namesUnder(root, rel(appDir)).filter((f) => f.endsWith('.md')).sort()) {
       const file = path.join(appDir, f);
       try {
         tasks.push(readTaskFile(root, rel(file)));
@@ -236,9 +238,10 @@ function i18nTitles(o: Fields): { title_ko?: string; title_en?: string } {
   return out;
 }
 
-function safeList(d: string): string[] {
-  try { return boardFiles.readdirSync(d); } catch { return []; }
+/** The names in a folder of the board, none when there is no such folder. */
+export function namesUnder(root: string, rel: string): string[] {
+  try { return boardFiles.readdirSync(path.join(root, rel)); } catch (e) { if (codeOf(e) === 'ENOENT') return []; throw unread(rel, e); }
 }
-function isDir(d: string): boolean {
-  try { return boardFiles.statSync(d).isDirectory(); } catch { return false; }
+function isDir(root: string, rel: string): boolean {
+  try { return boardFiles.statSync(path.join(root, rel)).isDirectory(); } catch (e) { if (codeOf(e) === 'ENOENT') return false; throw unread(rel, e); }
 }

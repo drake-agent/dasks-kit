@@ -146,7 +146,7 @@ export async function clearWorktree(o: { repo: string; dir: string; card: string
   try {
     const { note: earlier, stuck } = await finishMove(repo, dir, machine);
     if (stuck) return earlier;
-    if (fs.existsSync(dir)) {
+    if (isThere(dir)) {
       const searched = await search(dir), bound = await mustStay(dir, gitSide(dir), searched);
       if (bound) return bound;
       const unsaved = await unsavedIn(dir, card, searched).catch((e: unknown) => said(messageOf(e)) || 'git could not read it');
@@ -319,8 +319,8 @@ async function finishMove(repo: string, dir: string, machine: string): Promise<{
   let stuck = false;
   // Somebody put the files elsewhere: every step from here on would work on that place, which is not the card's folder.
   if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${dir} is a symbolic link; what it leads to was left alone`);
-  if (!fs.existsSync(path.dirname(dir))) return { note: '', stuck };
-  if (fs.existsSync(path.join(dir, '.git'))) {
+  if (!isThere(path.dirname(dir))) return { note: '', stuck };
+  if (isThere(path.join(dir, '.git'))) {
     if (await relink(repo, dir) !== 'missing') return { note: '', stuck };
     const bound = await mustStay(dir, '');
     if (bound) return { note: bound, stuck: true };
@@ -359,7 +359,7 @@ async function save({ repo, dir, branch, base, card, machine, reason, gitleaks }
   const { note: earlier, stuck } = await finishMove(repo, dir, machine);
   const head = await tipOf(repo, ref);
   if (!head) return earlier;
-  const wip: Wip = !stuck && fs.existsSync(dir) ? await wipCommit(dir, branch, card, reason, head) : { leftOut: 0 };
+  const wip: Wip = !stuck && isThere(dir) ? await wipCommit(dir, branch, card, reason, head) : { leftOut: 0 };
   const tip = wip.sha ?? head;
   const kept = wip.refused || wip.leftOut ? await setAside(repo, dir, machine, card) : earlier;
   const extras = [
@@ -404,7 +404,7 @@ async function save({ repo, dir, branch, base, card, machine, reason, gitleaks }
   }
   const moved = await moveBranch();
   if (moved && moved.code !== 0) return tell(`Work not pushed: the WIP commit could not go on ${branch} (${why(moved, 120)}). ${here(before)}.`);
-  const push = await git(repo, ['push', '-q', 'origin', `${ref}:${ref}`], undefined, PUSH_MS);
+  const push = await git(repo, ['push', '-q', 'origin', `${tip}:${ref}`], undefined, PUSH_MS); // the scanned commit: the branch may be on from it by now
   if (push.code !== 0) return tell(`Work not pushed: git push failed (${said(why(push), 160)}). ${here(commits)}.`);
   return tell(`Work saved: branch ${branch} on origin @ ${tip.slice(0, 7)}${wip.sha ? ', with a WIP commit of the uncommitted changes' : ''}.`);
 }

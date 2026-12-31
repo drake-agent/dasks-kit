@@ -9,6 +9,8 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { parseContext } from '../src/lib/collab.ts';
+import { finishBody } from '../src/lib/hand-back-finish.ts';
+import { FIELD_CAPS, strPatch } from '../src/lib/task-fields.ts';
 import { world } from './runner-rig.ts';
 
 /** `world` behind a proxy that answers some calls itself: `take` returns the body to send, or null to pass the call on;
@@ -86,6 +88,49 @@ for (const [verb, body, status = 200] of [['finish', '{}'], ['release', '{}'], [
     } finally { close(); await w.stop(); }
   });
 }
+
+// Real case: the agent's last line was 200 characters long, the board refused the finish for it, and the runner forgot the card: it stayed
+// in work, held by the runner, without its PR.
+test('a finish fits the limits of the board however long the words are that it is made of', () => {
+  const long = 'word '.repeat(2000), pr = 'https://github.com/example/proj/pull/7';
+  for (const fate of [undefined, 'closed'] as const) for (const kept of [{}, { pr: 'https://github.com/example/proj/pull/8' }]) {
+    const { result, pr_summary, summary } = finishBody({ card: 'beta.t-build', tool: 'claude', pr, title: long, summary: long, reviewNote: long, open: [long], blocked: false, skipped: 3, fate, hasRethinks: false }, kept);
+    assert.equal(strPatch({ result, pr_summary, summary }).summary, summary, 'as the board stores it');
+    assert.ok(summary.startsWith('Runner build by Claude: word ') && summary.includes(`\nDraft PR: ${pr}\n`), summary);
+    assert.ok(pr_summary.length <= FIELD_CAPS.pr_summary);
+  }
+});
+
+test('e2e: the board refuses the finish for good: the card goes back as a failed attempt that names the PR, and nobody holds it', async () => {
+  const w = await world();
+  const close = await proxied(w, (method, url) => (method === 'POST' && url.endsWith('/finish') ? { body: '{"error":"summary line 1 is over 200 characters","rule":"summary"}', status: 400 } : null));
+  try {
+    const r = await w.runner('--once'), card = await w.get(), pr = 'https://github.com/example/proj/pull/7';
+    assert.deepEqual([card.status, card.claimed_by, w.state().running, card.outcomes.length], ['todo', '', {}, 1], r.out);
+    assert.ok(card.body.includes(`The runner gave the card back: the draft PR ${pr} is open, but the board refused its hand-back: `), card.body);
+    assert.ok(w.state().history.at(-1).detail.includes(pr));
+    assert.deepEqual(fs.readdirSync(path.join(w.home, '.dasks/worktrees')).filter((n) => n.startsWith(w.card)), []);
+  } finally { close(); await w.stop(); }
+});
+
+// Real case: a reviewer wrote 100000 Korean letters, 300000 bytes: the board refused the record, and the clean review was nowhere.
+test('e2e: a very long review in wide letters is recorded with its end', async () => {
+  const w = await world({ FAKE_REVIEW: 'huge' });
+  try {
+    const r = await w.runner('--once'), { passes } = await (await fetch(`${w.url}/api/tasks/${w.card}/review-runs`)).json() as { passes: { verdict: string; answer: string }[] };
+    assert.deepEqual(passes.map((p) => [p.verdict, /^한+\nVERDICT: clean\n?$/.test(p.answer)]), [['clean', true]], r.out);
+  } finally { await w.stop(); }
+});
+
+// Real case: the same with findings in Korean: 1000 characters were 3000 bytes, and the card was neither blocked nor the user told.
+test('e2e: not clean at the review limit, with long findings of wide letters: the card is blocked and the user told all the same', async () => {
+  const w = await world({ FAKE_REVIEW: 'wide' });
+  try {
+    const r = await w.runner('--once'), card = await w.get();
+    const { messages } = await (await fetch(`${w.url}/api/tasks/${w.card}/messages`)).json() as { messages: { text: string }[] };
+    assert.deepEqual([card.status, card.spec_state, messages.filter((m) => /stays a draft and the card is blocked/.test(m.text)).length], ['review', 'blocked', 1], r.out);
+  } finally { await w.stop(); }
+});
 
 test('e2e: 429 for the finish of a run with skipped steps: the retry does not note a step again', async () => {
   const w = await world({ FAKE_AGENT: 'humanstep' });

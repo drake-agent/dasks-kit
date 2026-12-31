@@ -2,7 +2,7 @@
 // Chat posts go out as the logged-in human (session cookie + CSRF); every value goes in through textContent.
 import { answers, loggedOutReply, refusal } from './contracts.js';
 import { DICT } from './i18n.js';
-import { get, keeping, missedLine } from './kept.js';
+import { get, inOrder, keeping, missedLine } from './kept.js';
 import { showsMessage } from './write-replies.js';
 
 /** @import { BoardError, Lang, Vars } from './board-types.ts' */
@@ -57,11 +57,13 @@ async function session() {
   $('login-form').hidden = !!csrf; $('chat-form').hidden = !csrf;
 }
 /** That the lists on the page are the board's, and when they were read. */
-const READ = keeping();
+const READ = keeping(), turn = inOrder();
 function showMissed() { const line = missedLine(READ.get('fleet'), tr, LANG); $('missed').textContent = line; $('missed').hidden = !line; }
 async function refresh() {
+  const mine = turn('fleet');
   try {
     const [cap, fleet, chat] = await Promise.all([get('/api/captain', tr), get('/api/fleet', tr), get(`/api/captain/chat?since=${seq}`, tr)]);
+    if (!mine()) return;
     $('captain').textContent = cap.lease ? tr('fleet.captain.on', { who: cap.lease.holder, t: when(cap.lease.expires_at) }) : tr('fleet.captain.none');
     const list = $('machines');
     list.replaceChildren(...fleet.machines.map((m) => {
@@ -78,7 +80,7 @@ async function refresh() {
     const ol = $('chat');
     if (!seq && !chat.messages.length) ol.replaceChildren(el('li', 'fleet-note', tr('fleet.chat.none')));
     if (chat.messages.length && !seq) ol.replaceChildren();
-    for (const m of chat.messages) {
+    for (const m of chat.messages.filter((x) => x.seq > seq)) { // two reads may have asked from the same message on
       const li = el('li', m.from === 'user' ? 'mine' : '');
       li.append(el('div', 'fleet-meta', `${m.from} · ${when(m.at)}`), el('div', 'fleet-text', m.text));
       ol.append(li);
@@ -86,6 +88,7 @@ async function refresh() {
     seq = chat.last_seq;
     READ.good('fleet', true);
   } catch (e) {
+    if (!mine(false)) return;
     const err = /** @type {BoardError} */ (e);
     if (!READ.missed('fleet', err)) $('captain').textContent = `${tr('fleet.loadfail')} (${err.message})`;
   }

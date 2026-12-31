@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ACTOR_RE, GOAL_ID_RE, isTaskId, type Board, type Issue } from './schema.ts';
 import { loadGoals } from './load.ts';
 import { HttpError, commitFiles, createTask, isoLocal, slugify, withRepoLock } from './write.ts';
+import { boardText, rowsAfter } from './write-commit.ts';
 import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
 import { hasKeyShape } from './secret-shapes.ts';
@@ -160,9 +161,7 @@ export function lessonSummaries(root: string, b: Pick<Board, 'goals'>) {
 }
 
 function archivedIds(root: string, app: string): string[] {
-  let raw = '';
-  try { raw = boardFiles.readFileSync(path.join(root, lessonsArchiveRelPath(app)), 'utf8'); } catch { return []; }
-  return raw.split('\n').flatMap((l) => { try { const id = JSON.parse(l)?.id; return typeof id === 'string' ? [id] : []; } catch { return []; } });
+  return boardText(root, lessonsArchiveRelPath(app)).split('\n').flatMap((l) => { try { const id = JSON.parse(l)?.id; return typeof id === 'string' ? [id] : []; } catch { return []; } });
 }
 
 /** The row a write adds or edits, and who writes it when: that row is never moved out to make room. */
@@ -187,9 +186,8 @@ function filesFor(root: string, app: string, file: LessonFile, w: Writing): { fi
   }
   const files = [{ rel: lessonsRelPath(app), content: JSON.stringify(file, null, 2) + '\n' }];
   if (moved.length) {
-    let prev = '';
-    try { prev = boardFiles.readFileSync(path.join(root, lessonsArchiveRelPath(app)), 'utf8'); } catch { /* first archive */ }
-    files.push({ rel: lessonsArchiveRelPath(app), content: prev + moved.map((l) => JSON.stringify(l)).join('\n') + '\n' });
+    const rel = lessonsArchiveRelPath(app), text = boardText(root, rel);
+    files.push({ rel, content: text + rowsAfter(text, moved) });
   }
   return { files, archived: moved.map((l) => l.id) };
 }

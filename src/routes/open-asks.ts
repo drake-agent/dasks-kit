@@ -6,6 +6,7 @@ import { decisionRequest } from '../lib/decisions.ts';
 import { handsOffOn, personOnly } from '../lib/hands-off.ts';
 import { openRethinkTargets, replacedByRethink } from '../lib/rethink.ts';
 import { type Task } from '../lib/schema.ts';
+import { messageOf } from '../lib/unknown.ts';
 import { HttpError } from '../lib/write-commit.ts';
 import { pageReply } from './page-reply.ts';
 import { board, ROOT, specIndex, specIndexFailed, version } from './runtime.ts';
@@ -13,11 +14,14 @@ import { board, ROOT, specIndex, specIndexFailed, version } from './runtime.ts';
 let askCache: { key: number; map: Map<string, Ask> } | null = null;
 /** The open asks as committed now (cached per board version; every ask write is a board write). */
 const askMap = () => { if (askCache?.key !== version) askCache = { key: version, map: openAsks(ROOT) }; return askCache.map; };
-/** The card's live ask (open, and the card still waits on the user), or null. fresh = from disk, not the cache. */
+/** The card's live ask (open, and the card still waits on the user), or null. fresh = from disk, not the cache. While the card's
+ *  activity cannot be read nobody knows: a list goes on showing the ask, a write check (fresh) throws. */
 export function liveAsk(t: Task, fresh = false): Ask | null {
   const a = fresh ? readAsks(ROOT, t.id)?.open ?? null : askMap().get(t.id) ?? null;
-  return askLive(ROOT, t, a) ? a : null;
+  try { return askLive(ROOT, t, a) ? a : null; } catch (e) { if (fresh || !isUnread(e)) throw e; return a; }
 }
+/** A board file that cannot be read right now. */
+export const isUnread = (e: unknown): boolean => e instanceof HttpError && e.status === 503;
 let rethinkCache: { key: number; tasks: Task[]; targets: Set<string> | null } | null = null;
 /** An open rethink card replaces the card (src/lib/rethink.ts replacedByRethink), so it asks the user nothing. Spec facts
  *  as committed; a spec index that failed to rebuild, or any error, keeps the card asking. */
@@ -50,8 +54,8 @@ export function asksDoc() {
       return [{ card, title: askTitle(t), app: t.goal, kind: a.kind, asked_at: a.asked_at, asked_by: a.asked_by, text: askText(a), lines: askLines(a),
         options: a.options, rec: a.rec, request: askRequest(ROOT, t, a) }];
     } catch (e) {
-      if (!(e instanceof HttpError && e.status === 503)) throw e;
-      unavailable.push({ card, error: e.message });
+      if (!isUnread(e)) throw e;
+      unavailable.push({ card, error: messageOf(e) });
       return [];
     }
   }).sort((x, y) => (x.asked_at < y.asked_at ? 1 : x.asked_at > y.asked_at ? -1 : x.card.localeCompare(y.card)));

@@ -13,6 +13,7 @@ import { attemptVerdict, RATE_LIMITED, resultLine } from './agent-output.ts';
 import { alarmOf } from './alarm-park.ts';
 import { claimWarnings } from './codemap/overlap.ts';
 import { type FlowEnv } from './flow-env.ts';
+import { isThere } from './git-checkouts.ts';
 import { type HumanStep, humanStepLine, humanStepsOf, mergeHumanSteps } from './human-steps.ts';
 import { addWorktree, originRef, pickStart } from './keep-work.ts';
 import { oneLine } from './proc.ts';
@@ -50,7 +51,7 @@ async function setUpWorktree(env: FlowEnv, card: string, r: RunRecord): Promise<
   const base = defaultBase(repo);
   // An earlier attempt may have left its worktree here because it could not be set aside: still so, no build starts.
   const left = await dropWorktree(env, card, r);
-  if (fs.existsSync(dir)) throw new Error(left);
+  if (isThere(dir)) throw new Error(left);
   // An earlier attempt's saved branch, here or on origin, is the start; docs/runner.md "Stopped builds keep their work".
   const start = await pickStart(repo, branch, base, card);
   if (start.aside) env.log(`${card}: an earlier local tip of ${branch} is not part of this run's start; kept at ${start.aside}`);

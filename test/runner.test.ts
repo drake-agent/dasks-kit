@@ -190,6 +190,26 @@ test('supervise: one deadline from the card start, not from each phase', async (
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// Real case: a runner was killed between the start of its agent and the save of the agent's pid, and the next one cleared the worktree
+// under an agent that no record named.
+test('supervise: the agent begins only once its pid is stored; a runner that dies before that leaves no agent at work', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-sup-')), began = path.join(dir, 'began'), limits = { timeout_min: 60, idle_min: 0, max_min: 60 };
+  try {
+    let early = true;
+    const s = supervise({ cmd: 'bash', args: ['-c', 'touch "$1"; cat; echo "$2"', 'x', began, 'a "b" $c'], cwd: dir, env: process.env, logFile: path.join(dir, 'log'), cardStart: Date.now(), limits, tickMs: 50, graceMs: 300,
+      onStart: () => { execFileSync('sleep', ['0.5']); early = fs.existsSync(began); } });
+    const r = await s.done;
+    assert.deepEqual([early, fs.existsSync(began), r.code, r.raw], [false, true, 0, 'a "b" $c\n'], 'its arguments reach it as they are, and it has no input to wait for');
+    fs.rmSync(began);
+    const spec = { cmd: 'touch', args: [began], cwd: dir, logFile: path.join(dir, 'log2'), cardStart: Date.now(), limits };
+    const dies = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `import { supervise } from ${JSON.stringify(path.resolve('src/lib/supervise.ts'))};
+      supervise({ ...${JSON.stringify(spec)}, env: process.env, onStart: () => process.kill(process.pid, 'SIGKILL') });`], { encoding: 'utf8' });
+    assert.equal(dies.signal, 'SIGKILL', dies.stderr);
+    await new Promise((ok) => setTimeout(ok, 500));
+    assert.equal(fs.existsSync(began), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('supervise: helpers that ignore SIGTERM are killed on every exit path before it returns', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-sup-'));
   const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };

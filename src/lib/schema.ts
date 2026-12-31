@@ -78,6 +78,8 @@ export type SpecState = typeof SPEC_STATES[number];
 export type Family = string;
 export interface SpecReview { spec_version: number; by: string; family: Family; verdict: typeof VERDICTS[number]; at: string }
 export const MAX_BLOCK_NOTE_BYTES = 1024;
+/** The longest text of one card message (src/lib/messages.ts). */
+export const MAX_TEXT_BYTES = 2048;
 
 // Side-by-side fields (all optional, omitted when empty): optimistic `version` (bumped by every server write),
 // claim lock `claimed_by` + `claimed_at`. Files without them are version 0 and unclaimed.

@@ -33,6 +33,7 @@ export interface ProcSpec {
   tickMs?: number;
   /** Grace between SIGTERM and SIGKILL. */
   graceMs?: number;
+  /** Stores the pid. The agent begins only once this has returned. */
   onStart?: (pid: number) => void;
   /** A fingerprint of the run's work besides the log (worktreeStamp of its worktree): when it changes, the run counts as
    *  writing, as when its log grows. Read every activityMs, never blocking the timer; null (or a throw) = unknown, which
@@ -72,7 +73,7 @@ export async function worktreeStamp(dir: string, o: { timeoutMs?: number; budget
   return h.digest('hex');
 }
 
-const groupAlive = (pid: number) => { try { process.kill(-pid, 0); return true; } catch (e) { return codeOf(e) === 'EPERM'; } };
+export const groupAlive = (pid: number) => { try { process.kill(-pid, 0); return true; } catch (e) { return codeOf(e) === 'EPERM'; } };
 function signalGroup(pid: number, sig: NodeJS.Signals) {
   try { process.kill(-pid, sig); } catch { /* gone */ }
   try { process.kill(pid, sig); } catch { /* gone */ }
@@ -88,6 +89,10 @@ export async function endGroup(pid: number, graceMs = 3000): Promise<void> {
   for (const end = Date.now() + 5000; Date.now() < end && groupAlive(pid);) await new Promise((r) => setTimeout(r, 50));
 }
 
+/** The process waits for a line before it becomes the agent, under the same pid. A runner that dies before it stored that pid sends none,
+ *  and the process ends: no agent is at work that no record names. */
+const START_GATE = 'read -r _ && exec "$0" "$@" </dev/null';
+
 /** A running agent; stop() ends it early with a reason (the runner stopping, a limit). */
 export interface Supervised { pid: number; stop: (why: string) => void; done: Promise<ProcResult> }
 
@@ -96,13 +101,15 @@ export function supervise(s: ProcSpec): Supervised {
   let stopped = '';
   let child;
   try {
-    child = spawn(s.cmd, s.args, { cwd: s.cwd, detached: true, stdio: ['ignore', fd, fd], env: s.env });
+    child = spawn('/bin/sh', ['-c', START_GATE, s.cmd, ...s.args], { cwd: s.cwd, detached: true, stdio: ['pipe', fd, fd], env: s.env });
   } catch (e) {
     fs.closeSync(fd);
     return { pid: 0, stop: () => {}, done: Promise.resolve({ code: 127, stopped: '', raw: `could not start ${s.cmd}: ${messageOf(e)}` }) };
   }
   const pid = child.pid ?? 0;
   if (pid) s.onStart?.(pid);
+  child.stdin?.on('error', () => { /* it ended before it could begin: its exit says so */ });
+  child.stdin?.end('go\n');
   let killer: NodeJS.Timeout | null = null;
   // A leader that ignores SIGTERM never exits, so the SIGKILL cannot wait for the exit event.
   const stop = (why: string) => {

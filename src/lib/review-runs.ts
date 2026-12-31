@@ -151,9 +151,12 @@ function readLines(root: string, id: string): { rows: ReviewRow[]; lines: string
 function cardNow(root: string, id: string): Task | null {
   try { return readTask(root, id); } catch { return null; }
 }
-/** Where the card stands: its version, activity rows and PR. */
-const cardPosition = (root: string, t: Task): { card_version: number; activity_count: number } & PrStamp =>
-  ({ card_version: Number(t.version || 0), activity_count: readActivity(root, t.id).length, ...prStamp(t) });
+/** Where the card stands: its version, activity rows and PR. Without the rows while its log cannot be read. */
+function cardPosition(root: string, t: Task): { card_version: number; activity_count?: number } & PrStamp {
+  let rows: number | undefined;
+  try { rows = readActivity(root, t.id).length; } catch { /* unknown */ }
+  return { card_version: Number(t.version || 0), ...(rows === undefined ? {} : { activity_count: rows }), ...prStamp(t) };
+}
 
 const withoutAnswer = (r: ReviewRow) => { const { answer, ...rest } = r; return rest; };
 

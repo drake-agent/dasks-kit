@@ -6,7 +6,7 @@ import { rowsIn } from './board-replies.ts';
 import { type FlowEnv } from './flow-env.ts';
 import { oneLine } from './proc.ts';
 import { readCodeReview } from './review-findings.ts';
-import { REVIEW_PASSES } from './review-runs.ts';
+import { REVIEW_ANSWER_MAX_BYTES, REVIEW_PASSES } from './review-runs.ts';
 import { agentPhase } from './run-agent.ts';
 import { fencedStop, settle, stoppedStop } from './run-end.ts';
 import { commitsAfter, git } from './run-git.ts';
@@ -44,7 +44,8 @@ export async function storedPasses(env: Pick<FlowEnv, 'api' | 'log'>, card: stri
 async function recordReview(env: FlowEnv, card: string, r: RunRecord, { head, pass, model, text, open, noted, clean }: PassResult): Promise<void> {
   const reviewer = otherTool(r.tool);
   try {
-    const answer = text.length > 200_000 ? text.slice(-200_000) : text;
+    const whole = Buffer.from(text, 'utf8'); // its end, where the verdict is, in the bytes the board takes; a letter cut in half goes
+    const answer = whole.length > REVIEW_ANSWER_MAX_BYTES ? whole.subarray(-REVIEW_ANSWER_MAX_BYTES).toString('utf8').replace(/^\uFFFD+/, '') : text;
     await env.api('POST', `/api/tasks/${card}/review-runs`, {
       pass, head, base: r.base, merge_base: git(r.dir, 'merge-base', r.base, head), tier: 'normal', mode: 'simple',
       reviewer: reviewer === 'claude' ? `claude ${model}`.trim() : 'codex', impl: r.tool, verdict: clean ? 'clean' : 'open', open: clean ? 0 : Math.max(open, 1), noted,

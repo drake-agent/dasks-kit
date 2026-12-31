@@ -31,8 +31,9 @@ export interface PublishIntent {
 }
 
 /** The decision to give a card back, with all that a retry needs to end it the same way. `lost`: the branch belongs to another run;
- *  `note`: the release note, when it is not the usual one; `told_breaker`: the failure is counted there. */
-export interface Release { reason: string; count: boolean; outcome?: HistoryRow['outcome']; lost?: boolean; note?: string; told_breaker?: boolean }
+ *  `note`: the release note, when it is not the usual one; `told_breaker`: the failure is counted there;
+ *  `writer`: the pid of a process that may still write in the worktree, which so stays as it is. */
+export interface Release { reason: string; count: boolean; outcome?: HistoryRow['outcome']; lost?: boolean; note?: string; told_breaker?: boolean; writer?: number }
 
 /** One card being worked, saved right after the claim and kept until the board confirms the card was handed back or
  *  released. What is still to do of one that nobody works is src/lib/run-recovery.ts's to say. */
@@ -58,11 +59,17 @@ export interface RunRecord {
   /** The branch tip before this attempt: success is judged on commits after it, not ones an earlier attempt left. */
   start_sha: string;
   pid: number;
+  /** When the process of `pid` started (epoch seconds; 0 = not known): a pid alone may be anybody's by now. */
+  pid_start?: number;
+  /** Since when nobody can tell whether the process of `pid` still is the agent (src/lib/run-recovery.ts). */
+  unclear_since?: string;
   phase: Phase;
   /** Where this run's work is, as the card's note says it. Set once the save ran, so a retried release says the same. */
   saved?: string;
   /** Set once the card is to be given back. */
   pending?: Release;
+  /** When the board first refused to let this run end (src/lib/run-claim.ts). */
+  refused_at?: string;
   /** Set once the reviewed build is to be published. */
   publish?: PublishIntent;
   /** Set once the draft PR is open: what the hand-back needs if it has to be retried. `before`: the fields it writes as the first
@@ -90,6 +97,8 @@ export interface RunnerState {
   /** Cards parked after a run that ended `RESULT: skipped`: the card's parkKey right after the release ('' = not read
    *  yet), the run's reason, and when its run started (changes are looked for from then on). */
   parked?: Record<string, Park>;
+  /** Cards given back while a process may still write in their worktree here: no build of them starts before it ends. */
+  writers?: Record<string, { dir: string; pid: number }>;
 }
 
 export const emptyState = (): RunnerState => ({ backoff: {}, running: {}, history: [], daily: { day: '', count: 0 } });
@@ -105,7 +114,7 @@ const RECORD_DEFAULTS = { run_id: '', attempt: 0, machine: '', since: '', deadli
 
 const isOutcome = (v: unknown): v is HistoryRow['outcome'] => (HISTORY_OUTCOMES as readonly unknown[]).includes(v);
 const isMaybeText = (v: unknown) => v === undefined || isText(v);
-const isRelease = (v: unknown): v is Release => isFields(v) && isText(v.reason) && typeof v.count === 'boolean' && (v.outcome === undefined || isOutcome(v.outcome)) && isFlag(v.lost) && isMaybeText(v.note) && isFlag(v.told_breaker);
+const isRelease = (v: unknown): v is Release => isFields(v) && isText(v.reason) && typeof v.count === 'boolean' && (v.outcome === undefined || isOutcome(v.outcome)) && isFlag(v.lost) && isMaybeText(v.note) && isFlag(v.told_breaker) && (v.writer === undefined || isCount(v.writer));
 const isIntent = (v: unknown): v is PublishIntent => isFields(v) && [v.at, v.tip, v.base, v.title, v.body, v.mark].every((x) => isText(x) && x !== '') && isTexts(v.follow_ups) && isFlag(v.creating) && isMaybeText(v.to) && isMaybeText(v.updated) && (v.card === undefined || isFields(v.card) && Object.values(v.card).every(isText))
   && isFields(v.draft) && [v.draft.title, v.draft.summary, v.draft.review_note].every(isText) && isTexts(v.draft.open) && isFlag(v.draft.blocked) && (v.draft.skipped === undefined || isTexts(v.draft.skipped));
 
@@ -113,8 +122,8 @@ function isRunRecord(r: Fields): r is Fields & RunRecord {
   const back = r.handback;
   return isTool(r.tool) && isText(r.job) && (PHASES as readonly unknown[]).includes(r.phase) && (r.kind === undefined || r.kind === 'spec')
     && [r.run_id, r.machine, r.since, r.deadline, r.log, r.repo, r.dir, r.branch, r.base, r.start_sha].every(isText)
-    && isCount(r.attempt) && isCount(r.pid) && isTexts(r.touches) && (r.saved === undefined || isText(r.saved)) && isFlag(r.heavy)
-    && (r.pending === undefined || isRelease(r.pending)) && (r.publish === undefined || isIntent(r.publish))
+    && isCount(r.attempt) && isCount(r.pid) && (r.pid_start === undefined || isCount(r.pid_start)) && isTexts(r.touches) && (r.saved === undefined || isText(r.saved)) && isFlag(r.heavy)
+    && isMaybeText(r.unclear_since) && isMaybeText(r.refused_at) && (r.pending === undefined || isRelease(r.pending)) && (r.publish === undefined || isIntent(r.publish))
     && (back === undefined || isFields(back) && [back.pr, back.title, back.summary, back.review_note].every(isText) && isTexts(back.open) && isFlag(back.blocked) && isFlag(back.block_seen) && (back.skipped === undefined || isTexts(back.skipped)) && (back.edited === undefined || isTexts(back.edited)) && (back.before === undefined || isFields(back.before) && Object.values(back.before).every(isText)));
 }
 /** One stored run, or null when it cannot be acted on (its agent, claim or worktree would be a guess). */
@@ -126,6 +135,7 @@ export function runRecord(v: unknown): RunRecord | null {
 
 const isPark = (v: unknown): v is Park => isFields(v) && isText(v.key) && isText(v.why) && isText(v.at);
 const isSpecFailure = (v: unknown): v is { hash: string; count: number; at: string } => isFields(v) && isText(v.hash) && isCount(v.count) && isText(v.at);
+const isWriter = (v: unknown): v is { dir: string; pid: number } => isFields(v) && isText(v.dir) && isCount(v.pid);
 const isUpdateNote = (v: unknown): v is { at: string; note: string } => isFields(v) && isText(v.at) && isText(v.note);
 const isDaily = (v: unknown): v is RunnerState['daily'] => isFields(v) && isText(v.day) && isCount(v.count);
 const isHistoryRow = (v: unknown): v is HistoryRow => isFields(v) && isTool(v.tool) && isOutcome(v.outcome)
@@ -158,10 +168,10 @@ export function parseRunnerState(v: unknown): { state: RunnerState; problems: st
   if (v.history !== undefined && (!Array.isArray(v.history) || known.history.length < v.history.length)) problems.push('history cannot be read');
   if (v.daily !== undefined && !isDaily(v.daily)) problems.push('daily cannot be read');
   if (v.update !== undefined && !isUpdateNote(v.update)) problems.push('update cannot be read');
-  const held = entries('held', checked(isText)), parked = entries('parked', checked(isPark)), failures = entries('spec_failures', checked(isSpecFailure));
-  const { held: _h, parked: _p, spec_failures: _f, update, ...rest } = v; // a newer runner's own fields stay
+  const held = entries('held', checked(isText)), parked = entries('parked', checked(isPark)), failures = entries('spec_failures', checked(isSpecFailure)), writers = entries('writers', checked(isWriter));
+  const { held: _h, parked: _p, spec_failures: _f, writers: _w, update, ...rest } = v; // a newer runner's own fields stay
   return {
-    state: { ...rest, ...known, ...(held ? { held } : {}), ...(parked ? { parked } : {}), ...(failures ? { spec_failures: failures } : {}), ...(isUpdateNote(update) ? { update } : {}) },
+    state: { ...rest, ...known, ...(held ? { held } : {}), ...(parked ? { parked } : {}), ...(failures ? { spec_failures: failures } : {}), ...(writers ? { writers } : {}), ...(isUpdateNote(update) ? { update } : {}) },
     problems,
   };
 }

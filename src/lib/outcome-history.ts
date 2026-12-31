@@ -53,12 +53,13 @@ export function parseLines(value: unknown, field: string): string[] | undefined 
   return lines.length ? lines : undefined;
 }
 
+export const MAX_OUTCOME_NOTE = 1500;
 export function parseOutcome(body: Record<string, unknown>): OutcomeInput {
   const allowed = ['state', 'note', 'evidence', 'job', 'handoff', 'expected_version', 'run_id', 'attempt', 'cause', 'decisions', 'learned', 'ask'];
   if (Object.keys(body).some((k) => !allowed.includes(k))) throw new HttpError(400, 'unknown outcome field');
   const state = OUTCOME_STATES.find((x) => x === body.state);
   if (!state) throw new HttpError(400, 'state must be done, failed, needs-review, needs-user or needs-spec');
-  if (typeof body.note !== 'string' || !body.note.trim() || body.note.length > 1500 || /[\r\n]/.test(body.note)) throw new HttpError(400, 'note must be one line');
+  if (typeof body.note !== 'string' || !body.note.trim() || body.note.length > MAX_OUTCOME_NOTE || /[\r\n]/.test(body.note)) throw new HttpError(400, 'note must be one line');
   const evidence = body.evidence ?? [];
   if (!Array.isArray(evidence) || evidence.length > 20 || !evidence.every((e) => typeof e === 'string' && (state === 'failed' || state === 'needs-spec' ? isLogPath(e) : isEvidence(e)))) throw new HttpError(400, 'evidence must contain PR URLs, log paths or RESULT.md paths');
   if (['done', 'needs-review'].includes(state) && !evidence.length) throw new HttpError(400, 'done/needs-review requires evidence');

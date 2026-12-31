@@ -144,15 +144,16 @@ const canListSkips = (t: { status: string; updated: string }, since: Date) => t.
 /** Write the daily summary when it is due (checked every minute and at start). */
 function summaryTick(now = new Date()) {
   if (stopping) return; // a board shutting down writes nothing more
-  const last = readSummary(ROOT);
-  if (!summaryDue(now, cfg.summary.at, last?.day ?? null)) return;
-  const since = last ? new Date(last.until) : new Date(now.getTime() - 24 * 3600_000);
   try {
+    const last = readSummary(ROOT);
+    if (!summaryDue(now, cfg.summary.at, last?.day ?? null)) return;
+    const since = last ? new Date(last.until) : new Date(now.getTime() - 24 * 3600_000);
     const damaged: string[] = [], outcomes = allOutcomes(ROOT, (why) => damaged.push(why));
+    const notes = (id: string) => { try { return readActivity(ROOT, id).filter((a) => a.note).map((a) => ({ at: a.at, note: a.note })); } catch (e) { damaged.push(messageOf(e)); return []; } };
     const s = buildSummary({ now, since,
       tasks: board.tasks.map((t) => ({ id: t.id, title: t.title, goal: t.goal, status: t.status, pr: t.pr, needs_user: t.needs_user,
         done_at: t.status === 'done' && Date.parse(t.updated) >= since.getTime() ? (() => { const ms = lastDone(t.id); return ms === null ? null : new Date(ms).toISOString(); })() : null,
-        live_ask: !!liveAsk(t), replaced: replaced(t), notes: canListSkips(t, since) ? readActivity(ROOT, t.id).filter((a) => a.note).map((a) => ({ at: a.at, note: a.note })) : [] })),
+        live_ask: !!liveAsk(t), replaced: replaced(t), notes: canListSkips(t, since) ? notes(t.id) : [] })),
       machines: fleet.list(cfg.fleet.dead_min, now), stale: stuckReport(board, now, cfg.stuck, replaced).items.filter((i) => i.reason === 'doing-stale'),
       outcomes, warnings: [backupNow().warning, ...damaged].filter((w): w is string => !!w),
       milestones: milestonesView(board, rollup(board, now), cfg.milestones.criteria, now) });

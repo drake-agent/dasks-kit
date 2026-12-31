@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { loadConfig } from './config.ts';
 import { ACTOR_RE } from './schema.ts';
 import * as boardFiles from './board-files.ts';
+import { isThere } from './git-checkouts.ts';
 import * as sqliteStore from './board-sqlite.ts';
 import { codeOf, messageOf, outputOf, statusOf, stderrOf } from './unknown.ts';
 
@@ -33,6 +34,22 @@ export function sanitizeActor(a: unknown, fallback = 'dasks'): string {
   return ACTOR_RE.test(s) ? s : fallback;
 }
 
+/** A board file's text, '' when there is no such file. Any other failure throws: a write that adds to what is there must not take a file
+ *  it could not read for an empty one, and a reader must not show it as one. */
+export function boardText(root: string, rel: string): string {
+  try { return boardFiles.readFileSync(path.join(root, rel), 'utf8'); }
+  catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw unread(rel, e); }
+}
+/** What to add to a JSONL file that holds `text`, for these rows. Each starts on a line of its own: a last line without a newline (a crash
+ *  or a full disk while it was written, an edit by hand) would take in the next row, and every reader would drop both. */
+export const rowsAfter = (text: string, rows: readonly unknown[]): string => (text === '' || text.endsWith('\n') ? '' : '\n') + rows.map((r) => JSON.stringify(r) + '\n').join('');
+/** Is there such a board file? A look that failed is a 503. */
+export function hasBoardFile(root: string, rel: string): boolean {
+  try { return boardFiles.existsSync(path.join(root, rel)); } catch (e) { throw unread(rel, e); }
+}
+/** What a file or folder that is there but cannot be read is answered with. */
+export const unread = (rel: string, e: unknown) => new HttpError(503, `${rel} cannot be read right now (${codeOf(e) ?? messageOf(e)})`, { retry_after: 5 });
+
 /** One-line, length-capped text for commit messages. */
 export function oneLine(s: string, max = 72): string {
   const t = s.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -40,25 +57,49 @@ export function oneLine(s: string, max = 72): string {
 }
 
 // ---------- lock ----------
+/** What the 503 of a lock that was not free in time says: nothing was written. The clients send such a write again (mcp/board-client.mjs
+ *  BOARD_BUSY), so these words stay. */
+const BUSY = 'repo is busy (lock held), try again';
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-/** Remove an abandoned lock dir, but only while holding a breaker mutex and only if isAbandoned() still says so, so a
- *  successor's fresh lock is never removed. */
-export function breakIfOwner(target: string, isAbandoned: () => boolean): boolean {
-  const breaker = `${target}.dasks-break`;
-  for (let i = 0; ; i++) {
-    try { fs.mkdirSync(breaker); break; } catch (e) { // not-board: lock folder
-      if (codeOf(e) !== 'EEXIST') return false;
-      try { if (Date.now() - fs.statSync(breaker).mtimeMs > 30_000) { fs.rmSync(breaker, { recursive: true, force: true }); continue; } } catch { continue; } // not-board: lock folder
-      if (i > 100) return false;
-      sleep(20);
-    }
-  }
+/** A name next to a lock that no other process uses. */
+const besideLock = (lock: string) => `${lock}.${process.pid}.${randomBytes(6).toString('hex')}`;
+/** Take a lock folder with its owner already in it: a maker that is stopped halfway has taken nothing. False = there is one already. */
+function publishLock(lock: string): boolean {
+  if (isThere(lock)) return false; // rename() would replace an empty folder: the lock of an older kit's maker
+  const made = besideLock(lock);
   try {
-    if (!isAbandoned()) return false;
-    fs.rmSync(target, { recursive: true, force: true }); // not-board: lock folder
+    fs.mkdirSync(made); fs.writeFileSync(path.join(made, 'owner'), ownerLine()); fs.renameSync(made, lock); // not-board: lock folder
     return true;
-  } finally { try { fs.rmdirSync(breaker); } catch { /* gone */ } }
+  } catch (e) { if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes(codeOf(e) ?? '')) return false; throw e; }
+  finally { fs.rmSync(made, { recursive: true, force: true }); } // not-board: lock folder
+}
+/** Remove a lock in one step, so that nobody finds it half removed. */
+function removeLock(lock: string): void {
+  const gone = besideLock(lock);
+  fs.renameSync(lock, gone); fs.rmSync(gone, { recursive: true, force: true }); // not-board: lock folder
+}
+
+/** Remove an abandoned lock, but only while holding a breaker mutex and only if abandoned() still says so, so a successor's fresh lock is
+ *  never removed. The breaker too is freed only when its process is gone, however long that one is stopped. */
+export function breakIfOwner(target: string, abandoned: () => boolean): boolean {
+  const breaker = `${target}.dasks-break`;
+  try { for (let i = 0; !publishLock(breaker); i++) { if (i > 100) return false; freeDeadBreaker(breaker); sleep(20); } } catch { return false; }
+  try {
+    if (!abandoned()) return false;
+    removeLock(target);
+    return true;
+  } finally { try { removeLock(breaker); } catch { /* gone */ } }
+}
+/** Free a breaker whose process died in it. Several may see that; a late one must not remove the breaker taken since. So the folder is
+ *  moved to a name made from its dead owner, and stays there: a second move onto it fails. One without an owner (an older kit's) goes by
+ *  rmdir, which a breaker with an owner refuses. */
+function freeDeadBreaker(breaker: string): void {
+  try {
+    const text = ownerText(path.join(breaker, 'owner'));
+    if (!isAbandoned(text, Date.now() - fs.statSync(breaker).mtimeMs, breaker, 30_000)) return; // not-board: lock folder
+    if (text?.trim()) fs.renameSync(breaker, `${breaker}.gone-${text.trim().replace(/\W+/g, '-')}`); else fs.rmdirSync(breaker); // not-board: lock folder
+  } catch { /* gone, or freed by another */ }
 }
 
 export function pidAlive(pid: number): boolean {
@@ -88,16 +129,16 @@ export function withRepoLock<T>(root: string, fn: () => T, timeoutMs = 15000): T
   // cannot come between what is decided on and what is stored. No lock folder, journal or recovery; nesting as before.
   if (boardFiles.storeHead(root) !== null) {
     try { return sqliteStore.exclusively(fn); }
-    catch (e) { if (e instanceof sqliteStore.StoreBusy) throw new HttpError(503, `another program is writing to the board's store (${e.message}); try again`, { retry_after: 2 }); throw e; }
+    catch (e) { if (e instanceof sqliteStore.StoreBusy) throw new HttpError(503, BUSY, { retry_after: 2, detail: `another program is writing to the board's store (${e.message})` }); throw e; }
   }
   const lock = path.join(gitCommonDir(root), 'dasks.lock');
   const outer = !held.has(lock);
   return withDirLock(lock, () => {
     // First thing after taking the lock, before anything is read: put back an earlier write that could not be rolled
     // back (its journal is still here). If that fails (git busy), nothing is written now: 503, try again.
-    if (outer && fs.existsSync(journalPath(root))) { // not-board: git journal
+    if (outer && isThere(journalPath(root))) { // not-board: git journal
       try { const r = recoverJournal(root); if (r) console.error(`recovery: ${r}`); }
-      catch (e) { throw new HttpError(503, `an earlier unfinished write could not be undone yet (${messageOf(e).split('\n')[0]}); try again`, { retry_after: 2 }); }
+      catch (e) { if (e instanceof UndecidedCommit) throw e; throw new HttpError(503, `an earlier unfinished write could not be undone yet (${messageOf(e).split('\n')[0]}); try again`, { retry_after: 2 }); }
     }
     if (outer) { const kept = corruptJournals(root); if (kept.length) throw new HttpError(503, corruptJournalHelp(root, kept), { rule: 'corrupt-journal' }); }
     return fn();
@@ -142,9 +183,15 @@ function parseOwner(s: string): { pid: number; boot: number; start: number } {
   const [p, b, st] = s.trim().split(/\s+/);
   return { pid: Number(p) || 0, boot: Number(b) || 0, start: Number(st) || 0 };
 }
-/** When a process started (epoch seconds, from `ps`), or 0 when unknown. */
-function procStartSec(pid: number): number {
-  try { const t = Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 }).trim()); return Number.isNaN(t) ? 0 : Math.round(t / 1000); } catch { return 0; }
+/** When a process started (epoch seconds, from `ps`, whose dates follow the locale), or 0 when unknown. */
+export function procStartSec(pid: number): number {
+  try { const t = Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000, env: { ...process.env, LC_ALL: 'C' } }).trim()); return Number.isNaN(t) ? 0 : Math.round(t / 1000); } catch { return 0; }
+}
+/** Is a pid still the process that started at `start`? Null when nobody can tell: no start was stored, or `ps` shows none. `slack`: the
+ *  seconds two readings of one start may differ. One second when procStartSec read both; a lock's owner reads its own by its uptime. */
+export function isSameProcess(pid: number, start: number, slack = 1): boolean | null {
+  const now = start > 0 ? procStartSec(pid) : 0;
+  return now > 0 ? Math.abs(now - start) <= slack : null;
 }
 /** A lock owner that cannot be holding it any more. */
 function ownerGone(o: { pid: number; boot: number }, lock: string): boolean {
@@ -161,10 +208,31 @@ const pidReused = (o: { pid: number; start: number }, age: number) => {
   if (o.pid <= 0 || o.pid === process.pid || !o.start || age < 30_000) return false;
   const k = `${o.pid} ${o.start}`; const c = reusedSeen.get(k);
   if (c && Date.now() - c.at < 10_000) return c.reused;
-  const now = procStartSec(o.pid); const reused = now > 0 && Math.abs(now - o.start) > 5;
+  const reused = isSameProcess(o.pid, o.start, 5) === false;
   reusedSeen.set(k, { at: Date.now(), reused });
   return reused;
 };
+
+/** An owner file's text: '' when there is none (an older kit writes it after the lock), null when it cannot be read. */
+function ownerText(owner: string): string | null {
+  try { return fs.readFileSync(owner, 'utf8'); } catch (e) { return codeOf(e) === 'ENOENT' ? '' : null; } // not-board: lock folder
+}
+/** The one rule for a lock that is there (the board's folder, the runner's file): it is free only when its recorded process is verified
+ *  gone, or when no process is recorded and its maker had 5 seconds to do so. An owner that cannot be read holds it. */
+function isAbandoned(text: string | null, age: number, lock: string, unnamedMs = 5000): boolean {
+  if (text === null) return false;
+  const o = parseOwner(text);
+  return o.pid <= 0 ? age > unnamedMs : ownerGone(o, lock) || pidReused(o, age);
+}
+/** Removes this lock if it is abandoned; true = it is gone, try to take it. Judged again under the breaker mutex, so that a successor's
+ *  fresh lock is never removed. `owner`: the file that names its process (for the runner the lock itself). */
+export function breakAbandoned(lock: string, owner: string): boolean {
+  const ageNow = () => Date.now() - fs.statSync(lock).mtimeMs; // not-board: lock folder
+  try {
+    const text = ownerText(owner);
+    return isAbandoned(text, ageNow(), lock) && breakIfOwner(lock, () => { const now = ownerText(owner); return now?.trim() === text?.trim() && isAbandoned(now, ageNow(), lock); });
+  } catch (e) { return codeOf(e) === 'ENOENT'; }
+}
 
 /** Locks this process holds right now. Writes are synchronous, so a nested withDirLock on the same lock (e.g. promoting
  *  an idea creates a task) simply runs inside the outer one instead of waiting for itself. */
@@ -179,46 +247,35 @@ export function withDirLock<T>(lock: string, fn: () => T, timeoutMs = 15000): T 
   fs.mkdirSync(path.dirname(lock), { recursive: true }); // not-board: lock folder
   const owner = path.join(lock, 'owner');
   const start = Date.now();
-  for (;;) {
-    try { fs.mkdirSync(lock); fs.writeFileSync(owner, ownerLine()); break; } catch (e) { // not-board: lock folder
-      if (codeOf(e) !== 'EEXIST') throw e;
-      try {
-        const age = Date.now() - fs.statSync(lock).mtimeMs; // not-board: lock folder
-        let raw = ''; try { raw = fs.readFileSync(owner, 'utf8'); } catch { /* being created */ } // not-board: lock folder
-        const o = parseOwner(raw);
-        // Reclaim only when the owner is verifiably gone, or the lock never got an owner (crash during creation).
-        // Re-verified under a breaker mutex so a successor's fresh lock is never removed.
-        const abandoned = () => {
-          let now = ''; try { now = fs.readFileSync(owner, 'utf8'); } catch { /* none */ } // not-board: lock folder
-          let a = 0; try { a = Date.now() - fs.statSync(lock).mtimeMs; } catch { return false; } // not-board: lock folder
-          const c = parseOwner(now);
-          return now.trim() === raw.trim() && (ownerGone(c, lock) || (c.pid === 0 && a > 5000) || pidReused(c, a));
-        };
-        if ((ownerGone(o, lock) || (o.pid === 0 && age > 5000) || pidReused(o, age)) && breakIfOwner(lock, abandoned)) continue;
-      } catch { continue; }
-      if (Date.now() - start > timeoutMs) throw new HttpError(503, 'repo is busy (lock held), try again', { retry_after: 1 });
-      sleep(50);
-    }
+  while (!publishLock(lock)) {
+    if (breakAbandoned(lock, owner)) continue;
+    if (Date.now() - start > timeoutMs) throw new HttpError(503, BUSY, { retry_after: 1 });
+    sleep(50);
   }
   held.set(lock, 1);
   try { return fn(); } finally {
     held.delete(lock);
-    try { if (parseOwner(fs.readFileSync(owner, 'utf8')).pid === process.pid) fs.rmSync(lock, { recursive: true, force: true }); } catch { /* already gone */ } // not-board: lock folder
+    try { if (parseOwner(fs.readFileSync(owner, 'utf8')).pid === process.pid) removeLock(lock); } catch { /* already gone */ } // not-board: lock folder
   }
 }
 
 // ---------- recovery ----------
-/** The git blob id of these bytes (what `git hash-object` prints), without running git. */
-const blobId = (content: string | Buffer): string => { const b = Buffer.isBuffer(content) ? content : Buffer.from(content); return createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex'); };
-/** A timed-out lookup is not "no HEAD": it throws, so no caller undoes a write it cannot see. */
-const hasHead = (root: string) => { try { git(root, ['rev-parse', '-q', '--verify', 'HEAD']); return true; } catch (e) { if (codeOf(e) === 'ETIMEDOUT') throw e; return false; } };
+/** The id git stores each text under (rel -> blob id): only git can say it, as line ends (core.autocrlf) and filters change what it stores. */
+const blobIds = (root: string, texts: Record<string, string>) => Object.fromEntries(Object.entries(texts).map(([rel, text]) => [rel, git(root, ['hash-object', '--stdin', '--path', rel], text).trim()]));
+/** The commit a revision names, '' when there is none or git cannot read it. Only git's own no (exit 1) says so. Any other failure
+ *  throws, so that no caller undoes a write it cannot see. */
+const idOf = (root: string, rev: string): string => { try { return git(root, ['rev-parse', '-q', '--verify', rev]).trim(); } catch (e) { if (statusOf(e) === 1) return ''; throw e; } };
+/** The blobs a commit holds at these paths (rel -> id; a path that is not in it has none). A commit or folder of it that git cannot read
+ *  throws: `rev-parse <commit>:<path>` answers the same for those as for a path that is not there. */
+const blobsIn = (root: string, commit: string, rels: string[]) => Object.fromEntries(git(root, ['ls-tree', '-z', commit, '--', ...rels]).split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.split(/[ \t]/)[2]]));
+const hasHead = (root: string) => idOf(root, 'HEAD') !== '';
 const realRoot = (root: string) => { try { return fs.realpathSync(root); } catch { return path.resolve(root); } }; // not-board: the checkout root
 
 /** Put the files of this checkout's unfinished write back to HEAD (copy of what was found kept in the git dir).
  *  Caller holds the repo lock. Returns a log line, or '' when there was nothing to do. */
 export function recoverJournal(root: string): string {
   const journal = journalPath(root);
-  let txn: { rels?: string[]; message?: string; root?: string; head?: string; written?: Record<string, string>; before?: Record<string, string | null> } | null = null;
+  let txn: { rels?: string[]; message?: string; root?: string; head?: string; after?: Record<string, string>; /** blob ids, from an older kit */ written?: Record<string, string>; before?: Record<string, string | null> } | null = null;
   let text: string;
   try { text = fs.readFileSync(journal, 'utf8'); } catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw e; } // not-board: git journal
   try {
@@ -237,9 +294,12 @@ export function recoverJournal(root: string): string {
   // The commit may have landed after all (the process died, or the journal could not be removed, after `git commit`):
   // a commit after the journal's parent (head; '' = the repo had none) holds exactly the bytes this write wrote, even if a
   // later commit changed them again. Then there is nothing to undo; putting the before-images back would revert it.
-  if (typeof txn?.head === 'string' && txn.written && rels.length && hasHead(root)) {
-    const landed = writeLanded(root, txn.head, rels, txn.written);
-    if (landed === null) throw new Error('git could not tell whether that write was committed; the journal stays');
+  const { after, written } = txn ?? {};
+  if (typeof txn?.head === 'string' && (after || written) && rels.length) {
+    const landed = writeLanded(root, txn.head, rels, () => (after ? blobIds(root, after) : written!));
+    if (landed === null) throw new UndecidedCommit(503, `git cannot tell whether an earlier write was committed, so nothing was undone and nothing is written now. Its journal is kept: ${journal}. `
+      + `If this stays, \`git -C ${root} fsck\` names what git cannot read${txn.head ? ` (that write came after commit ${txn.head})` : ''}: put it back, and the next write goes on by itself. `
+      + `If it is gone for good, commit or restore ${rels.join(', ')} by hand, then delete the journal`, { retry_after: 2 });
     if (landed) {
       fs.rmSync(journal, { force: true }); // not-board: git journal
       return `a finished write left its journal ("${String(txn.message ?? '').slice(0, 80)}"): already committed, nothing undone`;
@@ -249,7 +309,7 @@ export function recoverJournal(root: string): string {
   const before = txn?.before;
   for (const rel of rels) {
     const abs = path.join(root, rel);
-    if (fs.existsSync(abs)) { fs.mkdirSync(path.dirname(path.join(keep, rel)), { recursive: true }); fs.copyFileSync(abs, path.join(keep, rel)); } // not-board: git journal
+    if (isThere(abs)) { fs.mkdirSync(path.dirname(path.join(keep, rel)), { recursive: true }); fs.copyFileSync(abs, path.join(keep, rel)); } // not-board: git journal
     // Index back to HEAD (git errors propagate: the journal then stays and the next lock taker tries again).
     if (hasHead(root)) git(root, ['reset', '-q', '--', rel]);
     if (before && Object.hasOwn(before, rel)) {
@@ -257,27 +317,23 @@ export function recoverJournal(root: string): string {
       if (before[rel] === null) fs.rmSync(abs, { force: true }); else atomicWrite(abs, Buffer.from(before[rel]!, 'base64')); // not-board: git journal
     } else {
       // No before-image for this path (only a damaged journal lacks one): HEAD is the safe state.
-      let inHead = true;
-      try { git(root, ['cat-file', '-e', `HEAD:${rel}`]); } catch { inHead = false; }
-      if (inHead) git(root, ['checkout', '-q', 'HEAD', '--', rel]); else fs.rmSync(abs, { force: true }); // not-board: git journal
+      if (hasHead(root) && blobsIn(root, 'HEAD', [rel])[rel]) git(root, ['checkout', '-q', 'HEAD', '--', rel]); else fs.rmSync(abs, { force: true }); // not-board: git journal
     }
   }
   fs.rmSync(journal, { force: true }); // not-board: git journal
   return rels.length ? `undid an unfinished write ("${String(txn?.message ?? '').slice(0, 80)}"): ${rels.join(', ')}; the files as found are in ${keep}` : '';
 }
 
-/** Did a commit after `head` ('' = the repo had none) land exactly these blobs (rel -> git blob id)? A later commit may
- *  have changed the files again; one commit holding all of them is enough. null = git could not tell. */
-function writeLanded(root: string, head: string, rels: string[], written: Record<string, string>): boolean | null {
+/** Did a commit after `head` ('' = the repo had none) land exactly these blobs (rel -> git blob id; asked only when there is one)? A later commit may
+ *  have changed the files again; one commit holding all of them is enough. null = git could not tell: also when it cannot
+ *  read `head`, or finds no commit at all where there was one. */
+function writeLanded(root: string, head: string, rels: string[], ids: () => Record<string, string>): boolean | null {
   try {
-    if (!hasHead(root)) return false;
-    let commits: string[];
-    try { commits = git(root, ['log', '--format=%H', head ? `${head}..HEAD` : 'HEAD', '--', ...rels]).split('\n').filter(Boolean); }
-    catch (e) { if (codeOf(e) === 'ETIMEDOUT') return null; return false; } // a parent that is gone: nothing of ours landed
-    return commits.some((c) => rels.every((rel) => {
-      let blob = ''; try { blob = git(root, ['rev-parse', '-q', '--verify', `${c}:${rel}`]).trim(); } catch (e) { if (codeOf(e) === 'ETIMEDOUT') throw e; }
-      return written[rel] === blob;
-    }));
+    if (head && !idOf(root, `${head}^{commit}`)) return null;
+    if (!hasHead(root)) return head ? null : false;
+    const commits = git(root, ['log', '--format=%H', head ? `${head}..HEAD` : 'HEAD', '--', ...rels]).split('\n').filter(Boolean);
+    const written = commits.length ? ids() : {};
+    return commits.some((c) => { const held = blobsIn(root, c, rels); return rels.every((rel) => held[rel] && written[rel] === held[rel]); });
   } catch { return null; }
 }
 
@@ -285,7 +341,7 @@ function writeLanded(root: string, head: string, rels: string[], written: Record
 export function corruptJournals(root: string): string[] {
   if (boardFiles.storeHead(root) !== null) return []; // sqlite store: no git write journal (one left from git mode is not this store's)
   const j = journalPath(root), dir = path.dirname(j), base = path.basename(j) + '.corrupt-';
-  try { return fs.readdirSync(dir).filter((f) => f.startsWith(base)).sort().map((f) => path.join(dir, f)); } catch { return []; } // not-board: git journal
+  try { return fs.readdirSync(dir).filter((f) => f.startsWith(base)).sort().map((f) => path.join(dir, f)); } catch (e) { if (codeOf(e) === 'ENOENT') return []; throw unread(dir, e); } // not-board: git journal
 }
 /** What a human does about a kept journal (shared by the write refusal, /api/health and `dasks check`). */
 export function corruptJournalHelp(root: string, kept: string[]): string {
@@ -376,7 +432,7 @@ function fastHeadSha(root: string): string | null {
       const ref = /^ref:\s*(.+)$/.exec(v)?.[1];
       if (!ref) return null;
       let next: string | undefined;
-      try { next = fs.readFileSync(path.join(common, ref), 'utf8').trim(); } catch { /* packed */ } // not-board: git refs
+      try { next = fs.readFileSync(path.join(common, ref), 'utf8').trim(); } catch (e) { if (codeOf(e) !== 'ENOENT') return null; /* packed */ } // not-board: git refs
       if (next === undefined) {
         let packed = ''; try { packed = fs.readFileSync(path.join(common, 'packed-refs'), 'utf8'); } catch { /* none */ } // not-board: git refs
         next = packed.split('\n').find((l) => l.endsWith(' ' + ref))?.split(' ')[0];
@@ -395,32 +451,34 @@ export function commitFiles(root: string, files: { rel: string; content: string 
   if (boardFiles.storeHead(root) !== null) return commitToStore(root, files, message, expect);
   const backups = files.map((f) => {
     const abs = safeAbs(root, f.rel);
-    return { ...f, abs, old: fs.existsSync(abs) ? fs.readFileSync(abs) : null }; // not-board: git store write
+    return { ...f, abs, old: hasBoardFile(root, f.rel) ? fs.readFileSync(abs) : null }; // not-board: git store write
   });
   const rels = backups.map((f) => f.rel);
   for (const f of backups) if (Object.hasOwn(expect, f.rel) && (expect[f.rel] === null ? f.old !== null : !(f.old && f.old.equals(Buffer.from(expect[f.rel]!)))))
     throw new HttpError(409, `${f.rel} changed on disk while this write was prepared; re-read it and retry`);
   // Refuse rather than clobber someone else's staged-but-uncommitted edits to the same paths.
   try { git(root, ['diff', '--cached', '--quiet', '--', ...rels]); }
-  catch (e) { if (statusOf(e) === 1) throw new HttpError(409, `staged changes pending on ${rels.join(', ')}; commit or unstage them first`); }
+  catch (e) {
+    if (statusOf(e) === 1) throw new HttpError(409, `staged changes pending on ${rels.join(', ')}; commit or unstage them first`);
+    throw new HttpError(503, `git could not say whether changes are staged on ${rels.join(', ')}: ${oneLine(outputOf(e), 200)}`, { retry_after: 2 });
+  }
   let committed = false;
   const journal = journalPath(root);
   // (A journal left by an earlier failed rollback was already undone when the repo lock was taken, before any read.)
-  if (fs.existsSync(journal)) throw new HttpError(503, 'an earlier unfinished write is still being undone; try again', { retry_after: 2 }); // not-board: git store write
+  if (isThere(journal)) throw new HttpError(503, 'an earlier unfinished write is still being undone; try again', { retry_after: 2 }); // not-board: git store write
   const kept = corruptJournals(root);
   if (kept.length) throw new HttpError(503, corruptJournalHelp(root, kept), { rule: 'corrupt-journal' });
   let consistent = false; // committed, or fully rolled back
   let head = '';
-  let written: Record<string, string> = {};
+  const after = Object.fromEntries(backups.map((f) => [f.rel, f.content]));
   try {
     // The journal keeps each file's bytes from before this write (null = did not exist): recovery restores exactly
     // those, so an unrelated unstaged edit that was there is not lost either.
     const before = Object.fromEntries(backups.map((f) => [f.rel, f.old === null ? null : f.old.toString('base64')]));
-    // head + written (git blob ids): recovery can tell a commit that landed from one that did not
+    // head + after (the texts written): recovery can tell a commit that landed from one that did not
     head = fastHeadSha(root) ?? '';
-    if (!head) { try { head = git(root, ['rev-parse', '-q', '--verify', 'HEAD']).trim(); } catch { /* first commit */ } }
-    written = Object.fromEntries(backups.map((f) => [f.rel, blobId(f.content)]));
-    atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, written }) + '\n');
+    if (!head) head = idOf(root, 'HEAD'); // '' before the first commit
+    atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, after }) + '\n');
     for (const f of backups) atomicWrite(f.abs, f.content);
     try { git(root, ['add', '--', ...rels]); }
     catch (e) { if (/index\.lock/.test(stderrOf(e)) && clearStaleIndexLock(root)) git(root, ['add', '--', ...rels]); else throw e; }
@@ -434,7 +492,7 @@ export function commitFiles(root: string, files: { rel: string; content: string 
       // git can fail after the commit landed: a post-commit hook that is slow and gets the
       // git killed by the timeout, or fails. Then the write is done; putting the old files back would leave HEAD and the
       // files apart. Undecidable: the journal stays and writes stop until recovery can tell.
-      const landed = writeLanded(root, head, rels, written);
+      const landed = writeLanded(root, head, rels, () => blobIds(root, after));
       if (landed === null) { consistent = false; throw new UndecidedCommit(503, 'commit state unknown: the journal is kept and the next write recovers it first', { retry_after: 2 }); }
       if (!landed) throw e;
       console.error(`commit of "${message}" landed although git failed after it (${messageOf(e).split('\n')[0]})`);

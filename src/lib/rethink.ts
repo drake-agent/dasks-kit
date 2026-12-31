@@ -87,7 +87,7 @@ export function replacedOnBoard(tasks: readonly { id: string; status: string; bo
 export const closeMarker = (r: string) => `<!-- dasks-runner: superseded-by ${r} -->`;
 
 /** At most `n` UTF-8 bytes of `s`, cut on a character boundary. */
-function fitBytes(s: string, n: number): string {
+export function fitBytes(s: string, n: number): string {
   if (Buffer.byteLength(s) <= n) return s;
   let out = '', size = 0;
   for (const ch of s) { const k = Buffer.byteLength(ch); if (size + k > n - 3) break; out += ch; size += k; }
