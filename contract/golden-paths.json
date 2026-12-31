@@ -70,7 +70,7 @@
     "src/lib/auth.ts": "sha256:b3f794babcc7febc02668879003d6a81cb059f3035200e3760fcef6ea1573d69",
     "src/lib/board-files.ts": "sha256:27a0e29b0040c8ffede3577e0b95261db19e8abfcffef262a61dd06b7b88cee1",
     "src/lib/board-log.ts": "sha256:fa53c55367f559e5a0381552a6bca56ccf2f94b012131ac0951086f6b2f9007b",
-    "src/lib/board-sqlite.ts": "sha256:f4f7706aad2f0da8afd91eee7e71c070b71f1ff4edfbaa1ffe134f54f6c5c4a2",
+    "src/lib/board-sqlite.ts": "sha256:1414a9382b57643cad3246c32b727d0bf2f4d65a6a83bca4471e5c68f8efc7a5",
     "src/lib/claim-guard.ts": "sha256:744fdce9dfe9eb8180ae079ba3d36c383fef2a44b7784e43aa022f8666032d27",
     "src/lib/decisions.ts": "sha256:0bbac36b7c084ace20dafefb723959d8be3eb4db59da9b1781f0a89c8c250762",
     "src/lib/lease.ts": "sha256:3edd36c9b09198ac546beff5e46916cae96bba193fe9cc935b7a0f60358741c1",

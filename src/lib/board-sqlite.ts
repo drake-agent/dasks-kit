@@ -206,8 +206,8 @@ export function writeMark(): string | null { return open && !open.db.isTransacti
 export interface Written { rels: string[]; isWhole: boolean }
 /** The last steps from one mark to the next: this process's own commits, and what the log told of others' (board-log.ts). */
 let known: ({ from: string; to: string } & Written)[] = [];
-const KNOWN_STEPS = 256;
-const step = (from: string, to: string, w: Written) => { known = [...known, { from, to, ...w }].slice(-KNOWN_STEPS); };
+const KNOWN_STEPS = 5000;
+const step = (from: string, to: string, w: Written) => { known.push({ from, to, ...w }); if (known.length > 2 * KNOWN_STEPS) known = known.slice(-KNOWN_STEPS); };
 /** The files written since `mark`, null = anything may have changed. */
 export function writesSince(mark: string): Written | null {
   const now = writeMark(), first = known.findIndex((w) => w.from === mark);

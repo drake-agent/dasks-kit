@@ -134,6 +134,8 @@ test('after an export by another process, and after writes that touch no outcome
     const said = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(KIT, 'bin/board-store.ts'), 'export', '--root', b.root], { encoding: 'utf8', env: { ...process.env, DASKS_CONFIG: config } });
     assert.match(said, /exported 12 change/);
     assert.equal(fetched(() => assert.equal(count(), 1)), 0, 'an export');
+    for (let i = 0; i < 1500; i++) commit([{ rel: 'data/lessons/l0.md', content: String(i) }], 'the same lesson');
+    assert.equal(fetched(count), 0, 'many writes of its own between two looks');
     const other = new DatabaseSync(b.db);
     try {
       other.exec("UPDATE files SET content = content || 'x' WHERE rel LIKE 'data/goals/%'");
