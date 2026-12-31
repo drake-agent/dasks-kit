@@ -343,14 +343,14 @@ def same_tags(old, new):
     everywhere = range(len(old)), range(len(new))
     blocks = in_order(5)
     # What a tag is made of tells it before its words do, in the whole page and then among the tags it changed with: a new
-    # tag may take the words of an old one that was renamed. A look alone tells only a tag whose words are new: one with
-    # words that were there before may have got the look of another.
-    said = {tag[2][3] for tag in old if tag[2][3]}
+    # tag may take the words of an old one that was renamed. A look alone tells only a tag whose words no old tag
+    # still to be found has: that one may have got the look of another.
     here = [everywhere, *((range(a, b), range(c, d)) for a, b, c, d in blocks)]
     by_mark((0,), *everywhere)
     for before, after in here:
         by_mark((2,), before, after)
     for before, after in here:
+        said = {old[o][2][3] for o in left(everywhere[0], ())[0]} - {""}
         by_mark((1,), before, [n for n in after if new[n][2][3] not in said])
     for before, after in here:
         by_parts(before, after)

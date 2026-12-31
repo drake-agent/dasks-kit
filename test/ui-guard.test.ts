@@ -121,3 +121,18 @@ test('Real case: a developer moves the colour from one button to another that wa
   assert.equal(r.status, 1, r.out);
   assert.match(r.out, /a\.html:3:/);
 });
+
+const otherDraft = '<button id="other">Save draft</button>\n';
+
+test('Real case: a developer gives a button the words of another one on the page and adds one with the old words', (t) => {
+  passes(guard(t, { 'a.html': `${styledButton}\n<hr>\n${otherDraft}` },
+    { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button>Save</button>\n${otherDraft}` }));
+});
+
+test('Real case: in that same edit the added button has its own colour, and only that one is reported', (t) => {
+  const r = guard(t, { 'a.html': `${styledButton}\n<hr>\n${otherDraft}` },
+    { 'a.html': `${styledButton.replace('Save', 'Save draft')}\n<hr>\n<button style="color:#000">Save</button>\n${otherDraft}` });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /color-token: 1 new/);
+  assert.deepEqual(r.out.match(/a\.html:\d+/g), ['a.html:3']);
+});
