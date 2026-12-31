@@ -1,18 +1,20 @@
 // A card as the API serves it: its own fields, the committed spec facts, what it asks the person and a stage held too
 // long, kept per read key by served-cards.ts.
-import { readActivity } from '../lib/collab.ts';
+import { type Activity, readActivity } from '../lib/collab.ts';
 import { handsOffOn } from '../lib/hands-off.ts';
 import { holderSeenAt } from '../lib/lease.ts';
 import type { Card } from '../../public/board-types.ts';
 import { SPEC_STATES, type SpecFields, type SpecState, type Task } from '../lib/schema.ts';
 import { stageStall } from '../lib/stage.ts'; // card stage (docs/cards.md "Stage")
-import { askOf, liveAsk } from './open-asks.ts';
+import { askOf, isUnread, liveAsk } from './open-asks.ts';
 import { board, BOOT, cfg, publishChange, ROOT, specIndex, specIndexFailed, STORE_MODE, version } from './runtime.ts';
 import { servedCardCache } from './served-cards.ts';
 
-/** When the card last moved to done (its activity log), or null. */
+/** The card's log for a list of many cards, null while it cannot be read: the others are still served. */
+function activityOf(id: string): Activity[] | null { try { return readActivity(ROOT, id); } catch (e) { if (!isUnread(e)) throw e; return null; } }
+/** When the card last moved to done (its activity log), or null when that is not known. */
 export function lastDone(id: string): number | null {
-  const acts = readActivity(ROOT, id);
+  const acts = activityOf(id) ?? [];
   for (let i = acts.length - 1; i >= 0; i--) if (acts[i].to === 'done') { const ms = Date.parse(acts[i].at); return Number.isFinite(ms) ? ms : null; }
   return null;
 }
@@ -60,7 +62,10 @@ export function publicTask(t: Task): PublicTask {
   // The card stage held too long (src/lib/stage.ts), computed at read, with the holder's last sign of life. Its minutes
   // are part of readKey (stallTag), so the shared build and every reply keyed on it move with the clock.
   const stall = stageStall(t, new Date(), cfg.stage.stall_min);
-  if (stall !== null) { out.stage_stall_min = stall; out.holder_seen = new Date(holderSeenAt(t, readActivity(ROOT, t.id)) || Date.parse(t.claimed_at || '') || 0).toISOString(); }
+  if (stall !== null) {
+    const acts = activityOf(t.id);
+    out.stage_stall_min = stall; if (acts) out.holder_seen = new Date(holderSeenAt(t, acts) || Date.parse(t.claimed_at || '') || 0).toISOString();
+  }
   return out;
 }
 

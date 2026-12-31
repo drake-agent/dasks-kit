@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ChildProcess } from 'node:child_process';
+import { type ChildProcess, execFileSync } from 'node:child_process';
 import { tempRepo } from './helpers.ts';
 import { asHuman, humanSecrets, serve } from './state-support.ts';
 import { createTask, git, journalPath } from '../src/lib/write.ts';
@@ -26,8 +26,17 @@ async function failsWithKill(s: Awaited<ReturnType<typeof serve>>, route: string
   assert.equal(await gone, 'SIGKILL');
 }
 
-test('crash after `git commit`, before the journal is removed: the landed write is kept, and the next write builds on it', async () => {
+/** The same board in a repo that names its objects by SHA-256. */
+function asSha256(root: string): void {
+  const cfg = path.join(root, '.git/config'), mine = /\[user\][^]*/.exec(fs.readFileSync(cfg, 'utf8'))![0], run = (...a: string[]) => execFileSync('git', ['-C', root, ...a], { stdio: 'pipe' });
+  fs.rmSync(path.join(root, '.git'), { recursive: true }); run('init', '-q', '-b', 'main', '--object-format=sha256');
+  fs.appendFileSync(cfg, mine); run('add', '-A'); run('commit', '-qm', 'init');
+}
+
+// Real case: in a SHA-256 repo the recovery did not know its own commit, and put the old files back over it.
+for (const format of ['sha1', 'sha256']) test(`crash after git commit (${format}), before the journal is removed: the landed write is kept, and the next write builds on it`, async () => {
   const { root, cleanup } = tempRepo();
+  if (format === 'sha256') asSha256(root);
   let s: Awaited<ReturnType<typeof serve>> | undefined;
   try {
     const t = createTask(root, { goal: 'beta', title: 'Crash after' }, 'helper');

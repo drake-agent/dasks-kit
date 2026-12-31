@@ -83,10 +83,16 @@ It reads every row instead whenever the log does not prove that this is all:
 - more than 64 MB of log were written since the last look: the log is followed to its end, without its pages in memory.
 
 A write of the board (a claim, an outcome, any change of a card, spec or list) takes SQLite's write lock before it reads
-anything and keeps it until it is stored, so what it was decided on is still so. It waits up to 15 seconds for another
+anything and keeps it until it is stored, so what it was decided on is still so. It waits up to 2 seconds for another
 program's open transaction and then counts what that one stored: a claim over the retry cap or a job of another card is
-refused (409), and neither write is lost. After 15 seconds the answer is a 503 with nothing read or written. Another program
-in turn waits for the board's write; give it a busy timeout. Pages and other reads wait for nobody.
+refused (409), and neither write is lost. The server answers nobody while it waits, so after 2 seconds the answer is a 503
+with nothing read or written and `Retry-After: 2`, which agents and the runner take as "try again". Keep a script's
+transactions short. Import, export and the other `bin/` programs, and the migration at a server's start, wait up to 15 seconds.
+Another program in turn waits for the board's write; give it a busy timeout. Pages and other reads wait for nobody.
+
+In both stores a write that adds to a file (a card's activity, an archive) stops when that file is there but cannot be read
+(`EIO`, say): 503 with its name, nothing written. A page or a read that is about that file says so too; a list of cards
+goes on without what the file told.
 
 A program that changes the bytes of `board.db` without SQLite while the board runs is not seen, as before. When another file
 is put in the place of `board.db`, the running board goes on with the one it opened, and keeps nothing for the next start,

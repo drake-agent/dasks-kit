@@ -22,6 +22,7 @@ import { nodeProblem } from '../lib/node-floor.ts';
 import * as boardFiles from '../lib/board-files.ts';
 import { dataStamps, type DataStamps, sightChanges, stampOf, SWEEP_MAX_FILES, sweepStamps, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
+import { waitAtMost } from '../lib/board-sqlite.ts';
 import { outcomesChanged, serveOutcomes } from '../lib/outcome-history.ts';
 import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
 
@@ -105,6 +106,8 @@ try {
 } catch (e) {
   if (e instanceof SchemaTooNew) { console.error(`dasks: ${messageOf(e)}`); process.exit(1); }
   schemaProblem = messageOf(e).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
+// The whole server stands still while one write waits for another program's: from here on not for long, then 503 "try again".
+if (STORE_MODE === 'sqlite') waitAtMost(2000);
 /** data/ as the stat sweep last saw it (lib/board-files.ts; git store only), taken before the first load so an edit
  *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
 let dataSeen: DataStamps | null = STORE_MODE === 'git' ? dataStamps(ROOT, 'outcomes') : null;

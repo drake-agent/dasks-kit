@@ -15,10 +15,10 @@ const optString = (v: unknown, name: string): string | undefined => {
 };
 const isPlainObject = (v: unknown): v is Body => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-/** Optional expected_version: undefined when absent, 400 unless a non-negative integer (a digit string counts). */
+/** Optional expected_version: undefined when absent, 400 unless a non-negative integer or a string of digits. */
 export function versionOf(v: unknown): number | undefined {
   if (v === undefined || v === null || v === '') return undefined;
-  const n = typeof v === 'number' ? v : /^\d+$/.test(String(v)) ? Number(v) : NaN;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : NaN;
   if (!Number.isInteger(n) || n < 0) throw bad('expected_version must be a non-negative integer');
   return n;
 }

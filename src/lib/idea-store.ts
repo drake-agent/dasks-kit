@@ -2,7 +2,7 @@ import { slugify } from './task-fields.ts';
 import path from 'node:path';
 import { ACTOR_RE, GOAL_ID_RE, type Board } from './schema.ts';
 import { loadGoals } from './load.ts';
-import { HttpError, commitFiles, isoLocal, withRepoLock } from './write-commit.ts';
+import { boardText, HttpError, commitFiles, isoLocal, withRepoLock } from './write-commit.ts';
 import { type Activity, MAX_ACTIVITY } from './collab.ts';
 import { assertProject, projectIds } from './views.ts';
 import * as boardFiles from './board-files.ts';
@@ -82,10 +82,8 @@ export function readIdeas(root: string, app: string): IdeaFile {
 }
 
 export function readIdeaActivity(root: string, app: string, limit = 20): Activity[] {
-  let raw = '';
-  try { raw = boardFiles.readFileSync(path.join(root, activityRel(app)), 'utf8'); } catch { return []; }
   const out: Activity[] = [];
-  for (const l of raw.split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { /* skip */ } }
+  for (const l of boardText(root, activityRel(app)).split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { /* skip */ } }
   return out.slice(-limit);
 }
 
@@ -104,9 +102,7 @@ export function ideaSummaries(root: string, b: Pick<Board, 'goals'>) {
 export const ideasArchiveRelPath = (app: string) => path.join('data', 'ideas', 'archive', `${app}.jsonl`);
 
 function archivedIds(root: string, app: string): string[] {
-  let raw = '';
-  try { raw = boardFiles.readFileSync(path.join(root, ideasArchiveRelPath(app)), 'utf8'); } catch { return []; }
-  return raw.split('\n').flatMap((l) => { try { const id = JSON.parse(l)?.id; return typeof id === 'string' ? [id] : []; } catch { return []; } });
+  return boardText(root, ideasArchiveRelPath(app)).split('\n').flatMap((l) => { try { const id = JSON.parse(l)?.id; return typeof id === 'string' ? [id] : []; } catch { return []; } });
 }
 
 export function filesFor(root: string, app: string, file: IdeaFile, entry: Activity): { rel: string; content: string }[] {
@@ -123,9 +119,7 @@ export function filesFor(root: string, app: string, file: IdeaFile, entry: Activ
   const all = [...readIdeaActivity(root, app, MAX_ACTIVITY - 1), { ...entry, note: entry.note?.replace(/\s+/g, ' ').slice(0, 200) }];
   const out = [{ rel: ideasRelPath(app), content }, { rel: activityRel(app), content: all.map((a) => JSON.stringify(a)).join('\n') + '\n' }];
   if (moved.length) {
-    let prev = '';
-    try { prev = boardFiles.readFileSync(path.join(root, ideasArchiveRelPath(app)), 'utf8'); } catch { /* first archive */ }
-    out.push({ rel: ideasArchiveRelPath(app), content: prev + moved.map((i) => JSON.stringify(i)).join('\n') + '\n' });
+    out.push({ rel: ideasArchiveRelPath(app), content: boardText(root, ideasArchiveRelPath(app)) + moved.map((i) => JSON.stringify(i)).join('\n') + '\n' });
   }
   return out;
 }

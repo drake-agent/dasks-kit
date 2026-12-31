@@ -38,6 +38,11 @@ interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirS
 export interface SqliteBoard { root: string; realRoot: string; dbPath: string; db: DatabaseSync; q: Stmts; /** board-log.ts can read this db's pages. */ isPlain: boolean; /** The db file it has open (fileAt), '' = not sure. */ file: string; /** isOurs() at a schema_version. */ ours: { version: number; is: boolean } | null }
 let open: SqliteBoard | null = null;
 let opened = 0;
+/** How long a write waits for another program's. A program that does one thing (import, export, a migration) can wait. */
+const PROGRAM_WAIT_MS = 15_000;
+let waitMs = PROGRAM_WAIT_MS;
+/** From here on this process, which answers others meanwhile, waits no longer than this for another program's write. */
+export function waitAtMost(ms: number): void { waitMs = ms; open?.db.exec(`PRAGMA busy_timeout = ${ms}`); }
 
 const gitIn = (dir: string, args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trim();
 
@@ -66,7 +71,7 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
         throw Object.assign(new Error(`${dbPath} is not a board store (no board tables)`), { code: 'DASKS_STORE_NO_TABLES' });
       }
     }
-    db.exec('PRAGMA synchronous = FULL; PRAGMA busy_timeout = 15000;');
+    waitMs = PROGRAM_WAIT_MS; db.exec(`PRAGMA synchronous = FULL; PRAGMA busy_timeout = ${waitMs};`);
   } catch (e) { db.close(); throw e; }
   const q: Stmts = {
     row: db.prepare('SELECT content, mtime_ms, seq FROM files WHERE rel = ?'),
@@ -258,12 +263,12 @@ function standing(was: Standing | null, isSameDb = false): { at: Standing; writt
     return { at, written: names && { rels: [...names].filter((n) => n.startsWith('data/')), isWhole: !pages.size } };
   } catch { return null; }
 }
-/** Runs `run` while nobody can write; null when somebody does for longer than `waitMs`, or this user may not. */
-function whileStill<T>(run: () => T, waitMs = 250): T | null {
+/** Runs `run` while nobody can write; null when somebody does for longer than `forMs`, or this user may not. */
+function whileStill<T>(run: () => T, forMs = 250): T | null {
   const { db } = open!;
   if (section && db.isTransaction) return run(); // nobody can already
-  db.exec(`PRAGMA busy_timeout = ${waitMs}`);
-  try { db.exec('BEGIN IMMEDIATE'); } catch { return null; } finally { db.exec('PRAGMA busy_timeout = 15000'); }
+  db.exec(`PRAGMA busy_timeout = ${forMs}`);
+  try { db.exec('BEGIN IMMEDIATE'); } catch { return null; } finally { db.exec(`PRAGMA busy_timeout = ${waitMs}`); }
   try { return run(); } finally { db.exec('ROLLBACK'); }
 }
 /** The mark of now. When it is a new one, somebody wrote: what, is looked up at once, before the log is started over. */
@@ -329,7 +334,7 @@ export function storeFiles(): StoreFiles | null {
 export function settleStore(): void {
   const { db } = open!;
   db.exec('PRAGMA busy_timeout = 0');
-  try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* read-only, or in use */ } finally { db.exec('PRAGMA busy_timeout = 15000'); }
+  try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* read-only, or in use */ } finally { db.exec(`PRAGMA busy_timeout = ${waitMs}`); }
   try {
     const young = Math.min(...lookAtFiles().map((s) => ageOf(s.ctimeNs)));
     if (young >= 0 && young <= TICK_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, TICK_MS + 1 - young);

@@ -20,7 +20,9 @@ import { keyOf, linkedAt, linksTell, type RecordStamp, storedRecords, waitingRec
 import { cardIn } from './pr-replay.ts';
 import { samePr } from './pr-status.ts';
 import { type Task } from './schema.ts';
+import { boardText } from './write-commit.ts';
 
+/** The log to read by: without it, or when it cannot be read, the card's stored versions tell. */
 function storedLog(root: string, id: string): PrLog {
   try { return parsePrLog(id, boardFiles.readFileSync(path.join(root, prLogPath(id)), 'utf8')); } catch { return NO_LOG; }
 }
@@ -100,7 +102,7 @@ export interface PrWrite { next?: Task; head?: string; at?: string; standing?: (
 export function prLogFile(root: string, card: Task, { next, head, at, standing = () => null }: PrWrite = {}): { rel: string; content: string }[] {
   const id = card.id, before = cardState(card), after = next ? cardState(next) : before, leaves = !samePr(before.pr, after.pr);
   const write: BoardWrite = { before, after, ...(head ? { names: { sha: head, source: next ? 'touches_sha' : 'evidence' } } : {}), ...(at ? { checkedAt: at } : {}) };
-  const stored = storedLog(root, id);
+  const rel = prLogPath(id), text = boardText(root, rel), stored = parsePrLog(id, text);
   if (next && !write.names && !leaves && before.sha === after.sha && isUpToDate(stored, before)) return [];
 
   const known = timeline(root, id, stored, before, { leaves });
@@ -108,9 +110,8 @@ export function prLogFile(root: string, card: Task, { next, head, at, standing =
   const looksBack = !!write.names || leaves || (!before.pr && !stored.list);
   const log = afterWrite(known, write, looksBack ? headsBefore(root, card, known, leaves ? standing : null) : known.heads);
 
-  const rel = prLogPath(id), content = prLogText(id, log);
-  try { if (boardFiles.readFileSync(path.join(root, rel), 'utf8') === content) return []; } catch { /* none yet */ }
-  return [{ rel, content }];
+  const content = prLogText(id, log);
+  return text === content ? [] : [{ rel, content }];
 }
 
 /** Has a write that changes neither the PR nor a commit nothing to add? Not while the card shows a change made outside the

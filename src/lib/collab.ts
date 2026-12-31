@@ -3,7 +3,7 @@
 import path from 'node:path';
 import { isClosedStatus, type Task, TASK_ID_RE } from './schema.ts';
 import { isHumanActor } from './team.ts';
-import * as boardFiles from './board-files.ts';
+import { boardText } from './write-commit.ts';
 
 // ---------- context block ----------
 // API field -> body label. The UI (public/app.js ctxOf) reads the same labels.
@@ -125,11 +125,10 @@ export function activityRelPath(id: string): string {
   return path.join('data', 'activity', m[1], `${m[2]}.jsonl`);
 }
 
+/** The card's log, empty when it has none; one that cannot be read is a 503. */
 export function readActivity(root: string, id: string, limit = MAX_ACTIVITY): Activity[] {
-  let text = '';
-  try { text = boardFiles.readFileSync(path.join(root, activityRelPath(id)), 'utf8'); } catch { return []; }
   const out: Activity[] = [];
-  for (const l of text.split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { /* skip bad line */ } }
+  for (const l of boardText(root, activityRelPath(id)).split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { /* skip bad line */ } }
   return out.slice(-limit);
 }
 

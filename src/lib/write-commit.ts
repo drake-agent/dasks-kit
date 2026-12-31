@@ -33,6 +33,13 @@ export function sanitizeActor(a: unknown, fallback = 'dasks'): string {
   return ACTOR_RE.test(s) ? s : fallback;
 }
 
+/** A board file's text, '' when there is no such file. Any other failure throws: a write that adds to what is there must not take a file
+ *  it could not read for an empty one, and a reader must not show it as one. */
+export function boardText(root: string, rel: string): string {
+  try { return boardFiles.readFileSync(path.join(root, rel), 'utf8'); }
+  catch (e) { if (codeOf(e) === 'ENOENT') return ''; throw new HttpError(503, `${rel} cannot be read right now (${codeOf(e) ?? messageOf(e)})`, { retry_after: 5 }); }
+}
+
 /** One-line, length-capped text for commit messages. */
 export function oneLine(s: string, max = 72): string {
   const t = s.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -40,6 +47,9 @@ export function oneLine(s: string, max = 72): string {
 }
 
 // ---------- lock ----------
+/** What the 503 of a lock that was not free in time says: nothing was written. The clients send such a write again (mcp/board-client.mjs
+ *  BOARD_BUSY), so these words stay. */
+const BUSY = 'repo is busy (lock held), try again';
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 /** Remove an abandoned lock dir, but only while holding a breaker mutex and only if isAbandoned() still says so, so a
@@ -88,7 +98,7 @@ export function withRepoLock<T>(root: string, fn: () => T, timeoutMs = 15000): T
   // cannot come between what is decided on and what is stored. No lock folder, journal or recovery; nesting as before.
   if (boardFiles.storeHead(root) !== null) {
     try { return sqliteStore.exclusively(fn); }
-    catch (e) { if (e instanceof sqliteStore.StoreBusy) throw new HttpError(503, `another program is writing to the board's store (${e.message}); try again`, { retry_after: 2 }); throw e; }
+    catch (e) { if (e instanceof sqliteStore.StoreBusy) throw new HttpError(503, BUSY, { retry_after: 2, detail: `another program is writing to the board's store (${e.message})` }); throw e; }
   }
   const lock = path.join(gitCommonDir(root), 'dasks.lock');
   const outer = !held.has(lock);
@@ -201,7 +211,7 @@ export function withDirLock<T>(lock: string, fn: () => T, timeoutMs = 15000): T 
         };
         if ((ownerGone(o, lock) || (o.pid === 0 && age > 5000) || pidReused(o, age)) && breakIfOwner(lock, abandoned)) continue;
       } catch { continue; }
-      if (Date.now() - start > timeoutMs) throw new HttpError(503, 'repo is busy (lock held), try again', { retry_after: 1 });
+      if (Date.now() - start > timeoutMs) throw new HttpError(503, BUSY, { retry_after: 1 });
       sleep(50);
     }
   }
@@ -213,8 +223,10 @@ export function withDirLock<T>(lock: string, fn: () => T, timeoutMs = 15000): T 
 }
 
 // ---------- recovery ----------
+/** The hash the repo names its objects by, told by the length of its commit id `head`; git is asked only when it has no commit yet. */
+const hashOf = (root: string, head: string): string => (head ? (head.length === 64 ? 'sha256' : 'sha1') : git(root, ['rev-parse', '--show-object-format']).trim());
 /** The git blob id of these bytes (what `git hash-object` prints), without running git. */
-const blobId = (content: string | Buffer): string => { const b = Buffer.isBuffer(content) ? content : Buffer.from(content); return createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex'); };
+const blobId = (hash: string, content: string | Buffer): string => { const b = Buffer.isBuffer(content) ? content : Buffer.from(content); return createHash(hash).update(`blob ${b.length}\0`).update(b).digest('hex'); };
 /** A timed-out lookup is not "no HEAD": it throws, so no caller undoes a write it cannot see. */
 const hasHead = (root: string) => { try { git(root, ['rev-parse', '-q', '--verify', 'HEAD']); return true; } catch (e) { if (codeOf(e) === 'ETIMEDOUT') throw e; return false; } };
 const realRoot = (root: string) => { try { return fs.realpathSync(root); } catch { return path.resolve(root); } }; // not-board: the checkout root
@@ -424,7 +436,8 @@ export function commitFiles(root: string, files: { rel: string; content: string 
     // head + written (git blob ids): recovery can tell a commit that landed from one that did not
     head = fastHeadSha(root) ?? '';
     if (!head) { try { head = git(root, ['rev-parse', '-q', '--verify', 'HEAD']).trim(); } catch { /* first commit */ } }
-    written = Object.fromEntries(backups.map((f) => [f.rel, blobId(f.content)]));
+    const hash = hashOf(root, head);
+    written = Object.fromEntries(backups.map((f) => [f.rel, blobId(hash, f.content)]));
     atomicWrite(journal, JSON.stringify({ pid: process.pid, root: realRoot(root), at: new Date().toISOString(), message, rels, before, head, written }) + '\n');
     for (const f of backups) atomicWrite(f.abs, f.content);
     try { git(root, ['add', '--', ...rels]); }

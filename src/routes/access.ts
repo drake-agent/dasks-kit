@@ -22,7 +22,7 @@ import { askLive, readAsks } from '../lib/asks.ts';
 import { unpark } from '../lib/park.ts';
 import { checkAsk } from '../lib/ask-rule.ts';
 import { handsOffOn, handsOffWrite } from '../lib/hands-off.ts';
-import { type Body } from '../lib/bodies.ts';
+import { type Body, versionOf } from '../lib/bodies.ts';
 import {
   ROOT, cfg, TEAM_MODE, TEAM_PUBLIC_ORIGIN, tailscaleProxyReq, tokenOwnerMember, tokenIdOf, tokenExpiresMs, humanSecrets,
   sessionsOrNull, LEDGER, checkActiveTeamToken, board, ledgerHead,
@@ -44,11 +44,8 @@ export function writeOpts(body: Body, req?: http.IncomingMessage): { opts: Write
   const opts: WriteOpts = { exempt: cfg.context_exempt_actors, warnings: [], staleHours: cfg.stale_hours, prMerged: (pr) => { const st = prStatus.get(cardPr(pr) ?? pr); return !!st?.ok && st.state === 'MERGED'; } };
   const run = req ? runOf(req) : '';
   if (run) opts.run = run; // checked again under the repo lock (updateTask)
-  if (expected_version !== undefined && expected_version !== null && expected_version !== '') {
-    const v = typeof expected_version === 'number' ? expected_version : /^\d+$/.test(String(expected_version)) ? Number(expected_version) : NaN;
-    if (!Number.isInteger(v) || v < 0) throw new HttpError(400, 'expected_version must be a non-negative integer');
-    opts.expectedVersion = v;
-  }
+  const expected = versionOf(expected_version);
+  if (expected !== undefined) opts.expectedVersion = expected;
   try { opts.context = pickContext({ what, why, do: doField, rec, after }); } catch (e) { throw new HttpError(400, messageOf(e)); }
   return { opts, rest };
 }
