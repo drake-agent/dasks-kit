@@ -681,15 +681,15 @@ def cmd_submit(a, tool, summary, dry, handoff=None):
     st = get_state(cid); where = st.get("repo") or repo_root() or die("run dask submit inside the repo", 2)
     branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=where)
     if branch != "human/" + cid: die("you are on %s, not human/%s" % (branch, cid))
+    tip = git("rev-parse", "refs/heads/%s^{commit}" % branch, cwd=where)  # this submit is about this commit, whatever is checked out next
     base = default_branch(where)
-    ahead = git("rev-list", "--count", "%s..HEAD" % base, cwd=where)
+    ahead = git("rev-list", "--count", "%s..%s" % (base, tip), cwd=where)
     if ahead == "0": die("no commits on %s beyond %s; nothing to submit" % (branch, base))
     t = task(cid) or die("no card %s on the board" % cid)
     title = "%s: %s" % (cid, t.get("title") or "")
     body = "%s\n\nCard: %s (Dasks)\n\nOpened by `dask submit` as a draft. Merging is the user's call." % (summary.strip(), cid)
     if dry:
         print("would scan, push %s and open a draft PR into %s:\n  title: %s\n%s" % (branch, base.replace("origin/", ""), title, body)); return
-    tip = git("rev-parse", "HEAD", cwd=where)
     secret_scan(where, base, tip)
     git("push", "origin", "%s:refs/heads/%s" % (tip, branch), cwd=where)  # the scanned commit: the branch may be on from it by now
     git("branch", "--set-upstream-to=origin/" + branch, branch, cwd=where, check=False)

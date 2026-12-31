@@ -177,6 +177,13 @@ test('dask begin --worktree keeps .dask/ out of the repo; submit needs gitleaks'
     assert.equal(late.status, 0, late.stderr);
     assert.equal(execFileSync('git', ['-C', bare, 'rev-parse', 'human/beta.t-cli'], { encoding: 'utf8' }).trim(), scanned);
     assert.equal(g('rev-parse', '--abbrev-ref', 'human/beta.t-cli@{upstream}').trim(), 'origin/human/beta.t-cli');
+    // Another card's branch is checked out here while a submit runs: what goes out is still this card's.
+    const own = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), moved = path.join(bin, 'moved');
+    fs.writeFileSync(path.join(bin, 'gitleaks'), '#!/bin/bash\necho "INF 1 commits scanned." >&2\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/bash\nif [[ "$*" == *rev-list* && ! -e "${moved}" ]]; then\n  touch "${moved}"; /usr/bin/git -C "${wt}" switch -q -c human/beta.t-other\n  /usr/bin/git -C "${wt}" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m other\nfi\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
+    const switched = spawnSync('python3', [path.join(ROOT, 'bin/dask'), 'submit', 'beta.t-cli', '--summary', 'b'], { cwd: wt, env: { ...h.env, DASK_TOOL: 'claude', PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+    assert.deepEqual([switched.status, fs.existsSync(moved)], [0, true], switched.stderr);
+    assert.equal(execFileSync('git', ['-C', bare, 'rev-parse', 'human/beta.t-cli'], { encoding: 'utf8' }).trim(), own);
   } finally { await h.stop(); fs.rmSync(repo, { recursive: true, force: true }); }
 });
 

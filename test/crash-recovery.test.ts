@@ -71,7 +71,7 @@ for (const [what, setUp] of [['core.autocrlf=input', (root: string) => git(root,
     assert.match(recoverRepo(root).join(), /already committed/);
     assert.equal(fs.readFileSync(at, 'utf8'), text); assert.equal(git(root, ['status', '--porcelain', '--', rel]), '');
     // A later commit changed the file again before anybody recovered: the write had landed all the same.
-    assert.equal(write('three\r\n', 'after-commit'), 'SIGKILL'); fs.writeFileSync(at, 'by hand\n'); git(root, ['commit', '-qm', 'by hand', '--no-verify', '--', rel]);
+    assert.equal(write('three\r\n', 'after-commit'), 'SIGKILL'); fs.writeFileSync(at, 'by hand\n'); git(root, ['commit', '-qm', 'by hand', '--', rel]);
     assert.match(recoverRepo(root).join(), /already committed/); assert.equal(fs.readFileSync(at, 'utf8'), 'by hand\n');
     assert.equal(write('four\r\n', 'before-commit'), 'SIGKILL');
     assert.match(recoverRepo(root).join(), /undid an unfinished write/); assert.equal(fs.readFileSync(at, 'utf8'), 'by hand\n');
