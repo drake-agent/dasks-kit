@@ -2,11 +2,12 @@
 // the fixed shape from /user-ask.js. A tap picks one choice; Send posts exactly the snapshot on screen
 // (POST /api/asks/<card>/answer {ask, revision, scope, choice, comment?}). Every value goes in through textContent /
 // setAttribute, never as HTML. ?sample=1 shows one made-up decision, marked as an example, and never sends anything.
+import { answers, refusal } from './contracts.js';
 import { DICT } from './i18n.js';
 import { askLines, choiceOf, EFFECTS, FIXED_CHOICE } from './user-ask.js';
 import { showsAnswer } from './write-replies.js';
 
-/** @import { AnswerReply, AskItem, AskShape, Lang, Session, Vars } from './board-types.ts' */
+/** @import { AskItem, AskShape, Lang, Reply, Vars } from './board-types.ts' */
 
 /** Same language rule as the board: ?lang=, else the saved choice, else English.
  *  @type {Lang} */
@@ -167,7 +168,7 @@ function forget() {
   render(); // now, not when the list was read again
   load();
 }
-/** @param {Session} session */
+/** @param {Reply<'GET /api/session'> | Reply<'POST /api/session'>} session */
 function loggedIn({ member, csrf: token }) {
   const name = member || 'user';
   if (USER && USER !== name) forget();
@@ -179,7 +180,7 @@ async function csrf() {
   const mine = left;
   try {
     const r = await fetch('/api/session', { credentials: 'same-origin' }), d = r.ok ? await r.json() : null;
-    if (d?.csrf && mine === left) loggedIn(d);
+    if (answers('GET /api/session', d) && d.csrf && mine === left) loggedIn(d);
   } catch { /* asked again on 401 */ }
   return CSRF;
 }
@@ -200,14 +201,14 @@ function login() {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       let r;
-      /** @type {Session} */
-      let data = {};
+      /** @type {unknown} */
+      let data = null;
       try {
         r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: input.value }) });
-        data = (await r.json().catch(() => null)) ?? {};
+        data = await r.json().catch(() => null);
       } catch { r = { ok: false, status: 0 }; }
-      if (r.ok && data.ok === true && data.csrf) { loggedIn(data); return done(true); }
-      err.textContent = r.status === 401 ? tr('login.bad') : r.ok ? tr('login.failed') : (data.error || tr('asks.offline')); err.hidden = false; input.value = ''; input.focus();
+      if (r.ok && answers('POST /api/session', data)) { loggedIn(data); return done(true); }
+      err.textContent = r.status === 401 ? tr('login.bad') : r.ok ? tr('login.failed') : ((refusal(data) && data.error) || tr('asks.offline')); err.hidden = false; input.value = ''; input.focus();
     });
     d.showModal(); input.focus();
   });
@@ -230,13 +231,14 @@ async function answer(it, choice, comment) {
     let res = await post(it.card, body, mine);
     if (res?.status === 403 && mine === left) { CSRF = ''; res = await post(it.card, body, mine); }
     if (res?.status === 401 && mine === left) { CSRF = ''; res = (await login()) ? await post(it.card, body, mine) : null; }
-    /** @type {AnswerReply} */
-    const data = (res && await res.json().catch(() => null)) || {};
+    /** @type {unknown} */
+    const data = res && await res.json().catch(() => null);
     if (mine !== left) why = res?.ok ? '' : tr('write.left'); // the next person reads neither the choice nor its outcome
-    // Anything else is not the board's word on it: the decision may be recorded, the pick and the memo stay.
-    else if (res?.ok && !showsAnswer(data, it.card, body, EFFECTS.find((e) => e === choiceOf(it, choice)?.effect))) why = tr('write.unknown');
-    else if (res?.ok) { S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: tr(`asks.eff.${data.effect}`) })); S.pick.delete(keyOf(it)); }
-    else why = tr('asks.err', { e: res ? (data.error || `HTTP ${res.status}`) : tr('asks.nologin') });
+    else if (!res) why = tr('asks.err', { e: tr('asks.nologin') });
+    else if (!res.ok) why = tr('asks.err', { e: (refusal(data) && data.error) || `HTTP ${res.status}` });
+    else if (answers(`POST /api/asks/${encodeURIComponent(it.card)}/answer`, data) && showsAnswer(data, it.card, body, EFFECTS.find((e) => e === choiceOf(it, choice)?.effect))) {
+      S.done.set(keyOf(it), tr('asks.done', { title: it.title, c: choice, e: tr(`asks.eff.${data.effect}`) })); S.pick.delete(keyOf(it));
+    } else why = tr('write.unknown'); // not the board's word on it: the decision may be recorded, the pick and the memo stay
   } catch { why = tr('asks.err', { e: tr('asks.offline') }); }
   if (mine === left) S.sending.delete(keyOf(it));
   if (why && !S.sending.has(keyOf(it))) S.err.set(keyOf(it), why); // the next person may be sending theirs
@@ -265,7 +267,10 @@ async function load(background = false) {
   try {
     const r = await fetch('/api/asks', { credentials: 'same-origin' });
     if (!r.ok) throw new Error(String(r.status));
-    doc = await r.json();
+    /** @type {unknown} */
+    const read = await r.json();
+    if (!answers('GET /api/asks', read)) throw new Error('not an answer of the board');
+    doc = read;
   } catch { error = true; }
   if (background && typing()) return; // the next refresh draws it
   if (doc) S.doc = doc; S.error = error;

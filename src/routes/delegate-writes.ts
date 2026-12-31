@@ -15,6 +15,7 @@ import { type DelegateProviderConfig, displayActor, isOwner } from '../lib/team.
 import { HttpError, readTask, updateTask } from '../lib/write.ts';
 import { cardIdOf, requireBoardHuman } from './access.ts';
 import { send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import {
   APPROVALS_LEDGER, approvalsHead, cfg, disconnectTokenListeners, humanSecrets, reloadAfterWrite, revokeTokenAndDisconnect, ROOT, SCHEME, TEAM_MODE,
 } from './runtime.ts';
@@ -135,7 +136,7 @@ export async function startDelegate({ req, res, body }: WriteRequest, m: RegExpE
     });
     // Conditional transition: never overwrite a terminal status if the runner completed/cancelled before dispatch returned.
     const updated = updateDelegateRun(ROOT, run.id, { status: 'running', external_ref: ack.external_ref }, Date.now(), ['queued']) ?? run;
-    return send(res, 201, { run: updated, ...(requestId === undefined ? {} : { client_request_id: requestId }) });
+    return send(res, 201, pageReply('POST /api/tasks/:id/delegate', { run: updated, ...(requestId === undefined ? {} : { client_request_id: requestId }) }));
   } catch (e) {
     failRun(run, e, true);
     throw e;
@@ -150,10 +151,10 @@ export function cancelDelegate({ req, res }: WriteRequest, m: RegExpExecArray) {
   if (run.requested_by !== member && !isOwner(member, cfg.team)) {
     return send(res, 403, { error: 'only the requester or an Owner of Dasks may cancel a delegate run' });
   }
-  if (!ACTIVE_DELEGATE_STATUSES.has(run.status)) return send(res, 200, { run, already_finished: true });
+  if (!ACTIVE_DELEGATE_STATUSES.has(run.status)) return send(res, 200, pageReply('POST /api/delegates/:id/cancel', { run, already_finished: true }));
   cleanupDelegateRun(run, `cancelled cloud delegate ${run.id} by ${member}`);
   const updated = updateDelegateRun(ROOT, run.id, { status: 'cancelled', error: `cancelled by ${member}` }, Date.now(), ['queued', 'running']) ?? run;
   const provider = cfg.team.delegates.providers[run.provider];
   if (provider) void notifyDelegateCancel(run.provider, provider, updated, member);
-  return send(res, 200, { run: updated });
+  return send(res, 200, pageReply('POST /api/delegates/:id/cancel', { run: updated }));
 }

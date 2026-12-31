@@ -74,11 +74,11 @@ export function parseTaskQuery(q: URLSearchParams): TaskQuery | { error: string 
 }
 
 /** Only the named keys (id always); keys the object lacks stay out. fields = null: the object as is. */
-export function projectTask<T extends Record<string, unknown>>(o: T, fields: Set<string> | null): Partial<T> {
+export function projectTask<T extends object>(o: T, fields: Set<string> | null): Partial<T> {
   if (!fields) return o;
-  const out: Record<string, unknown> = {};
-  for (const k of Object.keys(o)) if (fields.has(k)) out[k] = o[k];
-  return out as Partial<T>;
+  const out: Partial<T> = {};
+  for (const k in o) if (fields.has(k)) out[k] = o[k];
+  return out;
 }
 
 /** One page: sorted by id (plain string order), the first `limit` ids after `cursor`; next = this page's last id when

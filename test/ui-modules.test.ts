@@ -6,10 +6,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import { STATIC } from '../src/lib/server-static.ts';
-import { appSource, importsOf, loadUi, moduleGraph, moduleScripts, pageGlobals, PUBLIC_DIR, stubElement } from './app-source.ts';
+import { appSource, importsOf, loadUi, moduleGraph, moduleScripts, pageGlobals, PUBLIC_DIR, publicFiles, stubElement } from './app-source.ts';
 
-const PAGES = fs.readdirSync(PUBLIC_DIR).filter((f) => f.endsWith('.html'));
-const SCRIPTS = fs.readdirSync(PUBLIC_DIR).filter((f) => f.endsWith('.js'));
+const PAGES = publicFiles('.html'), SCRIPTS = publicFiles('.js');
 const read = (f: string) => fs.readFileSync(path.join(PUBLIC_DIR, f), 'utf8');
 
 test('every page starts from modules; the only classic script is the blocking theme boot', () => {
@@ -25,7 +24,7 @@ test('every module a page reaches is served, and no script is left out of every 
   for (const f of reached) assert.equal(STATIC[`/${f}`], f, `${f} has a route in server-static.ts`);
   assert.deepEqual(SCRIPTS.filter((f) => f !== 'theme-boot.js' && !reached.has(f)), []);
   for (const [route, f] of Object.entries(STATIC)) assert.ok(fs.existsSync(path.join(PUBLIC_DIR, f)), `${route} → ${f}`);
-  const preloads = [...read('index.html').matchAll(/<link rel="modulepreload" href="\/([\w-]+\.js)">/g)].map((m) => m[1]);
+  const preloads = [...read('index.html').matchAll(/<link rel="modulepreload" href="\/([\w/-]+\.js)">/g)].map((m) => m[1]);
   assert.deepEqual(preloads, moduleGraph('app.js').filter((f) => f !== 'app.js').sort(), 'index.html preloads what app.js imports');
 });
 
@@ -76,7 +75,7 @@ test('the page starts: static copy, one listener per event, first read, then the
   const globals = pageGlobals('/?lang=ko#/home', {
     fetch: async (u: string) => {
       fetched.push(u);
-      const body = u === '/api/board' ? { version: 1, tasks: [], goals: [], links: [], projects: [], rollup: { pct: 0, goals: [] }, northstar: { title: 'N' } } : {};
+      const body = u === '/api/board' ? { version: 1, now: '2026-12-31T00:00:00Z', tasks: [], goals: [], links: [], projects: [], lanes: [], milestones: [], hands_off: false, stuck: { items: [] }, rollup: { pct: 0, goals: [] }, northstar: { title: 'N', why: '', horizon: '' } } : {};
       return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
     },
     EventSource: class { constructor(u: string) { streams.push(u); } addEventListener() {} },
@@ -157,7 +156,7 @@ test('a write is done only when the board says so; any other answer throws the s
   const json = (body: string, status = 200) => () => new Response(body, { status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
   const html = (status: number) => () => new Response('<!doctype html><h1>Sign in to the proxy</h1>', { status, headers: { 'Content-Type': 'text/html' } });
   const send = () => app.write('/api/tasks/beta.t-a', { note: 'hi' }, (r: { id?: string }) => r.id === 'beta.t-a');
-  const shapes = { 'a login page': html(200), 'a proxy error page': html(502), 'no fields': json('{}'), 'another card': json('{"id":"beta.t-b"}'), 'a list': json('[]'), 'null': json('null'), 'cut short': json('{"id":"beta.t'), 'HTML called JSON': json('<!doctype html>') };
+  const shapes = { 'a login page': html(200), 'a proxy error page': html(502), 'no fields': json('{}'), 'another card': json('{"id":"beta.t-b"}'), 'a list': json('[]'), 'null': json('null'), 'a version that is no number': json('{"id":"beta.t-a","version":"2"}'), 'cut short': json('{"id":"beta.t'), 'HTML called JSON': json('<!doctype html>') };
   for (const [name, a] of Object.entries(shapes)) {
     answer = a; posts = 0;
     await assert.rejects(send(), (e: Error & { unconfirmed?: boolean }) => e.unconfirmed === true && e.message === app.DICT.en['write.unknown'], name);
@@ -167,8 +166,8 @@ test('a write is done only when the board says so; any other answer throws the s
   await assert.rejects(send(), (e: Error & { status?: number; rule?: string }) => e.status === 409 && e.rule === 'version' && e.message === 'the card changed', 'the board\'s own refusal is unchanged');
   answer = html(403);
   await assert.rejects(send(), { message: 'HTTP 403' });
-  answer = json('{"id":"beta.t-a","version":"2"}');
-  assert.deepEqual(await send(), { id: 'beta.t-a', version: '2' });
+  answer = json('{"id":"beta.t-a","version":2}');
+  assert.deepEqual(await send(), { id: 'beta.t-a', version: 2 });
 });
 
 test('the rules for an answer to a write are pure, in one module that the board page and /asks share', () => {

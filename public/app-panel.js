@@ -236,7 +236,7 @@ export async function specUnblock(el) {
   let lifted = false; const owner = era;
   try {
     let sv = 0;
-    try { sv = Number((await api(`/api/tasks/${encodeURIComponent(id)}/spec`)).metadata.version) || 0; }
+    try { sv = (await api(`/api/tasks/${encodeURIComponent(id)}/spec`)).metadata.version; }
     catch (e) { if (failure(e).status !== 404) throw e; }
     if (!window.confirm(t('sb.confirm', { note: d.note, by: d.by, at: String(d.at || '').slice(0, 16).replace('T', ' '), bv: d.bv, cv: sv }))) return;
     await write(`/api/tasks/${encodeURIComponent(id)}/spec/unblock`, { expected_version: expected, expected_spec_version: sv }, (r) => showsUnblocked(r, id, expected), owner);
@@ -416,12 +416,12 @@ export async function fillActivity(id, n = 0) {
   try {
     const x = await api(`/api/tasks/${encodeURIComponent(id)}`);
     if (!el.isConnected) return; // the panel was drawn again meanwhile, with a read of its own: this older one keeps out
-    const acts = (x.activity || []).slice().reverse();
+    const acts = x.activity.slice().reverse();
     ACTS.set(id, acts);
     const next = { work_summary: x.work_summary, handoff_delta: x.handoff_delta };
     const news = JSON.stringify(next) !== JSON.stringify(HANDOFFS.get(id));
     HANDOFFS.set(id, next);
-    fillAlarm(id, x.alarms_unavailable ? null : x.alarms || []);
+    fillAlarm(id, x.alarms_unavailable ? null : x.alarms);
     const ho = document.querySelector(`#panel [data-handoff="${CSS.escape(id)}"]`);
     // The same as drawn: leave it, with its focus. An area without the delta was drawn before any read came in.
     if (ho && (news || !ho.querySelector('[data-qv="delta"]'))) ho.innerHTML = handoffHtml(x, next);
@@ -447,18 +447,18 @@ export async function fillDelegate(id) {
   if (!el) return;
   try {
     const r = await api(`/api/delegates?card=${encodeURIComponent(id)}`);
-    if (!el.isConnected || (!r.enabled && !(r.runs || []).length)) return;
+    if (!el.isConnected || (!r.enabled && !r.runs.length)) return;
     const task = D.task(id);
     const proj = (S.data.projects || []).find((p) => p.id === task?.goal);
     const isOfficial = !proj || proj.lifecycle === 'official';
-    const runs = r.runs || [];
+    const { runs } = r;
     const active = runs.find((x) => x.status === 'queued' || x.status === 'running');
     const runsHtml = runs.slice(0, 3).map((run) => `<div class="del-run">
       <div><strong>${esc(run.provider_label || run.provider)}</strong> · <span class="chip">${esc(run.status)}</span> · ${esc(run.display_actor)}${run.pr_url && safeUrl(run.pr_url) ? ` · <a href="${esc(safeUrl(run.pr_url))}" target="_blank" rel="noopener noreferrer">${esc(t('kv.pr'))}</a>` : ''}${run.summary ? `<div class="muted">${esc(run.summary)}</div>` : ''}</div>
       ${(run.status === 'queued' || run.status === 'running') ? `<button type="button" class="ds-button" data-variant="ghost" data-size="sm" data-action="team-delegate-cancel" data-id="${esc(run.id)}" data-card="${esc(id)}">${esc(t('team.del.cancel'))}</button>` : ''}
     </div>`).join('');
     let formHtml = '';
-    if (r.enabled && !active && task && task.status !== 'done' && task.status !== 'cancelled' && (r.providers || []).length) {
+    if (r.enabled && !active && task && task.status !== 'done' && task.status !== 'cancelled' && r.providers.length) {
       formHtml = isOfficial
         ? `<form class="team-tool-form" data-form="team-delegate" data-id="${esc(id)}" ${baseAttrs({ provider: r.providers[0].id }, ['provider', 'prompt'])}><div class="grid2">
             <label>${esc(t('team.del.provider'))}<select class="ds-select" name="provider">${r.providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select></label>
@@ -505,7 +505,7 @@ export async function fillLive(id) {
   // Two reads can cross (a reconnect and a live event): an answer older than the one shown is dropped, by the board's
   // own ordering rule (seq; a new run once the shown one ended).
   const cur = LIVES.get(id);
-  if (cur && (Number(v?.seq) || 0) < (Number(cur.seq) || 0) && !(cur.ended && cur.run_id !== v?.run_id)) return;
+  if (cur && v.seq < cur.seq && !(cur.ended && cur.run_id !== v.run_id)) return;
   LIVES.set(id, v);
   const el = document.querySelector(`#panel [data-live="${CSS.escape(id)}"]`);
   if (!el) return;

@@ -10,6 +10,7 @@ import { checkTeamToken } from '../lib/team-tokens.ts';
 import { isHumanActor, isOwner } from '../lib/team.ts';
 import { AUTH_ERROR, AUTH_STATUS, noteTokenUse, rawActor, remoteReq, tokenActor, tokenMachine, tokenStore } from './access.ts';
 import { safeDecode, send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import { cfg, reloadAfterWrite, ROOT, TEAM_MODE } from './runtime.ts';
 import { backup, backupNow, chat, fleet, lease } from './services.ts';
 import { type WriteRequest } from './write-request.ts';
@@ -98,5 +99,5 @@ export function postChat({ res, actor, body }: WriteRequest) {
     const live = lease.current();
     return send(res, 403, { error: `only the captain (the lease holder${live ? `: ${live.holder}` : ', none now'}, with its lease_id) and the logged-in human write here`, rule: 'captain-lease' });
   }
-  return send(res, 201, chat.post(actor, msg.text));
+  return send(res, 201, pageReply('POST /api/captain/chat', chat.post(actor, msg.text)));
 }

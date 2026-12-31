@@ -1,8 +1,9 @@
 // The fleet page (/fleet): the captain lease, every runner's last heartbeat and the captain chat. Refreshed every 10 s.
 // Chat posts go out as the logged-in human (session cookie + CSRF); every value goes in through textContent.
+import { answers, refusal } from './contracts.js';
 import { DICT } from './i18n.js';
 
-/** @import { Captain, CaptainChat, Fleet, Lang, Vars } from './board-types.ts' */
+/** @import { Lang, Reply, Vars } from './board-types.ts' */
 
 /** @type {Lang} */
 const LANG = (() => {
@@ -47,18 +48,25 @@ pass.placeholder = tr('fleet.chat.pass');
 let csrf = '', seq = 0;
 async function session() {
   const r = await fetch('/api/session', { credentials: 'same-origin' });
-  csrf = r.ok ? (await r.json().catch(() => null))?.csrf || '' : '';
+  /** @type {unknown} */
+  const d = r.ok ? await r.json().catch(() => null) : null;
+  csrf = (answers('GET /api/session', d) && d.csrf) || '';
   $('login-form').hidden = !!csrf; $('chat-form').hidden = !csrf;
 }
-/** @param {string} path */
+/** @template {string} P
+ *  @param {P} path @returns {Promise<Reply<`GET ${P}`>>} */
 async function get(path) {
   const r = await fetch(path, { credentials: 'same-origin' });
   if (!r.ok) throw new Error(String(r.status));
-  return r.json();
+  /** @type {unknown} */
+  const answer = await r.json();
+  /** @type {string[]} */
+  const at = [];
+  if (!answers(`GET ${path}`, answer, at)) throw new Error(tr('read.unknown', { at: `${path} ${at.join('')}`.trim() }));
+  return answer;
 }
 async function refresh() {
   try {
-    /** @type {[Captain, Fleet, CaptainChat]} */
     const [cap, fleet, chat] = await Promise.all([get('/api/captain'), get('/api/fleet'), get(`/api/captain/chat?since=${seq}`)]);
     $('captain').textContent = cap.lease ? tr('fleet.captain.on', { who: cap.lease.holder, t: when(cap.lease.expires_at) }) : tr('fleet.captain.none');
     const list = $('machines');
@@ -90,10 +98,11 @@ $('chat-form').addEventListener('submit', async (ev) => {
   const sent = box.value;
   err.hidden = true;
   const r = await fetch('/api/captain/chat', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': csrf }, body: JSON.stringify({ text: sent }) });
+  /** @type {unknown} */
   const d = await r.json().catch(() => null);
-  if (r.ok && Number.isInteger(d?.seq)) { if (box.value === sent) box.value = ''; return refresh(); } // text typed since stays
+  if (r.ok && answers('POST /api/captain/chat', d)) { if (box.value === sent) box.value = ''; return refresh(); } // text typed since stays
   // An answer that does not show the message leaves it in the box: it may have been sent.
-  err.textContent = r.ok ? tr('write.unknown') : tr('fleet.chat.err', { e: d?.error || r.status }); err.hidden = false;
+  err.textContent = r.ok ? tr('write.unknown') : tr('fleet.chat.err', { e: (refusal(d) && d.error) || r.status }); err.hidden = false;
   if (r.status === 401) await session();
 });
 $('login-form').addEventListener('submit', async (ev) => {
@@ -101,8 +110,9 @@ $('login-form').addEventListener('submit', async (ev) => {
   const err = $('chat-err');
   const r = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'passphrase', passphrase: pass.value }) });
   pass.value = '';
+  /** @type {unknown} */
   const d = await r.json().catch(() => null);
-  if (!r.ok || d?.ok !== true || !d.csrf) { err.textContent = r.ok ? tr('login.failed') : tr('fleet.chat.err', { e: d?.error || r.status }); err.hidden = false; return; }
+  if (!r.ok || !answers('POST /api/session', d)) { err.textContent = r.ok ? tr('login.failed') : tr('fleet.chat.err', { e: (refusal(d) && d.error) || r.status }); err.hidden = false; return; }
   err.hidden = true;
   await session(); await refresh();
 });

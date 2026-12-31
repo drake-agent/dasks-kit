@@ -10,6 +10,7 @@ import { isOwner } from '../lib/team.ts';
 import { readTask } from '../lib/write.ts';
 import { boardCard, cardIdOf, requireBoardHuman } from './access.ts';
 import { safeDecode, send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import { cfg, reloadAfterWrite, revokeTokenAndDisconnect, ROOT, tailscaleProxyReq, TEAM_MODE, TLS, tokenOwnerMember } from './runtime.ts';
 import { approveProjectUnified, archiveProjectUnified, slackBridge } from './services.ts';
 import { type WriteRequest } from './write-request.ts';
@@ -50,13 +51,13 @@ export function createTeamToken({ req, res, body }: WriteRequest) {
     boardUrl, token, actor: record.actor, displayActor: record.display_actor,
     projectScope: record.project_scope || undefined, cardScope: record.card_scope || undefined, expiresAt: record.expires_at,
   });
-  return send(res, 201, { ...issued, board_url: boardUrl, connect_prompt: connectPrompt });
+  return send(res, 201, pageReply('POST /api/team/tokens', { ...issued, board_url: boardUrl, connect_prompt: connectPrompt }));
 }
 export function revokeToken({ req, res }: WriteRequest, m: RegExpExecArray) {
   if (!TEAM_MODE) return send(res, 404, { error: 'team tokens are only available in team mode' });
   const { member } = requireBoardHuman(req);
   const { rec, disconnected } = revokeTokenAndDisconnect(m[1], member, isOwner(member, cfg.team));
-  return send(res, 200, { ...rec, disconnected });
+  return send(res, 200, pageReply('POST /api/team/tokens/:id/revoke', { ...rec, disconnected }));
 }
 
 // ---------- projects (data/goals/<id>.yaml SSOT) ----------
@@ -65,7 +66,7 @@ export function createProject({ req, res, actor, body }: WriteRequest) {
   const project = proposeProject(ROOT, body, actor, cfg.team, new Date(), tokenOwnerMember.get(req));
   reloadAfterWrite();
   if (TEAM_MODE && project.lifecycle === 'proposed') slackBridge.enqueueProjectProposed(project);
-  return send(res, 201, { ok: true, project });
+  return send(res, 201, pageReply('POST /api/projects', { ok: true, project }));
 }
 /** POST /api/projects/:id/approve | archive. */
 export function decideProject({ req, res, body }: WriteRequest, m: RegExpExecArray) {
@@ -77,7 +78,7 @@ export function decideProject({ req, res, body }: WriteRequest, m: RegExpExecArr
       expectedVersion, expectedScopeHash: textOf(body.expected_scope_hash), slackChannel: sentText(body.slack_channel), comment: textOf(body.comment),
     })
     : archiveProjectUnified(id, who, 'web', sidHash, { reason: textOf(body.reason), expectedVersion });
-  return send(res, 200, { ok: true, ...out });
+  return send(res, 200, pageReply(m[2] === 'approve' ? 'POST /api/projects/:id/approve' : 'POST /api/projects/:id/archive', { ok: true, ...out }));
 }
 
 // ---------- evidence ----------
@@ -102,7 +103,7 @@ export function requestSync({ req, res, body }: WriteRequest) {
   const slackChannel = String(body.slack_channel ?? '').trim();
   assertOfficialForSharedResource(ROOT, projectId, 'Slack channel sync', cfg.team);
   const sync = requestChannelSync(ROOT, projectId, slackChannel, who);
-  return send(res, 201, { sync, accept_command: `/dask sync accept ${sync.id}` });
+  return send(res, 201, pageReply('POST /api/slack/syncs', { sync, accept_command: `/dask sync accept ${sync.id}` }));
 }
 /** POST /api/slack/syncs/:id/accept | stop. */
 export function decideSync({ req, res, body }: WriteRequest, m: RegExpExecArray) {
@@ -111,5 +112,5 @@ export function decideSync({ req, res, body }: WriteRequest, m: RegExpExecArray)
     // Channel consent MUST originate from inside the target Slack channel via `/dask sync accept <syn_id>`, never Web.
     return send(res, 403, { error: 'channel consent must be granted inside the target Slack channel via `/dask sync accept <syn_id>`', rule: 'slack_channel_consent_required' });
   }
-  return send(res, 200, { sync: pauseChannelSync(ROOT, m[1], textOf(body.reason) ?? `stopped by ${who}`) });
+  return send(res, 200, pageReply('POST /api/slack/syncs/:id/stop', { sync: pauseChannelSync(ROOT, m[1], textOf(body.reason) ?? `stopped by ${who}`) }));
 }

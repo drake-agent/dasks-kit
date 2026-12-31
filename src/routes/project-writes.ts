@@ -9,6 +9,7 @@ import { updateNode } from '../lib/write.ts';
 import { bool } from './access.ts';
 import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import { cfg, reloadAfterWrite, ROOT, tokenOwnerMember } from './runtime.ts';
 import { versioned, type WriteRequest } from './write-request.ts';
 
@@ -92,5 +93,5 @@ export function editNode({ res, actor, body }: WriteRequest, m: RegExpExecArray)
   updateNode(ROOT, id, patch, actor, { expectedTitle: expected_title, ifMissing: bool(if_missing), expected,
     onMilestone: (before, after, sent) => { criteria_warnings = milestoneCriteriaCheck(cfg.milestones.criteria, id, before, after, sent); } });
   reloadAfterWrite();
-  return send(res, 200, criteria_warnings.length ? { ok: true, criteria_warnings } : { ok: true });
+  return send(res, 200, pageReply('POST /api/nodes/:id', { ok: true, ...(criteria_warnings.length ? { criteria_warnings } : {}) }));
 }

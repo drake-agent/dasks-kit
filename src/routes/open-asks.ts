@@ -7,6 +7,7 @@ import { handsOffOn, personOnly } from '../lib/hands-off.ts';
 import { openRethinkTargets, replacedByRethink } from '../lib/rethink.ts';
 import { type Task } from '../lib/schema.ts';
 import { HttpError } from '../lib/write-commit.ts';
+import { pageReply } from './page-reply.ts';
 import { board, ROOT, specIndex, specIndexFailed, version } from './runtime.ts';
 
 let askCache: { key: number; map: Map<string, Ask> } | null = null;
@@ -54,7 +55,7 @@ export function asksDoc() {
       return [];
     }
   }).sort((x, y) => (x.asked_at < y.asked_at ? 1 : x.asked_at > y.asked_at ? -1 : x.card.localeCompare(y.card)));
-  return { format: 'dasks-asks/1', now: new Date().toISOString(), count: items.length, items, ...(unavailable.length ? { unavailable } : {}) };
+  return pageReply('GET /api/asks', { format: 'dasks-asks/1', now: new Date().toISOString(), count: items.length, items, ...(unavailable.length ? { unavailable } : {}) });
 }
 export function asksMarkdown(d: ReturnType<typeof asksDoc>): string {
   const out = ['# Decisions', `now: ${d.now}`, `count: ${d.count}`, ''];

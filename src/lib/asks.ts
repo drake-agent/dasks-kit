@@ -143,7 +143,7 @@ function planAnswer(root: string, id: string, choice: string, comment: string, e
     // Back to Spec, spec or not: nobody but the human claims it until a newer spec version than this one exists.
     specFields = { spec_state: 'blocked', blocked_by: actor, blocked_at: isoNow(now), block_note: `${whoLabel}: ${opt.text} — write it again`.slice(0, 300), blocked_spec_version: sp?.metadata.version ?? 0 };
   }
-  const answered: Ask = { ...a, answer: { choice, text: opt.text, effect: opt.effect, comment, at: isoNow(now), entry, auto_ok: autoOk } };
+  const answered = { ...a, answer: { choice, text: opt.text, effect: opt.effect, comment, at: isoNow(now), entry, auto_ok: autoOk } } satisfies Ask;
   extra.push({ rel: asksRelPath(id), content: content({ ...file, open: null, answered: [...file.answered, answered] }) });
   const status = opt.effect === 'cancel' ? 'cancelled' : 'todo';
   const note = `${actor} answer: ${choice} — ${opt.text}${comment ? ` (${comment})` : ''}${entry ? ` · ${entry}` : ''}${carried}`.slice(0, 400);

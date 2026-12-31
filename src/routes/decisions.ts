@@ -19,6 +19,7 @@ import {
 import { publicTask } from './card-view.ts';
 import { boardDecision } from './open-asks.ts';
 import { send, readJson } from './http.ts';
+import { pageReply } from './page-reply.ts';
 import { alarmIo } from './services.ts';
 import { verifiedProxyMember, requireBoardHuman, remoteReq, receipt } from './access.ts';
 import { messageOf } from '../lib/unknown.ts';
@@ -63,7 +64,7 @@ export async function answerAsk(req: http.IncomingMessage, res: http.ServerRespo
   });
   ringAlarms(ROOT, card, `${who} answered`, alarmIo); // the holder's pending alarms ring now (src/lib/alarms.ts)
   reloadAfterWrite();
-  return send(res, 200, { effect: out.effect, auto_ok: out.auto_ok, ask: out.ask, task: publicTask(out.task) });
+  return send(res, 200, pageReply('POST /api/asks/:card/answer', { effect: out.effect, auto_ok: out.auto_ok, ask: out.ask, task: publicTask(out.task) }));
 }
 
 /** GET /api/health: 200 and ready only when every part works; 503 with ok/ready false and the failing part otherwise
@@ -112,7 +113,7 @@ export async function login(req: http.IncomingMessage, res: http.ServerResponse)
   if (old) sessions.revoke(old); // rotate: the cookie a browser had before this login is dead from now on
   const s = sessions.create(member, source);
   res.setHeader('Set-Cookie', [cookieHeader(req, s.sid, sessions.ttlSeconds, onProxy), logoutCookieHeader(req, false, onProxy)]);
-  return send(res, 200, { ok: true, member, role: isOwner(member, cfg.team) ? 'owner' : 'member', team_mode: TEAM_MODE, csrf: s.csrf, expires_at: new Date(s.exp).toISOString() });
+  return send(res, 200, pageReply('POST /api/session', { ok: true, member, role: isOwner(member, cfg.team) ? 'owner' : 'member', team_mode: TEAM_MODE, csrf: s.csrf, expires_at: new Date(s.exp).toISOString() }));
 }
 
 /** POST /api/session/logout: the session and its cookies are dead from here on. */
@@ -121,7 +122,7 @@ export function logout(req: http.IncomingMessage, res: http.ServerResponse) {
   sessionsOrNull()!.revoke(human.sid);
   const onProxy = tailscaleProxyReq.has(req);
   res.setHeader('Set-Cookie', [cookieHeader(req, '', 0, onProxy), logoutCookieHeader(req, onProxy, onProxy)]);
-  return send(res, 200, { ok: true });
+  return send(res, 200, pageReply('POST /api/session/logout', { ok: true }));
 }
 
 /** POST /api/decisions {card, revision, scope, choice, comment?}: the human answers exactly what the card shows.
@@ -153,7 +154,7 @@ export async function decide(req: http.IncomingMessage, res: http.ServerResponse
       comment,
     }, approvalsHead());
     if (!duplicate) ringAlarms(ROOT, card, `${human.member} decided: ${choice}`, alarmIo);
-    return send(res, duplicate ? 200 : 201, { ...entry, card, duplicate });
+    return send(res, duplicate ? 200 : 201, pageReply('POST /api/decisions', { ...entry, card, duplicate }));
   }
   // Everything from here to the append is synchronous: two requests cannot both pass the check.
   const first = receipt(card, revision, sha256(scope)); // also: never append onto a ledger that fails
@@ -170,7 +171,7 @@ export async function decide(req: http.IncomingMessage, res: http.ServerResponse
   try { withRepoLock(ROOT, () => commitFiles(ROOT, [{ rel: WITNESS_REL, content: witnessContent(e.seq, JSON.stringify(e), ROOT) }], `user: decision #${e.seq} ${card} ${choice}`)); }
   catch (err) { console.error(`decisions: witness not committed (${messageOf(err).split('\n')[0]})`); }
   ringAlarms(ROOT, card, `the user decided: ${choice}`, alarmIo); // the holder's pending alarms ring now (src/lib/alarms.ts)
-  return send(res, 201, e);
+  return send(res, 201, pageReply('POST /api/decisions', e));
 }
 
 /** GET /api/merge-ok?card=&sha=: is there a merge OK for this card at exactly this head (mergeOkAt)?

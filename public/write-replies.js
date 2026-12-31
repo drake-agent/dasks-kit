@@ -1,15 +1,17 @@
 // Whether the board's answer to a write shows that this very write was made: a proxy or a cache can answer 200 with anything, an
 // earlier answer too. The one place for these rules, for the board page and /asks. Pure: no DOM, no requests, no state, no imports.
-/** @import { AnswerReply, Board, CardEdit, CardReply, SlackSync, WriteReply } from './board-types.ts' */
+/** @import { Board, CardEdit, CardReply, Reply, SlackSync } from './board-types.ts' */
+/** A card as an answer has it, whatever its fields hold.
+ *  @typedef {{ [K in keyof CardReply]?: unknown }} AnyCard */
 /** The version a write was made at; 0 when the card had none yet.
  *  @typedef {number | string | undefined} Version */
 /** @param {unknown} s */
 const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 /** Whether `card`, the board's answer to a write of card `id` at `version`, is that card after a change: each one makes a
  *  new version.
- *  @type {(card: CardReply, id: string) => card is CardReply & { version: number }} */
+ *  @type {(card: AnyCard, id: string) => card is AnyCard & { version: number }} */
 const versioned = (card, id) => card.id === id && Number.isSafeInteger(card.version) && Number(card.version) >= 0;
-/** @type {(card: CardReply, id: string, version: Version) => boolean} */
+/** @type {(card: AnyCard, id: string, version: Version) => boolean} */
 const isNewer = (card, id, version) => versioned(card, id) && card.version > Number(version ?? 0);
 /** What a card write sends beside the fields it sets. */
 const NOT_FIELDS = ['expected_version', 'if_status', 'reopen', 'note'];
@@ -18,7 +20,7 @@ const NOT_FIELDS = ['expected_version', 'if_status', 'reopen', 'note'];
  *  names a cleared field too, as '': one that is missing says nothing. Only
  *  a card that closes may be stored otherwise: its lane goes, and one that is still to be checked where it runs waits in
  *  review for that instead of being done (src/lib/card-update.ts).
- *  @param {CardReply} card @param {string} id @param {Version} version @param {CardEdit} sent */
+ *  @param {AnyCard} card @param {string} id @param {Version} version @param {CardEdit} sent */
 export function showsEdit(card, id, version, sent) {
   const same = versioned(card, id) && card.version === (version ?? 0) && !sent.note;
   if (!same && !isNewer(card, id, version)) return false;
@@ -28,7 +30,7 @@ export function showsEdit(card, id, version, sent) {
 }
 /** Whether `card`, the board's answer to a comment on card `id` at `version`, shows it: a newer version whose notes hold
  *  "- <time> <who>: <note>". The board writes a note on one line and cuts that line at 500 characters.
- *  @param {CardReply} card @param {string} id @param {Version} version @param {string} note */
+ *  @param {AnyCard} card @param {string} id @param {Version} version @param {string} note */
 export function showsNote(card, id, version, note) {
   if (!isNewer(card, id, version)) return false;
   const said = oneLine(note);
@@ -40,22 +42,20 @@ export function showsNote(card, id, version, note) {
   });
 }
 /** Whether `project`, the board's answer to a proposal, is the one `sent`: its id, title, purpose and repository.
- *  @param {WriteReply['project']} project @param {{ id: string, title: string, why: string, repo?: string }} sent */
-export const showsProposal = (project, sent) => !!project && oneLine(project.id) === oneLine(sent.id) && oneLine(project.title) === oneLine(sent.title)
+ *  @param {Reply<'POST /api/projects'>['project']} project @param {{ id: string, title: string, why: string, repo?: string }} sent */
+export const showsProposal = (project, sent) => oneLine(project.id) === oneLine(sent.id) && oneLine(project.title) === oneLine(sent.title)
   && oneLine(project.why) === oneLine(sent.why) && oneLine(project.repo) === oneLine(sent.repo);
-/** @param {unknown} v */
-const named = (v) => typeof v === 'string' && v.trim() !== '';
 /** Whether `sync`, the board's answer to a request for a Slack channel, is of that project and channel. One that was asked
  *  for before comes back as it stands.
- *  @param {WriteReply['sync']} sync @param {Pick<SlackSync, 'project_id' | 'slack_channel'>} sent */
-export const showsSync = (sync, sent) => !!sync && named(sync.id) && sync.project_id === sent.project_id && sync.slack_channel === sent.slack_channel;
+ *  @param {Pick<SlackSync, 'project_id' | 'slack_channel'>} sync @param {Pick<SlackSync, 'project_id' | 'slack_channel'>} sent */
+export const showsSync = (sync, sent) => sync.project_id === sent.project_id && sync.slack_channel === sent.slack_channel;
 /** Whether `answer` is the board's to the very delegation `sent` of card `id`: it names that request, and a run of its card and
  *  provider. The instructions are not compared: the board hides credentials in them and cuts them.
- *  @param {WriteReply} answer @param {string} id @param {{ client_request_id: string, provider: string }} sent */
-export const showsRun = ({ run, client_request_id }, id, sent) => client_request_id === sent.client_request_id && !!run && named(run.id) && run.card_id === id && run.provider === sent.provider;
+ *  @param {Reply<'POST /api/tasks/x/delegate'>} answer @param {string} id @param {{ client_request_id: string, provider: string }} sent */
+export const showsRun = ({ run, client_request_id }, id, sent) => client_request_id === sent.client_request_id && run.card_id === id && run.provider === sent.provider;
 /** Whether `card`, the board's answer to lifting the Spec block of card `id` at `version`, shows it lifted: the board always
  *  names the state the spec is in then.
- *  @param {CardReply} card @param {string} id @param {Version} version */
+ *  @param {AnyCard} card @param {string} id @param {Version} version */
 export const showsUnblocked = (card, id, version) => isNewer(card, id, version) && ['none', 'draft', 'ready'].some((s) => s === card.spec_state);
 /** A field of a goal, milestone or north star as the board stores it: the done criteria are trimmed lines, the rest is kept as typed.
  *  @param {string} k @param {unknown} v */
@@ -72,10 +72,10 @@ export const showsNode = (board, node, sent, since) => Date.parse(board.now) >= 
 /** Whether `data`, the board's answer to `sent` on the question of `card`, shows this very answer recorded, with the `effect` its
  *  choice names (undefined: none that is known), and the card moved on by it. The board may also say 200 with an earlier answer to
  *  the question, of another choice.
- *  @param {AnswerReply} answer @param {string} card
+ *  @param {Reply<'POST /api/asks/x/answer'>} answer @param {string} card
  *  @param {{ ask: string, revision: number, choice: string, comment?: string }} sent @param {string | undefined} effect */
 export function showsAnswer({ effect: done, ask, task }, card, sent, effect) {
-  const got = ask?.answer, version = typeof task?.version === 'string' && /^\d+$/.test(task.version) ? Number(task.version) : task?.version;
-  return effect !== undefined && done === effect && ask?.id === sent.ask && got?.effect === effect && got.choice === sent.choice
-    && (got.comment ?? '') === (sent.comment ?? '') && task?.id === card && typeof version === 'number' && Number.isSafeInteger(version) && version > sent.revision;
+  const got = ask.answer;
+  return effect !== undefined && done === effect && ask.id === sent.ask && got.effect === effect && got.choice === sent.choice
+    && (got.comment ?? '') === (sent.comment ?? '') && task.id === card && task.version > sent.revision;
 }

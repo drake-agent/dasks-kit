@@ -1,8 +1,8 @@
 // Team mode on the board: the workspace tools (propose, tokens, Slack), collisions, projects waiting for approval.
 import { formOf, resetForms, settle } from './app-drafts.js';
-import { esc } from './app-html.js';
+import { esc, toast } from './app-html.js';
 import { t } from './app-lang.js';
-import { AUTH, USER, api, write } from './app-session.js';
+import { AUTH, USER, api, failure, write } from './app-session.js';
 import { S, board } from './app-state.js';
 import { showsProposal, showsSync } from './write-replies.js';
 
@@ -93,49 +93,50 @@ export async function toggleTeamTool(kind) {
   S.teamTool = S.teamTool === kind ? null : kind;
   if (S.teamTool !== 'tokens') { S.teamMintedToken = ''; S.teamMintedPrompt = ''; }
   if (S.teamTool !== 'slack') S.teamSyncCmd = '';
-  if (S.teamTool) await loadTeamToolData(S.teamTool);
+  const err = S.teamTool ? await loadTeamToolData(S.teamTool) : null;
+  if (err) toast(err.message, true);
 }
 /** Forget what the tools hold of the person who used them. */
 export function forgetTeamTools() { Object.assign(S, { teamTokens: [], teamSyncs: [], teamMintedToken: '', teamMintedPrompt: '', teamSyncCmd: '' }); }
 /** @param {FormData} fd @param {string} name */
 const said = (fd, name) => String(fd.get(name) || '').trim();
 /** Send a team tool's form (its kind, its draft, its FormData). The outcome shows in that form's tool on the next draw, and
- *  nowhere when the form was closed meanwhile. Returns what the board answered.
+ *  nowhere when the form was closed meanwhile.
  *  @param {string} kind @param {Draft} draft @param {FormData} fd */
 export async function sendTeamForm(kind, draft, fd) {
   if (kind === 'team-propose') {
     const sent = { id: said(fd, 'id'), title: said(fd, 'title'), why: said(fd, 'why'), repo: said(fd, 'repo') || undefined };
-    const r = await write('/api/projects', sent, (x) => showsProposal(x.project, sent));
+    await write('/api/projects', sent, (x) => showsProposal(x.project, sent));
     if (settle(draft, fd)) S.teamTool = null;
-    return r;
+    return;
   }
   if (kind === 'team-token') {
     const scope = said(fd, 'project_scope'), ttl = said(fd, 'ttl_sec');
-    const r = await write('/api/team/tokens', { agent: said(fd, 'agent') || 'claude', note: said(fd, 'note'), ...(scope ? { project_scope: scope } : {}), ...(ttl ? { ttl_sec: Number(ttl) } : {}) }, (x) => typeof x.token === 'string' && x.token !== '');
-    if (!formOf(draft)) return r;
+    const r = await write('/api/team/tokens', { agent: said(fd, 'agent') || 'claude', note: said(fd, 'note'), ...(scope ? { project_scope: scope } : {}), ...(ttl ? { ttl_sec: Number(ttl) } : {}) }, (x) => x.token !== '');
+    if (!formOf(draft)) return;
     settle(draft, fd);
-    S.teamMintedToken = r.token || ''; S.teamMintedPrompt = r.connect_prompt || '';
+    S.teamMintedToken = r.token; S.teamMintedPrompt = r.connect_prompt;
     await loadTeamToolData('tokens');
-    return r;
+    return;
   }
   const sent = { project_id: said(fd, 'project_id'), slack_channel: said(fd, 'slack_channel') };
   const r = await write('/api/slack/syncs', sent, (x) => showsSync(x.sync, sent));
-  if (!formOf(draft)) return r;
+  if (!formOf(draft)) return;
   settle(draft, fd);
-  S.teamSyncCmd = r.accept_command || '';
+  S.teamSyncCmd = r.accept_command;
   await loadTeamToolData('slack');
-  return r;
 }
 
-/** Read a tool's list, for the person who asked: an answer that comes after they left is dropped.
+/** Read a tool's list, for the person who asked: an answer that comes after they left is dropped. A read that fails keeps the
+ *  last list, and is returned.
  *  @param {string} kind */
 export async function loadTeamToolData(kind) {
   const who = USER;
-  if (kind === 'tokens' && AUTH.in) {
-    const r = await api('/api/team/tokens').catch(() => null); if (who === USER) S.teamTokens = r?.tokens || [];
-  } else if (kind === 'slack') {
-    const r = await api('/api/slack/syncs').catch(() => null); if (who === USER) S.teamSyncs = r?.syncs || [];
-  }
+  try {
+    if (kind === 'tokens' && AUTH.in) { const { tokens } = await api('/api/team/tokens'); if (who === USER) S.teamTokens = tokens; }
+    else if (kind === 'slack') { const { syncs } = await api('/api/slack/syncs'); if (who === USER) S.teamSyncs = syncs; }
+    return null;
+  } catch (e) { return failure(e); }
 }
 
 /** Live team collision radar banner, workspace tools bar, and proposed projects awaiting Owner approval. */

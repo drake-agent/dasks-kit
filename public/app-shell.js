@@ -54,7 +54,8 @@ export async function load() {
     if (seq !== loadSeq) return;
   }
   // All at once with the drawing: between the two, a button would act on a card nobody has seen.
-  S.data = data; S.pview = view; S.ideas = ideas;
+  S.data = data; S.pview = view;
+  if (ideas) S.ideas = ideas; // like the two below: a failed read keeps the last copy
   if (sum) S.summary = sum.summary;
   if (tri) S.triage = tri;
   render();

@@ -1,5 +1,7 @@
+import type { MapNode, View as PageView, Widget } from '../../public/board-types.ts';
+import { widget } from '../../public/contracts.js';
 import { isValidDate } from './check.ts';
-import { isFields } from './unknown.ts';
+import { type Fields, isFields } from './unknown.ts';
 
 export const MAX_VIEW_BYTES = 16 * 1024;
 export const MAX_WIDGETS = 12;
@@ -41,21 +43,17 @@ export const WIDGETS: Record<string, Record<string, Param>> = {
 const COMMON: Record<string, Param> = { title: { kind: 'str' }, title_ko: { kind: 'str' }, title_en: { kind: 'str' }, span: { kind: 'span' } };
 for (const w of [WIDGETS.countdown, WIDGETS.stats]) { w.label_ko = { kind: 'str' }; w.label_en = { kind: 'str' }; }
 
-export interface MapNode { label: string; label_ko?: string; label_en?: string; milestone?: string; match?: string[]; rest?: boolean }
-export interface Widget { type: string; title?: string; span?: 'full' | 'half'; [k: string]: unknown }
-export interface View {
-  app: string; title: string; tagline: string; title_ko?: string; title_en?: string; tagline_ko?: string; tagline_en?: string;
-  structure: Structure; widgets: Widget[];
-  version: number; updated: string; updated_by: string; default?: boolean;
-}
+/** A view, its widgets and their nodes are stored as the page reads them (public/contracts.js). */
+export type { MapNode, Widget };
+export type View = PageView & { structure: Structure };
 
 // ---------- defaults ----------
 // Titles come in both languages (title_ko / title_en). A widget without a title gets the UI's own name for its type.
 const T = (ko: string, en: string) => ({ title_ko: ko, title_en: en });
-const NEEDS = { type: 'needs_you', ...T('내 차례', 'Your turn'), span: 'half' } as Widget;
-const RUNNING = { type: 'running', ...T('지금 도는 일', 'Running now'), span: 'half' } as Widget;
-const WORK = { type: 'work' } as Widget;
-const IDEAS = { type: 'ideas' } as Widget;
+const NEEDS: Widget = { type: 'needs_you', ...T('내 차례', 'Your turn'), span: 'half' };
+const RUNNING: Widget = { type: 'running', ...T('지금 도는 일', 'Running now'), span: 'half' };
+const WORK: Widget = { type: 'work' };
+const IDEAS: Widget = { type: 'ideas' };
 // Layout: stat cards first, then the project's work in its structure, then the rest.
 const DEFAULT_WIDGETS: Widget[] = [
   { type: 'stats', items: ['stage', 'needs_you', 'running', 'progress'] },
@@ -150,14 +148,16 @@ export function validateWidget(w: unknown, i: number, ms: MilestoneIndex): Widge
   const { type } = w;
   if (typeof type !== 'string' || !Object.hasOwn(WIDGETS, type)) throw new Error(`${where}: unknown type "${type}" (allowed: ${Object.keys(WIDGETS).join(', ')})`);
   const spec = { ...COMMON, ...WIDGETS[type] };
-  const out: Widget = { type };
+  const out: Fields = { type };
   for (const [k, v] of Object.entries(w)) {
     if (k === 'type') continue;
     if (!Object.hasOwn(spec, k)) throw new Error(`${where} (${type}): unknown field "${k}" (allowed: ${Object.keys(spec).join(', ')})`);
     out[k] = param(spec[k].kind, v, `${where}.${k}`, ms);
   }
   for (const [k, p] of Object.entries(spec)) if (p.required && out[k] === undefined) throw new Error(`${where} (${type}): "${k}" is required`);
-  if (type === 'stats' && (out.items as string[] | undefined)?.includes('countdown') && out.date === undefined) throw new Error(`${where} (stats): the countdown item needs "date"`);
+  const at: string[] = [];
+  if (!widget(out, at)) throw new Error(`${where} (${type}): the page cannot draw ${at.join('')}`);
+  if (type === 'stats' && out.items?.includes('countdown') && out.date === undefined) throw new Error(`${where} (stats): the countdown item needs "date"`);
   return out;
 }
 

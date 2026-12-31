@@ -19,6 +19,7 @@ import {
 import { publicTask } from './card-view.ts';
 import { safeDecode, send } from './http.ts';
 import { humanDecisions } from './human-decisions.ts';
+import { pageReply } from './page-reply.ts';
 import { board, cfg, reloadAfterWrite, ROOT, specIndexGuard, TEAM_MODE } from './runtime.ts';
 import { releasePr, slackBridge } from './services.ts';
 import { sendCard, type WriteRequest } from './write-request.ts';
@@ -230,5 +231,5 @@ export function resetCardAttempts({ req, res, actor, body }: WriteRequest, m: Re
   if (receiptGated(actor)) opts.statusGate = receiptFirst;
   const t = withRepoLock(ROOT, () => resetAttempts(ROOT, id, reason, actor, opts));
   reloadAfterWrite();
-  return send(res, 200, publicTask(t));
+  return send(res, 200, pageReply('POST /api/tasks/:id/reset-attempts', publicTask(t)));
 }
