@@ -83,7 +83,9 @@ export class CaptainChat {
     if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(t)) throw new HttpError(400, 'text must not contain control characters');
     const m: ChatMessage = { seq: this.lastSeq + 1, at: now.toISOString(), from, text: t };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.appendFileSync(this.file, rowsAfter(boardText(this.root, 'run/captain-chat.jsonl'), [m]));
+    const row = rowsAfter(boardText(this.root, 'run/captain-chat.jsonl'), [m]);
+    // An append that failed may have stored the whole row (the disk was full at its newline): read again, or its number is given twice.
+    try { fs.appendFileSync(this.file, row); } catch (e) { this.read = null; throw e; }
     this.rows.push(m);
     return m;
   }

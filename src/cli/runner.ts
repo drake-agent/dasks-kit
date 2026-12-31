@@ -142,8 +142,10 @@ function lockHolder(): number | null {
 }
 function takeLock(): void {
   fs.mkdirSync(STATE_DIR, { recursive: true });
+  // The lock appears with its number already in it: a runner that is stopped halfway has taken nothing.
+  const made = `${LOCK_FILE}.${process.pid}`;
   for (let i = 0; i < 3; i++) {
-    try { const fd = fs.openSync(LOCK_FILE, 'wx'); fs.writeSync(fd, String(process.pid)); fs.closeSync(fd); return; }
+    try { fs.writeFileSync(made, String(process.pid)); try { fs.linkSync(made, LOCK_FILE); } finally { fs.rmSync(made, { force: true }); } return; }
     catch (e) {
       if (codeOf(e) !== 'EEXIST') throw e;
       const pid = lockHolder();

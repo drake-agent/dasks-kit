@@ -62,23 +62,44 @@ export function oneLine(s: string, max = 72): string {
 const BUSY = 'repo is busy (lock held), try again';
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-/** Remove an abandoned lock dir, but only while holding a breaker mutex and only if isAbandoned() still says so, so a
- *  successor's fresh lock is never removed. */
-export function breakIfOwner(target: string, isAbandoned: () => boolean): boolean {
-  const breaker = `${target}.dasks-break`;
-  for (let i = 0; ; i++) {
-    try { fs.mkdirSync(breaker); break; } catch (e) { // not-board: lock folder
-      if (codeOf(e) !== 'EEXIST') return false;
-      try { if (Date.now() - fs.statSync(breaker).mtimeMs > 30_000) { fs.rmSync(breaker, { recursive: true, force: true }); continue; } } catch { continue; } // not-board: lock folder
-      if (i > 100) return false;
-      sleep(20);
-    }
-  }
+/** A name next to a lock that no other process uses. */
+const besideLock = (lock: string) => `${lock}.${process.pid}.${randomBytes(6).toString('hex')}`;
+/** Take a lock folder with its owner already in it: a maker that is stopped halfway has taken nothing. False = there is one already. */
+function publishLock(lock: string): boolean {
+  if (isThere(lock)) return false; // rename() would replace an empty folder: the lock of an older kit's maker
+  const made = besideLock(lock);
   try {
-    if (!isAbandoned()) return false;
-    fs.rmSync(target, { recursive: true, force: true }); // not-board: lock folder
+    fs.mkdirSync(made); fs.writeFileSync(path.join(made, 'owner'), ownerLine()); fs.renameSync(made, lock); // not-board: lock folder
     return true;
-  } finally { try { fs.rmdirSync(breaker); } catch { /* gone */ } }
+  } catch (e) { if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes(codeOf(e) ?? '')) return false; throw e; }
+  finally { fs.rmSync(made, { recursive: true, force: true }); } // not-board: lock folder
+}
+/** Remove a lock in one step, so that nobody finds it half removed. */
+function removeLock(lock: string): void {
+  const gone = besideLock(lock);
+  fs.renameSync(lock, gone); fs.rmSync(gone, { recursive: true, force: true }); // not-board: lock folder
+}
+
+/** Remove an abandoned lock, but only while holding a breaker mutex and only if abandoned() still says so, so a successor's fresh lock is
+ *  never removed. The breaker too is freed only when its process is gone, however long that one is stopped. */
+export function breakIfOwner(target: string, abandoned: () => boolean): boolean {
+  const breaker = `${target}.dasks-break`;
+  try { for (let i = 0; !publishLock(breaker); i++) { if (i > 100) return false; freeDeadBreaker(breaker); sleep(20); } } catch { return false; }
+  try {
+    if (!abandoned()) return false;
+    removeLock(target);
+    return true;
+  } finally { try { removeLock(breaker); } catch { /* gone */ } }
+}
+/** Free a breaker whose process died in it. Several may see that; a late one must not remove the breaker taken since. So the folder is
+ *  moved to a name made from its dead owner, and stays there: a second move onto it fails. One without an owner (an older kit's) goes by
+ *  rmdir, which a breaker with an owner refuses. */
+function freeDeadBreaker(breaker: string): void {
+  try {
+    const text = ownerText(path.join(breaker, 'owner'));
+    if (!isAbandoned(text, Date.now() - fs.statSync(breaker).mtimeMs, breaker, 30_000)) return; // not-board: lock folder
+    if (text?.trim()) fs.renameSync(breaker, `${breaker}.gone-${text.trim().replace(/\W+/g, '-')}`); else fs.rmdirSync(breaker); // not-board: lock folder
+  } catch { /* gone, or freed by another */ }
 }
 
 export function pidAlive(pid: number): boolean {
@@ -192,16 +213,16 @@ const pidReused = (o: { pid: number; start: number }, age: number) => {
   return reused;
 };
 
-/** An owner file's text: '' when there is none (its maker writes it next), null when it cannot be read. */
+/** An owner file's text: '' when there is none (an older kit writes it after the lock), null when it cannot be read. */
 function ownerText(owner: string): string | null {
   try { return fs.readFileSync(owner, 'utf8'); } catch (e) { return codeOf(e) === 'ENOENT' ? '' : null; } // not-board: lock folder
 }
 /** The one rule for a lock that is there (the board's folder, the runner's file): it is free only when its recorded process is verified
  *  gone, or when no process is recorded and its maker had 5 seconds to do so. An owner that cannot be read holds it. */
-function isAbandoned(text: string | null, age: number, lock: string): boolean {
+function isAbandoned(text: string | null, age: number, lock: string, unnamedMs = 5000): boolean {
   if (text === null) return false;
   const o = parseOwner(text);
-  return o.pid <= 0 ? age > 5000 : ownerGone(o, lock) || pidReused(o, age);
+  return o.pid <= 0 ? age > unnamedMs : ownerGone(o, lock) || pidReused(o, age);
 }
 /** Removes this lock if it is abandoned; true = it is gone, try to take it. Judged again under the breaker mutex, so that a successor's
  *  fresh lock is never removed. `owner`: the file that names its process (for the runner the lock itself). */
@@ -226,18 +247,15 @@ export function withDirLock<T>(lock: string, fn: () => T, timeoutMs = 15000): T 
   fs.mkdirSync(path.dirname(lock), { recursive: true }); // not-board: lock folder
   const owner = path.join(lock, 'owner');
   const start = Date.now();
-  for (;;) {
-    try { fs.mkdirSync(lock); fs.writeFileSync(owner, ownerLine()); break; } catch (e) { // not-board: lock folder
-      if (codeOf(e) !== 'EEXIST') throw e;
-      if (breakAbandoned(lock, owner)) continue;
-      if (Date.now() - start > timeoutMs) throw new HttpError(503, BUSY, { retry_after: 1 });
-      sleep(50);
-    }
+  while (!publishLock(lock)) {
+    if (breakAbandoned(lock, owner)) continue;
+    if (Date.now() - start > timeoutMs) throw new HttpError(503, BUSY, { retry_after: 1 });
+    sleep(50);
   }
   held.set(lock, 1);
   try { return fn(); } finally {
     held.delete(lock);
-    try { if (parseOwner(fs.readFileSync(owner, 'utf8')).pid === process.pid) fs.rmSync(lock, { recursive: true, force: true }); } catch { /* already gone */ } // not-board: lock folder
+    try { if (parseOwner(fs.readFileSync(owner, 'utf8')).pid === process.pid) removeLock(lock); } catch { /* already gone */ } // not-board: lock folder
   }
 }
 
