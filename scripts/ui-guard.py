@@ -26,7 +26,7 @@ import os
 import re
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, namedtuple
 
 from ui_guard_native import package_hits, rust_hits, swift_hits
 from ui_guard_readers import CSS_NOISE, MARKUP_COMMENT, css_blocks, css_hits, markup_hits, read_attributes, spaces
@@ -237,13 +237,23 @@ def own_shapes(lines, start, end):
         under = under and not leaves_element(lines[n])
 
 
-LOOK = re.compile(r"\s(?:class|className|style)=(?:\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\})")
+LOOK = re.compile(r"\s(?:class|className|style)=(\"[^\"]*\"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\})")
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+# What a hit belongs to, an opening tag or a CSS rule: all it says, the same without its values, its name (every rule is a
+# "{}", which no tag can be), what names it (an id, the selectors), its words (what a rule declares), its parts (attributes but for its look,
+# the properties of a rule), its look (classes and style, but no word with a value: a size
+# that stayed must not make a copy look more like the old tag than the one that was fixed; "" when it has any), its values (the words left out of its look), where it starts and ends, the index of the tag
+# around it. How the code is laid out over lines makes no difference to any of these.
+RULE = "{}"
+# What each clue is worth, and how far behind the next best must be. Chosen by measuring: random everyday edits on files with
+# old mistakes, and every case a review found. One changed by itself breaks others, so measure them together.
+PARTS, WORDS, CLASSES, AS_WRITTEN = 3, 4, 3, 6
+MARGIN = 2  # how far the next best must be behind; measured: less lets copies of a fixed tag through, more blames old ones
+Owner = namedtuple("Owner", "says shape name known words parts look values start end around")
 
 
 def opening_tags(text):
-    """[(what it says without its values, name, what tells it from its like, start, end, what it says, the
-    index of the tag around it)] for each opening tag of a web page or script. How it is laid out over lines makes no difference. What tells it, the surest first: its id, the tag as it is
-    written, its attributes but for its look, its words, and, with no id and no such attributes, which attributes it has."""
+    """The Owner of each opening tag of a web page or script."""
     code, found, around = MARKUP_COMMENT.sub(lambda m: spaces(m.group()), text), [], []  # around: (name, index) of the open tags
     for m in re.finditer(r"<(/?)([A-Za-z][\w.]*)(?=[\s/>])", code):
         name = m.group(2)
@@ -255,25 +265,18 @@ def opening_tags(text):
         read = read_attributes(code, m.end())
         if read:
             attributes, _, end, closed = read
+            closed = closed or name in VOID
             inside = "" if closed else code[end:end + 200].split("</" + name)[0]
-            says = re.sub(r"\s*(/?>)$", r"\1", " ".join(code[m.start():end].split()))
+            tag = re.sub(r"\s*(/?>)$", r"\1", " ".join(code[m.start():end].split()))
             known = next((attributes[key] for key in ("id", "key", "name", "htmlfor") if attributes.get(key, "{}") != "{}"), "")
-            rest = LOOK.sub("", says)
-            rest = rest if "=" in rest else ""
-            words = " ".join(re.sub(r"<[^<>]*>", " ", inside).split())
-            # A tag put around the old one, or around its words, says the same words: they belong to the one with attributes.
-            for n in range(len(found) - 1, -1, -1):
-                marks, outer_end = found[n][2], found[n][4]
-                if words and marks[3] == (name, words) and end <= outer_end + 200:
-                    if marks[4] or marks[0] or marks[2] or not attributes:
-                        words = ""
-                    else:
-                        found[n] = (*found[n][:2], (*marks[:3], "", marks[4]), *found[n][3:])
-                if m.start() > outer_end + 200:
-                    break
-            marks = known, says if "=" in says else "", rest, words and (name, words), "" if known or rest else " ".join(sorted(attributes))
             next_words = " ".join((inside.split("<")[0] if attributes else inside).split())  # a bare tag has only what is in it
-            found.append(((VALUE.sub("0", says), next_words, known), name, marks, m.start(), end, (says, next_words), around[-1][1] if around else None))
+            parts = {part for part in re.sub(r"/?>$", "", LOOK.sub("", tag)).split() if not part.startswith("<")}
+            style = [word for look in LOOK.findall(tag) for word in look.strip("\"'{} ").split()]
+            values = {word for word in style if VALUE.search(word)}
+            # With no words of its own, an icon button is known by its icon.
+            words = " ".join(re.sub(r"<[^<>]*>", " ", inside).split()) or " ".join(re.findall(r"<[A-Za-z][\w.]*", inside))
+            found.append(Owner((tag, next_words), (VALUE.sub("0", tag), next_words, known), name, known,
+                               words, parts, set(style) - values, values, m.start(), end, around[-1][1] if around else None))
             if not closed:
                 around.append((name, len(found) - 1))
     return found
@@ -289,80 +292,127 @@ def by_owner(owners, hits):
     return found
 
 
-def parts(tag):
-    """The attributes of a tag as they are written, but for its look."""
-    says = tag[5][0] if tag[1] != "rule" else ""
-    return {part for part in re.sub(r"/?>$", "", LOOK.sub("", says)).split() if not part.startswith("<")}
+def likeness(old, new, common=()):
+    """How much an owner looks like an old one; at most 0 when nothing speaks for it. No single clue wins alone: the same
+    words on a tag that lost its classes are no match for a tag that kept them. What is `common` to several says little."""
+    weigh = lambda clues: sum(0.2 if clue in common else 1 for clue in clues)
+    share = lambda had, has: weigh(had & has) / max(1, weigh(had))
+    if old.name == RULE:
+        return (6 if old.known == new.known else 5 if old.known & new.known else 0) + 2 * share(old.parts, new.parts) + (old.words == new.words)
+    words, styled = set(old.words.split()), [owner.look or owner.values for owner in (old, new)]
+    score = PARTS * share(old.parts, new.parts) + WORDS * share(words, set(new.words.split())) + bool(words and old.words == new.words)
+    score += CLASSES * share(old.look, new.look) + (AS_WRITTEN if "=" in old.says[0] and old.says[0] == new.says[0] else 0)
+    if old.known and new.known:
+        score += 8 if old.known == new.known else -8
+    if styled[0]:
+        score += 1 if styled[1] else -3
+    return score - 2 * (old.name != new.name)
 
 
-def same_tags(old, new):
-    """{index in old: index in new} of the tags that are the same. First those nobody touched, in their order; then those
-    with a mark that no other has; then those that differ in their values only. Where tags changed together, as many of a
-    name as before are the same ones in their order, and so are renamed ones."""
+def lost_nothing(old, new):
+    """True for a tag as it was written, or with more attributes, classes or words than before."""
+    if old.name == RULE or old.name != new.name:
+        return False
+    return old.says[0] == new.says[0] and "=" in old.says[0] or all(getattr(old, field) <= getattr(new, field) for field in (
+        "parts", "look", "values")) and set(old.words.split()) <= set(new.words.split()) and bool(old.parts or old.look)
+
+
+def same_owners(old, new):
+    """{index in old: index in new} of the tags or rules that are the same. First those nobody touched, in their order; then
+    those that look most like each other, when no other looks as much like either. Where some changed together and nothing
+    tells them apart, as many of a name as before are the same ones in their order, and so are renamed ones."""
     found = {}
 
-    def in_order(key):
-        """The blocks of tags that changed, after pairing the others: a tag that is found has a number on both sides."""
+    def in_order(field, names=None):
+        """The blocks that changed, after pairing the others (of these names): one that is found has a number on both sides."""
         back = {n: o for o, n in found.items()}
-        blocks = list(line_blocks([o if o in found else tag[key] for o, tag in enumerate(old)], [back.get(n, tag[key]) for n, tag in enumerate(new)]))
+        blocks = list(line_blocks([o if o in found else getattr(owner, field) for o, owner in enumerate(old)],
+                                  [back.get(n, getattr(owner, field)) for n, owner in enumerate(new)]))
         for a, b, c, d in blocks:
             if b - a == d - c:
-                found.update((o, n) for o, n in zip(range(a, b), range(c, d)) if o not in found and n not in back and old[o][key] == new[n][key])
+                found.update((o, n) for o, n in zip(range(a, b), range(c, d))
+                             if o not in found and n not in back and getattr(old[o], field) == getattr(new[n], field)
+                             and (names is None or names[new[n].name]))
         return blocks
 
     def left(before, after, name=None):
         done = found.keys(), set(found.values())
-        return [[i for i in side if i not in seen and name in (None, tags[i][1])] for side, tags, seen in zip((before, after), (old, new), done)]
+        return [[i for i in side if i not in seen and name in (None, owners[i].name)] for side, owners, seen in zip((before, after), (old, new), done)]
 
-    def outermost(side, tags):
+    def outermost(side, owners):
         """Those of `side` that are not in another one of it: a tag put into the old one is not the old one."""
         def inside(i):
-            i = tags[i][6]
+            i = owners[i].around
             while i is not None and i not in side:
-                i = tags[i][6]
+                i = owners[i].around
             return i is not None
         return [i for i in side if not inside(i)]
 
-    def by_mark(kinds, before, after):
-        for kind in kinds:
-            marks = [[(tags[i][2][kind], i) for i in side] for tags, side in zip((old, new), left(before, after))]
-            count = [Counter(mark for mark, _ in side) for side in marks]
-            once = {mark: i for mark, i in marks[1] if mark and count[0][mark] == count[1][mark] == 1}
-            found.update((i, once[mark]) for mark, i in marks[0] if mark in once)
-
-    def by_parts():
-        """A tag that only got more attributes: the one new tag of its name that has all the old ones, and no other old one."""
+    def by_likeness():
+        """False when the file changed all over: comparing each with each takes too long."""
         before, after = left(range(len(old)), range(len(new)))
-        if len(before) * len(after) > 100000:
-            return
-        have = {n: parts(new[n]) for n in after}
-        grown = {o: [n for n in after if new[n][1] == old[o][1] and parts(old[o]) <= have[n]] for o in before if parts(old[o])}
-        wanted = Counter(n for found_for in grown.values() for n in found_for)
-        found.update((o, ns[0]) for o, ns in grown.items() if len(ns) == 1 and wanted[ns[0]] == 1)
+        if len(before) * len(after) > 40000:
+            return False
+        counts = [Counter(clue for owner in owners if owner.name != RULE for clue in owner.parts | owner.look) for owners in (old, new)]
+        common = {clue for count in counts for clue, times in count.items() if times > 1}
+        scores = {(o, n): likeness(old[o], new[n], common) for o in before for n in after}
+        for o, n in list(scores):  # a tag in another one with the same words, a wrapper: the old one is the one that kept the old value
+            outer = new[n].around
+            while old[o].values and outer is not None:
+                if (o, outer) in scores and (new[outer].name == new[n].name or new[outer].words == new[n].words):
+                    kept = [bool(old[o].values & new[i].values) for i in (outer, n)]
+                    if kept[0] != kept[1]:
+                        scores[o, n if kept[0] else outer] = 0
+                outer = new[outer].around
+        scores = {pair: score for pair, score in scores.items() if score > 0}
+        while scores:
+            tops = [{}, {}]  # for each side: index -> its scores
+            for pair, score in scores.items():
+                for side in (0, 1):
+                    tops[side].setdefault(pair[side], []).append(score)
+            # Sure when the next best is clearly behind, on both sides.
+            sure = [pair for pair, score in scores.items()
+                    if all(score == max(tops[side][pair[side]]) and sum(other > score - MARGIN for other in tops[side][pair[side]]) == 1 for side in (0, 1))]
+            if not sure:  # too close to call: a new one is mostly written after the old one, so the first, if it lost nothing
+                close = {}
+                for (o, n), score in sorted(scores.items()):
+                    if score > max(tops[0][o]) - MARGIN:
+                        close.setdefault(o, n)
+                sure = [(o, n) for o, n in close.items() if lost_nothing(old[o], new[n])][:1]
+            if not sure:
+                break
+            found.update(sure)
+            gone = {o for o, _ in sure}, {n for _, n in sure}
+            scores = {pair: score for pair, score in scores.items() if pair[0] not in gone[0] and pair[1] not in gone[1]}
+        return True
 
-    everywhere = range(len(old)), range(len(new))
-    blocks = in_order(5)
-    by_mark((0, 2), *everywhere)
-    # Attributes that another tag has too still tell a tag from the ones it changed with, before its words do.
-    for a, b, c, d in blocks:
-        by_mark((2,), range(a, b), range(c, d))
-    by_mark((3, 1), *everywhere)
-    by_parts()
-    blocks = in_order(0)
+    in_order("says")
+    compared, everywhere = by_likeness(), {}
+    for name in {owner.name for owner in new}:
+        before, after = left(range(len(old)), range(len(new)), name)
+        everywhere[name] = not compared or len(outermost(before, old)) >= len(outermost(after, new))
+    blocks = in_order("shape", everywhere)
     for a, b, c, d in blocks:
         here = range(a, b), range(c, d)
-        by_mark((2, 3, 1), *here)
-        if Counter(tag[1] for tag in old[a:b]) != Counter(tag[1] for tag in new[c:d]):
-            by_mark((4,), *here)
-        for name in dict.fromkeys(tag[1] for tag in new[c:d]):
+        for name in dict.fromkeys(owner.name for owner in new[c:d]):
+            if not everywhere[name]:  # one was added somewhere, and it may be any of them
+                continue
             before, after = left(*here, name)
             if len(before) != len(after):
                 before, after = outermost(before, old), outermost(after, new)
-            found.update(zip(before, after) if len(before) == len(after) else ())
+            # A tag that has nothing of the old look is not the old one with other words: `<span>` in `<div class=…>`.
+            found.update((o, n) for o, n in (zip(before, after) if len(before) == len(after) else ()) if new[n].look or not old[o].look)
         before, after = left(*here)
-        if len(before) == len(after) and not {old[i][1] for i in before} & {new[i][1] for i in after}:
+        if len(before) != len(after):
+            before, after = outermost(before, old), outermost(after, new)
+        if len(before) == len(after) and not {old[i].name for i in before} & {new[i].name for i in after}:
             found.update(zip(before, after))
     return found
+
+
+def owned(owners, hits):
+    """{index of the owner: [hits]}."""
+    return by_owner([(n, owner.start, owner.end) for n, owner in enumerate(owners)], hits)
 
 
 def tag_pairs(was, now, gone, came):
@@ -370,11 +420,10 @@ def tag_pairs(was, now, gone, came):
     then the hits outside a tag. A hit is settled when its tag is plainly still there: it has its words, and its attributes
     but for its look."""
     old, new = opening_tags(was), opening_tags(now)
-    old_hits, new_hits = (by_owner([(n, *tag[3:5]) for n, tag in enumerate(tags)], hits) for tags, hits in ((old, gone), (new, came)))
-    same = same_tags(old, new)
+    old_hits, new_hits, same = owned(old, gone), owned(new, came), same_owners(old, new)
     pairs = [pair for o, n in same.items() for pair in itertools.product(new_hits.get(n, ()), old_hits.get(o, ()))]
     pairs += line_pairs(was, now, old_hits.get(None, []), new_hits.get(None, []))[0]
-    settled = {o for o, n in same.items() if old[o][2][3] == new[n][2][3] and parts(old[o]) <= parts(new[n])}
+    settled = {o for o, n in same.items() if old[o].words == new[n].words and old[o].parts <= new[n].parts}
     return pairs, {hit for o in same for hit in old_hits.get(o, ())}, {hit for o in settled for hit in old_hits.get(o, ())}
 
 
@@ -382,28 +431,33 @@ def css_pairs(was, now, gone, came):
     """([(new hit, old hit)], the old hits that are bound, none settled): the hits on the same selector, then those in the
     same rule under another name."""
     old, new = css_rules(was), css_rules(now)
-    old_hits, new_hits = (by_owner([(n, *rule[3:5]) for n, rule in enumerate(rules)], hits) for rules, hits in ((old, gone), (new, came)))
-    named = {}
+    old_hits, new_hits, named = owned(old, gone), owned(new, came), {}
     for o, hits in old_hits.items():
-        for name in old[o][2][0]:
+        for name in old[o].known:
             named.setdefault(name, []).extend(hits)
-    pairs = [(hit, before) for n, hits in new_hits.items() for name in sorted(new[n][2][0]) for hit in hits for before in named.get(name, ())]
-    pairs += [pair for o, n in same_tags(old, new).items() for pair in itertools.product(new_hits.get(n, ()), old_hits.get(o, ()))]
-    still = set().union(*(rule[2][0] for rule in new))
-    return pairs, {hit for o, hits in old_hits.items() if old[o][2][0] & still for hit in hits}, set()
+    pairs = [(hit, before) for n, hits in new_hits.items() for name in sorted(new[n].known) for hit in hits for before in named.get(name, ())]
+    still = set().union(*(rule.known for rule in new))
+    had, has = (Counter(name for rule in rules for name in rule.known) for rules in (old, new))
+    untouched = {rule.says for rule in old}
+    changed = [rule for rule in new if rule.says not in untouched]
+    # An old rule was merged, not renamed, when a changed rule with a selector of it sets all it did.
+    merged = {o for o in old_hits if o is not None and any(old[o].known & rule.known and old[o].parts <= rule.parts for rule in changed)}
+    pairs += [pair for o, n in same_owners(old, new).items() if o not in merged and any(has[name] < had[name] for name in old[o].known)
+              for pair in itertools.product(new_hits.get(n, ()), old_hits.get(o, ()))]
+    return pairs, {hit for o, hits in old_hits.items() if old[o].known & still for hit in hits}, set()
 
 
 def css_rules(text):
-    """The rules of a stylesheet, told apart like opening_tags(): by their selectors, then by what they declare. A rule in a
-    media query has the same selectors as outside it."""
+    """The Owner of each rule of a stylesheet. A rule in a media query has the same selectors as outside it."""
     code, found = CSS_NOISE.sub(lambda m: spaces(m.group()), text), []
     for _, around, start, declarations in css_blocks(code):
         parents = tuple(part for part in around if not part.startswith("@"))
         names = frozenset((*parents, " ".join(part.split())) for part in re.split(r",(?![^(]*\))", text[start:code.index("{", start)]))
         body = "; ".join("%s: %s" % (prop, value) for prop, value, _ in declarations)
         end = max([start, *(at for _, _, at in declarations)]) + 1
-        found.append(((names, tuple(around), VALUE.sub("0", body)), "rule", (names, "", body, "", ""), start, end, (names, tuple(around), body), None))
-    return sorted(found, key=lambda rule: rule[3])
+        found.append(Owner((names, tuple(around), body), (names, tuple(around), VALUE.sub("0", body)), RULE, names, body,
+                           {prop for prop, _, _ in declarations}, set(), set(), start, end, None))
+    return sorted(found, key=lambda rule: rule.start)
 
 
 OUTSIDE = "outside a tag"
@@ -414,10 +468,10 @@ def kin(path, text, hits):
     with the words after it. An old rule or tag that moves as it is stays the same one, also when another took its place."""
     if path.endswith(CSS_EXT):
         rules = css_rules(text)
-        return {hit: rules[n][2][0] for n, held in by_owner([(n, *rule[3:5]) for n, rule in enumerate(rules)], hits).items() for hit in held}
+        return {hit: rules[n].known for n, held in owned(rules, hits).items() for hit in held}
     if path.endswith(MARKUP_EXT):
-        tags = by_owner([((tag[5], tag[2][3]), tag[3], tag[4]) for tag in opening_tags(text)], hits)
-        return {hit: {tag or OUTSIDE} for tag, held in tags.items() for hit in held}
+        tags = opening_tags(text)
+        return {hit: {OUTSIDE if n is None else (tags[n].says, tags[n].words)} for n, held in owned(tags, hits).items() for hit in held}
     return {}
 
 
@@ -440,8 +494,13 @@ def line_pairs(was, now, gone, came):
     return pairs, set(), set()
 
 
+def alike(line, other):
+    """True for `.linear(duration: 0.08)` and `.easeOut(duration: 0.12)`: a line edited where it stands."""
+    return difflib.SequenceMatcher(None, line.strip(), other.strip()).ratio() > 0.6
+
+
 def kept_places(was, now, old_hits, new_hits):
-    """(line number after, line number before) for each line still in its place: with at most other values, or
+    """(line number after, line number before) for each line still in its place: with at most other values, much alike, or
     rewritten between lines that are untouched. The lines with a hit do not help to find the places: a size changed to its
     neighbour's old size would look like a moved line."""
     before = [("old", n) if n in old_hits else line for n, line in enumerate(was, 1)]
@@ -450,7 +509,7 @@ def kept_places(was, now, old_hits, new_hits):
         if b - a == d - c:
             edit = [False, *(x != y for x, y in zip(was[a:b], now[c:d])), False]
             for i in range(b - a):
-                if not (edit[i] or edit[i + 2]) or shape(was[a + i]) == shape(now[c + i]):
+                if not (edit[i] or edit[i + 2]) or shape(was[a + i]) == shape(now[c + i]) or alike(was[a + i], now[c + i]):
                     yield c + i + 1, a + i + 1
         shapes = {}
         for key, n in own_shapes(was, a, b):
@@ -507,9 +566,9 @@ def compare(root, base, skip, off, asked=None):
         gone, came = ([(rule, line, number, name, at, n) for n, (rule, number, line, at) in enumerate(scan_at(name, text) if text else ())]
                       for name, text in ((old_path, was), (path, now)))
         own = [kin(name, text, hits) if hits else {} for name, text, hits in ((old_path, was, gone), (path, now, came))]
-        # A line that is only `<button` says nothing: such a tag is known by all it says.
-        line = lambda hit: [] if re.fullmatch(r"<[\w.]+", hit[1]) else [hit[:2]]
-        new.update((hit, [*line(hit), *((*hit[:2], name) for name in own[1].get(hit, ()))]) for hit in came)
+        # The first line of a tag with more lines says little, `<button type="button"`: such a tag is known by all it says.
+        line = lambda hit, names: [] if hit[1].startswith("<") and any(isinstance(name[0], tuple) and name[0][0] not in hit[1] for name in names) else [hit[:2]]
+        new.update((hit, [*line(hit, own[1].get(hit, ())), *((*hit[:2], name) for name in own[1].get(hit, ()))]) for hit in came)
         bound = settled = set()
         if gone and now:
             pairs, bound, settled = pairs_of(path)(was, now, gone, came) if pairs_of(path) == pairs_of(old_path) else ((), set(), set())
@@ -517,7 +576,7 @@ def compare(root, base, skip, off, asked=None):
                 if hit[0] == before[0]:
                     places.setdefault(hit, []).append(before)
         # A style that goes from a tag to a constant is the same one, so a hit outside a tag may be any old one.
-        old.update((hit, [*([] if hit in bound else line(hit)), *((*hit[:2], name) for name in {OUTSIDE, *(() if hit in settled else own[0].get(hit, ()))})])
+        old.update((hit, [*([] if hit in bound else line(hit, own[0].get(hit, ()))), *((*hit[:2], name) for name in {OUTSIDE, *(() if hit in settled else own[0].get(hit, ()))})])
                    for hit in gone)
     found = {}
     order = sorted(new, key=lambda hit: (hit not in places, hit[3] == asked))
