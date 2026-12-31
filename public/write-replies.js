@@ -49,6 +49,17 @@ export const showsProposal = (project, sent) => oneLine(project.id) === oneLine(
  *  for before comes back as it stands.
  *  @param {Pick<SlackSync, 'project_id' | 'slack_channel'>} sync @param {Pick<SlackSync, 'project_id' | 'slack_channel'>} sent */
 export const showsSync = (sync, sent) => sync.project_id === sent.project_id && sync.slack_channel === sent.slack_channel;
+/** Whether `project`, the board's answer to approving or archiving it at `version`, is that project after it: each decision makes
+ *  the next version, so an answer to an earlier one does not count. Where it stands now is contracts.js' to check.
+ *  @param {Reply<'POST /api/projects/x/approve'>['project']} project @param {string} id @param {number} version */
+export const showsDecided = (project, id, version) => project.id === id && project.version === version + 1;
+/** Whether `record`, the board's answer to a request for a token, is of a token for that agent and project ('' for all).
+ *  @param {Reply<'POST /api/team/tokens'>['record']} record @param {{ agent: string, project_scope: string }} sent */
+export const showsToken = (record, sent) => record.agent_name === sent.agent && record.project_scope === sent.project_scope;
+/** Whether `message`, the board's answer to a chat message, is the one just `sent` and not one from before (`last`: the newest
+ *  the page had when it was sent). The board trims a message and keeps its line breaks as \n (src/lib/captain.ts).
+ *  @param {Reply<'POST /api/captain/chat'>} message @param {string} sent @param {number} last */
+export const showsMessage = (message, sent, last) => message.seq > last && message.text === sent.replace(/\r\n?/g, '\n').trim();
 /** Whether `answer` is the board's to the very delegation `sent` of card `id`: it names that request, and a run of its card and
  *  provider. The instructions are not compared: the board hides credentials in them and cuts them.
  *  @param {Reply<'POST /api/tasks/x/delegate'>} answer @param {string} id @param {{ client_request_id: string, provider: string }} sent */

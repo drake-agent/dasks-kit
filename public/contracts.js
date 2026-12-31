@@ -229,7 +229,7 @@ const route = (shape, of = () => true) => {
 const editedCard = route(cardReply, (r, id) => r.id === id);
 /** A project's approval or archiving, shown by where the project stands now.
  *  @param {string} lifecycle */
-const decidedProject = (lifecycle) => route(obj({ ok: yes, project: obj({ id: text, lifecycle: text }) }), (r, id) => r.project.id === id && r.project.lifecycle === lifecycle);
+const decidedProject = (lifecycle) => route(obj({ ok: yes, project: obj({ id: text, lifecycle: text, version: count }) }), (r, id) => r.project.id === id && r.project.lifecycle === lifecycle);
 /** Every request a page makes, by method and path (`:name` is one part), with what the board answers when it says yes. */
 export const ROUTES = {
   'GET /api/board': route(board),
@@ -265,7 +265,7 @@ export const ROUTES = {
   'POST /api/projects/:id/approve': decidedProject('official'),
   'POST /api/projects/:id/archive': decidedProject('archived'),
   // what the page gives the person to copy and run must be for this very token, and this very sync
-  'POST /api/team/tokens': route(obj({ token: filled, connect_prompt: text }), (r) => r.connect_prompt.includes(r.token)),
+  'POST /api/team/tokens': route(obj({ record: obj({ agent_name: text, project_scope: text }), token: filled, connect_prompt: text }), (r) => r.connect_prompt.includes(r.token)),
   'POST /api/team/tokens/:id/revoke': route(obj({ id: text, revoked_at: orNull(text), disconnected: count }), (r, id) => r.id === id && !!r.revoked_at),
   'POST /api/slack/syncs': route(obj({ sync: slackSync, accept_command: text }), (r) => r.accept_command === `/dask sync accept ${r.sync.id}`),
   'POST /api/slack/syncs/:id/stop': route(obj({ sync: obj({ id: text, state: text }) }), (r, id) => r.sync.id === id && r.sync.state === 'paused'),

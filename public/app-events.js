@@ -13,7 +13,7 @@ import { closeDrawer, load, refocus, render, setLang, toggleArchive } from './ap
 import { D, S, appOf, board } from './app-state.js';
 import { store } from './app-storage.js';
 import { loadTeamToolData, sendTeamForm, toggleTeamTool } from './app-team.js';
-import { showsEdit, showsNote, showsRun } from './write-replies.js';
+import { showsDecided, showsEdit, showsNote, showsRun } from './write-replies.js';
 
 /** @import { BoardError, Card, ProgressKind } from './board-types.ts' */
 /** @import { Draft } from './app-drafts.js' */
@@ -108,13 +108,13 @@ async function onClick(e) {
   else if (a === 'scope-chip') { S.scope = el.dataset.scope ?? 'all'; store('dasks.scope', S.scope); render(); }
   else if (a === 'project-approve') {
     el.disabled = true;
-    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
-    try { await write(`/api/projects/${encodeURIComponent(id)}/approve`, expected_version ? { expected_version } : {}, (r) => r.ok === true); toast(t('team.approved', { id })); await load(); }
+    const expected_version = Number(el.dataset.version);
+    try { await write(`/api/projects/${encodeURIComponent(id)}/approve`, { expected_version }, (r) => showsDecided(r.project, id, expected_version)); toast(t('team.approved', { id })); await load(); }
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'project-archive') {
     el.disabled = true;
-    const expected_version = el.dataset.version ? Number(el.dataset.version) : undefined;
-    try { await write(`/api/projects/${encodeURIComponent(id)}/archive`, expected_version ? { expected_version } : {}, (r) => r.ok === true); toast(t('team.archived_ok', { id })); await load(); }
+    const expected_version = Number(el.dataset.version);
+    try { await write(`/api/projects/${encodeURIComponent(id)}/archive`, { expected_version }, (r) => showsDecided(r.project, id, expected_version)); toast(t('team.archived_ok', { id })); await load(); }
     catch (err) { toast(failure(err).message, true); el.disabled = false; }
   } else if (a === 'team-tool') {
     await toggleTeamTool(key || null); render();

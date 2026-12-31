@@ -4,7 +4,7 @@ import { esc, toast } from './app-html.js';
 import { t } from './app-lang.js';
 import { AUTH, USER, api, failure, write } from './app-session.js';
 import { S, board } from './app-state.js';
-import { showsProposal, showsSync } from './write-replies.js';
+import { showsProposal, showsSync, showsToken } from './write-replies.js';
 
 /** @import { Draft } from './app-drafts.js' */
 
@@ -111,8 +111,8 @@ export async function sendTeamForm(kind, draft, fd) {
     return;
   }
   if (kind === 'team-token') {
-    const scope = said(fd, 'project_scope'), ttl = said(fd, 'ttl_sec');
-    const r = await write('/api/team/tokens', { agent: said(fd, 'agent') || 'claude', note: said(fd, 'note'), ...(scope ? { project_scope: scope } : {}), ...(ttl ? { ttl_sec: Number(ttl) } : {}) }, (x) => x.token !== '');
+    const agent = said(fd, 'agent') || 'claude', scope = said(fd, 'project_scope'), ttl = said(fd, 'ttl_sec');
+    const r = await write('/api/team/tokens', { agent, note: said(fd, 'note'), ...(scope ? { project_scope: scope } : {}), ...(ttl ? { ttl_sec: Number(ttl) } : {}) }, (x) => showsToken(x.record, { agent, project_scope: scope }));
     if (!formOf(draft)) return;
     settle(draft, fd);
     S.teamMintedToken = r.token; S.teamMintedPrompt = r.connect_prompt;

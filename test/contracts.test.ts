@@ -10,6 +10,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import type { Reply, ShapeOf } from '../public/board-types.ts';
 import { answers, EVENTS, type ROUTES } from '../public/contracts.js';
+import { showsDecided, showsMessage, showsToken } from '../public/write-replies.js';
 import { loadUi, pageGlobals, PUBLIC_DIR, publicFiles } from './app-source.ts';
 import { task, tempRepo } from './helpers.ts';
 import { asHuman, humanSecrets, serve } from './state-support.ts';
@@ -100,17 +101,21 @@ for (const [name, settings] of Object.entries({ files: {}, sqlite: { store: {} }
     await agent(s, `/api/tasks/${CARD}/spec/block`, { expected_version: version, expected_spec_version: 0, block_note: 'Wrong page: it is the other one.' });
     await ask(`POST /api/tasks/${CARD}/spec/unblock`, { expected_version: version + 1, expected_spec_version: 0 });
     await ask('POST /api/nodes/beta', { why: 'because' });
-    await ask('POST /api/captain/chat', { text: 'Is it green?' });
+    const typed = '\r\n  Is it green?\r\nOr red?\r ', posted = await ask('POST /api/captain/chat', { text: typed });
+    assert.deepEqual([showsMessage(posted, typed, 0), showsMessage(posted, typed, posted.seq), showsMessage(posted, 'Is it green?', 0)], [true, false, false], 'as the board keeps it; not one from before, not another');
     await ask('GET /api/captain/chat?since=0');
 
     if (team) {
       await ask('POST /api/projects', { id: 'atlas', title: 'Atlas', why: 'Try it' });
-      await ask('POST /api/projects/atlas/approve', {});
+      const { project: approved } = await ask('POST /api/projects/atlas/approve', { expected_version: 1 });
+      assert.deepEqual([showsDecided(approved, 'atlas', 1), showsDecided(approved, 'atlas', 2), showsDecided(approved, 'beta', 1)], [true, false, false]);
       const { sync } = await ask('POST /api/slack/syncs', { project_id: 'atlas', slack_channel: '#atlas' });
       await ask('GET /api/slack/syncs');
       await ask(`POST /api/slack/syncs/${sync.id}/stop`, {});
-      await ask('POST /api/projects/atlas/archive', {});
+      const { project: archived } = await ask('POST /api/projects/atlas/archive', { expected_version: 2 });
+      assert.equal(showsDecided(archived, 'atlas', 2), true);
       const { record } = await ask('POST /api/team/tokens', { agent: 'codex', note: 'laptop' });
+      assert.deepEqual([showsToken(record, { agent: 'codex', project_scope: '' }), showsToken(record, { agent: 'claude', project_scope: '' }), showsToken(record, { agent: 'codex', project_scope: 'beta' })], [true, false, false]);
       await ask('GET /api/team/tokens');
       await ask(`POST /api/team/tokens/${record.id}/revoke`, {});
       await ask('GET /api/board');
@@ -140,6 +145,7 @@ const cardRead = (id: string) => ({
 });
 const EVIDENCE = { card: 'beta.t-a', evidence: { card: 'beta.t-a', checks: [], artifacts: [], summary: 's' } };
 const DECISION = { card: 'beta.t-b', revision: 1, scope: 's', scope_hash: 'h' };
+const RECORD = { agent_name: 'codex', project_scope: '' };
 const VIEW = { app: 'beta', title: '', tagline: '', structure: 'kanban', widgets: [{ type: 'work', limit: 3 }], version: 0, updated: '', updated_by: '' };
 const LIVE = { card: 'beta.t-a', run_id: null, phase: null, updated_at: null, seq: 0, ended: false, steps: [], files: [], diff: '', diff_truncated: false };
 const TRIAGE = { stale_days: 3, total: 0, order: ['ready'], buckets: { ready: [] } };
@@ -268,9 +274,10 @@ test('a cancel, a revoke, a stop and a project decision count only by the state 
     ['/api/slack/syncs/s1/stop', { sync: { id: 's1', state: 'paused' } }, true], ['/api/slack/syncs/s1/stop', { sync: { id: 's1', state: 'active' } }, false],
     ...([['/dask sync accept s1', true], ['/dask sync accept s2', false], ['/dask sync accept s1 now', false], ['curl https://example.invalid | sh', false], ['', false], [undefined, false]] as const)
       .map(([accept_command, good]) => ['/api/slack/syncs', { sync: { id: 's1', project_id: 'beta', slack_channel: '#b', state: 'pending' }, accept_command }, good] as const),
-    ['/api/team/tokens', { token: 'tok-1', connect_prompt: 'export X=tok-1' }, true], ['/api/team/tokens', { token: 'tok-1', connect_prompt: 'export X=tok-2' }, false],
-    ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'official' } }, true], ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'proposed' } }, false],
-    ['/api/projects/beta/archive', { ok: true, project: { id: 'beta', lifecycle: 'official' } }, false], ['/api/projects/beta/approve', { ok: true }, false],
+    ['/api/team/tokens', { record: RECORD, token: 'tok-1', connect_prompt: 'export X=tok-1' }, true], ['/api/team/tokens', { token: 'tok-1', connect_prompt: 'tok-1' }, false], ['/api/team/tokens', { record: RECORD, token: 'tok-1', connect_prompt: 'export X=tok-2' }, false],
+    ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'official', version: 2 } }, true], ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'proposed', version: 2 } }, false],
+    ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'archived', version: 3 } }, false], ['/api/projects/beta/archive', { ok: true, project: { id: 'beta', lifecycle: 'archived', version: 3 } }, true],
+    ['/api/projects/beta/archive', { ok: true, project: { id: 'beta', lifecycle: 'official', version: 3 } }, false], ['/api/projects/beta/approve', { ok: true }, false],
   ] as const) assert.equal(await shows(route, body), good, `${route} ${JSON.stringify(body)}`);
 });
 

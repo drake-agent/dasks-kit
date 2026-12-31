@@ -2,6 +2,7 @@
 // Chat posts go out as the logged-in human (session cookie + CSRF); every value goes in through textContent.
 import { answers, refusal } from './contracts.js';
 import { DICT } from './i18n.js';
+import { showsMessage } from './write-replies.js';
 
 /** @import { Lang, Reply, Vars } from './board-types.ts' */
 
@@ -95,12 +96,12 @@ async function refresh() {
 $('chat-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const err = $('chat-err');
-  const sent = box.value;
+  const sent = box.value, last = seq;
   err.hidden = true;
   const r = await fetch('/api/captain/chat', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': csrf }, body: JSON.stringify({ text: sent }) });
   /** @type {unknown} */
   const d = await r.json().catch(() => null);
-  if (r.ok && answers('POST /api/captain/chat', d)) { if (box.value === sent) box.value = ''; return refresh(); } // text typed since stays
+  if (r.ok && answers('POST /api/captain/chat', d) && showsMessage(d, sent, last)) { if (box.value === sent) box.value = ''; return refresh(); } // text typed since stays
   // An answer that does not show the message leaves it in the box: it may have been sent.
   err.textContent = r.ok ? tr('write.unknown') : tr('fleet.chat.err', { e: (refusal(d) && d.error) || r.status }); err.hidden = false;
   if (r.status === 401) await session();

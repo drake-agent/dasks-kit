@@ -317,3 +317,30 @@ for (const [status, said] of [['completed', 'Not cancelled: the run had already 
     await expect(panel(page).locator('.del-run .chip')).toHaveText(status);
     await expect(panel(page).locator('[data-action="team-delegate-cancel"]')).toHaveCount(0);
   });
+
+// Real case: a bare {ok:true}, or the project as another decision left it, was told as "approved".
+test('an approval or an archiving is told only once the board shows that very project decided, in its next version', async ({ page }) => {
+  await page.goto('/#/today');
+  await logInFromMenu(page);
+  await page.locator('.team-toolbar [data-key="propose"]').click();
+  const f = form(page, 'team-propose'), toast = page.locator('#toast');
+  for (const [k, v] of Object.entries({ id: 'atlas', title: 'Atlas', why: 'Try it' })) await f.locator(`[name="${k}"]`).fill(v);
+  await f.locator('[type="submit"]').click();
+  for (const [action, lifecycle, other] of [['approve', 'official', 'archived'], ['archive', 'archived', 'official']]) {
+    const button = page.locator(`[data-action="project-${action}"][data-id="atlas"]`), url = `**/api/projects/atlas/${action}`;
+    await expect(button).toBeVisible();
+    for (const project of [undefined, { id: 'atlas', lifecycle: other, version: 2 }, { id: 'beta', lifecycle, version: 2 }, { id: 'atlas', lifecycle, version: 1 }, { id: 'atlas', lifecycle, version: 3 }]) {
+      const what = `${action} ${JSON.stringify(project)}`;
+      await page.route(url, (route) => route.fulfill({ json: { ok: true, project } }));
+      await toast.evaluate((el) => { el.textContent = ''; });
+      await button.click();
+      await expect(toast, what).toHaveText(/^The board did not confirm this/);
+      await expect(button, what).toBeEnabled();
+      await page.unroute(url);
+    }
+  }
+  const approve = page.locator('[data-action="project-approve"][data-id="atlas"]');
+  await approve.click(); // the board's own answer
+  await expect(toast).toContainText('atlas');
+  await expect(approve).toHaveCount(0);
+});

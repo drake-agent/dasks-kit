@@ -85,7 +85,9 @@ test('a captain message without an answer from the board stays in the box', asyn
   await page.locator('#login-form [type="submit"]').click();
   const box = page.locator('#chat-form textarea');
   await box.fill('Is the build green?');
-  for (const reply of Object.values(REPLIES)) {
+  const old = { seq: 1, from: 'user', at: '2026-01-01T00:00:00Z', text: 'old reply' };
+  const others = [old, { ...old, seq: 0, text: 'Is the build green?' }].map((json) => (r: Route) => r.fulfill({ json }));
+  for (const reply of [...Object.values(REPLIES), ...others]) {
     const seen = await answerPosts(page, '**/api/captain/chat', reply);
     await page.locator('#chat-form [type="submit"]').click();
     await expect(page.locator('#chat-err')).toHaveText(UNKNOWN);
