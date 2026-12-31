@@ -64,13 +64,9 @@ const isOverdue = (p: PublishIntent) => !(Date.now() - Date.parse(p.at) < GIVE_U
  *  said just now that the run holds the card. */
 export async function finishPublish(env: FlowEnv, card: string, r: RunRecord, isHeld = false): Promise<boolean> {
   const p = r.publish!, cwd = fs.existsSync(r.dir) ? r.dir : r.repo;
-  let step = await publishStep(env, card, r, p, cwd, isHeld).catch((e: unknown): Step => ({ later: messageOf(e) })), draft = p.draft;
-  if ('pr' in step) {
-    const at = originTip(cwd, r.branch); // the PR's head is this branch, whatever a list of GitHub still says
-    if (!at) step = { later: `origin does not say where ${r.branch} is` }; else if (at !== p.tip) draft = notAsReviewed(draft, p.tip, at);
-  }
+  let step = await publishStep(env, card, r, p, cwd, isHeld).catch((e: unknown): Step => ({ later: messageOf(e) }));
+  if ('pr' in step) return handBackPr(env, card, r, p, step.pr);
   if ('later' in step && isOverdue(p)) step = { giveUp: `gave up publishing after a day: ${step.later}` };
-  if ('pr' in step) return handBack(env, card, r, { ...draft, pr: step.pr });
   const said = 'later' in step ? step.later : step.giveUp;
   try { fs.appendFileSync(r.log, `\n# ${said}\n`); } catch { /* the log line is optional */ }
   if ('later' in step) { env.log(`${card}: not published yet (${said}); will retry`); return false; }
@@ -78,14 +74,18 @@ export async function finishPublish(env: FlowEnv, card: string, r: RunRecord, is
   return settle(env, card, r, step.giveUp, step.count ?? false, { ownsBranch: false });
 }
 
-/** A hand-back that did not end goes on, after another look where the PR's branch is: somebody may have moved it since the last try. What
- *  it says is made of the review as it was recorded, so no try adds to the words of the one before. */
+/** A hand-back that did not end goes on. An older runner's record does not say what the review read: it is handed back as it stands. */
 export async function resumeHandBack(env: FlowEnv, card: string, r: RunRecord): Promise<boolean> {
-  const back = r.handback!, p = r.publish;
-  if (!p) return handBack(env, card, r, back); // an older runner's record does not say what the review read
+  return r.publish ? handBackPr(env, card, r, r.publish, r.handback!.pr) : handBack(env, card, r, r.handback!);
+}
+
+/** Hand back a PR that is known, on each try after a look where its branch is on origin: that is the PR's head, whatever a list of GitHub
+ *  still says, and somebody may have moved it. While origin does not answer it waits, for a day at most. What it says is made of the
+ *  review as it was recorded, so no try adds to the words of the one before. */
+async function handBackPr(env: FlowEnv, card: string, r: RunRecord, p: PublishIntent, pr: string): Promise<boolean> {
   const at = originTip(fs.existsSync(r.dir) ? r.dir : r.repo, r.branch);
   if (at === null && !isOverdue(p)) { env.log(`${card}: not handed back yet (origin does not say where ${r.branch} is); will retry`); return false; }
-  return handBack(env, card, r, { ...(at === p.tip ? p.draft : notAsReviewed(p.draft, p.tip, at)), pr: back.pr });
+  return handBack(env, card, r, { ...(at === p.tip ? p.draft : notAsReviewed(p.draft, p.tip, at)), pr });
 }
 
 /** The hand-back of a PR whose branch somebody moved, or deleted (`at` ''), after the review, or of which origin does not say

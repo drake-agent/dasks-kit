@@ -192,6 +192,21 @@ test('e2e: origin never answers again: a day after the push the known PR is hand
   }
 });
 
+// Real case: the same before the first hand-back: gh still showed the runner's PR, and the card went back to be built again without it.
+test('e2e: origin never answers again after the PR was opened, and gh does: a day after the push the PR is handed back all the same', async () => {
+  const w = await world();
+  try {
+    fault(w, 'create killed'); await w.runner('--once');
+    const tip = w.g(w.bare, 'rev-parse', BRANCH).trim().slice(0, 7); fs.renameSync(w.bare, `${w.bare}.away`);
+    const soon = await w.runner('--once');
+    assert.deepEqual([(await w.get()).status, nextStep(w.state().running[w.card])], ['doing', 'publish'], soon.out);
+    editRecord(w, (r) => { r.publish!.at = new Date(Date.now() - 25 * 3600_000).toISOString(); });
+    const late = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.pr, card.claimed_by, w.state().running, prs(w).length, builds(w)], ['review', PR7, '', {}, 1, 1], late.out);
+    for (const text of [card.summary, card.body]) assert.ok(text.includes(`origin did not say where the PR's branch is; the review read ${tip}: `), text);
+  } finally { await w.stop(); }
+});
+
 // Real case: the runner died as it sent the finish, and somebody pushed to the PR's branch before it was started again.
 test('e2e: the same between two tries of the hand-back: it waits for origin, says so once over more tries, and a hand-back that landed is not sent again', async () => {
   const w = await world(), count = (rows: { action: string }[]) => rows.filter((a) => a.action === 'finish').length;
