@@ -22,7 +22,7 @@ import { type Fields, fieldsOf, messageOf } from './unknown.ts';
  *  the message has one request id per run. It starts only from a whole read of the card in review with this run's PR
  *  (`isMoved`), at that version: else it throws, and the next try sees what became of the card. A block that stood (`seen`) and
  *  is gone was lifted: the card is not blocked again. */
-async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string, open: string[], isMoved: (v: unknown) => boolean, seen: { was: boolean; save: () => void }): Promise<void> {
+async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string, open: string[], isMoved: (v: unknown) => boolean, seen: { was: boolean; save: () => void }, fate?: PrFate): Promise<void> {
   const findings = oneLine(open.join(' | '), 800);
   const read = await readCard(env, card), t = cardReply(read);
   if (!isMoved(read) || !isWholeCard(read)) throw new Error('the card could not be read, or is no longer in review with this PR');
@@ -42,7 +42,7 @@ async function blockAtLimit(env: FlowEnv, card: string, r: RunRecord, pr: string
   const next = re.id ? `Rethink card ${re.id} takes it over with a changed approach.` : `No rethink card: ${re.why}; it waits for you.`;
   const request_id = `review-limit-${r.run_id}`.slice(0, 64);
   const told = fieldsOf(await env.api('POST', `/api/tasks/${card}/messages`, {
-    text: oneLine(`Review of ${card} is not clean after ${REVIEW_PASSES} passes; ${pr} stays a draft and the card is blocked. ${next} Open: ${findings}`, 1000),
+    text: oneLine(`Review of ${card} is not clean after ${REVIEW_PASSES} passes; ${pr} ${fate ? `was ${fate} meanwhile` : 'stays a draft'} and the card is blocked. ${next} Open: ${findings}`, 1000),
     to: 'user', kind: 'heads-up', request_id,
   }));
   if (told.request_id !== request_id) throw new Error('the board did not confirm the message to the user'); // the same id again stores nothing twice
@@ -114,7 +114,7 @@ export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: 
   }
   if (isOurs) await recordPrFiles(env, card, pr);
   if (blocked && isOurs) {
-    try { await blockAtLimit(env, card, r, pr, open, isMoved, { was: blockSeen, save: () => { blockSeen = true; save(); } }); } catch (e) {
+    try { await blockAtLimit(env, card, r, pr, open, isMoved, { was: blockSeen, save: () => { blockSeen = true; save(); } }, fate); } catch (e) {
       if (!isRefusal(e) || isVersionConflict(e) || !await isFinal(env, card, r, e)) { env.log(`${card}: blocking at the review limit failed (${messageOf(e)}); will retry`); return false; }
       env.log(`${card}: the board refused the block at the review limit: ${messageOf(e)}`);
     }

@@ -487,6 +487,19 @@ test('e2e: killed after the PR of a build that stopped at the review limit: the 
   } finally { await w.stop(); }
 });
 
+// Real case: the message at the review limit said that the PR stays a draft, though a person had closed it.
+test('e2e: the PR of a build that stopped at the review limit is closed while the runner is dead: the card is blocked, and the message says that it was closed', async () => {
+  const w = await world({ FAKE_REVIEW: 'stuck' });
+  try {
+    fault(w, 'create killed'); await w.runner('--once');
+    setPrs(w, (all) => { all[0].state = 'CLOSED'; });
+    const next = await w.runner('--once'), card = await w.get();
+    const { messages } = await (await fetch(`${w.url}/api/tasks/${w.card}/messages`)).json() as { messages: { text: string }[] };
+    assert.deepEqual([card.status, card.spec_state, card.pr, prs(w).length], ['review', 'blocked', PR7, 1], next.out);
+    assert.equal(messages.filter((m) => m.text.includes(`${PR7} was closed meanwhile and the card is blocked.`)).length, 1, JSON.stringify(messages));
+  } finally { await w.stop(); }
+});
+
 test('e2e: killed while an earlier run\'s open PR goes back to draft: the next start ends that, on the same PR', async () => {
   const w = await world({ FAKE_REVIEW: 'stuck', FAKE_PR_OPEN: '1' }), pushes = watchPushes(w);
   try {
