@@ -22,6 +22,7 @@ case "$prompt" in
     case "\${FAKE_REVIEW:-clean}" in
       p1) if [ -n "$pass2" ]; then echo "R1 resolved"; echo "- R2 [P3] src/a/built.txt:1 no newline policy"; echo "VERDICT: clean"; else finding; fi ;;
       stuck) finding ;;
+      huge) printf '한%.0s' {1..100000}; echo; echo "VERDICT: clean" ;;
       wide) for i in 1 2 3 4; do echo "- R$i [P1] [money] src/a/built.txt:$i $(printf '금액을두번청구한다 %.0s' {1..60})"; done; echo "VERDICT: changes" ;;
       security) echo "- R1 [P2] [security] src/a/built.txt:1 prints a token. Expected: redacted"; echo "VERDICT: changes" ;;
       followup) echo "- R1 [P0] src/a/built.txt:1 might be wrong, not shown"; echo "VERDICT: clean" ;;

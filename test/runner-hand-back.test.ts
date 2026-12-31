@@ -113,6 +113,15 @@ test('e2e: the board refuses the finish for good: the card goes back as a failed
   } finally { close(); await w.stop(); }
 });
 
+// Real case: a reviewer wrote 100000 Korean letters, 300000 bytes: the board refused the record, and the clean review was nowhere.
+test('e2e: a very long review in wide letters is recorded with its end', async () => {
+  const w = await world({ FAKE_REVIEW: 'huge' });
+  try {
+    const r = await w.runner('--once'), { passes } = await (await fetch(`${w.url}/api/tasks/${w.card}/review-runs`)).json() as { passes: { verdict: string; answer: string }[] };
+    assert.deepEqual(passes.map((p) => [p.verdict, /^한+\nVERDICT: clean\n?$/.test(p.answer)]), [['clean', true]], r.out);
+  } finally { await w.stop(); }
+});
+
 // Real case: the same with findings in Korean: 1000 characters were 3000 bytes, and the card was neither blocked nor the user told.
 test('e2e: not clean at the review limit, with long findings of wide letters: the card is blocked and the user told all the same', async () => {
   const w = await world({ FAKE_REVIEW: 'wide' });
