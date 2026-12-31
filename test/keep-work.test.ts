@@ -6,7 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { clearWorktree, keepLocal, pickStart, saveWork, type SaveInput } from '../src/lib/keep-work.ts';
-import { BoardError, settle, storedPasses, type FlowEnv } from '../src/lib/run-flow.ts';
+import { BoardError, type FlowEnv } from '../src/lib/flow-env.ts';
+import { settle } from '../src/lib/run-end.ts';
+import { publish } from '../src/lib/run-publish.ts';
+import { storedPasses } from '../src/lib/run-review.ts';
 import { emptyState, type RunRecord } from '../src/lib/runner-state.ts';
 import { closeRepoView } from '../src/lib/spec-flow.ts';
 import { world as runnerWorld } from './runner-rig.ts';
@@ -350,6 +353,28 @@ test('settle: a run that lost the card to a later run pushes nothing; a run that
     assert.match(notes.at(-1)!, /Work saved: branch /);
     assert.ok(w.onOrigin());
   } finally { w.done(); }
+});
+
+test('publish: when the board cannot say who holds the card, nothing leaves this Mac, even when it can again a moment later', async () => {
+  for (const [first, reason] of [[null, /could not confirm with the board/], [{ id: CARD, status: 'doing', run_id: 'run-1', claimed_by: 'runner@other' }, /^fenced: /]] as const) {
+    const w = world();
+    try {
+      w.worktree();
+      w.commit(w.dir, 'a.txt', 'a');
+      fs.writeFileSync(path.join(w.dir, 'half.txt'), 'half done');
+      const r: RunRecord = { tool: 'claude', run_id: 'run-1', attempt: 1, job: 'j', machine: 'box', since: '', deadline: '', log: 'l', touches: [], repo: w.repo, dir: w.dir, branch: BRANCH, base: BASE, start_sha: '', pid: 0, phase: 'building' };
+      const state = { ...emptyState(), running: { [CARD]: r } }, held = { id: CARD, status: 'doing', run_id: 'run-1', claimed_by: 'runner@box' };
+      let reads = 0;
+      const env = { actor: 'runner@box', stopping: () => false, update: (fn: (x: typeof state) => void) => { fn(state); return state; }, log: () => {}, which: () => path.join(w.tmp, 'gitleaks'),
+        api: async (method: string) => { if (method !== 'GET') return { id: CARD, status: 'todo', claimed_by: '' }; if (reads++) return held; if (!first) throw new Error('board down'); return first; } } as unknown as FlowEnv;
+      const review = { note: '', open: [], followUps: [], blocked: false, fixTexts: [] };
+      assert.equal(await publish(env, CARD, r, { title: 'T', built: 'it', review, humanSteps: [] }), null);
+      assert.equal(w.onOrigin(), '', 'neither the build nor the save of its work is pushed');
+      assert.ok(w.g(w.repo, 'rev-parse', BRANCH), 'the commits stay on the local branch');
+      assert.match(state.history.at(-1)!.detail, reason);
+      assert.deepEqual(state.running, {});
+    } finally { w.done(); }
+  }
 });
 
 const realGitleaks = spawnSync('sh', ['-c', 'command -v gitleaks'], { encoding: 'utf8' }).stdout.trim();

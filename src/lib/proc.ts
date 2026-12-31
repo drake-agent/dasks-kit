@@ -46,9 +46,14 @@ export function runBounded(cmd: string, args: string[], o: { cwd?: string; env?:
   });
 }
 
+/** Text on one line, at most n characters. */
+export function oneLine(text: string, n = 300): string {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return s.length <= n ? s : s.slice(0, n - 1) + '…';
+}
+
 /** stderr (else stdout) on one line, at most n characters: what a log line or a status field says about a failure. */
 export function why(r: ProcResult, n = 300): string {
   if (r.timedOut) return 'timed out';
-  const s = (r.err || r.out || `exit ${r.code}`).replace(/\s+/g, ' ').trim();
-  return s.length <= n ? s : s.slice(0, n - 1) + '…';
+  return oneLine(r.err || r.out || `exit ${r.code}`, n);
 }

@@ -3,7 +3,7 @@
 // passes, then at most one narrow pass on the fixes made after pass 2. The spec ends ready (a pass recorded under the reviewer's own name) or draft with the findings in a
 // card note. Both harnesses see the project only through a read-only view of its default branch (openRepoView): a spec
 // run writes the spec to the board and notes on the card, never the repo. Used by the runner's spec pass
-// (src/lib/run-flow.ts runSpecCard) and by `dask spec` (src/cli/spec.ts).
+// (src/lib/run-spec.ts) and by `dask spec` (src/cli/spec.ts).
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -12,12 +12,12 @@ import { TOOL_NAME, type Tool } from './agent-command.ts';
 import { blocking, reviewFindings } from './review-findings.ts';
 import { folderOf, lockOf, realFolder, registeredSide, sideNamedBy, viewHolds } from './keep-work.ts';
 import { HEADLESS_WAIT_RULE, helperRule } from './runner-prompts.ts';
+import { oneLine } from './proc.ts';
 import { familyOf } from './spec-state.ts';
 import { messageOf, statusOf } from './unknown.ts';
 import { type BoardCall, readSpec, refusalOf, specHead } from './board-replies.ts';
 import { BoardError } from './flow-env.ts';
 
-const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
 // ---------- the read-only view of the project ----------
 

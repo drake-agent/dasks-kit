@@ -3,8 +3,10 @@ import { formOf, resetForms, settle } from './app-drafts.js';
 import { esc } from './app-html.js';
 import { t } from './app-lang.js';
 import { AUTH, USER, api, write } from './app-session.js';
-import { S } from './app-state.js';
+import { S, board } from './app-state.js';
 import { showsProposal, showsSync } from './write-replies.js';
+
+/** @import { Draft } from './app-drafts.js' */
 
 /** Inline Team workspace tool panel (Propose project, Agent tokens, Slack channel sync). */
 function teamToolPanelHtml() {
@@ -42,14 +44,14 @@ function teamToolPanelHtml() {
     </div>`;
     }).join('') : `<p class="empty">${esc(t('team.tokens.empty'))}</p>`;
     const agentOpts = ['claude', 'codex', 'grok', 't3'].map((a) => `<option value="${a}">${a}</option>`).join('');
-    const activeProjs = (S.data.projects || []).filter((p) => p.lifecycle !== 'archived');
+    const activeProjs = (board().projects || []).filter((p) => p.lifecycle !== 'archived');
     const projOpts = `<option value="">${esc(t('team.tokens.project_all'))}</option>${activeProjs.map((p) => `<option value="${esc(p.id)}">${esc(p.title)} (${esc(p.id)})</option>`).join('')}`;
     const ttlOpts = [
-      ['604800', t('team.tokens.ttl_7d'), true],
-      ['86400', t('team.tokens.ttl_1d'), false],
-      ['2592000', t('team.tokens.ttl_30d'), false],
-      ['', t('team.tokens.ttl_none'), false],
-    ].map(([v, lbl, sel]) => `<option value="${v}"${sel ? ' selected' : ''}>${esc(lbl)}</option>`).join('');
+      ['604800', t('team.tokens.ttl_7d')],
+      ['86400', t('team.tokens.ttl_1d')],
+      ['2592000', t('team.tokens.ttl_30d')],
+      ['', t('team.tokens.ttl_none')],
+    ].map(([v, lbl], i) => `<option value="${v}"${i === 0 ? ' selected' : ''}>${esc(lbl)}</option>`).join('');
     return `<section class="card team-tool-panel"><div class="team-tool-head"><h3>${esc(t('team.tokens.title'))}</h3>${closeBtn}</div>
       ${minted}
       <form class="team-tool-form" data-form="team-token">
@@ -65,7 +67,7 @@ function teamToolPanelHtml() {
       </form>${list}</section>`;
   }
   if (S.teamTool === 'slack') {
-    const officials = (S.data.projects || []).filter((p) => p.lifecycle === 'official');
+    const officials = (board().projects || []).filter((p) => p.lifecycle === 'official');
     const cmdBox = S.teamSyncCmd ? `<div class="team-token-secret"><span>${esc(t('team.slack.accept_cmd'))}</span><code>${esc(S.teamSyncCmd)}</code></div>` : '';
     const form = officials.length
       ? `<form class="team-tool-form" data-form="team-slack-sync"><div class="grid2">
@@ -84,7 +86,8 @@ function teamToolPanelHtml() {
 }
 
 /** Open tool `kind`, or close it when it is the open one (or none is named). What was typed
- *  into a tool, and what it showed once, goes when it closes. */
+ *  into a tool, and what it showed once, goes when it closes.
+ *  @param {string | null} kind */
 export async function toggleTeamTool(kind) {
   resetForms('.team-tool-form:not([data-form="team-delegate"])');
   S.teamTool = S.teamTool === kind ? null : kind;
@@ -94,9 +97,11 @@ export async function toggleTeamTool(kind) {
 }
 /** Forget what the tools hold of the person who used them. */
 export function forgetTeamTools() { Object.assign(S, { teamTokens: [], teamSyncs: [], teamMintedToken: '', teamMintedPrompt: '', teamSyncCmd: '' }); }
+/** @param {FormData} fd @param {string} name */
 const said = (fd, name) => String(fd.get(name) || '').trim();
 /** Send a team tool's form (its kind, its draft, its FormData). The outcome shows in that form's tool on the next draw, and
- *  nowhere when the form was closed meanwhile. Returns what the board answered. */
+ *  nowhere when the form was closed meanwhile. Returns what the board answered.
+ *  @param {string} kind @param {Draft} draft @param {FormData} fd */
 export async function sendTeamForm(kind, draft, fd) {
   if (kind === 'team-propose') {
     const sent = { id: said(fd, 'id'), title: said(fd, 'title'), why: said(fd, 'why'), repo: said(fd, 'repo') || undefined };
@@ -122,13 +127,14 @@ export async function sendTeamForm(kind, draft, fd) {
   return r;
 }
 
-/** Read a tool's list, for the person who asked: an answer that comes after they left is dropped. */
+/** Read a tool's list, for the person who asked: an answer that comes after they left is dropped.
+ *  @param {string} kind */
 export async function loadTeamToolData(kind) {
   const who = USER;
   if (kind === 'tokens' && AUTH.in) {
-    const r = await api('/api/team/tokens').catch(() => ({})); if (who === USER) S.teamTokens = r.tokens || [];
+    const r = await api('/api/team/tokens').catch(() => null); if (who === USER) S.teamTokens = r?.tokens || [];
   } else if (kind === 'slack') {
-    const r = await api('/api/slack/syncs').catch(() => ({})); if (who === USER) S.teamSyncs = r.syncs || [];
+    const r = await api('/api/slack/syncs').catch(() => null); if (who === USER) S.teamSyncs = r?.syncs || [];
   }
 }
 
@@ -136,6 +142,7 @@ export async function loadTeamToolData(kind) {
 export function teamBannersHtml() {
   if (!S.data?.team_mode) return '';
   const out = [];
+  /** @param {string} k @param {string} label */
   const toolBtn = (k, label) => `<button type="button" class="ds-button" data-variant="${S.teamTool === k ? 'primary' : 'secondary'}" data-size="sm" data-action="team-tool" data-key="${k}">${esc(label)}</button>`;
   out.push(`<div class="team-toolbar">${toolBtn('propose', t('team.tools.propose'))}${toolBtn('tokens', t('team.tools.tokens'))}${toolBtn('slack', t('team.tools.slack'))}</div>`);
   if (S.teamTool) out.push(teamToolPanelHtml());

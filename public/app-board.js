@@ -5,19 +5,23 @@ import { ago, esc, prioIcon, safeUrl, stamp } from './app-html.js';
 import { enumLabel, stLabel, t, tt } from './app-lang.js';
 import { closePanel, showPanel } from './app-panel.js';
 import { archiveNote, ctxHtml, limited, missionList, moreBtn, projectStrip, stuckBadge, turnSplitHtml } from './app-rows.js';
-import { D, PROPER, S, STATUSES, appName, appOf } from './app-state.js';
+import { D, PROPER, S, STATUSES, appName, appOf, board } from './app-state.js';
 import { teamBannersHtml } from './app-team.js';
 import { cardLead, plainResult, resultLine } from './app-text.js';
+
+/** @import { Card, Link } from './board-types.ts' */
 
 export function viewToday() {
   const needs = needsYou();
   // A card that is not your turn any more (someone closed it) stays while a comment on it is unsent.
-  const unsent = draftIds('comment').filter((id) => !needs.some((x) => x.id === id)).map(D.task).filter(Boolean);
-  const running = runningOf(S.data.tasks);
+  const unsent = draftIds('comment').filter((id) => !needs.some((x) => x.id === id)).flatMap((id) => D.task(id) ?? []);
+  const running = runningOf(board().tasks);
   const dayAgo = Date.now() - 24 * 3600_000;
-  const finished = S.data.tasks.filter((x) => x.status === 'done' && Date.parse(x.updated) >= dayAgo).sort((a, b) => b.updated.localeCompare(a.updated));
+  const finished = board().tasks.filter((x) => x.status === 'done' && Date.parse(x.updated) >= dayAgo).sort((a, b) => b.updated.localeCompare(a.updated));
+  /** @type {string[]} */
   const noDate = [];
-  for (const g of S.data.rollup.goals) for (const m of g.milestones) if (m.needsDate) noDate.push(m.id);
+  for (const g of board().rollup.goals) for (const m of g.milestones) if (m.needsDate) noDate.push(m.id);
+  /** @param {Card} x @param {string} sub */
   const item = (x, sub) => `<div class="item card">
       <div class="top"><span class="chip app">${esc(appName(x.goal))}</span><span class="t" data-action="select" data-id="${esc(x.id)}" tabindex="0" role="button">${esc(tt(x))}</span></div>
       <div class="sub">${sub}</div></div>`;
@@ -40,21 +44,25 @@ export function viewToday() {
 
 /** One your-turn card read as a decision: the question first (needs_user, else the Context "Do" line), the Recommend
  *  line right above the buttons, the rest of the Context folded. A Context block whose rows all say the same thing is
- *  shown once, with a flag asking for a rewrite. */
+ *  shown once, with a flag asking for a rewrite.
+ *  @param {Card} x */
 function needParts(x) {
   const c = ctxOf(x);
   const rows = c ? c.rows : [];
+  /** @param {string} k */
   const row = (k) => { const r = rows.find(([key]) => key === k); return r ? String(r[1]).trim() : ''; };
   const same = rows.length >= 3 && new Set(rows.map(([, v]) => String(v).trim())).size === 1;
   const ask = turnAsk(x) || (x.status === 'review' ? t('review.ready') : '');
   return { ask, rec: same ? '' : row('Recommend'), same, more: rows.length > 0 && !same };
 }
 /** A card with an open user ask (A/B choice) is answered on /asks, not marked done here. `left`: no longer your turn, here
- *  for its unsent comment. */
+ *  for its unsent comment.
+ *  @param {Card} x */
 function needItem(x, left = false) {
   const pr = safeUrl(x.pr);
   const p = needParts(x);
   const commenting = left || S.commenting === x.id;
+  /** @param {string} action @param {string} key @param {boolean} [primary] */
   const btn = (action, key, primary) => `<button type="button" class="ds-button" data-variant="${primary ? 'primary' : 'secondary'}" data-action="${action}" data-id="${esc(x.id)}">${esc(t(key))}</button>`;
   const prsum = x.pr_summary && x.status === 'review' && ctxOf(x);
   const more = p.more || prsum ? `<details class="need-more" data-need="${esc(x.id)}"${S.needOpen.has(x.id) ? ' open' : ''}><summary class="more-link">${esc(t('need.more'))}</summary>
@@ -80,6 +88,7 @@ function answeredLines() {
   if (!S.answered.length) return '';
   return `<ul class="answered" role="status">${S.answered.slice(0, 3).map((a) => `<li><span aria-hidden="true">✓</span> ${esc(t(a.key, { title: a.title }))}</li>`).join('')}</ul>`;
 }
+/** @param {string} id @param {string} key */
 export function noteAnswered(id, key) {
   const x = D.task(id);
   S.answered = [{ id, key, title: x ? tt(x) : id, at: Date.now() }, ...S.answered.filter((a) => a.id !== id)];
@@ -89,15 +98,18 @@ export function noteAnswered(id, key) {
 /** The cards of the board scope: every card for 'all', else one goal or one milestone. */
 function scopeAll() {
   const sc = S.scope;
-  const tasks = S.data.tasks;
+  const { tasks } = board();
   if (D.goal(sc)) return tasks.filter((x) => x.goal === sc);
   if (D.milestone(sc)) return tasks.filter((x) => x.milestone === sc);
   return tasks;
 }
+/** @param {Card} x */
 const isOpenCard = (x) => x.status !== 'done' && x.status !== 'cancelled' && !isArchived(x);
 /** Board column order: most urgent first, then the card waiting longest (created, else updated). byPrio stays
- *  newest-first for the other views. */
+ *  newest-first for the other views.
+ *  @param {Card} x */
 const ageMs = (x) => Date.parse(x.created || x.updated) || 0;
+/** @param {Card} a @param {Card} b */
 const boardOrder = (a, b) => String(a.priority || 'p3').localeCompare(String(b.priority || 'p3')) || ageMs(a) - ageMs(b) || a.id.localeCompare(b.id);
 const BOARD_CAP = 6;
 export function viewBoard() {
@@ -106,20 +118,22 @@ export function viewBoard() {
   const goal = D.goal(S.scope) || D.goals().find((g) => g.milestones.some((m) => m.id === S.scope)) || null;
   const pickedId = goal ? goal.id : 'all';
   // Chip counts are open cards over the whole board, never narrowed by the search or the stuck filter.
-  const openIn = (id) => S.data.tasks.filter((x) => (id === 'all' || x.goal === id) && isOpenCard(x)).length;
-  const chipList = [['all', t('board.scope.all')], ...D.goals().map((g) => [g.id, appName(g.id)])]
-    .map(([id, label]) => [id, label, openIn(id)]).filter(([id, , n]) => id === 'all' || n || id === pickedId);
-  const chips = `<div class="board-chips" role="group" aria-label="${esc(t('board.pick'))}">${chipList.map(([id, label, n]) => `<button type="button" class="chip board-chip" data-action="scope-chip" data-scope="${esc(id)}" aria-pressed="${id === pickedId}">${esc(label)} <span class="n">${n}</span></button>`).join('')}</div>`;
+  /** @param {string} id */
+  const openIn = (id) => board().tasks.filter((x) => (id === 'all' || x.goal === id) && isOpenCard(x)).length;
+  const chipList = [{ id: 'all', label: t('board.scope.all') }, ...D.goals().map((g) => ({ id: g.id, label: appName(g.id) }))]
+    .map((c) => ({ ...c, n: openIn(c.id) })).filter(({ id, n }) => id === 'all' || n || id === pickedId);
+  const chips = `<div class="board-chips" role="group" aria-label="${esc(t('board.pick'))}">${chipList.map(({ id, label, n }) => `<button type="button" class="chip board-chip" data-action="scope-chip" data-scope="${esc(id)}" aria-pressed="${id === pickedId}">${esc(label)} <span class="n">${n}</span></button>`).join('')}</div>`;
   const picker = goal ? `<select class="ds-select picker" data-action="scope" aria-label="${esc(t('board.pick'))}">
     <option value="${esc(goal.id)}" ${S.scope === goal.id ? 'selected' : ''}>${esc(t('board.all', { a: appName(goal.id) }))}</option>
     ${goal.milestones.map((m) => `<option value="${esc(m.id)}" ${S.scope === m.id ? 'selected' : ''}>${esc(tt(m))}</option>`).join('')}</select>` : '';
   const mode = `<div class="ds-segmented" role="group" aria-label="${esc(t('board.layout'))}"><button type="button" class="ds-segment" data-action="mode" data-mode="board" aria-pressed="${S.mode === 'board'}">${esc(t('board.board'))}</button><button type="button" class="ds-segment" data-action="mode" data-mode="list" aria-pressed="${S.mode === 'list'}">${esc(t('board.list'))}</button></div>`;
   // A search looks through every project (title, card id, owner), not just the picked scope.
   const q = S.q.trim().toLowerCase();
+  /** @param {Card} x */
   const hit = (x) => [tt(x), x.title, x.id, x.owner].some((v) => String(v || '').toLowerCase().includes(q));
-  const all = q ? S.data.tasks : scopeAll();
+  const all = q ? board().tasks : scopeAll();
   const tasks = visibleTasks(all).filter((x) => !q || hit(x));
-  const stuckIds = new Set((S.data.stuck?.items || []).map((item) => item.id));
+  const stuckIds = new Set((board().stuck?.items || []).map((item) => item.id));
   const nStuck = tasks.filter((x) => stuckIds.has(x.id)).length;
   const shown = S.boardStuck ? tasks.filter((x) => stuckIds.has(x.id)) : tasks;
   const open = shown.filter((x) => x.status !== 'done');
@@ -131,7 +145,7 @@ export function viewBoard() {
   const dayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
   const nToday = done.filter((x) => { const ms = Date.parse(x.updated); return ms >= dayStart && ms < dayEnd; }).length;
   const doneOpen = S.boardDone || (q && done.length > 0); // a search with done hits shows them
-  const pills = `<div class="board-pills"><button type="button" class="board-pill" data-action="board-done" data-drop="done" aria-pressed="${!!S.boardDone}">${esc(t('board.done.today', { n: nToday }))}</button>${S.data.stuck
+  const pills = `<div class="board-pills"><button type="button" class="board-pill" data-action="board-done" data-drop="done" aria-pressed="${!!S.boardDone}">${esc(t('board.done.today', { n: nToday }))}</button>${board().stuck
     ? `<button type="button" class="board-pill" data-action="board-stuck" aria-pressed="${!!S.boardStuck}" title="${esc(t('stuck.note'))}"${!nStuck && !S.boardStuck ? ' disabled' : ''}>${esc(t('board.stuck', { n: nStuck }))}</button>` : ''}</div>`;
   const doneList = doneOpen ? `<section class="done-list" aria-label="${esc(stLabel('done'))}">${done.length
     ? done.map((x) => `<div class="done-row" data-action="select" data-id="${esc(x.id)}" tabindex="0" role="button"><span class="title">${esc(tt(x))}</span><span class="when">${esc(ago(x.updated))}</span></div>`).join('')
@@ -145,20 +159,23 @@ export function viewBoard() {
   else if (S.mode === 'list') {
     // Grouped by status in column order, so each row needs no status of its own; a row's one meta line is its wait.
     // A row opens its card and nothing else: marking done happens in the side panel.
+    /** @param {Card} x */
     const row = (x) => `<div class="check st-${esc(x.status)}" data-action="select" data-id="${esc(x.id)}"><span class="title">${esc(tt(x))}</span>${stuckBadge(x)}</div>`;
     // Statuses with no board column (cancelled, shown with the archive) follow the columns, so no card drops out.
     // The first group is your turn by the shared rule (isTurn: blocked on the user, or a PR waiting for the user's OK),
     // the same number Home and the goal tiles show; every other card sits under its status.
     const listed = [...open].sort(byPrio); // the list keeps the order other views use (urgent first, then newest)
     const order = [...COLS, ...new Set(listed.map((x) => x.status).filter((st) => !COLS.includes(st)))];
-    const groups = [['blocked-on-user', listed.filter(isTurn)], ...order.filter((st) => st !== 'blocked-on-user')
-      .map((st) => [st, listed.filter((x) => x.status === st && !isTurn(x))]), ['blocked-on-user', listed.filter((x) => x.status === 'blocked-on-user' && !isTurn(x))]]
-      .filter(([, g]) => g.length);
+    /** @type {[string, Card[]][]} */
+    const byStatus = [['blocked-on-user', listed.filter(isTurn)], ...order.filter((st) => st !== 'blocked-on-user')
+      .map((st) => /** @type {[string, Card[]]} */ ([st, listed.filter((x) => x.status === st && !isTurn(x))])), ['blocked-on-user', listed.filter((x) => x.status === 'blocked-on-user' && !isTurn(x))]];
+    const groups = byStatus.filter(([, g]) => g.length);
     body = `<div class="checklist card">${groups.map(([st, g]) => `<h3 class="check-group"><span class="dot st-${esc(st)}"></span>${esc(stLabel(st))} <span class="n">${g.length}</span></h3>${g.map(row).join('')}`).join('')}</div>`;
   } else {
     // Your-turn column = the shared rule (isTurn), like the list and Home; a review PR waiting for the user's OK sits there,
     // not under Review. An empty column folds to a strip that still takes a drop; a full one shows its first six until
     // expanded, and a search shows every hit.
+    /** @param {string} st */
     const colOf = (st) => (st === 'blocked-on-user' ? open.filter(isTurn) : open.filter((x) => x.status === st && !isTurn(x))).sort(boardOrder);
     body = `<div class="kanban">${COLS.map((s) => {
       const col = colOf(s);
@@ -173,9 +190,10 @@ export function viewBoard() {
   return `<div class="view-head"><h1>${esc(t('board'))}</h1>${search}${picker}${pills}${mode}</div>${chips}${found || archiveNote(all)}${doneList}${body}`;
 }
 /** One board card: the title, then one meta row (decision, priority, age, then what it waits on or its lane). A stuck card
- *  gets a warning edge. */
+ *  gets a warning edge.
+ *  @param {Card} x */
 function kcard(x) {
-  const stuck = !!S.data.stuck?.items.some((item) => item.id === x.id);
+  const stuck = !!board().stuck?.items.some((item) => item.id === x.id);
   const decision = x.kind === 'decision' || x.user_ask ? `<span class="chip decision-tag">${esc(t('board.decision'))}</span>` : '';
   const wait = stuck ? stuckBadge(x) : x.lane && x.lane !== 'none' ? `<span class="chip">${esc(enumLabel('lane', x.lane))}</span>` : '';
   const born = x.created || x.updated;
@@ -189,26 +207,30 @@ function kcard(x) {
 // ---------- Connections ----------
 function nodePos() {
   const ids = D.goals().map((g) => g.id);
+  /** @type {Record<string, [number, number]>} */
   const pos = {}; const cx = 400, cy = 270, r = 205;
   ids.forEach((id, i) => { const a = -Math.PI / 2 + (i * 2 * Math.PI) / ids.length; pos[id] = [cx + r * Math.cos(a), cy + r * Math.sin(a)]; });
   pos.north = [cx, cy];
   return { ids, pos };
 }
 
-/** A two-word project name (Mobile App, Help Center) goes on two lines so it stays inside its ring. */
+/** A two-word project name (Mobile App, Help Center) goes on two lines so it stays inside its ring.
+ *  @param {string} name */
 const nodeText = (name) => (name.includes(' ') ? `<text class="two" y="-10">${name.split(' ').map((w, i) => `<tspan x="0" dy="${i ? 14 : 0}">${esc(w)}</tspan>`).join('')}</text>` : `<text y="-2">${esc(name)}</text>`);
 export function viewConnections() {
-  const links = S.data.links;
+  const { links } = board();
   const { ids, pos } = nodePos();
   // One arrow per project pair and link type (a count when several cards link the same way), so the map stays readable.
+  /** @type {Map<string, { a: string, b: string, type: string, items: number[] }>} */
   const groups = new Map();
   links.forEach((l, i) => {
     const a = appOf(l.from), b = appOf(l.to);
     if (a === b || !pos[a] || !pos[b]) return;
     const k = `${a}|${b}|${l.type}`;
-    if (!groups.has(k)) groups.set(k, { a, b, type: l.type, items: [] });
-    groups.get(k).items.push(i);
+    const g = groups.get(k);
+    if (g) g.items.push(i); else groups.set(k, { a, b, type: l.type, items: [i] });
   });
+  /** @type {Record<string, string[]>} */
   const pairs = {};
   for (const [k, g] of groups) { const p = [g.a, g.b].sort().join('|'); (pairs[p] = pairs[p] || []).push(k); }
   const edges = [];
@@ -225,10 +247,11 @@ export function viewConnections() {
     const sx = x1 + ux * r, sy = y1 + uy * r, ex = x2 - ux * (r + 6), ey = y2 - uy * (r + 6);
     const qx = (x1 + x2) / 2 + nx * off * 2, qy = (y1 + y2) / 2 + ny * off * 2;
     const d = `M${sx.toFixed(1)},${sy.toFixed(1)} Q${qx.toFixed(1)},${qy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`;
-    const sel = g.items.includes(S.link);
+    const sel = S.link !== null && g.items.includes(S.link);
     const tip = g.items.map((j) => `${links[j].from} → ${links[j].to}: ${links[j].note}`).join('\n');
     const n = g.items.length;
     // the count sits a third of the way along the curve, clear of the hub and of the target's label
+    /** @param {number} p @param {number} q @param {number} e */
     const at = (p, q, e) => 0.4225 * p + 0.455 * q + 0.1225 * e; // quadratic Bézier at t = 0.35
     const badge = n > 1 ? `<g class="ecount" transform="translate(${at(sx, qx, ex).toFixed(1)},${at(sy, qy, ey).toFixed(1)})"><circle r="10"/><text y="4">${n}</text></g>` : '';
     edges.push(`<g><path class="hit" d="${d}" data-action="link" data-i="${i}"><title>${esc(tip)}</title></path><path class="edge ${esc(l.type)} ${sel ? 'sel' : ''}" d="${d}" marker-end="url(#arr-${esc(l.type)})"/>${badge}</g>`);
@@ -243,6 +266,7 @@ export function viewConnections() {
       ${nodeText(appName(id))}<text class="sub" y="${appName(id).includes(' ') ? 24 : 16}">${pct}%</text></g>`;
   }).join('');
   const spokes = ids.map((id) => `<line class="spoke" x1="400" y1="270" x2="${pos[id][0].toFixed(1)}" y2="${pos[id][1].toFixed(1)}"/>`).join('');
+  /** @param {string} k */
   const marker = (k) => `<marker id="arr-${k}" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--${k})"/></marker>`;
   const svg = `<svg viewBox="80 20 640 500" role="img" aria-label="${esc(t('conn.map'))}"><defs>${['feeds', 'blocks', 'shares'].map(marker).join('')}</defs>
     ${spokes}${edges.join('')}<g class="center"><circle cx="400" cy="270" r="34"/><text x="400" y="275">${esc(PROPER.north)}</text></g>${nodes}</svg>`;
@@ -251,18 +275,21 @@ export function viewConnections() {
   <div class="conn"><div class="map card">${svg}</div><div class="links-list">${list || `<p class="empty">${esc(t('conn.empty'))}</p>`}</div></div>`;
 }
 
+/** @param {string} id */
 function nodeLabel(id) {
   const n = D.node(id);
   return `<span class="chip app">${esc(appName(appOf(id)))}</span><span>${esc(n ? n.title : id)}</span>`;
 }
+/** @param {Link} l @param {number} i */
 function linkCard(l, i) {
   return `<div class="link card ${esc(l.type)} ${S.link === i ? 'sel' : ''}" data-action="link" data-i="${i}">
     <div class="ends">${nodeLabel(l.from)}<span class="arrow">→ ${esc(t(`link.${l.type}`))} →</span>${nodeLabel(l.to)}</div>
     <div class="muted">${esc(l.note)}</div></div>`;
 }
 export function renderLinkPanel() {
-  const l = S.data.links[S.link];
+  const l = S.link === null ? undefined : board().links[S.link];
   if (!l) { closePanel(); return; }
+  /** @param {string} id @param {string} key */
   const end = (id, key) => { const n = D.node(id); return `<section><h3>${esc(t(key))}</h3>
     <div class="row" data-action="goto" data-id="${esc(id)}"><span class="title">${esc(n ? n.title : id)}</span><span class="chip">${esc(n ? t(n.kind) : t('unknown'))}</span></div>
     <div class="mono muted" style="padding:0 14px">${esc(id)}</div></section>`; };

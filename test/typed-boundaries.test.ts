@@ -11,7 +11,7 @@ import { check } from '../src/lib/check.ts';
 import { loadConfig } from '../src/lib/config.ts';
 import { goalFrom, loadBoard } from '../src/lib/load.ts';
 import { closeSuperseded, fileRethink } from '../src/lib/rethink.ts';
-import { storedPasses } from '../src/lib/run-flow.ts';
+import { storedPasses } from '../src/lib/run-review.ts';
 import { DEFAULT_RUNNER_POLICY, policyReply } from '../src/lib/runner-config.ts';
 import { readParkKey } from '../src/lib/skip-park.ts';
 import { closeSyncDb, dueOutbox, enqueueOutbox, listChannelSyncs, requestChannelSync } from '../src/lib/sync-store.ts';

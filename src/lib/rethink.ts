@@ -8,7 +8,7 @@
 // the old card as superseded and points its dependents at the rethink card.
 import type { FlowEnv } from './flow-env.ts';
 import { depsOf } from './ready.ts';
-import { runBounded, why } from './proc.ts';
+import { oneLine, runBounded, why } from './proc.ts';
 import { cardPr } from './pr-status.ts';
 import { isClosedStatus, MAX_ID_LEN, MAX_TITLE_LEN } from './schema.ts';
 import { readCodeReview } from './review-findings.ts';
@@ -26,7 +26,6 @@ const FINDINGS_BYTES = 900;
 const PRIOR_BYTES = 900;      // the ## Prior findings section
 const PRIOR_LINES = 12;       // finding lines in it
 const PRIOR_CLAIM = 160;      // characters per claim
-const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
 /** The old card a card's `rethink: <id>` line names (a line of its own), or null. */
 export const rethinkOf = (body: string | null | undefined): string | null => LINE.exec(body ?? '')?.[1] ?? null;
@@ -48,7 +47,7 @@ export function rethinkId(card: string, gen: number): string {
   return `${goal}.t-${root || 'card'}${tail}`;
 }
 
-/** The Spec block note the runner writes on a card at the review limit (run-flow.ts blockAtLimit), and its test. */
+/** The Spec block note the runner writes on a card at the review limit (hand-back.ts blockAtLimit), and its test. */
 export const limitNote = (actor: string, passes: number, findings: string) => `NEEDS-SPEC (${actor}): not clean after ${passes} review passes: ${findings}`;
 const LIMIT_NOTE = /^NEEDS-SPEC \([^)]*\): not clean after \d+ review passes/;
 

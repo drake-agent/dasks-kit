@@ -6,6 +6,10 @@ import { type Fields, isFields } from './unknown.ts';
 const PHASES = ['claimed', 'worktree', 'building', 'reviewing', 'fixing', 'pushing', 'handing-back', 'releasing', 'speccing'] as const;
 export type Phase = typeof PHASES[number];
 
+/** A run's draft PR, once it is open, and what the hand-back says of it. `blocked`: the review stopped at the pass limit; `skipped`:
+ *  the HUMAN-STEP lines of the steps the agents left for a person. */
+export interface DraftPr { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[] }
+
 /** One card being worked, saved right after the claim and kept until the board confirms the card was handed back or
  *  released. A runner that starts and finds one recovers it (src/cli/runner.ts recover). */
 export interface RunRecord {
@@ -38,7 +42,7 @@ export interface RunRecord {
   /** Set once the draft PR is open: what the hand-back needs if it has to be retried. `before`: the fields it writes as the first
    *  usable read had them, absent until there was one; `edited`: those found to be somebody's edit (src/lib/hand-back-fields.ts);
    *  `block_seen`: the block at the review limit stood on the card. */
-  handback?: { pr: string; title: string; summary: string; review_note: string; open: string[]; blocked?: boolean; skipped?: string[]; before?: Record<string, string>; edited?: string[]; block_seen?: boolean };
+  handback?: DraftPr & { before?: Record<string, string>; edited?: string[]; block_seen?: boolean };
   heavy?: boolean;
 }
 

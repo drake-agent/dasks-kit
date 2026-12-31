@@ -15,27 +15,41 @@ itself off and says so in the log; the watcher and the 10-minute full reload sti
 its cards are not files under `data/`.
 
 The stored outcomes of runs (`data/outcomes/`) are kept in memory by card and by job (`src/lib/outcome-index.ts`), so
-showing a card reads its own outcomes and looks at no other file. The server learns of an outside edit to one as above,
-and looks at all of them again on the 10-minute reload. A write that depends on them (a claim at the retry cap, a new
-outcome) does not rely on that: it looks at every file first, and reads those that changed. The SQLite store tells
-every write itself, so there both use the index; a write by another process, such as an export, reads the outcomes once
-more. A damaged outcome of any card answers 503 until it is repaired or gone.
+showing a card reads its own outcomes and looks at no other file. The server learns of an outside edit to one as above;
+for these files the sweep also compares the change time (ctime), so an edit that puts the old mtime back is found too.
+All of them are looked at again on the 10-minute reload. A write that depends on them (a claim at the retry cap, a new
+outcome) does not rely on any of that: it looks at every file first, and reads those that changed. The SQLite store tells
+that somebody wrote to it, and this server's own writes by name, so there both use the index; after a write by another
+program, such as an export, the next lookup reads all outcomes once more. A damaged outcome of any card answers 503 until
+it is repaired or gone.
 
 What a restart costs: the server listens first and then goes through the outcomes a few milliseconds at a time. Only a
 request that needs them (one card, a write to a card) waits for that; every other one is answered meanwhile. The few
 fields it needs of each outcome (card, job, time, state, cause; no note and no answer) are kept in
-`run/outcome-facts.json`, for your user only, and used again when the outcome is provably the same:
+`run/outcome-facts.json`, for your user only, and used again when the outcomes are provably the same:
 
 | | First start, or the file is gone | Every later start |
 |---|---|---|
-| git store | reads and checks every outcome | asks the disk for every file's stamp (size, inode, mtime, ctime), and reads those that changed |
-| SQLite store | reads and checks every row | reads every row and compares its SHA-256, and checks those that changed |
+| git store | reads and checks every outcome | reads those whose stamp (size, inode, mtime, ctime) changed. The stamps are those of the sweep that each start makes of `data/` anyway, so no outcome is looked at twice |
+| SQLite store | reads and checks every row | reads none when no program wrote anything to the store since the last stop, else every row: it compares each one's SHA-256 and checks those that changed |
 
-So a start still touches each outcome once. An edit made while the server was stopped, or one that sets the old mtime
-again, is found, as no program can set a ctime and a hash is of the bytes themselves. The file is derived: delete it
-whenever you like. When it is damaged, of another board or of a kit with other rules, or cannot be written, the server
-says so on stderr where it is a fault, and reads everything. A disk that gets another device number after a reboot
-costs one full read in git mode.
+In git mode a start still asks the disk once for the stamp of every file under `data/`, before it listens: a hand edit
+leaves no other trace that can be trusted (a folder's mtime does not move with an edit in place, and an uncommitted edit
+is in no commit). Whatever changes after that sweep is told by the watcher, or by the next sweep 2 seconds later. An
+outcome that is a link, or a folder of more files than a sweep takes, is looked at on its own.
+
+In SQLite mode the evidence is the store's files, not anything inside the db: SQL cannot tell of every write (a BLOB
+written in place fires no trigger). When the server stops it empties the write-ahead log into the db and keeps the size,
+inode, mtime and ctime of both with the facts. Each write, of any kind and by any program, moves a ctime, which no program
+can set; a restored copy has a new one. Opening the store to read it changes neither. So these starts read every row:
+the first one; one after any other program wrote to the store while the server was stopped, an export included, or wrote
+to it after the last lookup before the stop; one after the server was killed with writes since it last kept its facts;
+one after a stop while another program had the store in use; one while a stored outcome is damaged; and every start of a
+store with more than 50,000 outcomes or on a disk without a ctime finer than a second.
+
+The kept file is derived: delete it whenever you like. When it is damaged, of another board or of a kit with other rules,
+or cannot be written, the server says so on stderr where it is a fault, and reads everything. A disk that gets another
+device number after a reboot costs one full read in git mode.
 
 ## The SQLite store (optional)
 

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readTask, updateTask } from '../src/lib/write.ts';
-import { openClaim } from '../src/lib/outcome.ts';
+import { openClaim } from '../src/lib/outcome-run.ts';
 import { rethinkOf } from '../src/lib/rethink.ts';
 import { cardPr, PR_URL_RE } from '../src/lib/pr-status.ts';
 import { task, tempRepo } from './helpers.ts';
