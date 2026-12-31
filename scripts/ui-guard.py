@@ -249,6 +249,7 @@ RULE = "{}"
 # What each clue is worth, and how far behind the next best must be. Chosen by measuring: random everyday edits on files with
 # old mistakes, and every case a review found. One changed by itself breaks others, so measure them together.
 PARTS, WORDS, CLASSES, AS_WRITTEN = 3, 4, 3, 6
+CHANGED = 4  # taken off for an attribute with another value, when another tag kept every attribute and class of the old one
 MARGIN = 2  # how far the next best must be behind; measured: less lets copies of a fixed tag through, more blames old ones
 Owner = namedtuple("Owner", "says shape name known words parts look values start end around")
 
@@ -320,6 +321,17 @@ def likeness(old, new, common=()):
     return score - 2 * (old.name != new.name)
 
 
+def changed_part(old, new):
+    """True when an attribute of the old tag has another value in the new one: type="submit" became type="button"."""
+    names = lambda parts: {part.split("=")[0] for part in parts if "=" in part}
+    return bool(names(old.parts - new.parts) & names(new.parts))
+
+
+def kept_classes(old, new):
+    """True for a tag that has every attribute and class it had: `color:` and the like, properties of a style, may be gone."""
+    return old.parts <= new.parts and all(word.endswith(":") for word in old.look - new.look)
+
+
 def lost_nothing(old, new):
     """True for a tag as it was written, or with more attributes, classes or words than before."""
     if old.name == RULE or old.name != new.name:
@@ -385,6 +397,16 @@ def same_owners(old, new):
         for name, clue in {pair for count in counts for pair, times in count.items() if times > 1}:
             common.setdefault(name, set()).add(clue)
         scores = {(o, n): likeness(old[o], new[n], common.get(old[o].name, ())) for o in before for n in after}
+        rivals = set()  # the old ones with a new one that kept all attributes and another where one has another value
+        for o in before:
+            named = [n for n in after if new[n].name == old[o].name] if old[o].parts else ()
+            kept, others = [n for n in named if kept_classes(old[o], new[n])], [n for n in named if changed_part(old[o], new[n])]
+            if kept and others:
+                rivals.add(o)
+                for n in others:
+                    scores[o, n] -= CHANGED
+                for n in kept:  # it stays in the running whatever its words, so the place can tell
+                    scores[o, n] = max(scores[o, n], *(scores[o, other] for other in others))
         for o, n in list(scores):  # a tag in another one with the same words, a wrapper: the old one is the one that kept the old value
             outer = new[n].around
             while old[o].values and outer is not None:
@@ -411,9 +433,10 @@ def same_owners(old, new):
                         close.setdefault(o, []).append(n)
                 for o in sorted(close):
                     added = has[old[o].name] > had[old[o].name]
-                    top = max(((added and len(old[o].values & new[n].values), same_place(found, *places, old, new, o, n), *(added and new_look(old[o], new[n]) or (0, 0)), -n)
+                    told = added and o not in rivals  # of rivals the old value and the look say nothing: the place does, or the first is the old one
+                    top = max(((told and len(old[o].values & new[n].values), same_place(found, *places, old, new, o, n), *(told and new_look(old[o], new[n]) or (0, 0)), -n)
                                for n in close[o] if n not in taken), default=None)
-                    if top and (top[0] or lost_nothing(old[o], new[-top[-1]])):
+                    if top and (top[0] or o in rivals or lost_nothing(old[o], new[-top[-1]])):
                         sure.append((o, -top[-1]))
                         taken.add(-top[-1])
                         found[o] = -top[-1]
