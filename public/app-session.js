@@ -3,7 +3,7 @@ import { era } from './app-drafts.js';
 import { esc, must, toast } from './app-html.js';
 import { LANG, t } from './app-lang.js';
 import { store } from './app-storage.js';
-import { answers, refusal } from './contracts.js';
+import { answers, loggedOutReply, refusal } from './contracts.js';
 
 /** @import { BoardError, Reply } from './board-types.ts' */
 
@@ -125,7 +125,10 @@ export async function refreshAuth() {
       if (!answers('GET /api/session', d)) throw new Error('not an answer of the board'); // says nothing: what was known stays
       next = { known: true, in: true, until: d.expires_at || '', member: d.member, role: d.role, teamMode: d.team_mode };
       csrf = d.csrf;
-    } else next = { known: true, in: false, until: '', member: '', role: '', teamMode: refusal(d) && d.team_mode === true };
+    } else {
+      if (r.status !== 401 || !loggedOutReply(d)) throw new Error('not an answer of the board');
+      next = { known: true, in: false, until: '', member: '', role: '', teamMode: d.team_mode === true };
+    }
   } catch { next = { ...AUTH, known: false }; }
   if (mine <= settled) return;
   settled = mine;
@@ -145,11 +148,14 @@ export function renderAuth() {
 export async function authClick() {
   await refreshAuth(); // the session may be gone meanwhile (server restart, expiry): act on the real state
   if (AUTH.in) {
-    // Not through api(): a 401 here means "already logged out", never "ask for the passphrase".
+    // Not through api(): the board's 401 here means "already logged out", never "ask for the passphrase". Anybody else's says
+    // nothing: the login may go on, so the page and what was typed stay.
     let out = false;
     try {
       const r = await fetch('/api/session/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Dasks-Actor': 'user', 'X-Dasks-CSRF': CSRF }, body: '{}' });
-      out = r.status === 401 || (r.ok && answers('POST /api/session/logout', await r.json()));
+      /** @type {unknown} */
+      const d = await r.json();
+      out = r.ok ? answers('POST /api/session/logout', d) : r.status === 401 && loggedOutReply(d);
     } catch { out = false; }
     if (out) { loggedOut(); store(LEFT_KEY, String(Date.now())); toast(t('auth.out')); } else toast(t('auth.outfail'), true);
   } else {

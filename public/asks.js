@@ -2,12 +2,13 @@
 // the fixed shape from /user-ask.js. A tap picks one choice; Send posts exactly the snapshot on screen
 // (POST /api/asks/<card>/answer {ask, revision, scope, choice, comment?}). Every value goes in through textContent /
 // setAttribute, never as HTML. ?sample=1 shows one made-up decision, marked as an example, and never sends anything.
-import { answers, refusal } from './contracts.js';
+import { answers, loggedOutReply, refusal } from './contracts.js';
 import { DICT } from './i18n.js';
+import { get, keeping, missedLine } from './kept.js';
 import { askLines, choiceOf, EFFECTS, FIXED_CHOICE } from './user-ask.js';
 import { showsAnswer } from './write-replies.js';
 
-/** @import { AskItem, AskShape, Lang, Reply, Vars } from './board-types.ts' */
+/** @import { AskItem, AskShape, BoardError, Lang, Reply, Vars } from './board-types.ts' */
 
 /** Same language rule as the board: ?lang=, else the saved choice, else English.
  *  @type {Lang} */
@@ -36,6 +37,8 @@ const SAMPLE = new URLSearchParams(location.search).get('sample') === '1';
 /** What the page holds. By question (keyOf): the pick, the memo, a failed send's reason, the line of a done one, the open backgrounds.
  *  @type {{ doc: { items: AskItem[] } | null, error: boolean, pick: Map<string, string>, memo: Map<string, string>, sending: Set<string>, err: Map<string, string>, done: Map<string, string>, bgOpen: Set<string>, jumped: boolean }} */
 const S = { doc: null, error: false, pick: new Map(), memo: new Map(), sending: new Set(), err: new Map(), done: new Map(), bgOpen: new Set(), jumped: false };
+/** That the list on the page is the board's, and when it was read. */
+const READ = keeping();
 /** UI state belongs to one exact question (card, ask, revision, scope): a new ask, a changed card or a new spec version
  *  starts clean, so an old pick is never sent for a new question.
  *  @param {AskItem} it */
@@ -152,7 +155,8 @@ function render() {
   const items = S.doc.items.filter((i) => !S.done.has(keyOf(i)));
   main.dataset.state = items.length ? 'ready' : 'empty';
   const done = [...S.done.values()].map((d) => h('p', { class: 'ask-done', role: 'status', text: d }));
-  main.append(h('p', { class: 'ask-count', text: items.length ? tr('asks.count', { n: items.length }) : '' }), ...done);
+  const missed = missedLine(READ.get('asks'), tr, LANG);
+  main.append(h('p', { class: 'ask-count', text: items.length ? tr('asks.count', { n: items.length }) : '' }), ...(missed ? [h('p', { class: 'ask-note', role: 'status', 'data-missed': true, text: missed })] : []), ...done);
   if (!items.length) { main.append(h('div', { class: 'ask-empty' }, h('p', { class: 'ask-clear', text: tr('asks.clear') }), h('p', { class: 'ask-note', text: tr('asks.clear.note') }))); return; }
   for (const it of items) main.append(item(it));
 }
@@ -164,6 +168,7 @@ let left = 0; // how often the person at this page logged out or gave way to ano
 /** That person is gone: their picks, memos and answers go from the page at once, whatever was on its way. */
 function forget() {
   left++; CSRF = ''; USER = '';
+  READ.forget();
   for (const m of [S.pick, S.memo, S.err, S.done, S.sending]) m.clear();
   render(); // now, not when the list was read again
   load();
@@ -229,7 +234,7 @@ async function answer(it, choice, comment) {
   try {
     let res = await post(it.card, body, mine);
     if (res?.status === 403 && mine === left) { CSRF = ''; res = await post(it.card, body, mine); }
-    if (res?.status === 401 && mine === left) { CSRF = ''; res = (await login()) ? await post(it.card, body, mine) : null; }
+    if (res?.status === 401 && mine === left && loggedOutReply(await res.clone().json().catch(() => null))) { CSRF = ''; res = (await login()) ? await post(it.card, body, mine) : null; }
     /** @type {unknown} */
     const data = res && await res.json().catch(() => null);
     if (mine !== left) why = res?.ok ? '' : tr('write.left'); // the next person reads neither the choice nor its outcome
@@ -262,15 +267,12 @@ const typing = () => !!document.activeElement?.closest?.('.ask-memo');
 /** background: a periodic refresh, which never redraws while a memo is being typed (checked again after the fetch). */
 async function load(background = false) {
   if (SAMPLE) { S.doc = SAMPLE_DOC; S.error = false; render(); return; }
-  let doc = null; let error = false;
-  try {
-    const r = await fetch('/api/asks', { credentials: 'same-origin' });
-    if (!r.ok) throw new Error(String(r.status));
-    /** @type {unknown} */
-    const read = await r.json();
-    if (!answers('GET /api/asks', read)) throw new Error('not an answer of the board');
-    doc = read;
-  } catch { error = true; }
+  let doc = null; let error = false; const mine = left;
+  try { doc = await get('/api/asks', tr); } catch (e) {
+    if (mine !== left) return; // asked for the person before: the read of this one says how it stands
+    error = !READ.missed('asks', /** @type {BoardError} */ (e));
+  }
+  if (doc) READ.good('asks', true);
   if (background && typing()) return; // the next refresh draws it
   if (doc) S.doc = doc; S.error = error;
   render();
