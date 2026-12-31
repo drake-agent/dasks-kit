@@ -8,6 +8,7 @@ import { isFields, messageOf, parseJson } from './unknown.ts';
 import { hasKeyShape } from './secret-shapes.ts';
 import { validateAsk } from '../../public/user-ask.js';
 import * as boardFiles from './board-files.ts';
+import { type FolderSight } from './board-files.ts';
 import { fileMemories } from './outcome-cache.ts';
 import { type OutcomeFiles, OutcomeIndex } from './outcome-index.ts';
 
@@ -137,8 +138,9 @@ const factsIn = (memory: ReturnType<typeof memoryOf>, file: string, bytes: Uint8
 const outcomeOf = (name: string) => { const [first] = name.split('/'); return first.endsWith('.json') ? first : ''; };
 const PAGE = 200;
 /** One look at every outcome of the board, a step at a time: the index of them in the end. A text is read as an outcome only when it is
- *  not the one it was the last time (outcome-cache.ts). Between two steps anything can be written: the caller knows of that. */
-function* lookAtAll(root: string): Generator<void, OutcomeIndex<OutcomeFacts>> {
+ *  not the one it was the last time (outcome-cache.ts). Between two steps anything can be written: the caller knows of that. `sight`: a
+ *  sweep that looked at each file just now, so that only those that changed, or that it did not look at, are touched. */
+function* lookAtAll(root: string, sight: FolderSight | null = null): Generator<void, OutcomeIndex<OutcomeFacts>> {
   const dir = path.resolve(root, OUTCOMES), memory = memoryOf(dir), files = looksAt(root), facts = new Map<string, OutcomeFacts>(), damaged = new Set<string>();
   const take = (file: string, read: () => OutcomeFacts) => { try { facts.set(file, read()); } catch { damaged.add(file); } };
   let page = boardFiles.storePage(root, OUTCOMES, '', PAGE);
@@ -148,9 +150,9 @@ function* lookAtAll(root: string): Generator<void, OutcomeIndex<OutcomeFacts>> {
       if (file === name) take(name, () => factsIn(memory, name, content)); else if (file) damaged.add(file);
     }
     yield;
-  } else for (const [n, file] of files.list().entries()) {
+  } else for (const [n, file] of (sight ? sight.names.filter((f) => f.endsWith('.json')) : files.list()).entries()) {
     const at = path.join(dir, file);
-    take(file, () => memory.get(file, at) ?? factsOf(memory.load(file, at, () => readOutcome(dir, file), factsOf)));
+    take(file, () => memory.get(file, at, sight?.changes.get(file)) ?? factsOf(memory.load(file, at, () => readOutcome(dir, file), factsOf)));
     if (n % PAGE === PAGE - 1) yield;
   }
   memory.keepOnly(facts);
@@ -158,12 +160,11 @@ function* lookAtAll(root: string): Generator<void, OutcomeIndex<OutcomeFacts>> {
   index.refresh(damaged); // says why, or that it is gone or whole by now
   return index;
 }
-function indexOf(root: string): OutcomeIndex<OutcomeFacts> {
+function indexOf(root: string, sight: FolderSight | null = null): OutcomeIndex<OutcomeFacts> {
   restoreFacts(root);
-  const look = lookAtAll(root);
+  const look = lookAtAll(root, sight);
   let step = look.next();
   while (!step.done) step = look.next();
-  saveFacts(root);
   return step.value;
 }
 /** The facts of every stored outcome, in no order, and the whole records of the cards `whole` names, by time. Each file is looked at,
@@ -181,9 +182,10 @@ function readOutcomes(root: string, whole: (id: string) => boolean): { facts: Ou
     facts.set(file, factsOf(row));
     if (whole(row.id)) rows.push(row);
   }
-  memory.keepOnly(facts);
-  // The served board's lookups know from now on what was found here, told or not.
-  if (served?.root === path.resolve(root)) { served.index = new OutcomeIndex(looksAt(root), facts); served.changed.clear(); }
+  // The served board's lookups know from now on what was found here, told or not. In the sqlite store this is a look inside a
+  // transaction, at what may never have been: nothing is kept of it.
+  if (boardFiles.storeHead(root) === null) memory.keepOnly(facts);
+  if (served?.root === path.resolve(root)) { served.index = new OutcomeIndex(looksAt(root), facts); served.changed.clear(); served.sight = null; }
   return { facts: [...facts.values()], rows: rows.sort(byTime) };
 }
 
@@ -194,49 +196,79 @@ let kept: { root: string; file: string; about: string } | null = null;
 /** Names the board, and every rule that made facts of a text: a kit with other rules reads each text again. */
 const factsAbout = (root: string) => `${path.resolve(root)}#${createHash('sha256').update([factsOf, isRecord, outcomeRel, runIdOf, ledgerRel, isTaskId, isFields].map(String).join() + [...OUTCOME_STATES, ...OUTCOME_CAUSES].join()).digest('hex').slice(0, 16)}`;
 let restored = '';
+/** The seal that the restored facts stand under, until an index is made of them; '' = none. */
+let keptSeal = '';
 function restoreFacts(root: string): void {
   if (kept?.root !== path.resolve(root) || restored === kept.root) return;
   restored = kept.root;
-  memoryOf(path.resolve(root, OUTCOMES)).restore(kept.file, kept.about);
+  keptSeal = memoryOf(path.resolve(root, OUTCOMES)).restore(kept.file, kept.about);
 }
-function saveFacts(root: string): void { if (kept?.root === path.resolve(root)) memoryOf(path.resolve(root, OUTCOMES)).save(kept.file, kept.about); }
+function saveFacts(root: string): void {
+  if (kept?.root !== path.resolve(root)) return;
+  const memory = memoryOf(path.resolve(root, OUTCOMES)), all = stored?.seal ? stored.index.whole() : null;
+  if (all) memory.keepOnly(all);
+  // Under the store's seal only when these are all the outcomes there are, and nothing was written since the seal was read.
+  const isSealed = !!all && boardFiles.storeWrites(root)?.mark === stored!.mark && memory.isJust(all);
+  memory.save(kept.file, kept.about, isSealed ? stored!.seal! : '');
+}
 
-let stored: { mark: string; index: OutcomeIndex<OutcomeFacts> } | null = null;
-let served: { root: string; index: OutcomeIndex<OutcomeFacts> | null; changed: Set<string>; missed?: boolean } | null = null;
+/** `mark`, `seal`: the store's, from before the index was read. */
+let stored: { mark: string; seal: string | null; index: OutcomeIndex<OutcomeFacts> } | null = null;
+/** `changed`: told since the index was made, or since `sight` was: the sweep that the first index can be made from. */
+let served: { root: string; index: OutcomeIndex<OutcomeFacts> | null; changed: Set<string>; missed?: boolean; sight: FolderSight | null } | null = null;
 const fileOf = (rel: string) => (rel.startsWith(`${OUTCOMES}/`) ? outcomeOf(rel.slice(OUTCOMES.length + 1)) : '');
 
+/** The store's seal at `mark`; null = it keeps none, or something was written meanwhile. */
+function sealAt(root: string, mark: string): string | null {
+  const seal = boardFiles.storeSeal(root);
+  return boardFiles.storeWrites(root)?.mark === mark ? seal : null;
+}
+/** The index of the last run's facts, when the store's seal says that they are still all there is; null = every row must be read. */
+function keptIndex(root: string, seal: string | null): OutcomeIndex<OutcomeFacts> | null {
+  restoreFacts(root);
+  const isCurrent = !!seal && seal === keptSeal;
+  keptSeal = '';
+  return isCurrent ? new OutcomeIndex(looksAt(root), memoryOf(path.resolve(root, OUTCOMES)).values()) : null;
+}
 /** The sqlite store's index, as current as reading every row; null in git mode, or inside a transaction. */
 function storeIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
   const writes = boardFiles.storeWrites(root), mark = writes?.mark;
   if (!writes || !mark) return null;
   if (stored?.mark === mark) return stored.index;
-  const rels = stored && writes.since(stored.mark);
-  if (stored && rels && !rels.includes(OUTCOMES)) { stored.index.refresh(new Set(rels.map(fileOf).filter(Boolean))); stored.mark = mark; }
-  else stored = { mark, index: indexOf(root) }; // the mark is from before the read: a write meanwhile is read again
+  const seal = sealAt(root, mark), rels = stored && writes.since(stored.mark);
+  if (stored && seal && stored.seal === seal) stored.mark = mark; // whatever was written, it was no outcome
+  else if (stored && rels && !rels.includes(OUTCOMES)) { stored.index.refresh(new Set(rels.map(fileOf).filter(Boolean))); stored.mark = mark; stored.seal = seal; }
+  else { stored = { mark, seal, index: keptIndex(root, seal) ?? indexOf(root) }; saveFacts(root); } // the mark is from before the read: a write meanwhile is read again
   return stored.index;
 }
 /** The served git board's index: as current as the cards the server shows, which it learns of in the same way. */
 function servedIndex(root: string): OutcomeIndex<OutcomeFacts> | null {
   if (served?.root !== path.resolve(root)) return null;
-  const { changed } = served, index = served.index;
-  index?.refresh(changed);
-  changed.clear();
-  return served.index = index ?? indexOf(root);
+  if (!served.index) { served.index = indexOf(root, served.sight); served.sight = null; saveFacts(root); }
+  served.index.refresh(served.changed);
+  served.changed.clear();
+  return served.index;
 }
 /** This process serves the board from here on. It tells every change it hears of in the board's files (outcomesChanged): its watcher, its
- *  sweep, its timer. What it reads of the outcomes is kept for its next start. */
-export function serveOutcomes(root: string): void {
+ *  sweep, its timer. What it reads of the outcomes is kept for its next start. `sight`: what the server's first sweep saw of their folder;
+ *  whatever changes after that sweep must be told. */
+export function serveOutcomes(root: string, sight: FolderSight | null = null): void {
   const at = path.resolve(root);
-  if (boardFiles.storeHead(root) === null) served = { root: at, index: null, changed: new Set() };
-  kept = { root: at, file: path.join(at, 'run', 'outcome-facts.json'), about: factsAbout(root) }; restored = '';
+  if (boardFiles.storeHead(root) === null) served = { root: at, index: null, changed: new Set(), sight };
+  kept = { root: at, file: path.join(at, 'run', 'outcome-facts.json'), about: factsAbout(root) }; restored = ''; keptSeal = '';
+  try { boardFiles.keepStoreSeal(root); } catch (e) { console.error(`outcomes: the store keeps no seal of them yet, so the next start reads them all (${messageOf(e)})`); }
 }
 /** The server stops: what it read since the last look at all is kept too. */
-export function outcomesServed(root: string): void { if (restored) saveFacts(root); }
+export function outcomesServed(root: string): void {
+  if (!restored) return;
+  if (stored && !isCold(root)) storeIndex(root); // as current as it can be without reading them all
+  saveFacts(root);
+}
 
 /** Would a lookup now have to look at every outcome first? */
 function isCold(root: string): boolean {
   const writes = boardFiles.storeWrites(root);
-  if (writes) return writes.mark !== null && (!stored || (stored.mark !== writes.mark && !writes.since(stored.mark)));
+  if (writes) return writes.mark !== null && (!stored || (stored.mark !== writes.mark && !writes.since(stored.mark) && (!stored.seal || sealAt(root, writes.mark) !== stored.seal)));
   return served?.root === path.resolve(root) && !served.index;
 }
 const STEP_MS = 8, TRIES = 3;
@@ -245,13 +277,15 @@ const STEP_MS = 8, TRIES = 3;
 async function warm(root: string): Promise<void> {
   restoreFacts(root);
   for (let i = 0; i < TRIES && isCold(root); i++) {
-    const mark = boardFiles.storeWrites(root)?.mark, look = lookAtAll(root), of = served;
-    if (of) { of.changed.clear(); of.missed = false; }
+    const mark = boardFiles.storeWrites(root)?.mark, seal = mark ? sealAt(root, mark) : null, same = mark ? keptIndex(root, seal) : null, of = served;
+    if (mark && same) { stored = { mark, seal, index: same }; continue; }
+    const look = lookAtAll(root, of?.sight);
+    if (of) of.missed = false;
     let step: IteratorResult<void, OutcomeIndex<OutcomeFacts>>, since = performance.now();
     while (!(step = look.next()).done) if (performance.now() - since > STEP_MS) { await new Promise((r) => setImmediate(r)); since = performance.now(); }
     if (!isCold(root)) return; // a lookup that could not wait did it
-    if (mark) stored = { mark, index: step.value }; // storeIndex asks what was written since
-    else if (of && of === served && !of.missed) of.index = step.value; // servedIndex looks at what was told since
+    if (mark) stored = { mark, seal, index: step.value }; // storeIndex asks what was written since
+    else if (of && of === served && !of.missed) { of.index = step.value; of.sight = null; } // servedIndex looks at what was told since
   }
   saveFacts(root);
 }
@@ -268,7 +302,7 @@ export function outcomesReady(root: string): Promise<void> | null {
 /** A board file (repo-relative) was written, deleted, or cannot be told; null = any may have been. Nothing is read before the next lookup. */
 export function outcomesChanged(root: string, rel: string | null): void {
   if (served?.root !== path.resolve(root)) return;
-  if (rel === null || rel === OUTCOMES || rel === 'data') { served.index = null; served.changed.clear(); served.missed = true; } else if (fileOf(rel)) served.changed.add(fileOf(rel));
+  if (rel === null || rel === OUTCOMES || rel === 'data') { served.index = null; served.changed.clear(); served.missed = true; served.sight = null; } else if (fileOf(rel)) served.changed.add(fileOf(rel));
 }
 /** One card's whole records, by time: only its own files are read. */
 function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string): OutcomeRecord[] {

@@ -20,7 +20,7 @@ import { committedSpecIndex, headSha, type SpecIndex } from '../lib/spec-state.t
 import { migrateBoard, SchemaTooNew } from '../lib/migrate.ts';
 import { nodeProblem } from '../lib/node-floor.ts';
 import * as boardFiles from '../lib/board-files.ts';
-import { dataStamps, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
+import { dataStamps, type DataStamps, sightChanges, stampOf, SWEEP_MAX_FILES, unwatched } from '../lib/board-files.ts';
 import { openBoardStore } from '../lib/board-store-open.ts';
 import { outcomesChanged, serveOutcomes } from '../lib/outcome-history.ts';
 import { codeOf, fieldsOf, messageOf } from '../lib/unknown.ts';
@@ -107,9 +107,9 @@ try {
   schemaProblem = messageOf(e).split('\n')[0]; console.error(`migrate: the board was not migrated (${schemaProblem}); /api/health is not ready until it is`); }
 /** data/ as the stat sweep last saw it (lib/board-files.ts; git store only), taken before the first load so an edit
  *  made during it is not missed. null: not taken (sqlite store, or more files than a sweep stats). */
-let dataSeen: Map<string, string> | null = STORE_MODE === 'git' ? dataStamps(ROOT) : null;
+let dataSeen: DataStamps | null = STORE_MODE === 'git' ? dataStamps(ROOT, 'outcomes') : null;
 export let board: Board = loadBoard(ROOT);
-serveOutcomes(ROOT); // after dataSeen: a change from there on is told below (the sqlite store tells its own)
+serveOutcomes(ROOT, dataSeen?.closely); // a change after that sweep is told below (the sqlite store tells its own)
 /** Spec state per task for the read routes, from one pinned commit (lib/spec-state.ts committedSpecIndex). */
 export let specIndex: SpecIndex = { head: '', facts: new Map() };
 /** Why the last rebuild failed ('' = the index is current). Read routes keep serving the last good index meanwhile;
@@ -383,14 +383,17 @@ let sweepCapSaid = false;
 /** false: the sweep did not run (over the file cap, or it failed); the caller falls back to a reload. */
 function sweepData(): boolean {
   try {
-    const now = dataStamps(ROOT);
+    const now = dataStamps(ROOT, 'outcomes');
     if (!now) {
       if (!sweepCapSaid) console.error(`data sweep: more than ${SWEEP_MAX_FILES} files under data/; the sweep is off (the file watcher and the 10-minute reload still run)`);
       sweepCapSaid = true; dataSeen = null; return false;
     }
     if (dataSeen) {
-      for (const [f, stamp] of now) if (dataSeen.get(f) !== stamp) scheduleReload(f);
-      for (const f of dataSeen.keys()) if (!now.has(f)) scheduleReload(f);
+      for (const [f, stamp] of now.files) if (dataSeen.files.get(f) !== stamp) scheduleReload(f);
+      for (const f of dataSeen.files.keys()) if (!now.files.has(f)) scheduleReload(f);
+      // An outcome is also told when only its change time moved: an edit that put the old mtime back. That reloads no board.
+      const outcomes = sightChanges(dataSeen.closely, now.closely);
+      if (!outcomes) outcomesChanged(ROOT, null); else for (const f of outcomes) outcomesChanged(ROOT, `data/outcomes/${f}`);
     } else if (sweepCapSaid) reloadAll(); // back under the cap after it was off: one full reload, then compare from here
     dataSeen = now;
     return true;
@@ -403,16 +406,16 @@ function sweepData(): boolean {
 function noteSeen(f: string): boolean {
   if (!dataSeen) return true;
   const stamp = stampOf(path.join(ROOT, 'data', f));
-  if (stamp === null) { dataSeen.delete(f); return true; }
-  if (dataSeen.get(f) === stamp) return false;
-  dataSeen.set(f, stamp);
+  if (stamp === null) { dataSeen.files.delete(f); return true; }
+  if (dataSeen.files.get(f) === stamp) return false;
+  dataSeen.files.set(f, stamp);
   return true;
 }
 /** Does the watcher's name stand for a folder (now, or one that held files the sweep saw and is gone)? */
 function namesDirectory(f: string): boolean {
   try { return boardFiles.statSync(path.join(ROOT, 'data', f)).isDirectory(); } catch {
     const prefix = f + path.sep;
-    for (const file of dataSeen?.keys() ?? []) if (file.startsWith(prefix)) return true;
+    for (const file of dataSeen?.files.keys() ?? []) if (file.startsWith(prefix)) return true;
     return false;
   }
 }

@@ -25,10 +25,19 @@ CREATE INDEX IF NOT EXISTS changes_pending ON changes (exported, seq);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `;
 const TABLES = ['files', 'changes', 'change_files', 'meta'];
+// The seal of the stored outcomes (meta outcomes_seal): a random word that the db itself changes with every row under data/outcomes that
+// is written, renamed or deleted, whatever program does it. So one seal stands for one state of them: a rollback or a restored copy
+// of the db brings the old outcomes back and their seal with them, and two copies written apart never share a new one. The
+// triggers only UPDATE: an INSERT would take over the OR IGNORE of the statement that fired them.
+const SEALED = ['INSERT', 'UPDATE', 'DELETE'].map((write) => {
+  const name = `outcomes_seal_${write.toLowerCase()}`, isIn = (row: string) => `(${row}.rel >= 'data/outcomes' AND ${row}.rel < 'data/outcomes0')`;
+  const rows = { INSERT: ['NEW'], UPDATE: ['OLD', 'NEW'], DELETE: ['OLD'] }[write]!;
+  return { name, sql: `CREATE TRIGGER ${name} AFTER ${write} ON files WHEN ${rows.map(isIn).join(' OR ')} BEGIN UPDATE meta SET v = lower(hex(randomblob(16))) WHERE k = 'outcomes_seal'; END` };
+});
 // meta: db_id (random, set at creation; the export's Board-Change trailer and the export repo's marker name it), root
 // (real path of the checkout the import read: the only one the store serves), branch and head (the checkout's branch and
 // HEAD at the import), export_repo, export_branch, export_head (the commit the store made last there, or the imported
-// HEAD before any), import_pid (the import lock), export_pid (the export lock).
+// HEAD before any), import_pid (the import lock), export_pid (the export lock), outcomes_seal (above).
 const IMPORT_META = ['root', 'branch', 'head', 'export_repo', 'export_branch', 'export_head'];
 
 interface Stmts { row: StatementSync; gt: StatementSync; ge: StatementSync; dirStat: StatementSync; under: StatementSync; page: StatementSync; put: StatementSync; keep: StatementSync; change: StatementSync; head: StatementSync; mark: StatementSync; count: StatementSync }
@@ -47,7 +56,7 @@ export function openSqliteBoard(root: string, dbPath: string, { create = false }
   if (create) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new (sqliteModule().DatabaseSync)(dbPath);
   try {
-    if (create) { db.exec(SCHEMA); db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)").run(randomUUID()); }
+    if (create) { db.exec(SCHEMA); db.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)").run(randomUUID()); sealWith(db); }
     else {
       const have = db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${TABLES.map(() => '?').join(', ')})`).get(...TABLES) as { n: number };
       if (Number(have.n) !== TABLES.length) {
@@ -202,6 +211,35 @@ export function writesSince(mark: string): string[] | null {
   if (mark === now) return [];
   const since = first < 0 ? [] : ownWrites.slice(first);
   return since.length && since.at(-1)!.to === now && since.every((w, i) => !i || w.from === since[i - 1].to) ? since.flatMap((w) => w.rels) : null;
+}
+
+/** The random word, null when a trigger is not there as it was made, or the word is gone. */
+function sealWord(db: DatabaseSync): string | null {
+  const have = new Map((db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all() as { name: string; sql: string }[]).map((t) => [t.name, t.sql]));
+  if (!SEALED.every((t) => have.get(t.name) === t.sql)) return null;
+  return (db.prepare("SELECT v FROM meta WHERE k = 'outcomes_seal'").get() as { v: string } | undefined)?.v || null;
+}
+function sealWith(db: DatabaseSync): void {
+  if (sealWord(db)) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const t of SEALED) db.exec(`DROP TRIGGER IF EXISTS ${t.name}; ${t.sql};`);
+    db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('outcomes_seal', ?)").run(randomUUID()); // new: nobody knows what was written without the triggers
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+/** Has the open store keep its seal, for one made by an older kit. Throws when it cannot now (read-only, or another program is writing:
+ *  this does not wait for it). */
+export function sealOutcomes(): void {
+  const { db } = open!;
+  db.exec('PRAGMA busy_timeout = 0');
+  try { sealWith(db); } finally { db.exec('PRAGMA busy_timeout = 15000'); }
+}
+/** The seal as it is now; null when the db does not keep one. With the schema's own version: triggers that were taken away for a while
+ *  and put back count as another seal. */
+export function outcomesSeal(): string | null {
+  const { db } = open!, word = sealWord(db);
+  return word && `${(db.prepare('PRAGMA schema_version').get() as { schema_version: number }).schema_version}.${word}`;
 }
 
 /** The next files under a folder after the one named `after` ('' = from the first), at most `limit`, with their bytes. A file is no

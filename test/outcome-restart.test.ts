@@ -8,8 +8,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { setBoardBackend } from '../src/lib/board-files.ts';
-import { closeSqliteBoard, commit, importFromDisk, openSqliteBoard } from '../src/lib/board-sqlite.ts';
+import { dataStamps, setBoardBackend, sightChanges, type FolderSight } from '../src/lib/board-files.ts';
+import { checkedDbCopy, closeSqliteBoard, commit, importFromDisk, openSqliteBoard, sqliteBoard } from '../src/lib/board-sqlite.ts';
 import type * as History from '../src/lib/outcome-history.ts';
 import { ledgerRel, type OutcomeRecord } from '../src/lib/outcome-history.ts';
 import { HttpError } from '../src/lib/write.ts';
@@ -21,9 +21,9 @@ const text = (id: string, job: string, o: Partial<OutcomeRecord> = {}) => JSON.s
 const damaged = (e: unknown) => e instanceof HttpError && e.status === 503 && /is damaged/.test(e.message);
 let starts = 0;
 /** The module as a new process has it: nothing in memory. */
-const restart = async (root: string): Promise<typeof History> => {
+const restart = async (root: string, sight?: FolderSight | null): Promise<typeof History> => {
   const h = await import(`../src/lib/outcome-history.ts?start=${++starts}`) as typeof History;
-  h.serveOutcomes(root);
+  h.serveOutcomes(root, sight);
   return h;
 };
 /** Counts, while `run` runs: outcome files read, looked at (stat), and texts parsed as an outcome. */
@@ -45,7 +45,7 @@ function board(t: TestContext, mode: 'git' | 'sqlite') {
   const now = Date.now; t.mock.method(Date, 'now', () => now() + 3_600_000); // everything here was written long ago
   const file = (job: string) => path.join(root, ledgerRel(job));
   const head = (...how: string[]) => execFileSync('git', ['-C', root, 'rev-parse', ...how, 'HEAD'], { encoding: 'utf8' }).trim();
-  const raw = (sql: string, ...a: (string | Buffer)[]) => { const other = new DatabaseSync(db); try { other.prepare(sql).run(...a); } finally { other.close(); } };
+  const raw = (sql: string, ...a: (string | Buffer)[]) => { const other = new DatabaseSync(db); try { if (a.length) other.prepare(sql).run(...a); else other.exec(sql); } finally { other.close(); } };
   const open = () => { if (mode === 'sqlite') { openSqliteBoard(root, db); setBoardBackend('sqlite'); } };
   if (mode === 'git') { fs.mkdirSync(path.dirname(file('x')), { recursive: true }); for (const [id, job] of jobs) fs.writeFileSync(file(job), text(id, job)); } else {
     openSqliteBoard(root, db, { create: true });
@@ -54,12 +54,12 @@ function board(t: TestContext, mode: 'git' | 'sqlite') {
     setBoardBackend('sqlite');
   }
   return {
-    ...b, db, open, kept: path.join(root, 'run/outcome-facts.json'),
+    ...b, db, dir, open, raw, file, kept: path.join(root, 'run/outcome-facts.json'),
     put: (job: string, content: string) => { if (mode === 'sqlite') raw('INSERT INTO files (rel, content, mtime_ms, seq) VALUES (?, ?, 0, 0) ON CONFLICT(rel) DO UPDATE SET content = excluded.content', ledgerRel(job), Buffer.from(content));
       else { const was = fs.statSync(file(job), { throwIfNoEntry: false }); fs.writeFileSync(file(job), content); if (was) fs.utimesSync(file(job), was.atime, was.mtime); } },
     drop: (job: string) => { if (mode === 'sqlite') raw('DELETE FROM files WHERE rel = ?', ledgerRel(job)); else fs.rmSync(file(job)); },
     stop: () => { if (mode === 'sqlite') { setBoardBackend('git'); closeSqliteBoard(); } },
-    done: () => { setBoardBackend('git'); closeSqliteBoard(); fs.chmodSync(path.join(root, 'run'), 0o755); b.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); },
+    done: () => { setBoardBackend('git'); closeSqliteBoard(); fs.mkdirSync(path.join(root, 'run'), { recursive: true }); fs.chmodSync(path.join(root, 'run'), 0o755); b.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); },
   };
 }
 const jobsOf = (h: typeof History, root: string, id: string) => h.taskOutcomes(root, id).map((o) => o.job);
@@ -135,6 +135,7 @@ for (const mode of ['git', 'sqlite'] as const) {
         ['another program\'s', (h: typeof History) => { b.drop('new'); h.outcomesChanged(b.root, null); }, ['a-1']],
         ['a lookup that does not wait', (h: typeof History) => assert.deepEqual(jobsOf(h, b.root, A), ['a-1']), ['a-1']],
       ] as const) {
+        fs.rmSync(b.kept, { force: true }); // a first look, not one that has nothing to do
         const h = await restart(b.root); let turns = 0, done = false, clock = 0;
         t.mock.method(performance, 'now', () => (clock += 9)); // every step takes long
         for (let i = 0; mode === 'git' && i < 450; i++) fs.writeFileSync(path.join(b.root, ledgerRel(`more-${i}`)), text('beta.t-more', `more-${i}`));
@@ -178,5 +179,203 @@ for (const mode of ['git', 'sqlite'] as const) test(`${mode}: a server started a
     try { assert.deepEqual(await outcomes(s.url), [200, ['a-1', 'a-2']]); } finally { await s.stop(); }
     b.put('old-3', '{'); s = await serve(b.root, {}, undefined, cfg);
     try { assert.equal((await outcomes(s.url))[0], 503); } finally { await s.stop(); }
+  } finally { b.done(); }
+});
+
+/** The rows under data/outcomes whose bytes are fetched while `run` runs. */
+async function fetched(run: () => unknown): Promise<number> {
+  const { q } = sqliteBoard()!, real = { page: q.page.all, row: q.row.get };
+  let n = 0;
+  q.page.all = function (this: unknown, ...a: unknown[]) { const rows = Reflect.apply(real.page, q.page, a) as { rel: string }[]; n += rows.filter((r) => r.rel.startsWith('data/outcomes/')).length; return rows; } as typeof q.page.all;
+  q.row.get = function (this: unknown, ...a: unknown[]) { if (String(a[0]).startsWith('data/outcomes/')) n++; return Reflect.apply(real.row, q.row, a); } as typeof q.row.get;
+  try { await run(); } finally { q.page.all = real.page; q.row.get = real.row; }
+  return n;
+}
+/** Starts again, and answers how many outcomes that fetched. What it shows is what a look at every row shows. */
+async function startAgain(b: ReturnType<typeof board>, what: string): Promise<number> {
+  b.stop(); b.open();
+  const h = await restart(b.root), n = await fetched(() => h.outcomesReady(b.root));
+  const see = (f: () => OutcomeRecord[]) => { try { return f().map((o) => [o.job, o.version, o.state]); } catch (e) { return damaged(e) ? 'damaged' : String(e); } };
+  for (const id of [A, B, 'beta.t-old1', 'beta.t-none']) assert.deepEqual(see(() => h.taskOutcomes(b.root, id)), see(() => h.allOutcomes(b.root).filter((o) => o.id === id)), `${what}: ${id}`);
+  h.outcomesServed(b.root);
+  return n;
+}
+
+// Real case: a board with thousands of outcomes restarts for an update, and read every one of them to see that none had changed.
+test('sqlite: a start fetches no outcome when none was written since the last one, whatever else was', async (t) => {
+  const b = board(t, 'sqlite');
+  try {
+    assert.equal(await startAgain(b, 'first'), N + 2);
+    assert.equal(await startAgain(b, 'unchanged'), 0);
+    b.stop();
+    b.raw("UPDATE files SET content = 'x', seq = seq + 1 WHERE rel LIKE 'data/goals/%'"); b.raw("INSERT INTO files (rel, content, mtime_ms, seq) VALUES ('data/zz.md', 'x', 0, 0)"); b.raw("DELETE FROM files WHERE rel = 'data/zz.md'"); b.raw("INSERT INTO meta (k, v) VALUES ('other', 'x')");
+    assert.equal(await startAgain(b, 'other files'), 0);
+    b.stop(); b.raw(`BEGIN; DELETE FROM files WHERE rel LIKE 'data/outcomes/%'; ROLLBACK;`);
+    assert.equal(await startAgain(b, 'taken back'), 0);
+    // Its own writes are in what it keeps when it stops; when it was killed instead, the next start reads them all.
+    b.stop(); b.open(); let h = await restart(b.root); await h.outcomesReady(b.root);
+    commit([{ rel: ledgerRel('a-2'), content: text(A, 'a-2') }], 'x'); h.outcomesServed(b.root);
+    assert.equal(await startAgain(b, 'stopped'), 0);
+    b.stop(); b.open(); h = await restart(b.root); await h.outcomesReady(b.root); commit([{ rel: ledgerRel('a-3'), content: text(A, 'a-3') }], 'x');
+    assert.equal(await startAgain(b, 'killed'), N + 4);
+    assert.equal(await startAgain(b, 'and then'), 0);
+  } finally { b.done(); }
+});
+
+test('sqlite: whatever writes an outcome while the server is stopped, the next start sees it', async (t) => {
+  const b = board(t, 'sqlite'), rel = ledgerRel('a-1'), row = `INTO files (rel, content, mtime_ms, seq) VALUES ('${ledgerRel('a-2')}', '${text(A, 'a-2')}', 0, 0)`;
+  const triggers = () => { const db = new DatabaseSync(b.db); try { return (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger'").all() as { sql: string }[]).map((x) => x.sql); } finally { db.close(); } };
+  const without = (write: string, again: boolean) => { const made = triggers(); assert.equal(made.length, 3); b.raw(`${made.map((x) => `DROP TRIGGER ${x.split(' ')[2]};`).join('')} ${write}; ${again ? made.join(';') : ''}`); };
+  const edit = (version: number) => `UPDATE files SET content = '${text(A, 'a-1', { version })}' WHERE rel = '${rel}'`;
+  try {
+    await startAgain(b, 'first');
+    const older = path.join(b.dir, 'older.db');
+    const writes: [string, () => void][] = [
+      ['an edit with the same change number', () => b.raw(edit(2))],
+      ['a new one', () => b.raw(`INSERT ${row}`)],
+      ['deleted', () => b.raw(`DELETE FROM files WHERE rel = '${ledgerRel('a-2')}'`)],
+      ['a new one, or ignored', () => b.raw(`INSERT OR IGNORE ${row}`)],
+      ['replaced', () => b.raw(`INSERT OR REPLACE ${row.replace(text(A, 'a-2'), text(A, 'a-2', { version: 7 }))}`)],
+      ['moved away', () => b.raw(`UPDATE OR IGNORE files SET rel = 'data/old.json' WHERE rel = '${rel}'`)],
+      ['moved back', () => b.raw(`UPDATE files SET rel = '${rel}' WHERE rel = 'data/old.json'`)],
+      ['damaged', () => b.raw(`UPDATE files SET content = '{' WHERE rel = '${ledgerRel('b-1')}'`)],
+      ['still damaged', () => {}],
+      ['repaired', () => b.raw(`UPDATE files SET content = '${text(B, 'b-1')}' WHERE rel = '${ledgerRel('b-1')}'`)],
+      ['a folder in the place of one', () => b.raw(`INSERT INTO files (rel, content, mtime_ms, seq) VALUES ('${ledgerRel('z')}/x.txt', 'x', 0, 0)`)],
+      ['no folder any more', () => b.raw(`DELETE FROM files WHERE rel = '${ledgerRel('z')}/x.txt'`)],
+      ['without the triggers', () => without(edit(3), false)],
+      ['without them for a while', () => without(edit(4), true)],
+      ['the seal taken away', () => b.raw(`DELETE FROM meta WHERE k = 'outcomes_seal'; ${edit(5)}`)],
+      ['left in the write-ahead log', () => { const db = new DatabaseSync(b.db); db.exec('PRAGMA wal_autocheckpoint = 0'); db.exec(edit(6)); fs.copyFileSync(b.db, older); fs.copyFileSync(`${b.db}-wal`, `${older}-wal`); db.close(); fs.renameSync(older, b.db); fs.renameSync(`${older}-wal`, `${b.db}-wal`); fs.rmSync(`${b.db}-shm`, { force: true }); }],
+    ];
+    for (const [what, write] of writes) {
+      b.stop(); write();
+      assert.ok(await startAgain(b, what) >= N, `${what}: read again`);
+      if (!/damaged|folder in/.test(what)) assert.equal(await startAgain(b, `${what}, then nothing`), 0, `${what}: and only once`);
+    }
+    // An older copy of the db put back, and both written to: as many writes each, and never the same seal.
+    b.stop(); checkedDbCopy(b.db, older); b.raw(edit(8)); await startAgain(b, 'before the restore');
+    b.stop(); for (const side of ['', '-wal', '-shm']) fs.rmSync(b.db + side, { force: true });
+    fs.copyFileSync(older, b.db);
+    const kept = fs.readFileSync(b.kept);
+    assert.ok(await startAgain(b, 'an older copy') >= N);
+    b.stop(); fs.writeFileSync(b.kept, kept); b.raw(edit(9));
+    assert.ok(await startAgain(b, 'an older copy, written to') >= N);
+  } finally { b.done(); }
+});
+
+test('sqlite: a store of an older kit gets its seal at the first start; while it cannot, each start reads them all and nobody waits', async (t) => {
+  const b = board(t, 'sqlite'), said = t.mock.method(console, 'error', () => {});
+  try {
+    b.stop(); b.raw("DROP TRIGGER outcomes_seal_insert; DROP TRIGGER outcomes_seal_update; DROP TRIGGER outcomes_seal_delete; DELETE FROM meta WHERE k = 'outcomes_seal'");
+    const other = new DatabaseSync(b.db); other.exec('BEGIN IMMEDIATE');
+    const at = performance.now();
+    try { for (const when of ['locked', 'still locked']) assert.equal(await startAgain(b, when), N + 2, when); } finally { other.exec('ROLLBACK'); other.close(); }
+    assert.ok(performance.now() - at < 10_000, 'the store\'s own 15 s of patience are not for this');
+    assert.equal(said.mock.calls.filter((c) => /keeps no seal of them yet.*locked/.test(String(c.arguments[0]))).length, 2);
+    assert.equal(await startAgain(b, 'free'), N + 2);
+    assert.equal(await startAgain(b, 'sealed'), 0);
+  } finally { b.done(); }
+});
+
+test('sqlite: kept facts whose seal was changed, or that are not all there, are read again', async (t) => {
+  const b = board(t, 'sqlite');
+  try {
+    await startAgain(b, 'first');
+    b.stop(); const old = fs.readFileSync(b.kept, 'utf8'); b.put('a-1', text(A, 'a-1', { version: 2 })); await startAgain(b, 'edited');
+    const now = JSON.parse(fs.readFileSync(b.kept, 'utf8').split('\n')[0]) as { seal: string }, head = JSON.parse(old.split('\n')[0]) as { seal: string };
+    assert.ok(now.seal && head.seal && now.seal !== head.seal);
+    b.stop(); fs.writeFileSync(b.kept, `${JSON.stringify({ ...head, seal: now.seal })}\n${old.slice(old.indexOf('\n') + 1)}`);
+    assert.equal(await startAgain(b, 'the old facts under the new seal'), N + 2);
+    // A look at them inside a transaction of this process sees what may never be: nothing of it is kept.
+    b.stop(); b.open(); const h = await restart(b.root); await h.outcomesReady(b.root);
+    const { db } = sqliteBoard()!; db.exec('BEGIN'); db.exec("DELETE FROM files WHERE rel LIKE 'data/outcomes/%'");
+    assert.equal(h.failedRuns(b.root, task({ id: A })), 0); db.exec('ROLLBACK');
+    assert.equal(h.failedRuns(b.root, task({ id: A })), 1); h.outcomesServed(b.root);
+    assert.equal(await startAgain(b, 'after a transaction'), 0);
+  } finally { b.done(); }
+});
+
+// Real case: another program (an export, a backup mark) writes to the store all day, and each time the next card read every outcome again.
+test('sqlite: another program\'s write that is no outcome costs a running server nothing; one that is, a look at all', async (t) => {
+  const b = board(t, 'sqlite');
+  try {
+    const h = await restart(b.root); await h.outcomesReady(b.root);
+    b.raw("UPDATE files SET content = 'x' WHERE rel LIKE 'data/goals/%'");
+    assert.equal(h.outcomesReady(b.root), null);
+    assert.equal(await fetched(() => assert.deepEqual(jobsOf(h, b.root, A), ['a-1'])), 1, 'its own');
+    b.put('a-2', text(A, 'a-2'));
+    assert.ok(await fetched(() => assert.deepEqual(jobsOf(h, b.root, A).sort(), ['a-1', 'a-2'])) >= N);
+  } finally { b.done(); }
+});
+
+test('git: the first look uses the stats of the server\'s first sweep, and hears of all that changed after it', async (t) => {
+  const b = board(t, 'git'), sweep = () => dataStamps(b.root, 'outcomes')!.closely;
+  try {
+    let h = await restart(b.root, sweep()); await h.outcomesReady(b.root); h.outcomesServed(b.root);
+    h = await restart(b.root, sweep());
+    assert.deepEqual(await costs(t, () => h.outcomesReady(b.root)), { read: 0, stat: 0, parsed: 0 });
+    assert.deepEqual([jobsOf(h, b.root, A), jobsOf(h, b.root, B)], [['a-1'], ['b-1']]);
+
+    // Stopped: edited with its size and mtime as they were, new, deleted. Only those that changed are touched.
+    b.put('a-1', text(A, 'a-1', { version: 2 })); b.put('a-2', text(A, 'a-2')); b.drop('b-1');
+    h = await restart(b.root, sweep());
+    const cost = await costs(t, () => h.outcomesReady(b.root));
+    assert.deepEqual([cost.read, cost.parsed], [2, 2]);
+    assert.deepEqual([h.taskOutcomes(b.root, A).map((o) => [o.job, o.version]).sort(), jobsOf(h, b.root, B)], [[['a-1', 2], ['a-2', 1]], []]);
+
+    // Between the sweep and the first look: what is told counts, by name or that nobody knows.
+    for (const how of ['by name', 'nobody knows']) {
+      const seen = sweep();
+      h = await restart(b.root, seen);
+      b.put('a-1', text(B, 'a-1')); b.put('b-2', text(B, 'b-2')); b.drop('a-2');
+      if (how === 'by name') for (const j of ['a-1', 'b-2', 'a-2']) h.outcomesChanged(b.root, ledgerRel(j)); else h.outcomesChanged(b.root, null);
+      await h.outcomesReady(b.root);
+      assert.deepEqual([jobsOf(h, b.root, A), jobsOf(h, b.root, B).sort()], [[], ['a-1', 'b-2']], how);
+      b.put('a-1', text(A, 'a-1')); b.put('a-2', text(A, 'a-2')); b.drop('b-2'); h.outcomesServed(b.root);
+    }
+  } finally { b.done(); }
+});
+
+test('git: what a sweep did not look at is looked at on its own: links, a folder, a dot file, more files than it takes', async (t) => {
+  const b = board(t, 'git'), dir = path.join(b.root, 'data/outcomes'), aside = path.join(b.root, 'aside.json');
+  try {
+    fs.renameSync(b.file('a-1'), aside); fs.symlinkSync(aside, b.file('a-1'));
+    const first = dataStamps(b.root, 'outcomes')!.closely!;
+    assert.deepEqual([first.names.length, first.changes.size, first.changes.has(path.basename(b.file('a-1')))], [N + 2, N + 1, false]);
+    let h = await restart(b.root, first); await h.outcomesReady(b.root); h.outcomesServed(b.root);
+    h = await restart(b.root, dataStamps(b.root, 'outcomes')!.closely);
+    const cost = await costs(t, () => h.outcomesReady(b.root));
+    assert.deepEqual([cost.read, cost.stat], [0, 1], 'the link');
+    fs.writeFileSync(aside, text(A, 'a-1', { version: 3 }));
+    h = await restart(b.root, dataStamps(b.root, 'outcomes')!.closely); await h.outcomesReady(b.root);
+    assert.deepEqual(h.taskOutcomes(b.root, A).map((o) => o.version), [3], 'what it leads to changed');
+    for (const make of [() => fs.mkdirSync(path.join(dir, 'x.json')), () => fs.writeFileSync(path.join(dir, '.x.json'), text(A, 'x')), () => fs.symlinkSync('/nowhere', path.join(dir, 'y.json'))]) {
+      make();
+      h = await restart(b.root, dataStamps(b.root, 'outcomes')!.closely); await h.outcomesReady(b.root);
+      assert.throws(() => jobsOf(h, b.root, A), damaged);
+      for (const f of ['x.json', '.x.json', 'y.json']) fs.rmSync(path.join(dir, f), { recursive: true, force: true });
+    }
+    // No sight of the folder: too many files, or the folder is a link. Then each is looked at, as without a sweep.
+    assert.equal(dataStamps(b.root, 'outcomes', 10), null);
+    fs.renameSync(dir, `${dir}-real`); fs.symlinkSync(`${dir}-real`, dir);
+    assert.equal(dataStamps(b.root, 'outcomes')!.closely, null);
+    h = await restart(b.root, null);
+    assert.ok((await costs(t, () => h.outcomesReady(b.root))).stat >= N);
+    assert.deepEqual(jobsOf(h, b.root, A), ['a-1']);
+  } finally { b.done(); }
+});
+
+test('two sweeps tell each name that changed, an edit that put the old size and mtime back included', async (t) => {
+  const b = board(t, 'git'), sweep = () => dataStamps(b.root, 'outcomes')!, name = (job: string) => path.basename(b.file(job));
+  try {
+    b.put('a-1', text(A, 'a-1')); // its mtime is one that can be set again, to the ms
+    const was = sweep();
+    assert.deepEqual(sightChanges(was.closely, sweep().closely), []);
+    b.put('a-1', text(A, 'a-1', { version: 2 })); b.put('new', text(A, 'new')); b.drop('b-1');
+    const now = sweep(), rel = path.join('outcomes', name('a-1'));
+    assert.deepEqual(sightChanges(was.closely, now.closely)!.sort(), ['a-1', 'new', 'b-1'].map(name).sort());
+    assert.equal(now.files.get(rel), was.files.get(rel), 'its stamp says nothing');
+    assert.deepEqual([sightChanges(null, null), sightChanges(null, now.closely), sightChanges(now.closely, null)], [[], null, null]);
   } finally { b.done(); }
 });
