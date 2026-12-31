@@ -5,7 +5,6 @@ import { cardReply, isRefusal, isVersionConflict, readSpec, showsReleased } from
 import { type FlowEnv } from './flow-env.ts';
 import { handBackFields, type HandBackFields, isWholeCard, lookAgain, type SeenFields } from './hand-back-fields.ts';
 import { finishBody } from './hand-back-finish.ts';
-import { MAX_TEXT_BYTES } from './messages.ts';
 import { recordPrFiles } from './pr-files.ts';
 import { samePr } from './pr-status.ts';
 import { oneLine } from './proc.ts';
@@ -16,7 +15,7 @@ import { dropWorktree, settle } from './run-end.ts';
 import { endRecord } from './run-record.ts';
 import { type PrFate } from './runner-prs.ts';
 import { type DraftPr, type RunRecord } from './runner-state.ts';
-import { MAX_BLOCK_NOTE_BYTES } from './schema.ts';
+import { MAX_BLOCK_NOTE_BYTES, MAX_TEXT_BYTES } from './schema.ts';
 import { type Fields, fieldsOf, messageOf } from './unknown.ts';
 
 /** Not clean after the last pass: Spec block with the open findings, a rethink card (src/lib/rethink.ts) and a message

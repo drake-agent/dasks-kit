@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { boardText, HttpError } from './write-commit.ts';
-import { ACTOR_RE } from './schema.ts';
+import { ACTOR_RE, MAX_TEXT_BYTES } from './schema.ts';
 import { redact } from './redact.ts';
 import { hasKeyShape } from './secret-shapes.ts';
 import { isHumanActor } from './team.ts';
@@ -15,7 +15,6 @@ export const KINDS = ['question', 'answer', 'fyi', 'blocked-on', 'heads-up'] as 
 export const ROLES = ['spec', 'owner', 'impl', 'review', 'human'] as const;
 /** Kinds that would read as a go-ahead. Refused with a message that says why (a note never opens a gate). */
 const APPROVAL_KINDS = /^(approve|approved|approval|ok|okay|lgtm|merge|pass|launch|go|accept|done)$/i;
-export const MAX_TEXT_BYTES = 2048;
 export const MAX_PER_CARD = 500;
 export const MAX_WAIT_S = 60;
 export const MAX_WAITERS = 64;
