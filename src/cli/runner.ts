@@ -17,10 +17,16 @@ import { isTool, type Tool } from '../lib/agent-command.ts';
 import { countAllOpenPrs, prHolds, type PrCount } from '../lib/open-pr-count.ts';
 import { cardTouches, isMainFix, pickCards, pickSpecCards, type Candidate, type SpecCandidate } from '../lib/runner-schedule.ts';
 import { projectRepos, runnerConfig, type RunnerConfig } from '../lib/runner-settings.ts';
-import { emptyState, parseRunnerState, type RunnerState, startedToday } from '../lib/runner-state.ts';
+import { emptyState, parseRunnerState, type RunnerState, type RunRecord, startedToday } from '../lib/runner-state.ts';
 import { parkStatus, readParkKey } from '../lib/skip-park.ts';
 import { closeSuperseded, ghIo } from '../lib/rethink.ts';
-import { BoardError, FENCED, handBack, resumeCard, routeCard, runCard, runSpecCard, settle, type FlowEnv, type SpecRunEnv } from '../lib/run-flow.ts';
+import { BoardError, type FlowEnv } from '../lib/flow-env.ts';
+import { handBack } from '../lib/hand-back.ts';
+import { oneLine } from '../lib/proc.ts';
+import { FENCED, routeCard } from '../lib/run-claim.ts';
+import { settle } from '../lib/run-end.ts';
+import { resumeCard, runCard } from '../lib/run-flow.ts';
+import { runSpecCard, type SpecRunEnv } from '../lib/run-spec.ts';
 import { alarmParker, alarmPollMs, parkedCards, parkedRunFor, readParked } from '../lib/alarm-park.ts';
 import { familyOf } from '../lib/spec-state.ts';
 import { cardHash, specCacheDir, specViewsDir } from '../lib/spec-flow.ts';
@@ -32,11 +38,10 @@ import { codemapCache } from '../lib/codemap/map.ts';
 import { cardFingerprint, isBreakerTripped, loadBreaker, recordBreakerFailure, recordBreakerSuccess } from '../lib/circuit-breaker.ts';
 import { isHeavyCard } from '../lib/build-queue.ts';
 import { ensureNoIndex } from '../lib/worktree-hygiene.ts';
-import type { ResolvedRunnerPolicy } from '../lib/runner-config.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { codeOf, fieldsOf, messageOf, parseJson } from '../lib/unknown.ts';
-import { answerOf, cardReply, readSpec, readyReply, refusalOf } from '../lib/board-replies.ts';
-import { policyReply } from '../lib/runner-config.ts';
+import { answerOf, cardReply, readSpec, type ReadyReply, readyReply, refusalOf } from '../lib/board-replies.ts';
+import { DEFAULT_RUNNER_POLICY, policyReply, type ResolvedRunnerPolicy, type RunnerPolicy } from '../lib/runner-config.ts';
 
 const KIT = path.resolve(import.meta.dirname, '../..');
 const HOME = dasksHome();
@@ -52,7 +57,6 @@ const ROOT = boardRoot();
 const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
 /** Each project clone's import map at its default branch (docs/runner.md "Code map"), kept in ~/.dasks/runner/codemap/. */
 const codemap = codemapCache(path.join(STATE_DIR, 'codemap'), log);
-const oneLine = (s: string, n = 300) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : t.slice(0, n - 1) + '…'; };
 
 function runnerConfigFile(): string {
   if (process.env.DASKS_RUNNER_CONFIG) return process.env.DASKS_RUNNER_CONFIG;
@@ -155,12 +159,20 @@ function which(cmd: string): string | null {
 
 // ---------- board ----------
 function flowEnvBase(cfg: RunnerConfig): FlowEnv { const { park: _p, ...env } = flowEnv(cfg); return env; }
-function flowEnv(cfg: RunnerConfig, policy?: ResolvedRunnerPolicy | null): FlowEnv {
+/** What starts at a look: this machine's own settings, else the board's policy for it, else the defaults. */
+function startRules(cfg: RunnerConfig, policy: RunnerPolicy = DEFAULT_RUNNER_POLICY): Pick<RunnerPolicy, 'hold_import_overlap' | 'split_heavy_queue' | 'max_heavy_parallel' | 'breaker'> {
+  return {
+    hold_import_overlap: cfg.hold_import_overlap ?? policy.hold_import_overlap,
+    split_heavy_queue: cfg.split_heavy_queue ?? policy.split_heavy_queue,
+    max_heavy_parallel: cfg.max_heavy_parallel ?? policy.max_heavy_parallel,
+    breaker: { enabled: cfg.breaker?.enabled ?? policy.breaker.enabled, threshold: cfg.breaker?.threshold ?? policy.breaker.threshold },
+  };
+}
+function flowEnv(cfg: RunnerConfig, policy?: RunnerPolicy): FlowEnv {
   const machine = cfg.machine || machineName();
   const actor = `runner@${machine}`;
   const url = boardUrl();
-  const breakerEnabled = cfg.breaker?.enabled ?? policy?.breaker.enabled ?? true;
-  const breakerThreshold = cfg.breaker?.threshold ?? policy?.breaker.threshold ?? 2;
+  const { breaker } = startRules(cfg, policy);
   const env: FlowEnv = {
     kit: KIT, runsDir: path.join(HOME, 'runs'), worktreesDir: path.join(HOME, 'worktrees'), machine, actor, boardUrl: url,
     agentEnv: { DASKS_URL: url, DASKS_MACHINE: machine },
@@ -192,13 +204,13 @@ function flowEnv(cfg: RunnerConfig, policy?: ResolvedRunnerPolicy | null): FlowE
     ...(alarmPollMs(process.env.DASKS_RUNNER_ALARM_MS) && !onceMode ? { park: (run: Parameters<NonNullable<FlowEnv['park']>>[0], result: string) => parkerFor(cfg).park(run, result) } : {}),
   };
   env.onFailure = async (card, reason, elapsedMs) => {
-    if (!breakerEnabled) return;
+    if (!breaker.enabled) return;
     const res = await recordBreakerFailure({
       file: BREAKER_FILE,
       card,
       reason,
       elapsedMs,
-      threshold: breakerThreshold,
+      threshold: breaker.threshold,
       getFingerprint: async () => {
         const t = cardReply(await env.api('GET', `/api/tasks/${card}?log=0`).catch(() => null));
         const info = await cardInfo(env, card);
@@ -226,7 +238,7 @@ function flowEnv(cfg: RunnerConfig, policy?: ResolvedRunnerPolicy | null): FlowE
 }
 
 /** Runs the board fenced off (a write of theirs answered 409 stale-run): their agent is stopped and the run ends
- *  without pushing or handing back (run-flow.ts fencedStop). Keyed by run id, so a later claim of the card starts clean. */
+ *  without pushing or handing back (run-end.ts fencedStop). Keyed by run id, so a later claim of the card starts clean. */
 const fencedRuns = new Set<string>();
 function fenceRun(card: string, run: string): void {
   if (fencedRuns.has(run)) return;
@@ -274,6 +286,12 @@ async function cardInfo(env: FlowEnv, id: string): Promise<{ text: string; autho
 const active = new Map<string, Supervised>();
 const working = new Map<string, Promise<void>>();
 const lastSkip = new Map<string, string>();
+/** Say why a card is not started, once until the reason changes. */
+function saySkip(card: string, why: string): void {
+  if (lastSkip.get(card) === why) return;
+  lastSkip.set(card, why);
+  log(`${card}: skipped: ${why}`);
+}
 let fixSpecSaid = false;
 let stopping = false;
 /** `--once`: no alarm poll runs, so no build is parked on its alarm. */
@@ -281,12 +299,14 @@ let onceMode = false;
 let disabledSaid = false;
 let holdSaid = '';
 
+/** Tell the board what it has not confirmed yet of a run that is over: its hand-back, else its release. */
+const giveBack = (env: FlowEnv, card: string, r: RunRecord): Promise<boolean> => (r.handback
+  ? handBack(env, card, r, r.handback)
+  : settle(env, card, r, r.pending?.reason ?? 'the runner restarted mid-run', r.pending?.count ?? false));
 /** Records whose release or hand-back the board has not confirmed yet (and no run of ours is working them). */
 async function retryPending(env: FlowEnv): Promise<void> {
   for (const [card, r] of Object.entries(loadState().running)) {
-    if (working.has(card) || (!r.pending && !r.handback)) continue;
-    if (r.handback) await handBack(env, card, r, r.handback.pr, r.handback.title, r.handback.summary, r.handback.review_note, r.handback.open, r.handback.blocked, r.handback.skipped);
-    else await settle(env, card, r, r.pending!.reason, r.pending!.count);
+    if (!working.has(card) && (r.pending || r.handback)) await giveBack(env, card, r);
   }
 }
 
@@ -326,100 +346,92 @@ async function fetchRemotePolicy(env: FlowEnv): Promise<ResolvedRunnerPolicy | n
   } catch { return null; }
 }
 
-async function look(): Promise<void> {
-  await heartbeat();
-  const doc = configDoc();
-  const cfg = runnerConfig(doc);
-  const baseEnv = flowEnv(cfg);
-  const remotePolicy = await fetchRemotePolicy(baseEnv);
-  const env = remotePolicy ? flowEnv(cfg, remotePolicy) : baseEnv;
-  const holdImportOverlap = cfg.hold_import_overlap ?? remotePolicy?.hold_import_overlap ?? true;
-  const splitHeavyQueue = cfg.split_heavy_queue ?? remotePolicy?.split_heavy_queue ?? false;
-  const maxHeavyParallel = cfg.max_heavy_parallel ?? remotePolicy?.max_heavy_parallel ?? 1;
-  const breakerEnabled = cfg.breaker?.enabled ?? remotePolicy?.breaker.enabled ?? true;
-  await retryPending(env);
+/** One look at the board: what every step of it works with. */
+interface Look {
+  env: FlowEnv;
+  cfg: RunnerConfig;
+  rules: ReturnType<typeof startRules>;
+  doc: Record<string, unknown>;
+  /** The whole queue (open, unclaimed, deps done): ready specs are built, the rest may get a spec (runner.spec). */
+  queue: ReadyReply[];
+  /** Project → its clone here. */
+  repos: Map<string, string>;
+  tools: Set<Tool>;
+}
+const needsSpec = (r: ReadyReply) => r.spec_state === 'none' || r.spec_state === 'draft';
+/** Is the card for a tool the runner knows, in a project with a clone here? */
+const isWorkable = ({ repos }: Pick<Look, 'repos'>, r: ReadyReply) => isTool(r.lane) && repos.has(r.goal);
+
+/** May this runner start anything? Not while a damaged state file waits for a human, nor when it is off. */
+function mayStart(cfg: RunnerConfig): boolean {
   const hold = stateHold();
-  if (hold) { if (holdSaid !== hold) log(hold); holdSaid = hold; return; }
-  holdSaid = '';
-  if (!cfg.enabled) { if (!disabledSaid) log('runner is off (config.json runner.enabled is false); nothing to do'); disabledSaid = true; return; }
-  disabledSaid = false;
-  if (cfg.rethinks > 0) await supersede(env);
-  // Without links in them, as they are recorded with a run and compared: a link can be gone when its worktree is cleaned up.
-  const repos = new Map([...projectRepos(doc)].map(([id, r]) => [id, path.isAbsolute(r) && fs.existsSync(r) ? fs.realpathSync(r) : r]));
-  void codemap.refresh([...new Set(repos.values())].filter((r) => fs.existsSync(path.join(r, '.git'))));   // background, never awaited
-  // The whole queue (open, unclaimed, deps done): ready specs are built, the rest may get a spec (runner.spec).
-  const queue = readyReply(await env.api('GET', '/api/ready?all=1'));
-  const ready = queue.filter((r) => r.spec_state === 'ready');
-  const parked = await checkParks(env, new Set(queue.map((r) => r.id)));
-  const breakerState = breakerEnabled ? loadBreaker(BREAKER_FILE) : null;
-  const nowMs = Date.now();
-  const tools = new Set<Tool>((['claude', 'codex'] as Tool[]).filter((t) => which(t)));
-  const cands: Candidate[] = [];
-  const titles = new Map<string, string>();
-  for (const r of ready) {
-    titles.set(r.id, r.title);
-    const eligible = isTool(r.lane) && repos.has(r.goal);
-    const info = eligible ? await cardInfo(env, r.id) : { text: '', authors: [], hasSpec: false };
-    if (!info) { const why = 'the card or its spec could not be read'; if (lastSkip.get(r.id) !== why) { lastSkip.set(r.id, why); log(`${r.id}: skipped: ${why}`); } continue; }
+  if (hold && holdSaid !== hold) log(hold);
+  holdSaid = hold;
+  if (hold) return false;
+  if (!cfg.enabled && !disabledSaid) log('runner is off (config.json runner.enabled is false); nothing to do');
+  disabledSaid = !cfg.enabled;
+  return cfg.enabled;
+}
+
+/** The ready cards as the schedule compares them. One whose card or spec cannot be read is left out. */
+async function buildCandidates(l: Look, parked: Map<string, string>): Promise<Candidate[]> {
+  const breaker = l.rules.breaker.enabled ? loadBreaker(BREAKER_FILE) : null, now = Date.now();
+  const out: Candidate[] = [];
+  for (const r of l.queue.filter((x) => x.spec_state === 'ready')) {
+    const eligible = isWorkable(l, r);
+    const info = eligible ? await cardInfo(l.env, r.id) : { text: '', authors: [], hasSpec: false };
+    if (!info) { saySkip(r.id, 'the card or its spec could not be read'); continue; }
     const touches = eligible ? cardTouches(info.text) : [];
-    let breakerWhy: string | undefined;
-    if (eligible && breakerState) {
-      const entry = breakerState.entries[r.id];
-      if (entry?.tripped) {
-        const fp = cardFingerprint({
-          status: r.status || 'todo',
-          lane: r.lane,
-          title: r.title,
-          specText: info.hasSpec ? info.text : undefined,
-          body: info.hasSpec ? undefined : info.text,
-          touches,
-          spec_state: r.spec_state,
-        });
-        if (isBreakerTripped(entry, fp, nowMs)) {
-          breakerWhy = `circuit-breaker: parked after ${entry.failures} failed runs (${entry.last_reason}); edit card or spec to re-arm`;
-        }
-      }
-    }
-    const heavy = eligible ? isHeavyCard({ touches, text: info.text }) : false;
-    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by, answer_key_by: info.authors, kind: r.kind, pushed: r.pushed, milestone: r.milestone, version_target: r.version_target, touches,
-      ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}), ...(breakerWhy ? { breaker: breakerWhy } : {}), ...(heavy ? { heavy: true } : {}) });
+    const entry = eligible ? breaker?.entries[r.id] : undefined;
+    const isBroken = !!entry?.tripped && isBreakerTripped(entry, cardFingerprint({
+      status: r.status || 'todo', lane: r.lane, title: r.title, specText: info.hasSpec ? info.text : undefined, body: info.hasSpec ? undefined : info.text, touches, spec_state: r.spec_state,
+    }), now);
+    out.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, spec_by: r.spec_by, answer_key_by: info.authors, kind: r.kind, pushed: r.pushed, milestone: r.milestone, version_target: r.version_target, touches,
+      ...(isMainFix(r) ? { main_fix: true } : {}), ...(parked.has(r.id) ? { parked: parked.get(r.id) } : {}),
+      ...(isBroken ? { breaker: `circuit-breaker: parked after ${entry.failures} failed runs (${entry.last_reason}); edit card or spec to re-arm` } : {}),
+      ...(eligible && isHeavyCard({ touches, text: info.text }) ? { heavy: true } : {}) });
   }
-  const specQueue = cfg.spec ? queue.filter((r) => (r.spec_state === 'none' || r.spec_state === 'draft') && isTool(r.lane) && repos.has(r.goal)) : [];
-  const held = await prFirst(cfg, [...cands, ...specQueue.map((r) => ({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, touches: [] }))], repos);
-  update((s) => { s.held = Object.fromEntries([...held, ...versionHolds(queue)]); });
-  // Read after the PR counts: a card may have finished while gh answered.
-  const state = loadState();
-  const now = new Date();
-  for (const [tool, until] of Object.entries(state.backoff)) if (until && Date.parse(until) <= now.getTime()) delete state.backoff[tool as Tool];
+  return out;
+}
+
+/** Start the builds that fit now; answers how many started. */
+async function startBuilds(l: Look, cands: Candidate[], held: Map<string, string>, state: RunnerState, now: Date): Promise<number> {
+  const { env, cfg, rules, repos } = l;
   const running = Object.entries(state.running).map(([card, r]) => ({ card, tool: r.tool, repo: r.repo, touches: r.touches, ...(r.heavy ? { heavy: true } : {}) }));
   // A red main's fix card still waiting for its spec takes the next free slot: no other build starts this look.
-  const fixSpecWaits = cfg.spec && queue.some((r) => isMainFix(r) && (r.spec_state === 'none' || r.spec_state === 'draft') && isTool(r.lane) && repos.has(r.goal));
-  if (fixSpecWaits !== fixSpecSaid) { if (fixSpecWaits) log('a red main\'s fix card waits for its spec: only fix cards start until it has one'); fixSpecSaid = fixSpecWaits; }
+  const fixSpecWaits = cfg.spec && l.queue.some((r) => isMainFix(r) && needsSpec(r) && isWorkable(l, r));
+  if (fixSpecWaits && !fixSpecSaid) log('a red main\'s fix card waits for its spec: only fix cards start until it has one');
+  fixSpecSaid = fixSpecWaits;
   // A card parked here on its alarm is never started again as a new run (it would take over its worktree).
   const alarmParked = parkedCards(PARKED_FILE);
   const { picked, skipped } = pickCards({
     ready: (fixSpecWaits ? cands.filter((c) => c.main_fix) : cands).filter((c) => !alarmParked.has(c.id)),
-    running, cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, machine: env.machine,
-    codemap: (repo) => codemap.view(repo), holdImportOverlap, splitHeavyQueue, maxHeavyParallel,
+    running, cfg, startedToday: startedToday(state, now), tools: l.tools, backoff: state.backoff, repos, now, held, machine: env.machine,
+    codemap: (repo) => codemap.view(repo), holdImportOverlap: rules.hold_import_overlap, splitHeavyQueue: rules.split_heavy_queue, maxHeavyParallel: rules.max_heavy_parallel,
   });
-  for (const s of skipped) if (lastSkip.get(s.card) !== s.why) { lastSkip.set(s.card, s.why); log(`${s.card}: skipped: ${s.why}`); }
+  for (const s of skipped) saySkip(s.card, s.why);
   let started = 0;
   for (const p of picked) {
-    if (!fs.existsSync(path.join(p.repo, '.git'))) { const why = `repo ${p.repo} is not a git checkout`; if (lastSkip.get(p.card) !== why) { lastSkip.set(p.card, why); log(`${p.card}: skipped: ${why}`); } continue; }
+    if (!fs.existsSync(path.join(p.repo, '.git'))) { saySkip(p.card, `repo ${p.repo} is not a git checkout`); continue; }
     const secrets = await secretGate(env, p.card, p.tool);   // a card whose secrets are not ready is not started (docs/secrets.md)
-    if (secrets) { if (lastSkip.get(p.card) !== secrets) { lastSkip.set(p.card, secrets); log(`${p.card}: skipped: ${secrets}`); } continue; }
-    lastSkip.delete(p.card);
+    if (secrets) { saySkip(p.card, secrets); continue; }
     started++;
-    const job = runCard(env, p, cfg, titles.get(p.card) ?? '').catch((e) => log(`${p.card}: run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
-    working.set(p.card, job);
+    work(p.card, 'run', runCard(env, p, cfg, titleOf(l, p.card)));
   }
-  // The spec pass: only when no ready card started this look (docs/specs.md).
-  // A red main's fix card gets its spec written even in a look that started builds, so a busy queue never holds it.
-  const specNow = started > 0 ? specQueue.filter((r) => isMainFix(r)) : specQueue;
-  if (!cfg.spec || !specNow.length) return;
-  const families = familiesOf(doc);
-  const specCands: SpecCandidate[] = [];
-  for (const r of specNow) {
+  return started;
+}
+const titleOf = (l: Look, card: string) => l.queue.find((r) => r.id === card)?.title ?? '';
+/** Keep a card's run until it is over; one that throws is only logged. */
+function work(card: string, what: string, run: Promise<void>): void {
+  lastSkip.delete(card);
+  working.set(card, run.catch((e) => log(`${card}: ${what} failed: ${e?.stack || e}`)).finally(() => working.delete(card)));
+}
+
+/** The spec pass (docs/specs.md): start the spec runs that fit now for these cards. */
+async function startSpecs(l: Look, cards: ReadyReply[], held: Map<string, string>, failures: RunnerState['spec_failures'], now: Date): Promise<void> {
+  const { env, cfg, tools, repos } = l, families = familiesOf(l.doc);
+  const cands: SpecCandidate[] = [];
+  for (const r of cards) {
     let reviewed = false, authorFamily: string | null = null, hash = '';
     try {
       const t = cardReply(await env.api('GET', `/api/tasks/${r.id}?log=0`));
@@ -432,23 +444,43 @@ async function look(): Promise<void> {
       }
       hash = cardHash(t?.title ?? '', t?.body ?? '', sp?.version ?? 0);
     } catch { continue; }
-    const failed = state.spec_failures?.[r.id];
-    titles.set(r.id, r.title);
-    specCands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, reviewed, authorFamily, hash, failures: failed && failed.hash === hash ? failed.count : 0, milestone: r.milestone, version_target: r.version_target, ...(isMainFix(r) ? { main_fix: true } : {}) });
+    const failed = failures?.[r.id];
+    cands.push({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, spec_state: r.spec_state, reviewed, authorFamily, hash, failures: failed && failed.hash === hash ? failed.count : 0, milestone: r.milestone, version_target: r.version_target, ...(isMainFix(r) ? { main_fix: true } : {}) });
   }
-  const after = loadState();
+  const state = loadState();
   const toolFamily = { claude: familyOf(`claude@${env.machine}`, families), codex: familyOf(`codex@${env.machine}`, families) };
-  const sp = pickSpecCards({ cands: specCands, running: Object.keys(after.running).map((card) => ({ card })), cfg, startedToday: startedToday(after, now), tools, backoff: after.backoff, repos, now, held, toolFamily });
-  for (const s of sp.skipped) if (lastSkip.get(s.card) !== s.why) { lastSkip.set(s.card, s.why); log(`${s.card}: skipped: ${s.why}`); }
-  const senv: SpecRunEnv = { ...env, viewsDir: specViewsDir(HOME), cacheDir: specCacheDir(HOME), families };
-  for (const p of sp.picked) {
-    lastSkip.delete(p.card);
-    const job = runSpecCard(senv, p, cfg, titles.get(p.card) ?? '').catch((e) => log(`${p.card}: spec run failed: ${e?.stack || e}`)).finally(() => working.delete(p.card));
-    working.set(p.card, job);
-  }
+  const { picked, skipped } = pickSpecCards({ cands, running: Object.keys(state.running).map((card) => ({ card })), cfg, startedToday: startedToday(state, now), tools, backoff: state.backoff, repos, now, held, toolFamily });
+  for (const s of skipped) saySkip(s.card, s.why);
+  const specEnv: SpecRunEnv = { ...env, viewsDir: specViewsDir(HOME), cacheDir: specCacheDir(HOME), families };
+  for (const p of picked) work(p.card, 'spec run', runSpecCard(specEnv, p, cfg, titleOf(l, p.card)));
 }
 
-/** Parked cards (a run that ended `RESULT: skipped`, src/lib/run-flow.ts parkSkipped) that are still unchanged, with
+async function look(): Promise<void> {
+  await heartbeat();
+  const doc = configDoc(), cfg = runnerConfig(doc);
+  const policy = await fetchRemotePolicy(flowEnv(cfg)) ?? undefined, env = flowEnv(cfg, policy);
+  await retryPending(env);
+  if (!mayStart(cfg)) return;
+  if (cfg.rethinks > 0) await supersede(env);
+  // Without links in them, as they are recorded with a run and compared: a link can be gone when its worktree is cleaned up.
+  const repos = new Map([...projectRepos(doc)].map(([id, r]) => [id, path.isAbsolute(r) && fs.existsSync(r) ? fs.realpathSync(r) : r]));
+  void codemap.refresh([...new Set(repos.values())].filter((r) => fs.existsSync(path.join(r, '.git'))));   // background, never awaited
+  const queue = readyReply(await env.api('GET', '/api/ready?all=1'));
+  const l: Look = { env, cfg, rules: startRules(cfg, policy), doc, queue, repos, tools: new Set((['claude', 'codex'] as Tool[]).filter((t) => which(t))) };
+  const cands = await buildCandidates(l, await checkParks(env, new Set(queue.map((r) => r.id))));
+  const specQueue = cfg.spec ? queue.filter((r) => needsSpec(r) && isWorkable(l, r)) : [];
+  const held = await prFirst(cfg, [...cands, ...specQueue.map((r) => ({ id: r.id, goal: r.goal, lane: r.lane, priority: r.priority, touches: [] }))], repos);
+  update((s) => { s.held = Object.fromEntries([...held, ...versionHolds(queue)]); });
+  // Read after the PR counts: a card may have finished while gh answered.
+  const state = loadState(), now = new Date();
+  for (const [tool, until] of Object.entries(state.backoff)) if (until && Date.parse(until) <= now.getTime()) delete state.backoff[tool as Tool];
+  const started = await startBuilds(l, cands, held, state, now);
+  // A red main's fix card gets its spec written even in a look that started builds, so a busy queue never holds it.
+  const specNow = started > 0 ? specQueue.filter((r) => isMainFix(r)) : specQueue;
+  if (specNow.length) await startSpecs(l, specNow, held, state.spec_failures, now);
+}
+
+/** Parked cards (a run that ended `RESULT: skipped`, src/lib/run-end.ts parkSkipped) that are still unchanged, with
  *  why. A card that changed is unparked and logged; a park the board could not key yet is keyed now; a park whose card
  *  is out of the open queue is kept, and dropped after a week. */
 async function checkParks(env: FlowEnv, open: Set<string>): Promise<Map<string, string>> {
@@ -528,10 +560,7 @@ async function recover(): Promise<void> {
   const env = flowEnv(cfg);
   for (const [card, r] of Object.entries(loadState().running)) {
     if (r.pid > 0) await endGroup(r.pid, env.graceMs);
-    const ok = r.handback
-      ? await handBack(env, card, r, r.handback.pr, r.handback.title, r.handback.summary, r.handback.review_note, r.handback.open, r.handback.blocked, r.handback.skipped)
-      : await settle(env, card, r, r.pending?.reason ?? 'the runner restarted mid-run', r.pending?.count ?? false);
-    if (ok) log(`${card}: recovered after a runner restart`);
+    if (await giveBack(env, card, r)) log(`${card}: recovered after a runner restart`);
   }
 }
 

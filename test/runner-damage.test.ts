@@ -14,9 +14,13 @@ import { answerOf, type BoardCall, claimReply, isRefusal, readSpec, runOnCard, s
 import { isWholeCard } from '../src/lib/hand-back-fields.ts';
 import { CONTEXT_LABEL, type ContextField } from '../src/lib/collab.ts';
 import { BoardError } from '../src/lib/flow-env.ts';
-import { handBack, runCard, runSpecCard, settle, type SpecRunEnv, storedPasses } from '../src/lib/run-flow.ts';
+import { handBack } from '../src/lib/hand-back.ts';
+import { settle } from '../src/lib/run-end.ts';
+import { runCard } from '../src/lib/run-flow.ts';
+import { storedPasses } from '../src/lib/run-review.ts';
+import { runSpecCard, type SpecRunEnv } from '../src/lib/run-spec.ts';
 import { runnerConfig } from '../src/lib/runner-settings.ts';
-import { emptyState, parseRunnerState, type RunRecord } from '../src/lib/runner-state.ts';
+import { type DraftPr, emptyState, parseRunnerState, type RunRecord } from '../src/lib/runner-state.ts';
 import { fieldsOf } from '../src/lib/unknown.ts';
 import { task, tempRepo } from './helpers.ts';
 import { ROOT, world } from './runner-rig.ts';
@@ -162,6 +166,7 @@ test('a refusal is the board\'s last word; "not now", a server error and no answ
 });
 
 const PR = 'https://github.com/example/proj/pull/7', HELD = { id: CARD, status: 'doing', claimed_by: ME, run_id: 'run-1', version: 1, body: '', result: '', pr_summary: '' }, IN_REVIEW = { ...HELD, status: 'review', pr: PR };
+const DRAFT: DraftPr = { pr: PR, title: 'T', summary: 'S', review_note: 'N', open: [] };
 const STALE = { error: 'stale', rule: 'stale-run' }, OTHER_RUN = { error: 'on another run', rule: 'run' };
 const MISSING = { error: 'not found', close: [], hint: 'list ids with GET /api/tasks?fields=id' }, PLAIN_404 = { error: 'not found' }; // the board's own, and one that may be a proxy's
 const NO_ROUTE = { error: 'no route matches the requested URL' }; // a proxy's 404, as JSON
@@ -182,7 +187,7 @@ async function ended(verb: 'finish' | 'release' | 'outcome', status: number, bod
   const done: boolean[] = [];
   for (let i = 0; i < times; i++) {
     const r = structuredClone(run.env.update(() => {}).running[CARD]); // as read from the state file
-    done.push(verb === 'finish' ? await handBack(run.env, CARD, r, PR, 'T', 'S', 'N', []) : await settle(run.env, CARD, r, 'timeout', verb === 'outcome'));
+    done.push(verb === 'finish' ? await handBack(run.env, CARD, r, DRAFT) : await settle(run.env, CARD, r, 'timeout', verb === 'outcome'));
   }
   const state = run.env.update(() => {});
   run.clean();
@@ -238,10 +243,10 @@ async function handedBack(card: Record<string, unknown>, handback: RunRecord['ha
   };
   let served = (v: Record<string, unknown>): unknown => v; // what a read answers
   const serve = (fn: typeof served) => { served = fn; };
-  const go = (edit: Record<string, unknown> = {}) => { now = { ...now, ...edit }; return handBack(run.env, CARD, structuredClone(run.env.update(() => {}).running[CARD]), PR, 'T', 'S', 'N', [], blocked); };
+  const go = (edit: Record<string, unknown> = {}) => { now = { ...now, ...edit }; return handBack(run.env, CARD, structuredClone(run.env.update(() => {}).running[CARD]), { ...DRAFT, blocked }); };
   return { go, serve, finishes, now: () => now, record: () => run.env.update(() => {}).running[CARD], clean: run.clean };
 }
-const OLD_PR = 'https://github.com/example/proj/pull/3', TEAM_PR = PR.replace('/7', '/8'), LEGACY = { pr: PR, title: 'T', summary: 'S', review_note: 'N', open: [] };
+const OLD_PR = 'https://github.com/example/proj/pull/3', TEAM_PR = PR.replace('/7', '/8'), LEGACY = DRAFT;
 const says = (o: Record<string, string>) => `\n## Context\n${Object.entries(o).map(([k, v]) => `${CONTEXT_LABEL[k as ContextField]}: ${v}`).join('\n')}\n`;
 
 test('handBack: a card that starts with an old PR and summary gets the new ones, at the version read; also when the first try is refused for now', async () => {
@@ -316,7 +321,7 @@ test('at the review limit: a block that was lifted is not set again; a card that
       if (did === 'release') now = { ...now, claimed_by: '' };
       return now;
     };
-    const done = await handBack(run.env, CARD, structuredClone(run.env.update(() => {}).running[CARD]), PR, 'T', 'S', 'N', ['R1'], true);
+    const done = await handBack(run.env, CARD, structuredClone(run.env.update(() => {}).running[CARD]), { ...DRAFT, open: ['R1'], blocked: true });
     const kept = CARD in run.env.update(() => {}).running;
     run.clean();
     return { done, sent, kept };

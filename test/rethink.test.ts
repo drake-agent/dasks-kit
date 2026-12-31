@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { closeMarker, closeSuperseded, fileRethink, rethinkCard, rethinkGen, rethinkId, rethinkOf, type PrIo } from '../src/lib/rethink.ts';
-import { BoardError } from '../src/lib/run-flow.ts';
+import { BoardError } from '../src/lib/flow-env.ts';
 import { MAX_ID_LEN, isTaskId } from '../src/lib/schema.ts';
 
 test('ids: one line of cards counts up from its first card; a long id is cut to fit', () => {

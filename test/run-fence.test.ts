@@ -129,7 +129,7 @@ test('client headers: X-Dasks-Run only on writes to the run card', async () => {
   assert.deepEqual(runHeader('POST', '/api/tasks/beta.t-one-more', env), {});
   assert.deepEqual(runHeader('POST', '/api/tasks', env), {});
   assert.deepEqual(runHeader('POST', '/api/tasks/beta.t-one', {}), {});
-  const { routeCard, runEnv } = await import('../src/lib/run-flow.ts');
+  const { routeCard, runEnv } = await import('../src/lib/run-claim.ts');
   assert.equal(routeCard('/api/tasks/beta.t-one/live'), 'beta.t-one');
   assert.equal(routeCard('/api/tasks/beta.t-one?log=0'), 'beta.t-one');
   assert.equal(routeCard('/api/ready'), '');

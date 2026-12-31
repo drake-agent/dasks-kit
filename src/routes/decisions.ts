@@ -115,6 +115,15 @@ export async function login(req: http.IncomingMessage, res: http.ServerResponse)
   return send(res, 200, { ok: true, member, role: isOwner(member, cfg.team) ? 'owner' : 'member', team_mode: TEAM_MODE, csrf: s.csrf, expires_at: new Date(s.exp).toISOString() });
 }
 
+/** POST /api/session/logout: the session and its cookies are dead from here on. */
+export function logout(req: http.IncomingMessage, res: http.ServerResponse) {
+  const human = requireBoardHuman(req);
+  sessionsOrNull()!.revoke(human.sid);
+  const onProxy = tailscaleProxyReq.has(req);
+  res.setHeader('Set-Cookie', [cookieHeader(req, '', 0, onProxy), logoutCookieHeader(req, onProxy, onProxy)]);
+  return send(res, 200, { ok: true });
+}
+
 /** POST /api/decisions {card, revision, scope, choice, comment?}: the human answers exactly what the card shows.
  *  One entry per (card, revision, scope hash) in personal mode; team mode signs with the logged-in member in approvals.jsonl. */
 export async function decide(req: http.IncomingMessage, res: http.ServerResponse) {
