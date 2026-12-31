@@ -70,3 +70,17 @@ test('server: a due summary is written on its own and read by the API and the CL
     assert.match(cli.stdout, /Waiting on you: blocked: 1\n {2}beta\.t-wait/);
   } finally { await srv.stop(); cleanup(); }
 });
+
+// Real case: a merge that left conflict markers in one stored run result.
+test('server: a damaged run result does not hold the summary back; it is named among the warnings', async () => {
+  const { root, cleanup } = tempRepo([task({ id: 'beta.t-wait', status: 'blocked-on-user', needs_user: 'Pick a name', body: '\n## Context\nx\n' })]);
+  fs.mkdirSync(path.join(root, 'data/outcomes'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'data/outcomes/cut.json'), '<<<<<<< HEAD\n{');
+  const srv = await serve(root, { DASKS_SUMMARY_TICK_MS: '300' }, undefined, { summary: { at: '00:00' } });
+  try {
+    let r: any;
+    await until(async () => { r = await (await fetch(srv.url + '/api/summary')).json(); return !!r.summary; }, 10000);
+    assert.deepEqual(r.summary.waiting.blocked.map((c: any) => c.id), ['beta.t-wait']);
+    assert.deepEqual(r.summary.warnings, ['card outcome cut.json is damaged; restore it from git history']);
+  } finally { await srv.stop(); cleanup(); }
+});

@@ -351,7 +351,12 @@ function rowsIn(index: OutcomeIndex<OutcomeFacts>, root: string, id: string, sto
   return { rows: index.card(id).map(([file]) => read.get(file) ?? readOutcome(dir, file)).sort(byTime), damage };
 }
 
-export const allOutcomes = (root: string): OutcomeRecord[] => readOutcomes(root, () => true).rows;
+/** Every outcome, by time. A damaged one stops the caller, or is told to `damaged` and left out, for one who only reports. */
+export function allOutcomes(root: string, damaged?: (why: string) => void): OutcomeRecord[] {
+  const { rows, damage } = readOutcomes(root, () => true, () => !damaged);
+  for (const why of damage) damaged?.(messageOf(why));
+  return rows;
+}
 /** One card's outcomes, to show: all that can be read. `isIncomplete`: a damaged one is this card's, or may be. What decides on a write asks
  *  outcomesFor or retryAllowed: they stop at such damage, and never trust the server's word. */
 export function taskOutcomes(root: string, id: string): { outcomes: OutcomeRecord[]; isIncomplete: boolean } {
