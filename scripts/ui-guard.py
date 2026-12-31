@@ -260,6 +260,11 @@ DRAWN = re.compile(r"<svg\b.*?</svg\s*>|<[A-Za-z][^<>]*>", re.S)  # a whole draw
 ATTRIBUTE = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")  # with its value, spaces included
 
 
+def one_line(markup):
+    """Markup however it is laid out. A space in a tag stays: `M2 12` and `M21 2` are different drawings."""
+    return re.sub(r"\s*(/?>|<)\s*", r"\1", " ".join(markup.split()))
+
+
 def opening_tags(text):
     """The Owner of each opening tag of a web page or script."""
     code, found, around = MARKUP_COMMENT.sub(lambda m: spaces(m.group()), text), [], []  # around: (name, index) of the open tags
@@ -283,9 +288,9 @@ def opening_tags(text):
             style = [word for look in LOOK.findall(tag) for word in look.strip("\"'{} ").split()]
             values = {word for word in style if VALUE.search(word)}
             words = " ".join(re.sub(r"<[^<>]*>", " ", inside).split()) or " ".join(re.findall(r"<[A-Za-z][\w.]*", inside))
-            icon = frozenset("".join(part.split()) for part in DRAWN.findall(inside)) if close >= 0 else frozenset()
+            icon = frozenset(map(one_line, DRAWN.findall(inside))) if close >= 0 else frozenset()
             if icon and not re.sub(r"<[^<>]*>", "", inside).strip():  # a button without words is known by its whole icon
-                words = next_words = "".join(inside.split())
+                words = next_words = one_line(inside)
             found.append(Owner((tag, next_words), (VALUE.sub("0", tag), next_words, known), name, known,
                                words, parts, set(style) - values, values, m.start(), end, around[-1][1] if around else None, icon))
             if not closed:
@@ -316,13 +321,12 @@ def likeness(old, new, common=()):
     if old.name == RULE:
         return (6 if old.known == new.known else 5 if old.known & new.known else 0) + 2 * share(old.parts, new.parts) + (old.words == new.words)
     words, styled = set(old.words.split()), [owner.look or owner.values for owner in (old, new)]
-    score = PARTS * share(old.parts, new.parts) + WORDS * share(words, set(new.words.split())) + bool(words and old.words == new.words)
     # A button without words is the one that kept its icon, also when words now name it. With another icon, an equal tag says
     # nothing: every icon button of a page may be written like that.
     wordless = bool(old.icon) and old.words.startswith("<")
     kept_icon = wordless and old.icon <= new.icon
-    if kept_icon and old.words != new.words:
-        score += WORDS + 1
+    said = (WORDS + 1) * kept_icon if wordless else WORDS * share(words, set(new.words.split())) + bool(words and old.words == new.words)
+    score = PARTS * share(old.parts, new.parts) + said
     # Untouched, or styled and with new attributes only: a new class or id tells of a new tag.
     same = "=" in old.says[0] and old.says[0] == new.says[0] or styled[0] and kept_all(old, new) and (old.look, old.known) == (new.look, new.known)
     score += CLASSES * share(old.look, new.look) + (AS_WRITTEN if same and (kept_icon or not wordless) else 0)

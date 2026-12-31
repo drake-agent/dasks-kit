@@ -173,6 +173,7 @@ const addedIcons: [string, string, readonly [string, string], Page, string][] = 
   ['at the end, both icons with the same long start', plain, lucides, atTheEnd, 'a.html'],
   ['at the end, both icons with the same long start and a type', typed, lucides, atTheEnd, 'a.html'],
   ['at the end of a component', plain, icons, component, 'a.jsx'],
+  ['at the end, both icons with the same digits and other coordinates', plain, [short('M2 12L22 12'), short('M21 2L22 12')], atTheEnd, 'a.html'],
 ];
 for (const [kind, open] of [['bare tags', plain], ['tags with a type', typed], ['tags over several lines', several]] as const) {
   for (const [where, page] of [['at the end', atTheEnd], ['above it', above], ['right below it', nextBelow], ['right above it', nextAbove]] as const) {
