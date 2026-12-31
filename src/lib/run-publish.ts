@@ -1,7 +1,8 @@
 // A reviewed build leaves this Mac: a secret scan of its commits, one more look whether the run still holds the card, then the push,
-// the draft PR and the hand-back. What is about to be published (the reviewed commit, the PR's text, a mark for it) is in the run's
-// record before anything leaves, so a runner that dies in between goes on from there (finishPublish): it pushes only that commit, and
-// takes a PR for its own only by the mark. gh or origin not answering is never read as "there is none" once a PR may be there.
+// the draft PR and the hand-back. What is about to be published (the reviewed commit, the PR's text, a mark for it, the card as it is)
+// is in the run's record before anything leaves, so a runner that dies in between goes on from there (finishPublish): it pushes only
+// that commit, once, and takes a PR for its own only by the mark. Once gh was asked to open the PR, one may be there: no error, no
+// silence and no empty list says otherwise, only a day without it.
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -9,17 +10,19 @@ import { TOOL_NAME } from './agent-command.ts';
 import { type FlowEnv } from './flow-env.ts';
 import { MERGE_DIFFS, scannedClean } from './gitleaks-output.ts';
 import { handBack } from './hand-back.ts';
+import { handBackFields, isWholeCard } from './hand-back-fields.ts';
 import { type HumanStep, humanStepLine } from './human-steps.ts';
 import { originRef, pushableBranch } from './keep-work.ts';
 import { oneLine } from './proc.ts';
-import { FENCED, runOwner } from './run-claim.ts';
+import { FENCED, readCard, runOwner } from './run-claim.ts';
 import { settle, stoppedStop } from './run-end.ts';
 import { commitsAfter, git, gitOk } from './run-git.ts';
 import { saveRecord } from './run-record.ts';
 import { type ReviewResult } from './run-review.ts';
-import { followUpsEdit, isMarked, isRunnerBody, prBody } from './runner-pr-body.ts';
-import { type PublishIntent, type RunRecord } from './runner-state.ts';
-import { fieldsOf, listOf, messageOf, parseJson } from './unknown.ts';
+import { followUpsEdit, prBody } from './runner-pr-body.ts';
+import { findPr, type FoundPr, gh, isCut, isRejected, originRepo, type PrSearch, prUrlIn, saidBy, viewPr } from './runner-prs.ts';
+import { type DraftPr, type PublishIntent, type RunRecord } from './runner-state.ts';
+import { messageOf } from './unknown.ts';
 
 /** The build to publish. `built`: what the agent said it built, '' when it did not. */
 export interface BuiltCard { title: string; built: string; review: ReviewResult; humanSteps: HumanStep[] }
@@ -41,66 +44,83 @@ export async function publish(env: FlowEnv, card: string, r: RunRecord, { title,
   if (owner !== 'held') return settle(env, card, r, owner === 'lost' ? FENCED : 'could not confirm with the board that this run still holds the card; nothing was pushed', false, { ownsBranch: false });
   if (await stoppedStop(env, card, r)) return true;
 
-  const mark = randomUUID(), summary = oneLine(built || `${commitsAfter(r.repo, r.base, branch)} commit(s) by ${TOOL_NAME[r.tool]}`, 300);
+  const mark = randomUUID(), summary = oneLine(built || `${commitsAfter(r.repo, r.base, branch)} commit(s) by ${TOOL_NAME[r.tool]}`, 300), now = await readCard(env, card);
   saveRecord(env, card, r, { publish: {
     at: new Date().toISOString(), tip, base: r.base.replace(/^origin\//, ''), mark, title: `${card}: ${title}`.slice(0, 200),
     body: prBody({ summary: built || `Built by ${TOOL_NAME[r.tool]} for ${card}.`, card, note: rv.note, open: rv.open, blocked: rv.blocked, followUps: rv.followUps, skipped: humanSteps.map((s) => `${s.step}${s.why ? `: ${s.why}` : ''}`), actor: env.actor, mark }),
     follow_ups: rv.followUps, draft: { title, summary, review_note: rv.note, open: rv.open, blocked: rv.blocked, skipped: humanSteps.map(humanStepLine) },
+    ...(isWholeCard(now) ? { card: handBackFields(now) } : {}),
   } });
   return finishPublish(env, card, r, true);
 }
 
 /** Where publishing got to: the PR to hand back, a reason to give the card back, or something that did not answer. */
-type Step = { pr: string } | { giveUp: string; count?: boolean; ownsBranch?: false } | { later: string };
+type Step = { pr: string } | { giveUp: string; count?: boolean } | { later: string };
 /** A run that cannot tell for this long what became of its push or PR gives the card back all the same. */
 const GIVE_UP_MS = 24 * 3600_000;
 
 /** Go on with what the record says is to be published, from wherever it got to: safe to do again after a restart. `isHeld`: the board
  *  said just now that the run holds the card. */
 export async function finishPublish(env: FlowEnv, card: string, r: RunRecord, isHeld = false): Promise<boolean> {
-  const p = r.publish!;
-  let step = await publishStep(env, card, r, p, isHeld).catch((e: unknown): Step => ({ later: messageOf(e) }));
+  const p = r.publish!, cwd = fs.existsSync(r.dir) ? r.dir : r.repo;
+  let step = await publishStep(env, card, r, p, cwd, isHeld).catch((e: unknown): Step => ({ later: messageOf(e) })), draft = p.draft;
+  if ('pr' in step) {
+    const at = originTip(cwd, r.branch); // the PR's head is this branch, whatever a list of GitHub still says
+    if (!at) step = { later: `origin does not say where ${r.branch} is` }; else if (at !== p.tip) draft = notAsReviewed(draft, p.tip, at);
+  }
   if ('later' in step && !(Date.now() - Date.parse(p.at) < GIVE_UP_MS)) step = { giveUp: `gave up publishing after a day: ${step.later}` };
-  if ('pr' in step) return handBack(env, card, r, { ...p.draft, pr: step.pr });
+  if ('pr' in step) return handBack(env, card, r, { ...draft, pr: step.pr });
   const said = 'later' in step ? step.later : step.giveUp;
   try { fs.appendFileSync(r.log, `\n# ${said}\n`); } catch { /* the log line is optional */ }
   if ('later' in step) { env.log(`${card}: not published yet (${said}); will retry`); return false; }
-  return settle(env, card, r, step.giveUp, step.count ?? false, { ownsBranch: step.ownsBranch ?? true });
+  // The branch was for this run to push once, and may be somebody's by now, or taken away on purpose: what is left stays on this Mac.
+  return settle(env, card, r, step.giveUp, step.count ?? false, { ownsBranch: false });
 }
 
-async function publishStep(env: FlowEnv, card: string, r: RunRecord, p: PublishIntent, isHeld: boolean): Promise<Step> {
-  const cwd = fs.existsSync(r.dir) ? r.dir : r.repo;
+/** The hand-back of a PR whose branch somebody moved after the review: it says so, first of all, and calls nothing else reviewed. */
+function notAsReviewed(draft: PublishIntent['draft'], tip: string, at: string): Omit<DraftPr, 'pr'> {
+  const [read, now] = [tip, at].map((sha) => sha.slice(0, 7));
+  return { ...draft, review_note: `not reviewed as it is now: the PR is at ${now}, the review read ${read}. At ${read}: ${draft.review_note}`, open: [`the PR's commits since ${read} have no review`, ...draft.open] };
+}
+
+async function publishStep(env: FlowEnv, card: string, r: RunRecord, p: PublishIntent, cwd: string, isHeld: boolean): Promise<Step> {
   const notHeld = async (): Promise<Step | null> => {
     const owner = await runOwner(env, card, r, true);
-    return owner === 'held' ? null : owner === 'unknown' ? { later: 'the board does not say who holds the card' } : { giveUp: FENCED, ownsBranch: false };
+    return owner === 'held' ? null : owner === 'unknown' ? { later: 'the board does not say who holds the card' } : { giveUp: FENCED };
   };
   const stop = isHeld ? null : await notHeld();
   if (stop) return stop;
-  const found = p.creating ? findPr(cwd, card, r, p) : null; // before the push: who has our PR may have gone on with its branch
-  if (found?.kind === 'unknown') return { later: found.why };
-  const isOurs = found?.kind === 'ours' || found?.kind === 'gone';
-  if (!isOurs) { const failed = pushTip(cwd, r, p); if (failed) return failed; }
-  const now = isOurs ? found : findPr(cwd, card, r, p);
-  if (now.kind === 'unknown') return p.creating ? { later: now.why } : { giveUp: `push or PR failed: ${now.why}` };
-  if (now.kind !== 'none') return takePr(env, card, r, p, cwd, now);
+  const repo = originRepo(cwd), wasAsked = !!p.creating;
+  if (!repo) return { giveUp: 'push or PR failed: the URL of origin names no GitHub repo' };
+  const search: PrSearch = { cwd, repo, branch: r.branch, card, intent: p }, take = (found: FoundPr) => takePr(env, card, r, search, found);
+  if (!wasAsked) { const failed = pushTip(cwd, r, p); if (failed) return failed; }
+  const found = findPr(search);
+  if (found.kind === 'unknown') return wasAsked ? { later: found.why } : { giveUp: `push or PR failed: ${found.why}` };
+  if (found.kind !== 'none') return take(found);
+  // Asked before, and no list shows it yet. Asking again is safe, as GitHub opens no second PR of a branch, but only for the reviewed
+  // commit, and not for a branch that somebody took away.
+  if (wasAsked && originTip(cwd, r.branch) !== p.tip) return { later: `the PR asked for is not to be seen, and origin's ${r.branch} is not at the reviewed ${p.tip.slice(0, 7)}` };
   const lost = await notHeld(); // the push may have taken minutes
   if (lost) return lost;
-  p = { ...p, creating: true };
-  saveRecord(env, card, r, { publish: p });
-  const c = gh(cwd, ['pr', 'create', '--draft', '--base', p.base, '--head', r.branch, '--title', p.title, '--body', p.body], 120_000);
-  const url = c.stdout?.trim().split('\n').pop() ?? '';
-  if (c.status === 0 && PR_URL.test(url)) return { pr: url };
-  // It may be there all the same: the answer was lost, or cut off by the time limit.
-  const after = findPr(cwd, card, r, p), why = `gh pr create: ${oneLine(c.stderr || c.stdout || String(c.error ?? 'no answer'), 300)}`;
-  if (after.kind === 'unknown') return { later: `${why}; ${after.why}` };
-  if (after.kind !== 'none') return takePr(env, card, r, p, cwd, after);
-  return c.status ? { giveUp: `push or PR failed: ${why}` } : { later: why };
+  saveRecord(env, card, r, { publish: { ...p, creating: true } });
+  const c = gh(cwd, ['pr', 'create', '--repo', repo.arg, '--draft', '--base', p.base, '--head', r.branch, '--title', p.title, '--body', p.body], 120_000);
+  const url = prUrlIn(`${c.stdout ?? ''}\n${c.stderr ?? ''}`, repo), why = `gh pr create: ${saidBy(c)}`;
+  if (c.status === 0 && url) return { pr: url };
+  if (c.status === 0 && /https:\/\/\S+\/pull\/\d/.test(c.stdout)) return { giveUp: `gh opened a PR outside ${repo.arg}: ${oneLine(c.stdout, 200)}` };
+  // It may be there all the same: the answer was lost, or cut off by the time limit, or names the one that is.
+  const named = url ? viewPr(search, url) : null, after = named && named.kind !== 'unknown' && named.kind !== 'none' ? named : findPr(search);
+  if (after.kind !== 'unknown' && after.kind !== 'none') return take(after);
+  return !wasAsked && isRejected(c) ? { giveUp: `push or PR failed: ${why}` } : { later: after.kind === 'unknown' ? `${why}; ${after.why}` : why };
 }
 
+/** Where the run's branch is on origin, '' when it has none, null when origin does not say. */
+function originTip(cwd: string, branch: string): string | null {
+  const got = spawnSync('git', ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { cwd, encoding: 'utf8', timeout: 60_000 });
+  return got.status === 0 ? got.stdout.split(/\s/)[0] : null;
+}
 /** Put the reviewed commit on origin's branch, unless it is there. Null = it is. Never by force. */
 function pushTip(cwd: string, r: RunRecord, p: PublishIntent): Step | null {
-  const onOrigin = () => { const got = spawnSync('git', ['ls-remote', '--heads', 'origin', `refs/heads/${r.branch}`], { cwd, encoding: 'utf8', timeout: 60_000 }); return got.status === 0 ? got.stdout.split(/\s/)[0] : null; };
-  const before = onOrigin();
+  const before = originTip(cwd, r.branch);
   if (before === p.tip) return null;
   if (before === null) return { later: 'origin does not answer' };
   let why = '';
@@ -108,7 +128,7 @@ function pushTip(cwd: string, r: RunRecord, p: PublishIntent): Step | null {
   if (before && gitOk(r.repo, 'fetch', '-q', 'origin', `+refs/heads/${r.branch}:${originRef(r.branch)}`) && gitOk(r.repo, 'merge-base', '--is-ancestor', p.tip, before)) return { giveUp: `origin's ${r.branch} has commits after the reviewed ${p.tip.slice(0, 7)}; no PR was opened` };
   try { git(cwd, 'push', 'origin', `${p.tip}:refs/heads/${r.branch}`); } catch (e) { why = messageOf(e); }
   if (why) {
-    const after = onOrigin();
+    const after = originTip(cwd, r.branch);
     if (after === null) return { later: why };
     if (after !== p.tip) return { giveUp: `push or PR failed: ${why}` };
   }
@@ -116,39 +136,10 @@ function pushTip(cwd: string, r: RunRecord, p: PublishIntent): Step | null {
   return null;
 }
 
-const PR_URL = /^https:\/\/\S+$/;
-const gh = (cwd: string, args: string[], timeout = 60_000) => spawnSync('gh', args, { cwd, encoding: 'utf8', timeout, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
-/** ours: this run opened it. earlier: open, of an earlier run of the card. theirs: open, somebody else's. gone: this run's, but closed,
- *  merged or moved to another base. */
-interface FoundPr { kind: 'ours' | 'earlier' | 'theirs' | 'gone'; pr: string; isDraft: boolean; body: string; state: string }
-/** The PR of the run's branch in origin's repo. Only gh's whole list can say that there is none. */
-function findPr(cwd: string, card: string, r: RunRecord, p: PublishIntent): FoundPr | { kind: 'none' } | { kind: 'unknown'; why: string } {
-  const got = gh(cwd, ['pr', 'list', '--head', r.branch, '--state', 'all', '--limit', '200', '--json', 'url,state,isDraft,body,baseRefName,headRefName,headRepository,headRepositoryOwner']);
-  if (got.status !== 0) return { kind: 'unknown', why: `gh pr list: ${oneLine(got.stderr || got.stdout || String(got.error ?? 'no answer'), 300)}` };
-  let rows: unknown;
-  try { rows = parseJson(got.stdout); } catch { rows = null; }
-  if (!Array.isArray(rows)) return { kind: 'unknown', why: 'gh pr list gave no list' };
-  const repo = repoOf(git(cwd, 'config', '--get', 'remote.origin.url'));
-  const prs = listOf(rows).map((row) => {
-    const x = fieldsOf(row), from = `${String(fieldsOf(x.headRepositoryOwner).login ?? '')}/${String(fieldsOf(x.headRepository).name ?? '')}`.toLowerCase();
-    return { pr: String(x.url ?? ''), state: String(x.state ?? ''), isDraft: x.isDraft === true, body: String(x.body ?? ''), isHere: x.headRefName === r.branch && (!repo || from === repo), isOnBase: x.baseRefName === p.base };
-  }).filter((x) => x.isHere && PR_URL.test(x.pr));
-  const own = prs.filter((x) => isMarked(x.body, p.mark)), fits = (x: typeof prs[number]) => x.state === 'OPEN' && x.isOnBase;
-  const mine = own.find(fits);
-  if (mine) return { ...mine, kind: 'ours' };
-  if (own.length) return { ...own[0], kind: 'gone' };
-  const other = prs.find(fits);
-  return other ? { ...other, kind: isRunnerBody(other.body, card) ? 'earlier' : 'theirs' } : { kind: 'none' };
-}
-/** owner/name of a remote's URL in lower case, '' for a path on this Mac. */
-function repoOf(url: string): string {
-  const m = /^(?:[a-z+]+:\/\/[^/]+\/|[^/:]+:)(?:.*\/)?([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(url.trim());
-  return m && !/^file:/i.test(url) ? m[1].toLowerCase() : '';
-}
-
 /** Hand back a PR that is there. This run's own stays as it is: whoever changed it since did so on purpose. An earlier run's gets this
  *  run's follow-ups, and is a draft again when the review stopped at the limit. Somebody else's is never written to. */
-function takePr(env: FlowEnv, card: string, r: RunRecord, p: PublishIntent, cwd: string, { kind, pr, isDraft, body, state }: FoundPr): Step {
+function takePr(env: FlowEnv, card: string, r: RunRecord, search: PrSearch, { kind, pr, isDraft, body, state }: FoundPr): Step {
+  const { cwd } = search, p = r.publish!;
   if (kind === 'gone') return { giveUp: `the runner's draft PR ${pr} was ${state === 'OPEN' ? 'moved to another base' : state.toLowerCase()} meanwhile` };
   if (kind === 'ours' || p.updated === pr) return { pr };
   if (kind === 'theirs') {
@@ -156,13 +147,19 @@ function takePr(env: FlowEnv, card: string, r: RunRecord, p: PublishIntent, cwd:
     if (p.follow_ups.length) env.log(`${card}: follow-ups not added to ${pr}: it is not the runner's`);
     return { pr };
   }
-  if (p.draft.blocked) {
+  if (p.draft.blocked && !isDraft) {
     const undo = gh(cwd, ['pr', 'ready', pr, '--undo']);
-    if (undo.status !== 0) { env.log(`${card}: ${pr} not put back to draft: ${oneLine(undo.stderr || undo.stdout || String(undo.error), 200)}`); return { giveUp: `${pr} could not be put back to draft`, count: true }; }
+    if (undo.status !== 0) {
+      const now = viewPr(search, pr); // its answer may be all that was lost
+      if (!('isDraft' in now && now.isDraft)) {
+        env.log(`${card}: ${pr} not put back to draft: ${saidBy(undo)}`);
+        return isCut(undo) || now.kind === 'unknown' && undo.stderr ? { later: `${pr} is not known to be a draft again` } : { giveUp: `${pr} could not be put back to draft`, count: true };
+      }
+    }
   }
   const next = p.follow_ups.length ? followUpsEdit(body, p.follow_ups) : null; // null: the PR already lists them
   const edit = next === null ? null : gh(cwd, ['pr', 'edit', pr, '--body', next]);
-  if (edit && edit.status !== 0) env.log(`${card}: follow-ups not added to ${pr}: ${oneLine(edit.stderr || edit.stdout || String(edit.error), 200)}`);
+  if (edit && edit.status !== 0) env.log(`${card}: follow-ups not added to ${pr}: ${saidBy(edit)}`);
   saveRecord(env, card, r, { publish: { ...p, updated: pr } }); // from here on it is as this run wants it; what changes later is a person's
   return { pr };
 }

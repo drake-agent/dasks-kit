@@ -3,15 +3,17 @@
 // with a real board, a bare origin and a fake GitHub that keeps its PRs, then starts another one.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { finishRun, nextStep, staysParked } from '../src/lib/run-recovery.ts';
 import { type FlowEnv } from '../src/lib/flow-env.ts';
 import { settle } from '../src/lib/run-end.ts';
+import { type GhResult, isCut, isRejected, originRepo, prUrlIn } from '../src/lib/runner-prs.ts';
 import { emptyState, parseRunnerState, type PublishIntent, type RunRecord } from '../src/lib/runner-state.ts';
 import { world } from './runner-rig.ts';
 import { until } from './state-support.ts';
@@ -109,6 +111,125 @@ test('e2e: gh opens the PR, then answers nothing any more: not "there is none"; 
   } finally { await w.stop(); }
 });
 
+for (const how of ['the error names it', 'only the list can show it'] as const) test(`e2e: gh opens the PR, its answer is lost, and GitHub's list does not show it yet; ${how}: no card goes back and nothing is built again; it is handed back once it is seen`, async () => {
+  const w = await world(), pushes = watchPushes(w), isNamed = how === 'the error names it';
+  try {
+    fault(w, 'create lost', 'list empty', ...(isNamed ? [] : ['view down']));
+    const first = await w.runner('--once');
+    assert.deepEqual([(await w.get()).status, w.state().running[w.card]?.publish?.creating, w.state().history], ['doing', true, []], first.out);
+    if (!isNamed) { // asked again, GitHub says that it already exists: that is no refusal either
+      fault(w, 'list empty', 'view down');
+      const again = await w.runner('--once');
+      assert.match(again.out, /not published yet \(gh pr create: a pull request for branch .* already exists/);
+      fault(w);
+    } else fault(w, 'list empty');
+    await handedBackOnce(w, pushes, (await w.runner('--once')).out);
+  } finally { await w.stop(); }
+});
+
+test('e2e: GitHub refuses to open the PR: the card goes back at once; the same words after a lost answer prove nothing', async () => {
+  const w = await world();
+  try {
+    fault(w, 'create refused');
+    const r = await w.runner('--once');
+    assert.match((await w.get()).body, /push or PR failed: gh pr create: .*No commits between main/, r.out);
+    assert.deepEqual(w.state().running, {});
+  } finally { await w.stop(); }
+  const v = await world();
+  try {
+    fault(v, 'create lost', 'list empty'); await v.runner('--once');
+    fault(v, 'create refused', 'list empty'); const r = await v.runner('--once');
+    assert.ok(v.state().running[v.card]?.publish, r.out);
+  } finally { await v.stop(); }
+});
+
+test('e2e: an answer that is not whole does not say that there is no PR', async () => {
+  const w = await world(), pushes = watchPushes(w);
+  try {
+    fault(w, 'create killed'); await w.runner('--once');
+    const whole = prs(w), { body: _body, ...half } = whole[0];
+    fs.writeFileSync(path.join(w.fake, 'prs.json'), JSON.stringify([half]));
+    const r = await w.runner('--once');
+    assert.match(r.out, /not published yet \(gh pr list: the answer is not whole\)/);
+    fs.writeFileSync(path.join(w.fake, 'prs.json'), JSON.stringify(whole));
+    await handedBackOnce(w, pushes, (await w.runner('--once')).out);
+  } finally { await w.stop(); }
+});
+
+/** A person's commit on the branch, from a clone of their own. */
+function personCommits(w: World): string {
+  const clone = path.join(w.tmp, 'person');
+  w.g(w.tmp, 'clone', '-q', '-b', BRANCH, w.bare, clone);
+  w.g(clone, '-c', 'user.name=p', '-c', 'user.email=p@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'mine'); w.g(clone, 'push', '-q', 'origin', BRANCH);
+  return w.g(w.bare, 'rev-parse', BRANCH).trim();
+}
+test('e2e: a person commits on the PR\'s branch while the runner is dead: the PR is handed back, but its head is not called reviewed', async () => {
+  const w = await world();
+  try {
+    fault(w, 'create killed'); await w.runner('--once');
+    const tip = w.g(w.bare, 'rev-parse', BRANCH).trim(), theirs = personCommits(w), next = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.pr, w.g(w.bare, 'rev-parse', BRANCH).trim()], ['review', PR7, theirs], next.out);
+    for (const text of [card.summary, card.body]) assert.ok(text.includes(`not reviewed as it is now: the PR is at ${theirs.slice(0, 7)}, the review read ${tip.slice(0, 7)}`), text);
+    assert.doesNotMatch(card.body, /Merge when the checks are green/);
+  } finally { await w.stop(); }
+});
+
+for (const edit of [{ summary: 'This is a team summary', pr: 'https://github.com/example/proj/pull/44' }, { summary: 'Only the summary' }] as { summary: string; pr?: string }[])
+  test(`e2e: the team sets ${Object.keys(edit).join(' and ')} on the card while the runner is dead, before the first hand-back: it stays`, async () => {
+    const w = await world();
+    try {
+      assert.ok((await teamPost(w, '', { summary: 'From an earlier run', pr: 'https://github.com/example/proj/pull/3' })).ok);
+      fault(w, 'create killed'); await w.runner('--once');
+      const r = await teamPost(w, '', edit); assert.ok(r.ok, await r.text());
+      const next = await w.runner('--once'), card = await w.get();
+      assert.deepEqual([card.status, card.summary, card.pr], ['review', edit.summary, edit.pr ?? PR7], next.out);
+      assert.match(card.body, /The runner's draft PR is https:\/\/github\.com\/example\/proj\/pull\/7\. Kept as edited meanwhile: /);
+    } finally { await w.stop(); }
+  });
+
+test('e2e: publishing is given up with the board away and another run on the branch, or after its PR was closed and the branch deleted: nothing is pushed again, the files stay here', async () => {
+  const w = await world({ FAKE_AGENT: 'leftover' });
+  let on = false;
+  const close = await between(w, () => (on ? 'refuse' : null));
+  try {
+    fault(w, 'create killed'); await w.runner('--once');
+    const took = await teamPost(w, '/claim', { who: 'codex@other', force: true }); assert.ok(took.ok, await took.text());
+    const theirs = personCommits(w), pushes = watchPushes(w);
+    editRecord(w, (r) => { r.publish!.at = new Date(Date.now() - 25 * 3600_000).toISOString(); });
+    on = true; const r = await w.runner('--once'); on = false;
+    assert.match(w.state().running[w.card].pending.reason, /gave up publishing after a day: the board does not say who holds the card/, r.out);
+    await w.runner('--once');
+    assert.deepEqual([w.g(w.bare, 'rev-parse', BRANCH).trim(), pushes(), (await w.get()).claimed_by, w.state().running], [theirs, 0, 'codex@other', {}]);
+    const kept = fs.readdirSync(path.join(w.home, '.dasks/worktrees')).filter((n) => n.includes('.kept-'));
+    assert.equal(fs.readFileSync(path.join(w.home, '.dasks/worktrees', kept[0], 'notes.txt'), 'utf8'), 'later\n');
+  } finally { close(); await w.stop(); }
+  const v = await world({ FAKE_AGENT: 'leftover' });
+  try {
+    fault(v, 'create killed'); await v.runner('--once');
+    setPrs(v, (all) => { all[0].state = 'CLOSED'; }); v.g(v.bare, 'update-ref', '-d', `refs/heads/${BRANCH}`);
+    v.config((c) => { c.runner.enabled = false; });
+    const r = await v.runner('--once');
+    assert.equal(v.g(v.bare, 'for-each-ref', `refs/heads/${BRANCH}`).trim(), '', `the branch they deleted stays deleted: ${r.out}`);
+    assert.match((await v.get()).body, /was closed meanwhile/);
+  } finally { await v.stop(); }
+});
+
+test('e2e: an earlier run\'s PR goes back to draft and the answer is lost: seen, and not sent again; a PR that is a draft is not asked to be one', async () => {
+  const w = await world({ FAKE_REVIEW: 'stuck', FAKE_PR_OPEN: '1' });
+  try {
+    fault(w, 'ready lost');
+    const r = await w.runner('--once'), card = await w.get();
+    assert.deepEqual([card.status, card.spec_state, card.outcomes.length, ghWrites(w)], ['review', 'blocked', 0, ['ready']], r.out);
+  } finally { await w.stop(); }
+  const v = await world({ FAKE_REVIEW: 'stuck', FAKE_PR_OPEN: '1' });
+  try {
+    fault(v, 'ready lost', 'view down'); const r = await v.runner('--once');
+    assert.deepEqual([(await v.get()).status, !!v.state().running[v.card]?.publish], ['doing', true], r.out);
+    fault(v); const next = await v.runner('--once'), card = await v.get();
+    assert.deepEqual([card.status, card.spec_state, card.outcomes.length, ghWrites(v)], ['review', 'blocked', 0, ['ready']], next.out);
+  } finally { await v.stop(); }
+});
+
 test('e2e: gh gives no answer for a day: the card goes back, naming why', async () => {
   const w = await world();
   try {
@@ -159,13 +280,12 @@ test('e2e: PRs of others: one from a fork with the same branch name is not the r
   const w = await world({ FAKE_REVIEW: 'followup' }), theirs = 'https://github.com/example/proj/pull/9';
   const open = (o: Partial<Pr> = {}): Pr => ({ url: theirs, state: 'OPEN', isDraft: false, body: 'Mine', baseRefName: 'main', headRefName: BRANCH, headRepositoryOwner: { login: 'example' }, headRepository: { name: 'proj' }, ...o }) as Pr;
   try {
-    // origin's URL says which repo it is; git goes to the bare one all the same.
-    w.g(w.proj, 'remote', 'set-url', 'origin', 'https://github.com/example/proj.git'); w.g(w.proj, 'config', `url.${w.bare}.insteadOf`, 'https://github.com/example/proj.git');
     fault(w, 'create kill'); await w.runner('--once');
-    fs.writeFileSync(path.join(w.fake, 'prs.json'), JSON.stringify([open({ headRepositoryOwner: { login: 'stranger' } })]));
+    // From a stranger's fork, from a fork that is gone, and of our own branch but into another repo, as gh's default for a fork would show.
+    fs.writeFileSync(path.join(w.fake, 'prs.json'), JSON.stringify([open({ headRepositoryOwner: { login: 'stranger' } }), open({ headRepositoryOwner: null, headRepository: null } as object), open({ url: 'https://github.com/other/base/pull/9' })]));
     const next = await w.runner('--once');
-    assert.equal(prs(w).length, 2, `the stranger's is not taken for ours: ${next.out}`);
-    assert.notEqual((await w.get()).pr, theirs);
+    assert.equal(prs(w).length, 4, `none of them is taken for ours: ${next.out}`);
+    assert.equal((await w.get()).pr, prs(w)[3].url);
   } finally { await w.stop(); }
   const v = await world({ FAKE_REVIEW: 'followup' });
   try {
@@ -297,6 +417,32 @@ const RECORD: RunRecord = { tool: 'claude', run_id: 'run-1', attempt: 1, job: 'j
 const DRAFT = { title: 'T', summary: 'S', review_note: 'N', open: [] };
 const INTENT: PublishIntent = { at: '2026-01-01T00:00:00Z', tip: 'a'.repeat(40), base: 'main', title: 't', body: 'b', mark: 'm', follow_ups: [], draft: DRAFT };
 
+test('origin\'s repo is read from every form of its URL, and only that repo\'s PRs count', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dasks-origin-')), git = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'ignore' });
+  try {
+    git('init', '-q'); git('remote', 'add', 'origin', 'x'); git('config', 'url.https://github.com/.insteadOf', 'hub:');
+    for (const url of ['https://github.com/Example/Proj.git', 'https://user:key@github.com/example/proj', 'git@github.com:example/proj.git', 'ssh://git@ssh.github.com:443/example/proj.git', 'hub:example/proj.git']) {
+      git('remote', 'set-url', 'origin', url);
+      assert.equal(originRepo(dir)?.prs, 'https://github.com/example/proj/pull/', url);
+      assert.equal(originRepo(dir)?.arg.toLowerCase(), 'github.com/example/proj', url);
+    }
+    git('remote', 'set-url', 'origin', 'https://git.example.com/team/proj.git'); assert.equal(originRepo(dir)?.arg, 'git.example.com/team/proj');
+    for (const url of ['/srv/git/proj.git', 'file:///srv/git/proj.git', '../proj', 'https://github.com/proj']) { git('remote', 'set-url', 'origin', url); assert.equal(originRepo(dir), null, url); }
+    git('remote', 'set-url', 'origin', 'https://github.com/example/proj'); const repo = originRepo(dir)!;
+    assert.equal(prUrlIn('already exists:\nhttps://github.com/Example/proj/pull/12\n', repo), 'https://github.com/Example/proj/pull/12');
+    for (const other of ['https://github.com/other/base/pull/9', 'https://github.com/example/proj-2/pull/9', 'https://github.com/example/proj/pull/9/files', 'https://evil.test/example/proj/pull/9', 'https://github.com/example/proj/pull/0']) assert.equal(prUrlIn(other, repo), '', other);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('only GitHub\'s own no is a refusal; a cut line, "already exists" and "not now" are not', () => {
+  const said = (stderr: string, status: number | null = 1) => ({ status, stderr, stdout: '' }) as unknown as GhResult;
+  for (const no of ['pull request create failed: GraphQL: No commits between main and x (createPullRequest)', 'HTTP 401: Bad credentials (https://api.github.com/graphql)', 'To get started with GitHub CLI, please run:  gh auth login', 'GraphQL: Resource not accessible by personal access token']) assert.ok(isRejected(said(no)), no);
+  for (const open of ['unexpected EOF', 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout', 'HTTP 502: Bad Gateway', 'GraphQL: Something went wrong while executing your query', 'HTTP 403: You have exceeded a secondary rate limit', 'a pull request for branch "x" into branch "main" already exists:\nhttps://github.com/example/proj/pull/7', ''])
+    assert.ok(!isRejected(said(open)), open);
+  assert.ok(!isRejected(said('HTTP 401', null)));
+  assert.deepEqual(['unexpected EOF', 'HTTP 502: Bad Gateway', 'error connecting to api.github.com', 'GraphQL: Resource not accessible', ''].map((s) => isCut(said(s))), [true, true, true, false, false]);
+});
+
 test('one next step for every record: a known PR first, then the decision to give back, then what is on its way out', () => {
   const pending = { reason: 'r', count: false }, handback = { ...DRAFT, pr: PR7 };
   assert.deepEqual([{}, { publish: INTENT }, { publish: INTENT, pending }, { publish: INTENT, pending, handback }, { pending }].map(nextStep), ['give-up', 'publish', 'release', 'hand-back', 'release']);
@@ -304,10 +450,10 @@ test('one next step for every record: a known PR first, then the decision to giv
 });
 
 test('the state file keeps every part of a decision; a part of the wrong type is damage, one that is absent is not', () => {
-  const full = { ...emptyState(), running: { [CARD]: { ...RECORD, saved: '', publish: { ...INTENT, creating: true, updated: PR7 }, pending: { reason: 'r', count: true, outcome: 'skipped' as const, lost: true, note: 'n', told_breaker: true } } } };
+  const full = { ...emptyState(), running: { [CARD]: { ...RECORD, saved: '', publish: { ...INTENT, creating: true, updated: PR7, card: { pr: '', summary: 's' } }, pending: { reason: 'r', count: true, outcome: 'skipped' as const, lost: true, note: 'n', told_breaker: true } } } };
   assert.deepEqual(parseRunnerState(JSON.parse(JSON.stringify(full))), { state: full, problems: [] });
   assert.deepEqual(parseRunnerState({ running: { [CARD]: { ...RECORD, pending: { reason: 'r', count: false } } } }).problems, []);
-  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
+  for (const bad of [{ publish: { ...INTENT, tip: '' } }, { publish: { ...INTENT, draft: {} } }, { publish: { ...INTENT, creating: 'yes' } }, { publish: { ...INTENT, card: { pr: 1 } } }, { pending: { reason: 'r', count: false, outcome: 'won' } }, { pending: { reason: 'r', count: false, lost: 1 } }])
     assert.equal(parseRunnerState({ running: { [CARD]: { ...RECORD, ...bad } } }).problems.length, 1, JSON.stringify(bad));
 });
 

@@ -66,8 +66,8 @@ async function leaveChanged(env: FlowEnv, card: string, r: RunRecord, { pr, summ
  *  only this run's claim on it is released. */
 export async function handBack(env: FlowEnv, card: string, r: RunRecord, draft: DraftPr): Promise<boolean> {
   const { pr, title, summary, review_note, open, blocked = false, skipped = [] } = draft;
-  const last = r.handback, again = !!last;
-  let seenFields: SeenFields = { before: last?.before, edited: last?.edited }, blockSeen = !!last?.block_seen, kept: Partial<HandBackFields> = {};
+  const again = !!r.handback, last: SeenFields | undefined = r.handback ?? (r.publish && { before: r.publish.card }); // else the first look is now
+  let seenFields: SeenFields = { before: last?.before, edited: last?.edited }, blockSeen = !!r.handback?.block_seen, kept: Partial<HandBackFields> = {};
   const save = () => env.update((s) => { if (s.running[card]) Object.assign(s.running[card], { phase: 'handing-back', handback: { pr, title, summary, review_note, open, blocked, skipped, ...(seenFields.before ? { before: seenFields.before, edited: [...seenFields.edited ?? []] } : {}), ...(blockSeen ? { block_seen: true } : {}) } }); });
   save();
   /** Is this the card in review with this run, linking `link` ('' = no PR, which only a whole reply can say)? */

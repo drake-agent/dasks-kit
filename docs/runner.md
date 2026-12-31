@@ -154,14 +154,22 @@ flowchart LR
 - **An old PR is not reused.** The runner hands a card back with the open PR of its branch, or opens a new draft PR. A
   closed or merged PR of an earlier attempt never takes the card back to review. A PR of the branch that no runner wrote is
   linked, never edited; at the review limit it must be a draft already, else the attempt fails.
-- **Push and PR survive a restart.** Before the push the record gets the reviewed commit, the PR's title and body, and a
-  random mark, which is also in the PR body as an HTML comment. The runner pushes that commit and no other, and knows the
-  PR it opened by the mark, in origin's repo, from this branch, onto the same base. So after a crash or a lost answer it
-  links the PR that is there instead of opening another or building again. What you did meanwhile stays: a PR you made ready
-  or rewrote is handed back as it is; one you closed, merged or moved to another base is not replaced, and the card goes back
-  saying so, as it does when origin's branch has commits after the reviewed one. A run that lost its card pushes and opens
-  nothing more. While gh or origin does not answer, a PR that may be there keeps the record and the claim until a later look
-  can tell; after a day the card goes back with the reason. When gh fails before any PR was asked for, it goes back at once.
+- **The PR is in origin's repo.** Every `gh` call names it, whatever gh's default is, so a clone of a fork gets its PR in the
+  fork, not upstream. An `origin` that is no URL of a GitHub repo gets no PR: the card goes back.
+- **Push and PR survive a restart.** Before the push the record gets the reviewed commit, the PR's title and body, the card's
+  fields as they are, and a random mark, which is also in the PR body as an HTML comment. The runner pushes that commit and no
+  other, once, and knows the PR it opened by the mark, in origin's repo, from this branch, onto the same base. So after a crash
+  or a lost answer it links the PR that is there instead of opening another or building again.
+  - *What you did meanwhile stays.* A field of the card you set is kept, as in a later hand-back. A PR you made ready or rewrote
+    is handed back as it is; one you closed, merged or moved to another base is not replaced, and the card goes back saying so.
+    Commits you put on the PR's branch stay, and the hand-back says first that the PR is not reviewed as it is now, with both
+    commits; before there is a PR, none is opened over them.
+  - *No answer is not a no.* Once a PR was asked for, an error, an empty or partial list, or "already exists" leaves the record
+    and the claim (and its slot) until a later look finds the PR; after a day the card goes back with the reason. Only GitHub's own refusal
+    of the first request (no commits, no rights, not logged in), or gh failing before it, sends it back at once.
+  - *Giving up pushes nothing.* The branch may be another run's by then, or deleted on purpose: what is not on origin stays on
+    this Mac, uncommitted files in `<worktree>.kept-<time>`. A run that lost its card pushes and opens nothing more either.
+
   A record of an older runner that says only `pushing` proves nothing of this: its card goes back, and a draft it may
   have opened is found by the card's next run. Remove the mark from the body and the runner takes the PR for an earlier run's.
 

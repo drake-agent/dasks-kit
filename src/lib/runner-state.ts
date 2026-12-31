@@ -19,6 +19,9 @@ export interface PublishIntent {
   base: string; title: string; body: string; mark: string;
   follow_ups: string[];
   draft: Omit<DraftPr, 'pr'>;
+  /** The card's hand-back fields as they were before anything was published: what differs later is somebody's edit. Absent when the card
+   *  could not be read whole. */
+  card?: Record<string, string>;
   /** Set before gh is asked to open the PR: from then on it may be there. */
   creating?: boolean;
   /** An earlier run's open PR that has been brought up to date. */
@@ -101,7 +104,7 @@ const RECORD_DEFAULTS = { run_id: '', attempt: 0, machine: '', since: '', deadli
 const isOutcome = (v: unknown): v is HistoryRow['outcome'] => (HISTORY_OUTCOMES as readonly unknown[]).includes(v);
 const isMaybeText = (v: unknown) => v === undefined || isText(v);
 const isRelease = (v: unknown): v is Release => isFields(v) && isText(v.reason) && typeof v.count === 'boolean' && (v.outcome === undefined || isOutcome(v.outcome)) && isFlag(v.lost) && isMaybeText(v.note) && isFlag(v.told_breaker);
-const isIntent = (v: unknown): v is PublishIntent => isFields(v) && [v.at, v.tip, v.base, v.title, v.body, v.mark].every((x) => isText(x) && x !== '') && isTexts(v.follow_ups) && isFlag(v.creating) && isMaybeText(v.updated)
+const isIntent = (v: unknown): v is PublishIntent => isFields(v) && [v.at, v.tip, v.base, v.title, v.body, v.mark].every((x) => isText(x) && x !== '') && isTexts(v.follow_ups) && isFlag(v.creating) && isMaybeText(v.updated) && (v.card === undefined || isFields(v.card) && Object.values(v.card).every(isText))
   && isFields(v.draft) && [v.draft.title, v.draft.summary, v.draft.review_note].every(isText) && isTexts(v.draft.open) && isFlag(v.draft.blocked) && (v.draft.skipped === undefined || isTexts(v.draft.skipped));
 
 function isRunRecord(r: Fields): r is Fields & RunRecord {

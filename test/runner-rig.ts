@@ -59,7 +59,7 @@ esac
 const FAKE_GH = `#!/bin/bash
 printf '%s\\n' "$*" >> "$FAKE_DIR/gh.args"
 case "$1 $2" in
-  "pr view") case "$*" in *state,comments*) echo "{\\"state\\":\\"$(cat "$FAKE_DIR/prstate" 2>/dev/null || echo OPEN)\\",\\"comments\\":[]}"; exit 0 ;; esac
+  "pr view") case "$*" in *state,comments*) echo "{\\"state\\":\\"$(cat "$FAKE_DIR/prstate" 2>/dev/null || echo OPEN)\\",\\"comments\\":[]}"; exit 0 ;; *headRepositoryOwner*) exec node "$FAKE_DIR/prs.mjs" "$@" ;; esac
     exit 1 ;;
   "pr ready") [ -z "\${FAKE_UNDO_FAIL:-}" ] && exec node "$FAKE_DIR/prs.mjs" "$@" ;;
   "pr edit"|"pr create") exec node "$FAKE_DIR/prs.mjs" "$@" ;;
@@ -73,7 +73,7 @@ esac
 /** The PRs of the fake GitHub, kept in prs.json as gh lists them. As GitHub does, it refuses a second open PR of one head and base.
  *  `ghfault` holds what goes wrong, a line `<verb> <what>` for each call: `kill` ends the runner (kill -9) before the call does anything,
  *  `killed` right after it did, `lost` does it and answers with an error, `down` only answers with one;
- *  `gone` does it, and from then on nothing answers. */
+ *  `gone` does it, and from then on nothing answers; `empty` (list) shows no PR yet; `refused` (create) is GitHub's own no. */
 const FAKE_PRS_STORE = `import fs from 'node:fs';
 import path from 'node:path';
 const dir = process.env.FAKE_DIR, file = path.join(dir, 'prs.json'), args = process.argv.slice(2), verb = args[1];
@@ -84,26 +84,37 @@ const die = () => { fs.rmSync(path.join(dir, 'ghfault')); process.kill(Number(fs
 const fail = (why) => { console.error(why); process.exit(1); };
 if (fault === 'down') fail('error connecting to api.github.com');
 if (fault === 'kill') { die(); process.exit(1); }
+if (fault === 'refused') fail('pull request create failed: GraphQL: No commits between main and ' + opt('--head') + ' (createPullRequest)');
+if (['list', 'create'].includes(verb) && opt('--repo') !== 'github.com/example/proj') fail('asked for the wrong repo: ' + opt('--repo'));
 const here = { headRepository: { name: 'proj' }, headRepositoryOwner: { login: 'example' } };
 const earlier = process.env.FAKE_PR_OPEN ? [{ url: 'https://github.com/example/proj/pull/7', state: process.env.FAKE_PR_STATE || 'OPEN', isDraft: false, body: 'From the last attempt\\n\\nCard: beta.t-build (Dasks)\\nReview: clean.', baseRefName: 'main', headRefName: 'dasks/beta.t-build', ...here }] : [];
 const prs = read('prs.json') ? JSON.parse(read('prs.json')) : earlier;
 const pr = prs.find((x) => x.url === args[2]);
 let answer = '';
 if (verb === 'list') answer = JSON.stringify(prs.filter((x) => x.headRefName === opt('--head') && (opt('--state') === 'all' || x.state === 'OPEN')));
+if (verb === 'list' && fault === 'empty') answer = '[]';
+if (verb === 'view') answer = JSON.stringify(pr);
 if (verb === 'ready') pr.isDraft = args.includes('--undo');
 if (verb === 'edit') pr.body = opt('--body');
 if (verb === 'create') {
-  if (prs.some((x) => x.state === 'OPEN' && x.headRepositoryOwner.login === 'example' && x.headRefName === opt('--head') && x.baseRefName === opt('--base'))) fail('a pull request for branch "' + opt('--head') + '" into branch "' + opt('--base') + '" already exists');
+  const there = prs.find((x) => x.state === 'OPEN' && x.url.includes('/example/proj/') && x.headRepositoryOwner?.login === 'example' && x.headRefName === opt('--head') && x.baseRefName === opt('--base'));
+  if (there) fail('a pull request for branch "' + opt('--head') + '" into branch "' + opt('--base') + '" already exists:\\n' + there.url);
   const url = 'https://github.com/example/proj/pull/' + (7 + prs.length);
   prs.push({ url, state: 'OPEN', isDraft: args.includes('--draft'), body: opt('--body'), baseRefName: opt('--base'), headRefName: opt('--head'), ...here });
   answer = 'Creating draft pull request\\n' + url;
 }
-if (verb !== 'list') fs.writeFileSync(file, JSON.stringify(prs, null, 1));
+if (!['list', 'view'].includes(verb)) fs.writeFileSync(file, JSON.stringify(prs, null, 1));
 if (fault === 'killed') die();
 if (fault === 'gone') fs.writeFileSync(path.join(dir, 'ghfault'), 'list down\\ncreate down');
 if (fault === 'lost' || fault === 'gone') fail('unexpected EOF');
 if (answer) console.log(answer);
 `;
+
+/** origin has a GitHub URL, as a project of the runner has; git goes to the bare repo here for it. */
+export function originOnGitHub(proj: string, bare: string): void {
+  const url = 'https://github.com/example/proj.git';
+  for (const args of [['remote', 'set-url', 'origin', url], ['config', `url.${bare}.insteadOf`, url]]) execFileSync('git', args, { cwd: proj });
+}
 
 let cachedWorldRepos: { dir: string; mainBefore: string } | null = null;
 function baseWorldRepos(): { dir: string; mainBefore: string } {
@@ -131,6 +142,7 @@ export async function world(env: Record<string, string> = {}) {
   for (const d of [home, fake]) fs.mkdirSync(d, { recursive: true });
   const projCfg = path.join(proj, '.git', 'config');
   fs.writeFileSync(projCfg, fs.readFileSync(projCfg, 'utf8').replaceAll(tpl.dir, tmp));
+  originOnGitHub(proj, bare);
   const g = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, stdio: 'pipe', encoding: 'utf8', env: { ...process.env, HOME: home } });
   const mainBefore = tpl.mainBefore;
   for (const t of ['claude', 'codex']) fs.writeFileSync(path.join(fake, t), FAKE_AGENT, { mode: 0o755 });

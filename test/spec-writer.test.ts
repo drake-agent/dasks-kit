@@ -17,6 +17,7 @@ import { pairGuard } from '../src/lib/contract.ts';
 import { writeSpec } from '../src/lib/specs.ts';
 import { readTask, updateTask, HttpError } from '../src/lib/write.ts';
 import { task, tempRepo } from './helpers.ts';
+import { originOnGitHub } from './runner-rig.ts';
 import { unusedPort, until } from './state-support.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -260,7 +261,7 @@ async function world(o: { env?: Record<string, string>; tools?: string[]; famili
   g(proj, 'init', '-q', '-b', 'main'); g(proj, 'config', 'core.hooksPath', path.join(proj, '.git/hooks')); // not those of whoever runs the tests
   fs.writeFileSync(path.join(proj, 'README.md'), '# proj\n');
   g(proj, 'add', '-A'); commit(proj, 'init');
-  g(proj, 'remote', 'add', 'origin', bare); g(proj, 'push', '-q', '-u', 'origin', 'main');
+  g(proj, 'remote', 'add', 'origin', bare); g(proj, 'push', '-q', '-u', 'origin', 'main'); originOnGitHub(proj, bare);
   // The remote moves on after this checkout was made, and the checkout has uncommitted work: a spec reads the remote.
   g(tmp, 'clone', '-q', bare, other);
   fs.mkdirSync(path.join(other, 'src'));
