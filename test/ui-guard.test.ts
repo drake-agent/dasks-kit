@@ -133,7 +133,21 @@ for (const [how, after, line] of [
   });
 }
 
-// cheat-ok: assert-removed the shared guard lets this pass: a style written another way beside a button that got other words
+// Known limit: scripts/ui-guard.py is the design system's file, copied byte for byte, and it lets these three new colours pass.
+// A fix belongs in the design system; when a copy brings one, the case here expects a failure again.
+const submit = '<button type="submit">Submit</button>';
+const spaced = (html: string) => html.replace('color:#fff', 'color: #fff');
+for (const [how, before, after] of [
+  ['below it, and the old one got other words', `${saveButton}<hr>\n`, movedColour(submit, newSave)],
+  ['above it, and the old one got other words', `<hr>\n${saveButton}`, movedColour(newSave, submit)],
+  ['below it, and the colour is written with a space', `${spaced(saveButton)}<hr>\n`, movedColour(relabelled, spaced(newSave))],
+] as const) {
+  test(`Known limit of the shared guard: a colour moved from a renamed button to a new button of another type with the old words passes, ${how}`, (t) => {
+    passes(guard(t, { 'a.html': before }, after));
+    passes(guard(t, { 'a.html': before }, after, 'a.html'));
+  });
+}
+
 test('Real case: a developer changes only the type of a coloured button and adds a plain one of the old type', (t) => {
   passes(guard(t, { 'a.html': `${saveButton}<hr>\n` }, movedColour(newSave, '<button type="submit">Send</button>')));
   passes(guard(t, { 'a.html': saveButton }, { 'a.html': `${newSave}\n<button type="submit">Send</button>\n` }));
