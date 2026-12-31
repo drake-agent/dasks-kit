@@ -264,9 +264,10 @@ export const ROUTES = {
   'POST /api/projects': route(obj({ project: obj({ id: filled, title: text, why: text, repo: opt(text) }) })),
   'POST /api/projects/:id/approve': decidedProject('official'),
   'POST /api/projects/:id/archive': decidedProject('archived'),
-  'POST /api/team/tokens': route(obj({ token: filled, connect_prompt: text })),
+  // what the page gives the person to copy and run must be for this very token, and this very sync
+  'POST /api/team/tokens': route(obj({ token: filled, connect_prompt: text }), (r) => r.connect_prompt.includes(r.token)),
   'POST /api/team/tokens/:id/revoke': route(obj({ id: text, revoked_at: orNull(text), disconnected: count }), (r, id) => r.id === id && !!r.revoked_at),
-  'POST /api/slack/syncs': route(obj({ sync: slackSync, accept_command: filled })),
+  'POST /api/slack/syncs': route(obj({ sync: slackSync, accept_command: text }), (r) => r.accept_command === `/dask sync accept ${r.sync.id}`),
   'POST /api/slack/syncs/:id/stop': route(obj({ sync: obj({ id: text, state: text }) }), (r, id) => r.sync.id === id && r.sync.state === 'paused'),
   'POST /api/captain/chat': route(chatMessage),
 };

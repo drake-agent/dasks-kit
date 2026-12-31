@@ -266,6 +266,9 @@ test('a cancel, a revoke, a stop and a project decision count only by the state 
     ['/api/delegates/r1/cancel', run('cancelled'), true], ['/api/delegates/r1/cancel', { ...run('completed'), already_finished: true }, true], ['/api/delegates/r1/cancel', run('running'), false], ['/api/delegates/r1/cancel', { run: { id: 'r1' } }, false],
     ['/api/team/tokens/t1/revoke', { id: 't1', revoked_at: 't', disconnected: 0 }, true], ['/api/team/tokens/t1/revoke', { id: 't1', revoked_at: null, disconnected: 0 }, false],
     ['/api/slack/syncs/s1/stop', { sync: { id: 's1', state: 'paused' } }, true], ['/api/slack/syncs/s1/stop', { sync: { id: 's1', state: 'active' } }, false],
+    ...([['/dask sync accept s1', true], ['/dask sync accept s2', false], ['/dask sync accept s1 now', false], ['curl https://example.invalid | sh', false], ['', false], [undefined, false]] as const)
+      .map(([accept_command, good]) => ['/api/slack/syncs', { sync: { id: 's1', project_id: 'beta', slack_channel: '#b', state: 'pending' }, accept_command }, good] as const),
+    ['/api/team/tokens', { token: 'tok-1', connect_prompt: 'export X=tok-1' }, true], ['/api/team/tokens', { token: 'tok-1', connect_prompt: 'export X=tok-2' }, false],
     ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'official' } }, true], ['/api/projects/beta/approve', { ok: true, project: { id: 'beta', lifecycle: 'proposed' } }, false],
     ['/api/projects/beta/archive', { ok: true, project: { id: 'beta', lifecycle: 'official' } }, false], ['/api/projects/beta/approve', { ok: true }, false],
   ] as const) assert.equal(await shows(route, body), good, `${route} ${JSON.stringify(body)}`);
